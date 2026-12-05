@@ -73,6 +73,10 @@ foreach target : target_dirs
 endforeach
 have_user = have_linux_user or have_bsd_user
 
+# Build the static libraries (and the objects embedded in them) as position
+# independent code so they can be linked into a loadable Python extension.
+python_bindings = get_option('python_bindings').enabled()
+
 ############
 # Programs #
 ############
@@ -2044,6 +2048,7 @@ if numa.found() and not cc.links('''
 endif
 
 fdt = not_found
+libfdt_libs = []
 fdt_opt = get_option('fdt')
 if fdt_opt == 'enabled' and get_option('wrap_mode') == 'nodownload'
   fdt_opt = 'system'
@@ -2065,10 +2070,16 @@ if fdt_opt in ['enabled', 'system'] or (fdt_opt == 'auto' and have_system)
 endif
 if fdt_opt == 'internal'
   assert(not fdt.found())
+  libfdt_default_options = ['tools=false',  'yaml=disabled',
+                            'python=disabled', 'default_library=static']
+  # Scoped subproject PIC only; global b_staticpic is untouched.
+  if python_bindings
+    libfdt_default_options += 'b_staticpic=true'
+  endif
   libfdt_proj = subproject('dtc', required: true,
-                           default_options: ['tools=false',  'yaml=disabled',
-                                             'python=disabled', 'default_library=static'])
+                           default_options: libfdt_default_options)
   fdt = libfdt_proj.get_variable('libfdt_dep')
+  libfdt_libs = [libfdt_proj.get_variable('libfdt')]
 endif
 
 rdma = not_found
@@ -3482,15 +3493,31 @@ if have_system and vfio_user_server_allowed
 endif
 
 vhost_user = not_found
+vhost_user_libs = []
 if host_os == 'linux' and have_vhost_user
-  libvhost_user = subproject('libvhost-user')
+  # Scoped subproject PIC only; global b_staticpic is untouched.
+  if python_bindings
+    libvhost_user = subproject('libvhost-user',
+                               default_options: ['b_staticpic=true'])
+  else
+    libvhost_user = subproject('libvhost-user')
+  endif
   vhost_user = libvhost_user.get_variable('vhost_user_dep')
+  vhost_user_libs = [libvhost_user.get_variable('vhost_user'),
+                     libvhost_user.get_variable('vhost_user_glib')]
 endif
 
 libvduse = not_found
+libvduse_libs = []
 if have_libvduse
-  libvduse_proj = subproject('libvduse')
+  if python_bindings
+    libvduse_proj = subproject('libvduse',
+                               default_options: ['b_staticpic=true'])
+  else
+    libvduse_proj = subproject('libvduse')
+  endif
   libvduse = libvduse_proj.get_variable('libvduse_dep')
+  libvduse_libs = [libvduse_proj.get_variable('libvduse')]
 endif
 
 #####################
@@ -3804,15 +3831,17 @@ endif
 qom_ss = qom_ss.apply({})
 libqom = static_library('qom', qom_ss.sources() + genh,
                         dependencies: [qom_ss.dependencies()],
+                        pic: python_bindings,
                         build_by_default: false)
 qom = declare_dependency(objects: libqom.extract_all_objects(recursive: false),
                          dependencies: qom_ss.dependencies())
 
 event_loop_base = files('event-loop-base.c')
-event_loop_base = static_library('event-loop-base',
-                                 sources: event_loop_base + genh,
-                                 build_by_default: false)
-event_loop_base = declare_dependency(objects: event_loop_base.extract_all_objects(recursive: false),
+libevent_loop_base = static_library('event-loop-base',
+                                    sources: event_loop_base + genh,
+                                    pic: python_bindings,
+                                    build_by_default: false)
+event_loop_base = declare_dependency(objects: libevent_loop_base.extract_all_objects(recursive: false),
                                      dependencies: [qom])
 
 stub_ss = stub_ss.apply({})
@@ -3821,6 +3850,7 @@ util_ss.add_all(trace_ss)
 util_ss = util_ss.apply({})
 libqemuutil = static_library('qemuutil',
                              build_by_default: false,
+                             pic: python_bindings,
                              sources: util_ss.sources() + stub_ss.sources() + genh,
                              dependencies: [util_ss.dependencies(), libm, threads, glib, socket, malloc, rt, pixman, opengl])
 qemuutil = declare_dependency(link_with: libqemuutil,
@@ -4053,6 +4083,7 @@ endif
 authz_ss = authz_ss.apply({})
 libauthz = static_library('authz', authz_ss.sources() + genh,
                           dependencies: [authz_ss.dependencies()],
+                          pic: python_bindings,
                           build_by_default: false)
 
 authz = declare_dependency(objects: libauthz.extract_all_objects(recursive: false),
@@ -4061,6 +4092,7 @@ authz = declare_dependency(objects: libauthz.extract_all_objects(recursive: fals
 crypto_ss = crypto_ss.apply({})
 libcrypto = static_library('crypto', crypto_ss.sources() + genh,
                            dependencies: [crypto_ss.dependencies()],
+                           pic: python_bindings,
                            build_by_default: false)
 
 crypto = declare_dependency(objects: libcrypto.extract_all_objects(recursive: false),
@@ -4070,12 +4102,14 @@ io_ss = io_ss.apply({})
 libio = static_library('io', io_ss.sources() + genh,
                        dependencies: [io_ss.dependencies()],
                        link_with: libqemuutil,
+                       pic: python_bindings,
                        build_by_default: false)
 
 io = declare_dependency(objects: libio.extract_all_objects(recursive: false),
                         dependencies: [io_ss.dependencies(), crypto, qom])
 
 libmigration = static_library('migration', sources: migration_files + genh,
+                              pic: python_bindings,
                               build_by_default: false)
 migration = declare_dependency(objects: libmigration.extract_all_objects(recursive: false),
                                dependencies: [qom, io])
@@ -4084,6 +4118,7 @@ system_ss.add(migration)
 block_ss = block_ss.apply({})
 libblock = static_library('block', block_ss.sources() + genh,
                           dependencies: block_ss.dependencies(),
+                          pic: python_bindings,
                           build_by_default: false)
 
 block = declare_dependency(objects: libblock.extract_all_objects(recursive: false),
@@ -4092,6 +4127,7 @@ block = declare_dependency(objects: libblock.extract_all_objects(recursive: fals
 blockdev_ss = blockdev_ss.apply({})
 libblockdev = static_library('blockdev', blockdev_ss.sources() + genh,
                              dependencies: blockdev_ss.dependencies(),
+                             pic: python_bindings,
                              build_by_default: false)
 
 blockdev = declare_dependency(objects: libblockdev.extract_all_objects(recursive: false),
@@ -4100,6 +4136,7 @@ blockdev = declare_dependency(objects: libblockdev.extract_all_objects(recursive
 qmp_ss = qmp_ss.apply({})
 libqmp = static_library('qmp', qmp_ss.sources() + genh,
                         dependencies: qmp_ss.dependencies(),
+                        pic: python_bindings,
                         build_by_default: false)
 
 qmp = declare_dependency(objects: libqmp.extract_all_objects(recursive: false),
@@ -4107,6 +4144,7 @@ qmp = declare_dependency(objects: libqmp.extract_all_objects(recursive: false),
 
 libchardev = static_library('chardev', chardev_ss.sources() + genh,
                             dependencies: chardev_ss.dependencies(),
+                            pic: python_bindings,
                             build_by_default: false)
 
 chardev = declare_dependency(objects: libchardev.extract_all_objects(recursive: false),
@@ -4114,6 +4152,7 @@ chardev = declare_dependency(objects: libchardev.extract_all_objects(recursive: 
 
 hwcore_ss = hwcore_ss.apply({})
 libhwcore = static_library('hwcore', sources: hwcore_ss.sources() + genh,
+                           pic: python_bindings,
                            build_by_default: false)
 hwcore = declare_dependency(objects: libhwcore.extract_all_objects(recursive: false))
 common_ss.add(hwcore)
@@ -4121,6 +4160,7 @@ common_ss.add(hwcore)
 audio_ss = audio_ss.apply({})
 libaudio = static_library('qemuaudio', audio_ss.sources() + genh,
                           dependencies: [audio_ss.dependencies()],
+                          pic: python_bindings,
                           build_by_default: false)
 
 audio = declare_dependency(objects: libaudio.extract_all_objects(recursive: false),
@@ -4146,6 +4186,7 @@ libsystem = static_library('system',
                            c_args: ['-DCONFIG_SOFTMMU',
                                     '-DCOMPILING_SYSTEM_VS_USER'],
                            dependencies: system_ss.all_dependencies(),
+                           pic: python_bindings,
                            build_by_default: false)
 
 # Note that this library is never used directly (only through extract_objects)
@@ -4153,6 +4194,7 @@ libsystem = static_library('system',
 # configuration will be in build.ninja, but are never built by default.
 common_all = static_library('common',
                             build_by_default: false,
+                            pic: python_bindings,
                             sources: common_ss.all_sources() + genh,
                             implicit_include_directories: false,
                             dependencies: common_ss.all_dependencies())
@@ -4161,6 +4203,27 @@ common_all = static_library('common',
 target_common_arch_libs = {}
 target_common_system_arch_libs = {}
 target_stubs_arch_libs = {}
+qemu_system_libs = []
+qemu_libs = []
+if python_bindings
+  qemu_libs += [
+    libqom,
+    libevent_loop_base,
+    libqemuutil,
+    libauthz,
+    libcrypto,
+    libio,
+    libmigration,
+    libblock,
+    libblockdev,
+    libqmp,
+    libchardev,
+    libhwcore,
+    libaudio,
+    libui,
+    common_all,
+  ] + vhost_user_libs + libvduse_libs + libfdt_libs
+endif
 foreach target_base_arch, config_base_arch : config_base_arch_mak
   target_inc = [include_directories('target' / target_base_arch)]
   inc = [common_user_inc + target_inc]
@@ -4192,12 +4255,16 @@ foreach target_base_arch, config_base_arch : config_base_arch_mak
     lib = static_library(
       'common_' + target_base_arch,
       build_by_default: false,
+      pic: python_bindings,
       sources: src.all_sources() + genh,
       include_directories: inc,
       c_args: target_c_args,
       dependencies: src.all_dependencies() + common_deps +
                     system_deps + user_deps)
     target_common_arch_libs += {target_base_arch: lib}
+    if python_bindings
+      qemu_libs += lib
+    endif
   endif
 
   # merge hw_common_arch in target_common_system_arch
@@ -4215,6 +4282,7 @@ foreach target_base_arch, config_base_arch : config_base_arch_mak
     lib = static_library(
       'system_' + target_base_arch,
       build_by_default: false,
+      pic: python_bindings,
       sources: src.all_sources() + genh,
       include_directories: inc,
       c_args: target_system_c_args,
@@ -4227,8 +4295,12 @@ foreach target_base_arch, config_base_arch : config_base_arch_mak
     lib = static_library('stubs_' + target_base_arch,
                          sources: src.all_sources() + genh,
                          include_directories: inc,
+                         pic: python_bindings,
                          c_args: target_system_c_args)
     target_stubs_arch_libs += {target_base_arch: lib}
+    if python_bindings
+      qemu_libs += lib
+    endif
   endif
 endforeach
 
@@ -4466,7 +4538,12 @@ foreach target : target_dirs
                  objects: objects,
                  include_directories: target_inc,
                  c_args: c_args,
+                 pic: python_bindings and target_type == 'system',
                  build_by_default: false)
+
+  if python_bindings and target_type == 'system'
+    qemu_system_libs += lib
+  endif
 
   if target.endswith('-softmmu')
     if target in multi_target_supported_targets
@@ -4555,6 +4632,21 @@ foreach target : target_dirs
 
   endforeach
 endforeach
+
+# Convenience target for the archives a Python extension builds and links.
+# libsystem and system_<arch> are compiled from all configured sources and
+# cannot be archived as a whole on hosts without the optional backend
+# headers; their per-target objects are embedded in qemu-<target> instead.
+# The alias includes the embedded common_<arch> dependencies; the link line
+# uses a whole-archive/no-whole-archive split and does not link
+# common_<arch> separately. QEMU-built archives are thin (ar csrDT with
+# member paths relative to the build directory), so they are not movable;
+# subproject archives such as libfdt.a may be regular. page-vary-common is
+# an LTO-only archive and is not part of this set.
+if python_bindings
+  qemu_libs += qemu_system_libs
+  alias_target('qemu-libs', qemu_libs)
+endif
 
 # Other build targets
 

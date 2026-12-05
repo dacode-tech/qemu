@@ -50,6 +50,7 @@ if pixman.found()
 endif
 libui = static_library('qemuui', libui_sources + genh,
   dependencies: [pixman, spice_headers],
+  pic: python_bindings,
   build_by_default: false)
 ui = declare_dependency(objects: libui.extract_all_objects(recursive: false), dependencies: [pixman])
 system_ss.add(png)

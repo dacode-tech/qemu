@@ -47,6 +47,8 @@ option('tests', type: 'feature', value: 'auto',
        description: 'Build the test suite')
 option('docs', type : 'feature', value : 'auto',
        description: 'Documentations build support')
+option('python_bindings', type: 'feature', value: 'disabled',
+       description: 'PIC static libraries for Python bindings')
 option('fuzzing', type : 'boolean', value: false,
        description: 'build fuzzing targets')
 option('gettext', type : 'feature', value : 'auto',
