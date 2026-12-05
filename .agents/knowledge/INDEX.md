@@ -1,0 +1,68 @@
+<!-- Local index — update by hand when adding or renaming a doc. Upstream
+     QEMU docs are indexed by docs/ and Sphinx; this file covers the
+     local harness, design record and area notes only. -->
+
+# Local documentation index
+
+## Repository-wide
+
+| Doc | Covers |
+|---|---|
+| [`AGENTS.md`](../../AGENTS.md) | QEMU participation policy, human review rules, AI disclosure, security boundary |
+| [`docs/devel/llm-usage.rst`](../../docs/devel/llm-usage.rst) | AI-assisted contribution policy and the `AI-used-for:` trailer |
+| [`docs/devel/codebase.rst`](../../docs/devel/codebase.rst) | QEMU source tree map and execution modes |
+| [`docs/devel/style.rst`](../../docs/devel/style.rst) | QEMU coding style |
+| [`docs/devel/testing/main.rst`](../../docs/devel/testing/main.rst) | Build tree, `make check-*`, meson test, test suites |
+| [`docs/system/security.rst`](../../docs/system/security.rst) | Whether a bug is in QEMU's security boundary |
+
+## Harness
+
+| Doc | Covers |
+|---|---|
+| [`.agents/config/agent-rules.yaml`](../config/agent-rules.yaml) | Roles, models, providers, commands, MCP, review and escalation policy |
+| [`.agents/skill-base.md`](../skill-base.md) | Mandatory pre-task, canonical-command, review and policy protocols |
+| [`.agents/roles/_common.md`](../roles/_common.md) | Shared preamble: canary, reporting, QEMU policy, verification |
+| [`.agents/roles/_search.md`](../roles/_search.md) | Map → grep → ast-grep search policy |
+| [`.agents/roles/_qemu.md`](../roles/_qemu.md) | QEMU/Cython conventions, QOM/qdev/memory, concurrency, tests, commits |
+| [`.agents/roles/orchestrator.md`](../roles/orchestrator.md) | Routing, waves, worktrees, review merge, escalation |
+| [`.agents/roles/implementer.md`](../roles/implementer.md) | Default implementer standards |
+| [`.agents/roles/implementer_heavy.md`](../roles/implementer_heavy.md) | Heavy implementer standards (pxdgen, ABI, lifetime) |
+| [`.agents/roles/reviewer.md`](../roles/reviewer.md) | Review checklist, severity, verdict |
+| [`.agents/roles/md_writer.md`](../roles/md_writer.md) | Local documentation role |
+| [`.agents/roles/explorer.md`](../roles/explorer.md) | Default read-only search |
+| [`.agents/roles/explorer_heavy.md`](../roles/explorer_heavy.md) | Deep read-only analysis of reference trees |
+
+## Skills
+
+| Skill | Covers |
+|---|---|
+| [`qemu-codebase`](../skills/qemu-codebase/SKILL.md) | QEMU subsystem routing and focused docs (upstream skill) |
+| [`pyqemu`](../skills/pyqemu/SKILL.md) | Python/Cython bindings, pxdgen, machine models, SVD, isolation, interconnect, sync |
+| [`todo-next`](../skills/todo-next/SKILL.md) | Cold-start next-step report, exit gate and handover |
+| [`md-writer`](../skills/md-writer/SKILL.md) | Local documentation creation and maintenance |
+
+## Workflows
+
+| Doc | Covers |
+|---|---|
+| [`qemu-build-and-test`](workflows/qemu-build-and-test.md) | Find the build tree, checkpatch, scoped tests, sanitizers |
+| [`parallel-worktrees`](workflows/parallel-worktrees.md) | Up to four implementer worktrees per wave, integration, cleanup |
+| [`task-tracking`](workflows/task-tracking.md) | Store nodes, verify/evidence, sweep, handover, local commit |
+
+## Records
+
+| Doc | Covers |
+|---|---|
+| [`.agents/decisions.md`](../decisions.md) | Open and signed local design decisions |
+| [`.agents/handover/`](../handover/) | One `E<n>.md` per epic |
+| [`.agents/pitfalls.md`](../pitfalls.md) | Confirmed lessons |
+| [`.agents/pitfalls-live.md`](../pitfalls-live.md) | In-flight lessons |
+| [`.agents/task-templates/`](../task-templates/) | Reusable task prompts |
+
+## Area AGENTS.md files
+
+None yet. Add a row when a real area note is created:
+
+| Doc | Covers |
+|---|---|
+| `<path>/AGENTS.md` | `<what it adds beyond the QEMU docs>` |
