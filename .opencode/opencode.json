@@ -1,0 +1,44 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "ast_grep": {
+      "type": "local",
+      "command": [
+        "uvx",
+        "--from",
+        "git+https://github.com/ast-grep/ast-grep-mcp",
+        "ast-grep-server"
+      ],
+      "enabled": true,
+      "environment": {
+        "AST_GREP_CONFIG": "sgconfig.yml"
+      }
+    },
+    "todo-mcp": {
+      "type": "local",
+      "command": [
+        "todo-mcp",
+        "--root",
+        ".agents/todo-mcp-root",
+        "--repo",
+        "qemu"
+      ],
+      "enabled": true
+    }
+  },
+  "permission": {
+    "ast_grep*": "deny"
+  },
+  "agent": {
+    "build": {
+      "permission": {
+        "ast_grep*": "allow"
+      }
+    },
+    "plan": {
+      "permission": {
+        "ast_grep*": "allow"
+      }
+    }
+  }
+}

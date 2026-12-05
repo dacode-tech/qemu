@@ -1,0 +1,5 @@
+todo-mcp-root/
+tmp/
+cache/
+__pycache__/
+*.pyc

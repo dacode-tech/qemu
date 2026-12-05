@@ -1,0 +1,15 @@
+# ast-grep project config. Read automatically from the repo root, and
+# passed explicitly to the MCP server via AST_GREP_CONFIG.
+#
+# ast-grep is the STRUCTURAL search layer, complementing ripgrep
+# (lexical). Its defining property: tree-sitter parses C, Python and
+# Cython directly, needs no build and no index, and runs sub-second —
+# queries about shape that a regex with nested brackets would get wrong
+# silently. See .agents/sgrules/README.md before adding a rule.
+
+ruleDirs:
+  - .agents/sgrules
+
+# No languageGlobs needed: .c/.h map to the C grammar, .py to Python.
+# Cython is parsed as Python for structural queries; do not rely on it
+# for Cython-specific syntax without checking the parse.

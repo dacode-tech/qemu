@@ -1,0 +1,531 @@
+# Agent Rules Configuration — qemu
+# ─────────────────────────────────────────────────────────────────────────
+# Single source of truth for roles, model bindings, MCP servers and the
+# session policies. All {{PLACEHOLDER}} values in .agents/roles/*.md
+# resolve from this config. Manual edits welcome — bump version.custom
+# when you do, then run `.agents/tools/agents-sync.py`.
+#
+# Effective version: {version.template}.{version.custom}
+
+# ─── Template Versioning ───────────────────────────────────────────────
+version:
+  template: "0.1"          # Inherited from the dacode agent-rules layout
+  custom: 1                # Local adjustment counter
+
+# ─── Project Identity ──────────────────────────────────────────────────
+project:
+  name: "qemu"
+  description: "A QEMU fork (branch pyqemu) for Python/Cython bindings, customizable simulated machines, Python peripherals, SVD-driven register maps, multi-instance and remote interconnect, and later clock-synchronized simulation. Upstream QEMU policy in AGENTS.md and docs/devel/llm-usage.rst is authoritative."
+  language: "C, Python, Cython; Meson/Ninja build"
+  file_extension: ".c"
+  status: "Harness bootstrap on branch pyqemu. The Python bindings prototype lives outside this checkout under /media/2TB/mouse/qemu/qemu-old/python/pyqemu; nothing from it has landed here yet."
+
+# ─── Directory Layout ──────────────────────────────────────────────────
+paths:
+  project_root: "."
+  docs_dir: "docs"                   # Upstream QEMU Sphinx documentation
+  tools_dir: ".agents/tools"         # Local harness generators, not QEMU tools/
+  tmp_dir: ".agents/tmp"             # Scratch, gitignored
+  handover_dir: ".agents/handover"   # One E<n>.md per epic
+  decisions_file: ".agents/decisions.md"
+  knowledge_dir: ".agents/knowledge"
+  build_dir: "build"                 # Default out-of-tree build; detect others
+
+# ─── Build, Test, Debug ────────────────────────────────────────────────
+# QEMU builds out of tree. Find the applicable configured tree by looking
+# for meson-info/ rather than assuming build/. Use the build tree's `run`
+# wrapper for meson test so its environment and Python paths are active.
+build_commands:
+  configure: "mkdir -p build && cd build && ../configure --target-list=<targets>"
+  build: "ninja -C <build>"
+  checkpatch: "scripts/checkpatch.pl --no-signoff <patch-or-diff>"
+  check_unit: "make -C <build> check-unit"
+  check_qtest: "make -C <build> check-qtest-<target>"
+  check_functional: "make -C <build> check-functional-<target>"
+  check_tcg: "make -C <build> check-tcg-<target>"
+  meson_test: "<build>/run meson test --suite <suite>"
+  python_tests: "python3 -m pytest <test-path>"
+  rust_checks: "make -C <build> clippy && make -C <build> rustfmt"
+  maintainer: "scripts/get_maintainer.pl --nogit -f <path>"
+  harness_sync: ".agents/tools/agents-sync.py --check"
+  progress: "todo-mcp --root .agents/todo-mcp-root --repo qemu progress --json"
+
+# Verification steps run after each task (ordered). A step that cannot run
+# is reported `skipped` with the reason; silence never implies a pass.
+verification:
+  - name: "checkpatch"
+    command: "scripts/checkpatch.pl --no-signoff <patch>"
+    required: true
+  - name: "build"
+    command: "ninja -C <build>"
+    required: true
+  - name: "unit"
+    command: "make -C <build> check-unit"
+    required: false
+  - name: "qtest"
+    command: "make -C <build> check-qtest-<target>"
+    required: false
+  - name: "functional"
+    command: "make -C <build> check-functional-<target>"
+    required: false
+  - name: "tcg"
+    command: "make -C <build> check-tcg-<target>"
+    required: false
+  - name: "python"
+    command: "python3 -m pytest <test-path>"
+    required: false
+  - name: "rust"
+    command: "make -C <build> clippy && make -C <build> rustfmt"
+    required: false
+
+# ─── Code Quality Limits ───────────────────────────────────────────────
+limits:
+  line_length: 80                    # QEMU style; 100 is a warning guard, not a target
+  indent: "4 spaces; tabs only in Makefiles"
+  max_task_loc: 1000                 # Soft split hint; keep one reviewable logical change
+
+# ═══ HARNESS + MODEL CONFIGURATION — SINGLE SOURCE OF TRUTH ═══════════
+#
+# This block is the ONLY place model IDs may appear. Role prompts, SKILL
+# files and AGENTS.md must refer to roles by name ("primary reviewer"),
+# never to a model ID. Run `.agents/tools/agents-sync.py` to propagate
+# changes into the per-harness adapters:
+#
+#   .opencode/opencode.json     opencode agents config (+ MCP servers)
+#   .opencode/agent/*.md        opencode agent definitions
+#   .opencode/commands/*.md     opencode slash commands
+#   .mcp.json                   Claude-Code-compatible MCP config
+#
+# Adapters are GENERATED. Do not hand-edit them; edit here and re-sync.
+#
+# The default family is DeepSeek through the ntrip-style personal-plan
+# proxy (alibaba-personal-plan / deepseek-v4.1-flash-1017). The opt-in
+# heavy family is Anthropic (opus/sonnet) through the local proxy. Model
+# IDs are bare here and resolved per harness target; `provider_for`
+# below maps each family to its provider.
+
+harness:
+  # Families are named by model, not by role. The default roles bind
+  # `deepseek`; the opt-in heavy roles bind `opus`/`sonnet` and are chosen
+  # by the orchestrator or by explicit user ask when a task needs extra
+  # caution (ABI/lifetime work, QOM/RCU/BQL concurrency, multi-instance
+  # isolation, security-boundary changes, upstream-facing patches).
+  aliases:
+    deepseek: "deepseek-v4.1-flash-1017"  # default orchestration/implementation/review/search
+    opus:     "claude-opus-5-5"           # opt-in heavy implementation + primary review
+    sonnet:   "claude-sonnet-5-5"         # opt-in heavy secondary review
+    haiku:    "claude-haiku-5-5"          # reserved for a future cheap explorer binding
+
+  # Alias -> provider. A role may override with `provider:`; otherwise
+  # this mapping wins over harness.targets.provider. That is what lets one
+  # generated harness carry DeepSeek and Anthropic roles side by side.
+  provider_for:
+    deepseek: "alibaba-personal-plan"   # the ntrip-style local proxy at 127.0.0.1:8198
+    opus:     "anthropic"               # the local Anthropic-compatible proxy at 127.0.0.1:8195
+    sonnet:   "anthropic"
+    haiku:    "anthropic"
+
+  # Which `reasoning:` values each bound model accepts. Nothing upstream
+  # checks this, so the generator refuses to run when a role's value is
+  # not listed for the model it resolves to. Only DeepSeek roles set
+  # `reasoning:` today; the Anthropic models are unprobed on this proxy,
+  # so their roles omit the key. Add a row only with its source (a spawn
+  # that accepted the value).
+  reasoning_values:
+    deepseek-v4.1-flash-1017: [low, medium, high, max]
+
+  targets:
+    opencode:
+      provider: "alibaba-personal-plan"
+      rename: {}
+
+  # Hand-maintained opencode settings merged verbatim into the generated
+  # .opencode/opencode.json. opencode's built-in build/plan agents receive
+  # the MCP permission but deliberately not the QEMU conventions layer.
+  opencode_passthrough:
+    agent:
+      build:
+        permission:
+          ast_grep*: allow
+      plan:
+        permission:
+          ast_grep*: allow
+
+# ─── Role → model binding ──────────────────────────────────────────────
+# `agent` is the generated opencode agent name.
+# `alias` resolves via harness.aliases above.
+#
+# `layers` are prompt fragments from .agents/roles/, inlined IN ORDER
+# before the role body. `_common` must come first and be identical
+# everywhere — it is the cacheable prefix. `_search` is the code-search
+# policy. `_qemu` is the QEMU/Cython conventions layer for agents that
+# read, write or review code.
+#
+# `permission` is merged LAST into the generated opencode front-matter.
+roles:
+  orchestrator:
+    agent: "qemu"
+    layers: [_common, _search, _qemu]
+    reasoning: max
+    alias: deepseek
+    mode: primary
+    purpose: "Decompose QEMU/pyqemu work, run waves of up to four implementers, dual-review, verify and commit locally."
+    # The role that gets the todo-mcp server loses the native todo tool,
+    # so the two surfaces cannot mix. todo-mcp*: allow is a per-role
+    # override because the server is global. Takes effect for NEW sessions.
+    permission:
+      todo-mcp*: allow
+      todowrite: deny
+  implementer:
+    agent: "qemu-implementer"
+    layers: [_common, _search, _qemu]
+    alias: deepseek
+    mode: subagent
+    purpose: "Produce code and tests for one scoped task in its own git worktree."
+  implementer_heavy:
+    agent: "qemu-implementer-heavy"
+    layers: [_common, _search, _qemu]
+    alias: opus
+    mode: subagent
+    purpose: "Opt-in heavy implementer for pxdgen, C/Python ABI, QOM/lifetime, concurrency, multi-instance and security-boundary work."
+  md_writer:
+    agent: "qemu-md-writer"
+    layers: [_common, _search, _qemu]
+    alias: deepseek
+    mode: subagent
+    purpose: "Write and maintain local harness documentation, knowledge notes, handovers and drafts."
+  review_primary:
+    agent: "qemu-reviewer-primary"
+    layers: [_common, _search, _qemu]
+    reasoning: max
+    alias: deepseek
+    mode: subagent
+    purpose: "Deep correctness, lifecycle, concurrency, ABI and security review."
+  review_secondary:
+    agent: "qemu-reviewer-secondary"
+    layers: [_common, _search, _qemu]
+    reasoning: high
+    alias: deepseek
+    mode: subagent
+    purpose: "Build, tests, style, scope, ABI compatibility and policy review."
+  review_heavy_primary:
+    agent: "qemu-reviewer-heavy-primary"
+    layers: [_common, _search, _qemu]
+    alias: opus
+    mode: subagent
+    purpose: "Opt-in Opus review paired with the DeepSeek secondary reviewer whenever the heavy implementer wrote the change."
+  explorer:
+    agent: "qemu-explorer"
+    layers: [_common, _search]
+    reasoning: medium
+    alias: deepseek
+    mode: subagent
+    purpose: "Search and answer questions across QEMU, the pyqemu reference trees and local knowledge. Read-only."
+    permission:
+      edit: deny
+      write: deny
+      patch: deny
+  explorer_heavy:
+    agent: "qemu-explorer-heavy"
+    layers: [_common, _search]
+    alias: opus
+    mode: subagent
+    purpose: "Opt-in deep read-only analysis of qemu-old, pxdgen, Renode, qemu-esp and the current QEMU tree. Read-only."
+    permission:
+      edit: deny
+      write: deny
+      patch: deny
+
+# ─── Slash commands ────────────────────────────────────────────────────
+# Rendered by agents-sync.py into .opencode/commands/<name>.md. The body
+# lives in .agents/commands/<name>.md. Only `/todo-next` is wired; there
+# is deliberately no `/todo-close`.
+commands:
+  todo-next:
+    description: "Next step: read the store and handover, report what is blocked, propose one step"
+    agent: "qemu"
+
+# ─── Review Configuration ──────────────────────────────────────────────
+review:
+  dual_review: true                  # Two independent AI reviews before a code commit
+
+  # Default panel: qemu-reviewer-primary + qemu-reviewer-secondary (both
+  # DeepSeek), as before. The mechanical gates (checkpatch, build, tests,
+  # sanitizers) share no blind spot with any model and carry the
+  # correctness load. AI reviews never produce `Reviewed-by:` trailers —
+  # QEMU's Reviewed-by is a human attestation.
+  #
+  # Heavy panel rule: whenever qemu-implementer-heavy wrote the change,
+  # the panel MUST include qemu-reviewer-heavy-primary (Opus) AND
+  # qemu-reviewer-secondary (DeepSeek). One Opus, one DeepSeek. The same
+  # rule applies when the user asks for an Opus review of a DeepSeek
+  # change; never substitute one family for the other silently.
+  heavy_implementer: "qemu-implementer-heavy"
+  heavy_review_panel:
+    - "qemu-reviewer-heavy-primary"
+    - "qemu-reviewer-secondary"
+  heavy_analysis: "qemu-explorer-heavy"
+
+# ─── Escalation Thresholds ─────────────────────────────────────────────
+escalation:
+  phase1_max_iterations: 5           # Same-agent retries before re-scoping
+  phase2_max_iterations: 3           # Re-scoped retries before fresh worker
+  phase3_max_iterations: 8           # Fresh worker total before marking failed
+  max_parallel_workers: 4            # Max concurrent implementer worktrees/wave
+
+# ─── MCP Servers ──────────────────────────────────────────────────────
+# Rendered by agents-sync.py into:
+#   .opencode/opencode.json  -> "mcp" (type/command/environment)
+#   .mcp.json                -> "mcpServers" (command/args/env)
+mcp:
+  servers:
+    ast_grep:
+      # STRUCTURAL search layer — tree-sitter shape queries over C,
+      # Python and Cython. Shells out to the `ast-grep` CLI; nothing
+      # leaves the host.
+      command: ["uvx", "--from", "git+https://github.com/ast-grep/ast-grep-mcp",
+                "ast-grep-server"]
+      enabled: true
+      global: false
+      enable_for: ["qemu", "qemu-implementer", "qemu-implementer-heavy",
+                   "qemu-reviewer-primary", "qemu-reviewer-secondary",
+                   "qemu-reviewer-heavy-primary", "qemu-explorer",
+                   "qemu-explorer-heavy"]
+      env:
+        AST_GREP_CONFIG: "sgconfig.yml"
+
+    todo-mcp:
+      # THE TRACKER SERVER. The store root lives inside .agents/ so this
+      # checkout carries its own durable tracker; the repo slug is fixed
+      # to `qemu`. The root is a relative path resolved against the
+      # project root opencode spawns the server in.
+      command: ["todo-mcp", "--root", ".agents/todo-mcp-root", "--repo", "qemu"]
+      enabled: true
+      global: true
+
+# ─── Session Integrity: canary + context health ───────────────────────
+session:
+  canary:
+    enabled: true
+    # Resolution order, highest first:
+    #   1. `token:` below, if set — a fixed literal.
+    #   2. Derived: `prefix` + sha256($USER + absolute repo path)[:6].
+    prefix: "QM-"
+    format: "[{token}]"
+    placement: final_message_prefix
+
+  context_health:
+    enabled: true
+    advise_when:
+      - "repeating work already completed earlier in the session"
+      - "re-reading files it has already read this session"
+      - "contradicting an earlier decision without new evidence"
+      - "user has corrected the same misunderstanding twice"
+    suggested_action: "summarize progress, then start a fresh session"
+
+  context_budget:
+    enabled: true
+    fallback_context: 1000000
+    work_fraction: 0.5
+    search_fraction: 0.15
+
+# ─── Subagent Report Contract ─────────────────────────────────────────
+# Subagent output is the orchestrator's INPUT, so it is pure context
+# cost. Keep it dense.
+subagent_report:
+  format: yaml                       # YAML over JSON: no braces/quotes overhead
+  max_lines: 40                      # Hard cap; overflow goes to files on disk
+  rules:
+    - "Report outcomes and file:line references, never restate the diff."
+    - "Do not echo file contents the orchestrator can read itself."
+    - "No preamble, no closing summary, no pleasantries — YAML only."
+    - "Paths relative to repo root (hw/..., include/..., .agents/...)."
+    - "If a field is empty, omit the key entirely rather than emitting []."
+    - "Never include an LLM, model or tool name anywhere."
+  schema: |
+    status: ok | changes_requested | blocked | failed
+    summary: <one line, <=100 chars>
+    worktree: <absolute path, implementers only>
+    branch: <branch name, implementers only>
+    files:            # only files actually modified
+      - path: hw/core/qdev.c
+        change: <few words>
+    issues:           # reviewers only
+      - sev: high | med | low
+        at: path:line
+        why: <one line>
+    verify:           # commands actually run, with real outcomes
+      checkpatch: pass | fail | skipped
+      build: pass | fail | skipped
+      unit: pass | fail | skipped
+      qtest: pass | fail | skipped
+      functional: pass | fail | skipped
+      tcg: pass | fail | skipped
+      python: pass | fail | skipped
+      sanitizer: pass | fail | skipped
+    blocked_on: <one line, only when status is blocked>
+
+# ─── Git Conventions ───────────────────────────────────────────────────
+# QEMU's rules, docs/devel/submitting-a-patch.rst and
+# docs/devel/llm-usage.rst. Local commits are drafts for the human.
+git:
+  author_name: ""                    # resolved from `git config user.name`
+  author_email: ""                   # resolved from `git config user.email`
+  signoff_required: true             # DCO; the human owns the sign-off
+  commit_prefix: ""                  # use the QEMU subsystem prefix
+  subject_style: "subsystem: imperative summary"
+  subject_max: 72
+  body_wrap: 76
+  milestone_tag_pattern: ""
+
+  # QEMU disclosure, not the lupus no-attribution rule. Agent-authored
+  # content that is committed carries `AI-used-for:` before the
+  # Signed-off-by line. No model, tool or prompt text is named.
+  ai_used_for: true
+  ai_used_for_values: [code, tests, docs]
+  # The commit message is a local draft. It must say so in the body and
+  # must be rewritten by a human before it is posted upstream.
+  commit_message_is_draft: true
+  draft_marker: "Draft: this message requires human rewrite before publication."
+  forbidden_trailers:
+    - "Assisted-by: / Generated-by: / Co-authored-by: any AI tool or model"
+    - "Reviewed-by: for an AI review; Reviewed-by is a human attestation"
+    - "Signed-off-by: for anyone but the human whose identity is configured"
+
+# ─── Coding Conventions ────────────────────────────────────────────────
+# The full layer lives in .agents/roles/_qemu.md; this is the config summary.
+conventions:
+  style_authority: |
+    scripts/checkpatch.pl is the mechanical style gate; docs/devel/style.rst
+    is the authority. 4-space indent, 80 columns, C89-style declarations,
+    /* */ comments, qemu/osdep.h first. A checkpatch warning is addressed or
+    explained, never silently ignored.
+  naming:
+    functions: "lower_case_with_underscores, subsystem prefix where public"
+    types: "CamelCase with typedef"
+    constants: "SCREAMING_SNAKE_CASE or QEMU-established names"
+    variables: "lower_case_with_underscores"
+    headers: "include/ for shared declarations"
+  error_handling: |
+    Return typed errors and propagate them; never abort on guest-controlled
+    input. Guest and device input is untrusted. Clean up partially realized
+    devices. A QEMU error path is reachable under migration, reset, hotplug
+    and teardown, not only at startup.
+  architecture: |
+    QOM owns object lifetime and composition; qdev owns device realization;
+    MemoryRegions own guest address spaces; BQL protects device state that
+    is not otherwise synchronized; RCU protects read-mostly data. Target
+    code lives under target/<arch>, shared code under hw/, system/, util/,
+    include/. Do not add a new global that another instance would share.
+  testing: |
+    Unit tests under tests/unit, qtest under tests/qtest, functional tests
+    under tests/functional, TCG tests under tests/tcg. A bug fix ships with
+    a test that fails before and passes after. Use the configured build
+    tree's run wrapper. Sanitizers (ASan/UBSan) are part of the evidence
+    for memory-lifetime changes.
+  comments: |
+    QEMU style: /* */ comments, no //. Comment the non-obvious invariant,
+    not the code. Public API doc comments follow the surrounding subsystem.
+    Do not put AI/tool attribution or measurement claims in comments.
+
+# ─── Prohibited Actions ────────────────────────────────────────────────
+prohibited:
+  - "Never post to the QEMU mailing lists, GitLab issues, merge requests or commit comments; interactions with maintainers are human-human"
+  - "Never write maintainer-facing text (cover letter, commit message, review reply, issue text) as final; local drafts must be marked for human rewrite"
+  - "Never add Assisted-by, Generated-by, Co-authored-by or a model/tool name; use QEMU's AI-used-for trailer only when disclosure is required"
+  - "Never add a Reviewed-by trailer for an AI review or a review that did not happen"
+  - "Never report a potential vulnerability publicly; follow docs/system/security.rst and https://www.qemu.org/contribute/security-process/"
+  - "Never claim checkpatch/build/test/sanitizer passed without running it and seeing it pass — report skipped instead"
+  - "Never commit build/, secrets, .agents/todo-mcp-root/, .agents/tmp/ or .opencode/node_modules/"
+  - "Never hand-edit .opencode/, .mcp.json or generated adapters; edit agent-rules.yaml and re-sync"
+  - "Never introduce a new global mutable QEMU state that prevents multiple machine instances in one process"
+  - "Never copy code from a license-incompatible reference; QEMU is GPL-2.0-or-later, and docs/devel/llm-usage.rst forbids clean-room reimplementation of incompatible code"
+
+# ─── Architecture ──────────────────────────────────────────────────────
+architecture:
+  overview: |
+    Upstream QEMU is a large C codebase built by Meson. The pyqemu work adds
+    Python/Cython bindings over QEMU's internal libraries, machine and device
+    construction from Python, SVD-backed register maps with Python overrides,
+    and inter-instance links (local and remote). Target-independent libraries
+    should be shareable between Python extension modules; target-specific
+    state must not leak between instances.
+  key_files:
+    - path: "AGENTS.md"
+      description: "Upstream QEMU agent policy — authoritative"
+    - path: "docs/devel/llm-usage.rst"
+      description: "AI disclosure policy for contributions"
+    - path: "docs/devel/style.rst"
+      description: "QEMU coding style"
+    - path: "docs/devel/codebase.rst"
+      description: "Source tree map"
+    - path: "docs/devel/testing/main.rst"
+      description: "Build and test entry points"
+    - path: ".agents/handover/"
+      description: "Local per-epic handover state"
+  module_boundaries: |
+    - target/<arch>/ is per-target code; shared libraries live in hw/,
+      system/, util/, qom/, include/.
+    - QOM object lifetime is refcounted; qdev realize/unrealize owns
+      device resources; MemoryRegion maps own guest address ranges.
+    - The BQL protects device state unless the subsystem documents another
+      lock; RCU is for read-mostly lifetime, not for arbitrary state.
+    - Python bindings must not introduce a second copy of QEMU global state
+      that breaks two instances in one process.
+
+# ─── Domain Knowledge ──────────────────────────────────────────────────
+domain:
+  design_docs:
+    - "AGENTS.md"
+    - "docs/devel/llm-usage.rst"
+    - ".agents/skills/pyqemu/SKILL.md"
+  key_concepts:
+    - name: "QEMU is not a library by default"
+      description: "The system emulator owns global state (QOM type table, module lists, main loop, machine). pyqemu must either factor that state into an instance or isolate machines in subprocesses."
+      reference: "/media/2TB/mouse/qemu/qemu-old/python/pyqemu/README.md"
+    - name: "Machine definitions from Python"
+      description: "A machine model describes CPUs, memory, buses and devices; SVD files populate register layouts, Python code overrides or implements behavior. Renode is the reference for the workflow, not a source to copy."
+      reference: ".agents/skills/pyqemu/SKILL.md"
+    - name: "Peripherals in Python"
+      description: "A Python peripheral must fit QEMU's MemoryRegion/qdev lifecycle, report errors without throwing across C callbacks, and keep the GIL rules explicit."
+      reference: ".agents/skills/pyqemu/SKILL.md"
+    - name: "Multi-instance isolation"
+      description: "Two machines of the same architecture in one process must not share mutable target globals. When isolation cannot be proven, use one subprocess per machine and an IPC link."
+      reference: ".agents/skills/pyqemu/SKILL.md"
+    - name: "Synchronization modes"
+      description: "Performance mode runs unthrottled; clock-synchronized mode runs quantized cycles then waits for peers. RTC can follow the host or the emulated timeline, not both without a decision."
+      reference: ".agents/skills/pyqemu/SKILL.md"
+  external_references:
+    - name: "QEMU documentation"
+      url: "https://www.qemu.org/docs/master/"
+    - name: "Renode"
+      url: "https://renode.io/"
+    - name: "Simics"
+      url: "https://www.intel.com/content/www/us/en/developer/articles/tool/simics-simulator.html"
+    - name: "opencode MCP configuration"
+      url: "https://opencode.ai/docs/mcp-servers/"
+
+# ─── Synced Sources ────────────────────────────────────────────────────
+synced_sources: []
+
+# ─── Discovered Context ────────────────────────────────────────────────
+discovered:
+  last_scan_date: "2026-12-05"
+  repo_summary: "Upstream QEMU checkout on branch pyqemu with a local Python-bindings agenda. The prototype lives in /media/2TB/mouse/qemu/qemu-old/python/pyqemu and is not part of this checkout."
+  file_counts:
+    c: 0
+    py: 0
+  file_patterns:
+    - "hw/**/*.c"
+    - "include/**/*.h"
+    - "target/**/*.c"
+    - "python/**/*.pyx"
+  test_patterns:
+    - "tests/unit/**/*.c"
+    - "tests/qtest/**/*.c"
+    - "tests/functional/**/*.py"
+  entry_points: []
+  existing_ci: "QEMU GitLab CI; local runs use Meson/Ninja"
+  toolchain: "Meson, Ninja, GCC/Clang, Python 3, PyYAML; Cython for pyqemu; ast-grep optional"
+  test_coverage_status: "Upstream coverage exists; pyqemu has no landed tests in this checkout"
+  test_framework: "meson test; make check-*; pytest for functional tests"
