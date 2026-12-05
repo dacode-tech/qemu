@@ -1,0 +1,387 @@
+# pxdgen output contract
+
+Store: `qemu:U6` · Epic: E2 · Status: draft for user review · 2026-12-06
+
+## When to Use
+
+Read before `qemu:U7` (regression fixtures), `qemu:U8` (generator
+fixes), or `qemu:U12` (Cython integration). This note is the acceptance
+criterion those tasks are judged against. It is a local design record;
+QEMU policy in `AGENTS.md` and `docs/devel/llm-usage.rst` stays
+authoritative.
+
+## Status and authority
+
+- `qemu:D2` is signed: the modified fork remains an external
+  GPL-3.0-or-later tool; generated `.pxd` files are build artifacts;
+  no pxdgen code is vendored into QEMU.
+- This note signs nothing. The "Open choices" section is the list of
+  decisions the user must settle; none may be implemented past.
+- Evidence is marked **O** (a command was run and the output seen) or
+  **I** (read from code). The probe scratch area is
+  `/tmp/opencode/u6-probe/`; it is evidence, not a deliverable.
+
+## Pinned inputs
+
+A `.pxd` is reproducible only against a pinned generator state,
+toolchain, QEMU revision and flag list.
+
+| Input | Pinned value |
+|---|---|
+| Generator | `/media/2TB/mouse/qemu/pxdgen` @ `246b7af` **plus** the uncommitted `src/pxdgen/cursors.py:121` edit (disables the `# F:` debug `yield`) |
+| Toolchain | LLVM/libclang 23.1.7 at `/media/2TB/mouse/qemu/toolchains/llvm-23.1.7`; matching Python bindings from the same tag |
+| Runner | `/media/2TB/mouse/qemu/toolchains/pxdgen-venv`: Python 3.14.4, Cython 3.3.2, `fork` start method |
+| QEMU | `pyqemu` @ `b0108ebe30`; `include/` identical in the `qemu-u51` build tree |
+| Build data | `qemu-u51/build-default` (arm-softmmu) for `config-host.h`, `qapi/`, `trace/` |
+| Flags | absolute header; `-p/-P` on `include`, repo root and build dir; `-I` clang resource dir, build, `qapi`, `trace`, host includes, glib, pixman; `-D CONFIG_SOFTMMU -D COMPILING_SYSTEM_VS_USER`; `-i qemu/osdep.h` |
+
+The canonical probe invocation is `/tmp/opencode/u6-probe/run.sh`:
+
+```sh
+cd /tmp/opencode/u6-probe
+PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 \
+  <venv>/bin/python drive.py -L <toolchain>/lib -x c -j 1 \
+  -p $Q/include -P $Q/include -P $Q -P $B \
+  -I <toolchain>/lib/clang/23/include -I $B -I $B/qapi -I $B/trace \
+  -I $Q -I $Q/host/include/x86_64 -I $Q/host/include/generic \
+  -I $Q/linux-headers -I /usr/include/glib-2.0 \
+  -I /usr/lib/x86_64-linux-gnu/glib-2.0/include \
+  -I /usr/include/pixman-1 -D _GNU_SOURCE -D _FILE_OFFSET_BITS=64 \
+  -D _LARGEFILE_SOURCE -D CONFIG_SOFTMMU \
+  -D COMPILING_SYSTEM_VS_USER -i qemu/osdep.h -o OUT <absolute header>
+```
+
+`drive.py` sets `multiprocessing.set_start_method('fork', force=True)`,
+puts the 23.1.7 bindings and the fork's `src`/`scripts` on `sys.path`,
+and calls `_pxdgen.main()`; the fork has no `__main__`.
+
+## Empirical basis
+
+The heavy probe ran the fork on 20 current QEMU headers in file mode and
+directory mode, then compiled the generated pxds with the pinned Cython
+and with `gcc -fsyntax-only` (no link, no runtime).
+
+- **O:** `include/qom/object.h` -> 14,005 B; `include/hw/core/register.h`
+  -> 3,209 B; both rc=0, empty stdout.
+- **O:** a 20-header batch produced 19 pxds; `registerfields.h` is
+  macro-only and writes no file without `-f defines`.
+- **O:** two runs with the same inputs are byte-identical. File mode
+  and directory mode differ, and per-file output depends on the batch
+  (`_pxdgen.py:139`); directory mode `-j 8` is stable on repeat.
+- **O:** a relative header path writes 0 B (`cursors.py:975`). An
+  absolute path is required. A missing clang resource dir still writes
+  a pxd (13,163 B) but with wrong types (`int` for `size_t`, `int` for
+  `bool`) and rc=0.
+- **O:** the consumer probe `p_cons2` (QOM root/unref, `object_new_with_props`
+  with `&err` and a NULL sentinel, `error_get_pretty`/`error_free`,
+  `object_class_get_list`) passes Cython and C. It needs no generated
+  header beyond `qom/object.h`, `qemu/typedefs.h` and `qapi/error.h`.
+- **O:** `Object`, `ObjectClass` and `Property` fields are unusable: the
+  same file emits a leading opaque `ctypedef struct Object: pass`
+  (`object.pxd:12`) before the full definition (`object.pxd:81`), and
+  Cython binds the first. `qdev-properties.pxd` has the same shape.
+- **O:** cross-module same-name structs are accepted by Cython 3.3.2:
+  `hr.Object*` and `qo.Object*` interchange, and `qemu.typedefs.Object*`
+  equals `qom.object.Object*` in a call. This corrects the inferred
+  "distinct types" consequence at `pxdgen-analysis.md:233`.
+- **O:** the variadic `...` survives `G_GNUC_NULL_TERMINATED` but is
+  lost when the trailing attribute has parentheses
+  (`G_GNUC_PRINTF(1, 2)`). `pxdgen-analysis.md:219` is too broad.
+- **O:** `PREDEFINEDSUGAR`/`__size_t` was not reproduced:
+  `__SIZE_TYPE__` maps to `unsigned long`.
+- **O:** unconditional stdout on some headers (`boards.h`, `memory.h`,
+  `cpu.h` emit `Skip in_imports=...`), which lands inside the pxd when
+  `-o` is omitted.
+- **O:** fatal clang diagnostics do not fail the run. The affected pxd
+  is written and rc stays 0.
+- **O:** `target/arm/cpu.h` emits `ctypedef struct struct (unnamed at
+  /media/2TB/.../cpu.h:775:5)`, leaking an absolute host path and
+  failing Cython with a syntax error.
+- **O:** `hw/core/boards.h`, `hw/core/cpu.h`, `hw/core/qdev.h`,
+  `hw/core/sysbus.h`, `system/memory.h`, `qemu/main-loop.h` and
+  `monitor/monitor.h` do not cimport cleanly (dotted struct tags,
+  elaborated `struct X *` parameters, `IRQState`, `Clock`, `Monitor`,
+  `__int128`).
+- **O:** macro output with `-f defines` is only usable for integers,
+  hex and floats. Strings and expressions become `const int` with no
+  value; function-like macros become `const int F(...)`; the C compile
+  fails when a string macro is used. Unknown `-f` values are ignored
+  silently.
+
+## Contract
+
+The generated tree must satisfy the following. "Met" means the current
+fork satisfies it on the probes; "violated" means it is a U8 fix or a
+decision in the next section. This list, not the current output, is the
+acceptance criterion.
+
+### 1. File set and paths
+
+- One `.pxd` per header that declares something; no file for a header
+  with no declarations, or an explicitly documented empty file.
+- The output path mirrors the header path relative to the best `-p`/`-P`
+  root: `.h` -> `.pxd`, `-` -> `_` across the whole relative path.
+- The output contains no absolute host path, in an include string, a
+  type name or a comment. **Violated** (`unnamed at <path>`; the `# F:`
+  line at HEAD also leaks paths and hash seeds).
+- Input headers must be absolute; the generator must reject a relative
+  path instead of writing 0 B. **Violated** (0 B, rc=0).
+
+### 2. Include strings
+
+- `cdef extern from "<rel path>"` uses the QEMU include spelling
+  (`qom/object.h`), not an absolute path or a build path. **Met.**
+- The pxd does not express the `qemu/osdep.h` prerequisite. The build
+  rule is: every C compile of generated output uses
+  `-include qemu/osdep.h`. **Documented requirement.**
+
+### 3. Type identity and declarations
+
+- A C type is one Cython type across the tree. A pointer to it is
+  usable wherever the header is cimported, and its fields are visible
+  in its defining module. **Violated** (opaque-first self-shadow).
+- An elaborated `struct X *` reference must resolve to a declared `X`;
+  it must not become `Outer.X` or be dropped. **Violated.**
+- `typedef struct X X` yields a forward declaration plus a usable
+  definition; `typedef` of an anonymous struct, union or enum must be
+  valid Cython and valid C. `cdef enum Name:` / `cdef union Name:` for
+  a typedef'd anonymous type is invalid C. **Violated.**
+- Tagged enums and unions, function-pointer typedefs, function-pointer
+  fields and parameters render correctly. **Met** on the probes.
+- Parameter names may be dropped; this is acceptable for `cdef extern`.
+  **Met.**
+- `va_list` as an opaque pointer typedef chain is acceptable, but the
+  contract must say so. **Met** (documented).
+
+### 4. Bitfields and anonymous members
+
+- A bitfield must either preserve its width semantics or be marked
+  explicitly as a plain member. Silent width loss is not acceptable for
+  register and device state. **Violated.**
+- A C11 anonymous union/struct member must be hoisted into the parent
+  or be marked unsupported. It must not be silently dropped. **Violated**
+  (`FxS.ai`/`af` absent).
+
+### 5. Functions and variadics
+
+- A variadic function keeps `...` regardless of the trailing attribute
+  form. **Violated** for parenthesised `G_GNUC_PRINTF`.
+- `static inline` functions, macro-expanded helpers (`OBJECT_DECLARE_*`,
+  `REGISTER_ARRAY`, autoptr functions) are emitted as ordinary
+  prototypes. Whether that is wanted is an open choice (g), not a
+  silent generator side effect.
+
+### 6. Macros
+
+- Off by default. When enabled, only forms that compile may be emitted:
+  integers, hex, floats; a typed form for strings; an allowlist or
+  signature for function-like macros; or a value-extraction pass
+  (`clang -E -dM`). **Violated** for strings and function-like macros.
+- An unknown `-f` value is an error. **Violated** (silently ignored).
+
+### 7. Target and host-ABI content
+
+- Target-dependent headers go into a separate tree or a tagged path, so
+  two targets cannot collide on one `.pxd`. **Open choice (f).**
+- Host-ABI types (`__uint64_t`, `__int128`, glib types) are mapped to
+  libc/Cython spellings or rejected with a diagnostic. **Violated**
+  (`__int128` fails the Cython build).
+
+### 8. Diagnostics, stdout and determinism
+
+- A clang fatal diagnostic or a per-file exception is a non-zero exit
+  with no pxd for the affected header. **Violated** (rc=0, output
+  written).
+- Diagnostics go to stderr; no unconditional stdout. **Violated.**
+- Same generator state, toolchain, QEMU revision, flags, header batch
+  and absolute path produce byte-identical output. Different batches
+  must not change a file. **Partially violated** (batch-dependent).
+- The generator records its own inputs in a manifest next to the tree.
+
+### 9. Generated tree is an output
+
+- Never hand-edit a generated tree and call it source. A deviation is
+  either a generator fix, an overlay applied after generation, or a
+  sidecar file; the choice and its location are open (e).
+- The generated tree is not committed as source (D2).
+
+## Open choices for the user
+
+These block implementation. Each option is listed with its evidence and
+tradeoff; none is chosen here.
+
+### a. Cross-header type identity (blocks U7/U12)
+
+1. **Local opaque re-declarations (current).** Cython 3.3.2 accepts
+   same-name structs across modules, so pointers work today. Needs the
+   self-shadow fix, elaborated-tag handling and duplicate-scalar
+   cleanup. Relies on an undocumented Cython behaviour; pin Cython.
+2. **Transitive cimports** (the pre-`246b7af` style). One canonical
+   declaration. Risks import cycles; the prototype's 982 "not a type
+   identifier" errors came from this style (`pyqemu-prototype.md:190`).
+   Needs a cycle-breaking rule.
+3. **Hand-written common pxd** for `qemu/typedefs.h` plus glib/libc
+   scalars, cimported everywhere. Stable identity for a small surface;
+   manual drift against the header.
+4. **Hybrid:** generate `qemu/typedefs.pxd` once and use opaque
+   declarations elsewhere.
+
+The choice decides whether field access is fixed by the generator or
+by a hand layer, and what U7's goldens must prove.
+
+### b. Macro emission (blocks U7/U8)
+
+1. No macros; a hand pxd for the constants actually needed.
+2. `-f defines` restricted to integer/hex/float, with the rest dropped
+   and reported.
+3. Typed emission: strings as `const char*`, function-like macros from
+   an allowlist with a declared signature.
+4. Extract values from `clang -E -dM` and emit only constants whose
+   expressions evaluate.
+
+`hw/core/registerfields.h` is the forcing case: the register API needs
+its constants, and it currently produces no file without `-f defines`.
+
+### c. Ownership and lifetime (blocks U12/U13)
+
+1. Not in the pxd; the hand-written wrapper documents ownership per
+   API. Simplest, but the low-level API then hides the rule.
+2. A comment vocabulary emitted from a side table (`# borrowed: QOM`,
+   `# owns: caller-unref`) so the generated text states it without a
+   hand layer.
+3. Hand-written fragments that wrap or re-declare the subset with the
+   ownership notes.
+4. Derive from QEMU doc comments (`raw_comment` is unused today);
+   coverage is unreliable.
+
+QOM ref/unref, borrowed `Object *` and the GIL boundary must all be
+covered; the pyqemu skill forbids a high-level wrapper that hides an
+ownership rule the low-level API requires.
+
+### d. Error handling (blocks U13)
+
+1. Wrapper-only: no Cython `except` clauses in generated code.
+2. A convention table in the hand layer: which functions set `Error **`,
+   which return bool, NULL or -1.
+3. Generator-emitted `except` clauses plus a shim. This is only correct
+   for functions that map to a Python exception; a plain C return code
+   is not one.
+
+Also decide whether `&error_fatal`/`&error_abort` may be reachable from
+Python at all; they `exit()` or `abort()` (`pyqemu-prototype.md:135`).
+The consumer probe uses a local `Error *`, a NULL sentinel and
+`error_get_pretty`/`error_free`; that shape works today.
+
+### e. Manual deviations (blocks U8/U9)
+
+1. Encode every fix in the generator; zero hand edits. Matches the D2
+   spirit, costs generator work for every case.
+2. A patch/overlay directory applied after generation, reviewed and
+   pinned by the fixtures.
+3. A sidecar hand pxd per module that overrides or extends
+   declarations, plus a rule for which wins.
+
+Also decide where deviations live: the QEMU tree (QEMU-licensed source),
+the external GPL-3.0-or-later tool, or the build directory (not
+reviewable). The licence of generated text derived from QEMU headers
+and the GPLv3 tool is part of this choice, not a settled fact.
+
+### f. Layout and build placement (blocks U9/U12)
+
+1. Mirror `include/` as the current tree does, or use a package prefix.
+   The prototype hit a `qemu` name clash with QEMU's own
+   `python/qemu` (`pyqemu-prototype.md:170`).
+2. Per-target subtree, or a target-independent tree plus a target
+   overlay.
+3. Configure/Meson-time generation in the build directory, a checked-in
+   snapshot regenerated by a script, or pre-generated per release.
+   Build-time generation makes pxdgen and the pinned libclang a build
+   dependency; that is a new external dependency and needs an explicit
+   user decision.
+
+### g. Lower-stakes decisions
+
+- Fix the header batch per run, or make each file a pure function of
+  its own header and flags. The probes show the batch changes output.
+- Emit, filter or allowlist `static inline` functions, `OBJECT_DECLARE_*`
+  expansions, autoptr functions and QOM macro expansions.
+- Represent bitfield widths and anonymous members, or mark them
+  unsupported. QEMU uses both heavily.
+- Make unknown flags and fatal diagnostics hard errors.
+- Map or reject host-ABI types (`__uint64_t`, `__int128`).
+
+## First-binding reach
+
+The prototype init sequence compiles and C-compiles today for
+`qom.object`, `qemu.typedefs`, `qapi.error` and the init headers
+(`p_cons2`). The minimum binding is blocked by:
+
+- `Object`/`ObjectClass`/`Property` field access (open choice a plus
+  the self-shadow fix);
+- `qemu/main-loop.h` (`MemReentrancyGuard` from an elaborated
+  parameter);
+- `hw/core/boards.h` (`MachineState.NVDIMMState*` dotted tag);
+- `monitor/monitor.h` (`Monitor` is only a commented typedef);
+- `target/arm/cpu.h` (absolute-path `unnamed at` type);
+- `system/memory.h` (`__int128`).
+
+These are the first U8 fixes and the first U7 expected-failure cases.
+
+## Fixture implications for U7
+
+- Headers: `qom/object.h`, `qemu/typedefs.h`, `qapi/error.h`,
+  `hw/core/register.h`, `hw/core/registerfields.h` (with `-f defines`),
+  `hw/core/qdev.h`, `hw/core/qdev-properties.h`, `hw/core/boards.h`,
+  `system/memory.h`, `exec/memattrs.h`, `qemu/main-loop.h`,
+  `monitor/monitor.h`, `trace/control.h`, `target/arm/cpu.h`, plus one
+  synthetic C header for bitfields, anonymous members, variadics and
+  function pointers.
+- Each golden pins: the fork commit and the `cursors.py:121` working-tree
+  state (content or patch hash), libclang 23.1.7 and matching bindings,
+  Cython 3.3.2, Python 3.14.4 with `fork`, the QEMU revision, the
+  configured build dir, the full flag list including
+  `-i qemu/osdep.h` and the clang resource dir, the batch and file/dir
+  mode, and the absolute checkout path (or a path-normalisation check).
+- Three validation levels per fixture: byte diff of the pxd; Cython
+  compile of a stub that names the declarations; C compile with
+  `-include qemu/osdep.h`. A link/runtime test belongs to U12, not U7.
+- The fixture set must include at least one case that fails before the
+  corresponding U8 fix, and one hard-error case (relative path, missing
+  resource dir, fatal diagnostic) that pins the expected non-zero exit.
+
+## Pitfalls
+
+- rc=0 does not mean success: a fatal clang diagnostic writes a wrong
+  pxd and exits 0.
+- A relative header path silently writes 0 B.
+- The clang resource dir must be passed explicitly, or `stdarg.h` is not
+  found and the types are wrong.
+- The C compile always needs `-include qemu/osdep.h`.
+- Do not rely on same-name struct compatibility across Cython versions;
+  pin 3.3.2 or re-probe on upgrade.
+- Do not commit generated pxds; do not copy GPLv3 pxdgen code into QEMU.
+- The probe used a build dir from the modified `qemu-u51` worktree;
+  U7 must use a clean configured tree or record the configuration.
+
+## Review checklist
+
+1. Choose a–f (g can be deferred to U8 if the requirement list is
+   accepted). In particular: type identity, macro policy, ownership,
+   error convention and deviation location.
+2. Confirm the contract requirements, or name the ones to relax.
+3. Confirm the U7 header set and whether `-f defines` is in the first
+   batch.
+4. Confirm that the two stale inferred claims in
+   `pxdgen-analysis.md` (cross-module identity at :233; blanket
+   variadic loss at :219) are superseded by this note.
+
+## References
+
+- `.agents/knowledge/patterns/pxdgen-analysis.md` — baseline analysis;
+  two claims superseded above.
+- `.agents/knowledge/patterns/pyqemu-prototype.md` — prototype build,
+  manual fixes, cycle and `error_fatal` evidence.
+- `.agents/decisions.md` — `qemu:D2`.
+- Store tasks `qemu:U6`, `qemu:U7`, `qemu:U8`, `qemu:U12`, `qemu:U14`.
+- `docs/devel/qom.rst`, `docs/devel/qdev-api.rst`, `docs/devel/memory.rst`
+  — ownership, realize and memory-map rules the bindings must expose.
