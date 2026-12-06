@@ -4754,6 +4754,8 @@ F: meson.build
 F: meson_options.txt
 F: run.in
 F: scripts/check_sparse.py
+F: scripts/pxdgen-gen.py
+F: scripts/pxdgen-headers.txt
 F: scripts/symlink-install-tree.py
 
 Top Level Makefile and configure

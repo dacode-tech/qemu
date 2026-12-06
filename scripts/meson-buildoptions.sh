@@ -74,6 +74,8 @@ meson_options_help() {
   printf "%s\n" '  --localstatedir=VALUE    Localstate data directory [/var/local]'
   printf "%s\n" '  --mandir=VALUE           Manual page directory [share/man]'
   printf "%s\n" '  --prefix=VALUE           Installation prefix [/usr/local]'
+  printf "%s\n" '  --pxdgen-libclang=VALUE  libclang directory for pxdgen'
+  printf "%s\n" '  --pxdgen-program=VALUE   path to pxdgen [found in PATH]'
   printf "%s\n" '  --qemu-ga-distro=VALUE   second path element in qemu-ga registry entries'
   printf "%s\n" '                           [Linux]'
   printf "%s\n" '  --qemu-ga-manufacturer=VALUE'
@@ -176,6 +178,7 @@ meson_options_help() {
   printf "%s\n" '  plugins         TCG plugins via shared library loading'
   printf "%s\n" '  png             PNG support with libpng'
   printf "%s\n" '  pvg             macOS paravirtualized graphics support'
+  printf "%s\n" '  pxdgen          Cython .pxd generation with pxdgen'
   printf "%s\n" '  python-bindings PIC static libraries for Python bindings'
   printf "%s\n" '  qatzip          QATzip compression support'
   printf "%s\n" '  qcow1           qcow1 image format support'
@@ -457,6 +460,10 @@ _meson_option_parse() {
     --prefix=*) quote_sh "-Dprefix=$2" ;;
     --enable-pvg) printf "%s" -Dpvg=enabled ;;
     --disable-pvg) printf "%s" -Dpvg=disabled ;;
+    --enable-pxdgen) printf "%s" -Dpxdgen=enabled ;;
+    --disable-pxdgen) printf "%s" -Dpxdgen=disabled ;;
+    --pxdgen-libclang=*) quote_sh "-Dpxdgen_libclang=$2" ;;
+    --pxdgen-program=*) quote_sh "-Dpxdgen_program=$2" ;;
     --enable-python-bindings) printf "%s" -Dpython_bindings=enabled ;;
     --disable-python-bindings) printf "%s" -Dpython_bindings=disabled ;;
     --enable-qatzip) printf "%s" -Dqatzip=enabled ;;

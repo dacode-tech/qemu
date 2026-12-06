@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Headers turned into Cython .pxd files by "ninja pxdgen".
+#
+# One "header=class" line per header.  The header path is relative to
+# the source root.  The class names the compile class whose anchor
+# translation unit provides the preprocessor flags for the header; the
+# classes and their anchors are listed in pxdgen_classes in the
+# top-level meson.build:
+#
+#   common         target-independent libraries (libqom, libqemuutil, ...)
+#   system         libsystem (CONFIG_SOFTMMU, COMPILING_SYSTEM_VS_USER)
+#   system_target  libsystem_<arch>; only for headers under target/<arch>/,
+#                  generated for each configured system target of <arch>
+#
+# include/hw/core/registerfields.h is not listed yet: it only defines
+# macros, and pxdgen writes nothing for it unless macro output ("-f
+# defines") is enabled, which needs a policy for function-like macros.
+
+include/qom/object.h=common
+include/qemu/typedefs.h=common
+include/qapi/error.h=common
+include/qemu/main-loop.h=common
+include/monitor/monitor.h=common
+include/chardev/char.h=common
+include/hw/core/qdev.h=common
+include/hw/core/qdev-properties.h=common
+trace/control.h=common
+
+include/hw/core/register.h=system
+include/hw/core/boards.h=system
+include/system/memory.h=system
+include/exec/memattrs.h=system
+
+target/arm/cpu.h=system_target

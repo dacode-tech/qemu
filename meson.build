@@ -4809,6 +4809,87 @@ if host_machine.system() == 'windows'
   alias_target('installer', nsis)
 endif
 
+##########################
+# Cython .pxd generation #
+##########################
+
+# pxdgen is an external program; nothing is looked up unless -Dpxdgen is
+# enabled or auto, and "ninja pxdgen" is never part of the default build.
+pxdgen_program = get_option('pxdgen_program')
+pxdgen = find_program(pxdgen_program == '' ? 'pxdgen' : pxdgen_program,
+                      required: get_option('pxdgen'))
+pxdgen_libclang = get_option('pxdgen_libclang')
+have_pxdgen = pxdgen.found()
+if have_pxdgen and not (fs.is_absolute(pxdgen_libclang) and
+                        fs.is_dir(pxdgen_libclang))
+  if get_option('pxdgen').enabled()
+    error('pxdgen requires -Dpxdgen_libclang=DIR, the absolute path ' +
+          'of the directory containing libclang')
+  endif
+  have_pxdgen = false
+endif
+if have_pxdgen
+  # Compile classes of the headers in scripts/pxdgen-headers.txt: the
+  # anchor translation unit whose flags are used, the library (@) whose
+  # compile_commands.json entry is used, and the defines that the anchor
+  # must (+) or must not (!) be compiled with.
+  pxdgen_classes = {
+    'common': ['qom/object.c', '@libqom.a.p/',
+               '!CONFIG_SOFTMMU', '!COMPILING_SYSTEM_VS_USER',
+               '!CPU_DEFS_H', '!COMPILING_PER_TARGET'],
+    'system': ['system/vl.c', '@libsystem.a.p/',
+               '+CONFIG_SOFTMMU', '+COMPILING_SYSTEM_VS_USER',
+               '!CPU_DEFS_H', '!COMPILING_PER_TARGET'],
+  }
+  pxdgen_manifest = files('scripts/pxdgen-headers.txt')
+  pxdgen_headers = keyval.load(pxdgen_manifest)
+  foreach header, class : pxdgen_headers
+    if class not in pxdgen_classes and class != 'system_target'
+      error('scripts/pxdgen-headers.txt: ' + header +
+            ': unknown class ' + class)
+    endif
+    files(header)
+  endforeach
+
+  pxdgen_gen = find_program('scripts/pxdgen-gen.py')
+  pxdgen_trees = []
+  foreach target : target_dirs
+    if not target.endswith('-softmmu')
+      continue
+    endif
+    arch = config_target_mak[target]['TARGET_BASE_ARCH']
+    classes = pxdgen_classes + {
+      'system_target': ['target' / arch / 'cpu.c',
+                        '@libsystem_' + arch + '.a.p/',
+                        '+CONFIG_SOFTMMU', '+COMPILING_SYSTEM_VS_USER',
+                        '+CPU_DEFS_H',
+                        '+TARGET_ARCH_PREFIX=target_' + arch.to_lower(),
+                        '!COMPILING_PER_TARGET'],
+    }
+    class_args = []
+    foreach name, spec : classes
+      class_args += '--class=' + name + '=' + ','.join(spec)
+    endforeach
+    pxdgen_trees += custom_target('pxdgen-' + target,
+      input: [pxdgen_manifest, genh],
+      output: 'pxd-' + target + '.sha256',
+      command: [pxdgen_gen, '--pxdgen', pxdgen,
+                '--libclang', pxdgen_libclang,
+                '--compdb', meson.project_build_root() / 'compile_commands.json',
+                '--manifest', '@INPUT0@',
+                '--source-root', meson.project_source_root(),
+                '--build-root', meson.project_build_root(),
+                '--arch', arch,
+                '--output-dir', meson.current_build_dir() / 'pxd' / target,
+                '--stamp', '@OUTPUT@'] + class_args,
+      build_by_default: false,
+      build_always_stale: true)
+  endforeach
+  if pxdgen_trees.length() > 0
+    alias_target('pxdgen', pxdgen_trees)
+  endif
+endif
+
 #########################
 # Configuration summary #
 #########################
@@ -4953,6 +5034,7 @@ if get_option('cfi')
 endif
 summary_info += {'strip binaries':    get_option('strip')}
 summary_info += {'sparse':            sparse}
+summary_info += {'pxdgen':            have_pxdgen ? pxdgen : false}
 summary_info += {'mingw32 support':   host_os == 'windows'}
 summary(summary_info, bool_yn: true, section: 'Compilation')
 
