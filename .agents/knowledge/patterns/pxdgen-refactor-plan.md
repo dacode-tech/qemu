@@ -283,7 +283,9 @@ Stages (behaviour-preserving first):
   (`regen21`/`regen23`) as a broad net.
 - **R1:** harness only: in-process path, worker init/fork context, fix
   `tests/run_tests.py` opts (`defines`, `nproc`) and the
-  `cythonize test.pyx` typo. Pinned by identical output.
+  `cythonize test.pyx` typo; add the repeatable `--clang-arg`
+  passthrough (D12) with the argparse traps as tests. Pinned by
+  identical output.
 - **R2:** mechanical trampoline: each
   `self._fill_declarations(...)` becomes `yield args`, driven by a
   generator stack; keep the int guard. Pinned identical + trace.
@@ -355,12 +357,11 @@ U8 fixes after the stages:
 5. **U6 open choices:** `a` (type identity; F3 depends on it), `b`
    (macros), `f` (layout/build placement), `g`. `c`/`d` are resolved
    by D11 (wrappers) and `e` by D10 (generator fixes only).
-6. **Compile class per tree and flag delivery:** U53 found five
-   classes and pxdgen CLI limits. Choose the class per tree and
-   whether U8 adds `--clang-arg`.
-7. **U9 integration and build dependency:** script reading
-   `compile_commands.json`, Meson `custom_target`, or a configure-time
-   flags file; whether pxdgen/libclang become build dependencies.
+6. ~~**Compile class per tree and flag delivery**~~ — resolved by D12:
+   a per-header class manifest and a repeatable `--clang-arg`.
+7. ~~**U9 integration**~~ — resolved by D12: pass flags/headers through
+   Meson; reuse or add a header/define collection behind an option. U9
+   checks the existing sets first.
 
 ## Unknowns
 

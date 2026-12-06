@@ -288,11 +288,11 @@ acceptance criterion.
 
 ### 10. Build flags
 
-- The generator must accept the build's preprocessing flag set, either
-  through a complete mapping or a `--clang-arg` passthrough. The
-  current CLI accepts only `-I`, `-D`, `-i`, `-x`, `-P`;
-  `-isystem`, `-include`, `-std`, `-O*`, `-m*`, `-U` and joined forms
-  are misparsed or rejected. **Violated** (U53).
+- D12: the generator must accept the build's preprocessing flag set
+  through a repeatable `--clang-arg` passthrough. The current CLI
+  accepts only `-I`, `-D`, `-i`, `-x`, `-P`; `-isystem`, `-include`,
+  `-std`, `-O*`, `-m*`, `-U` and joined forms are misparsed or
+  rejected. **Violated** (U53); R1 adds the passthrough.
 - The flag source is Meson's `compile_commands.json`; the class per
   tree is open choice f. The `-r`/`-w` and `-i` context is recorded
   separately, not smuggled into the build flags.
@@ -409,14 +409,11 @@ and the GPLv3 tool is part of this choice, not a settled fact.
 ### f. Layout and build placement (blocks U9/U12)
 
 The flag source is fixed by D10 (Meson per target); U53 shows five
-compile classes and no single per-target set. The remaining questions
-are the class per tree, the flag delivery and where generation runs.
-U53 adds: the compile class (common/system/system_arm/per-target, or a
-hybrid tree plus target overlay); the flag delivery (the current
-`-I`/`-D` mapping or a `--clang-arg` passthrough in U8); and the U9
-integration (script reading `compile_commands.json`, Meson
-`custom_target`, or a configure-time flags file). The build-dependency
-question is part of the last.
+compile classes and no single per-target set. D12 fixes the class and
+delivery: a per-header class manifest and a repeatable `--clang-arg`
+passthrough, with the flags/header set passed through Meson. What
+remains is the tree layout and the U9 Meson integration (reuse an
+existing header/define collection or add a dedicated one, gated).
 
 1. Mirror `include/` as the current tree does, or use a package prefix.
    The prototype hit a `qemu` name clash with QEMU's own
@@ -538,9 +535,9 @@ These are the first U8 fixes and the first U7 expected-failure cases.
    variadic loss at :219) are superseded by this note.
 6. Approve the U52 refactor stages R0-R7 and the U8 fix order; F3
    waits on choice `a`.
-7. Choose the compile class per tree, the flag delivery (mapping vs
-   `--clang-arg`) and the U9 integration option, including whether
-   pxdgen/libclang may become a build dependency.
+7. D12 fixes the per-header class manifest, `--clang-arg` and the
+   Meson-native flag/header delivery. Remaining: the U9 header/define
+   collection check (reuse or add, gated) and the tree layout.
 
 ## References
 

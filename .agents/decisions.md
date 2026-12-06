@@ -80,6 +80,22 @@ On sign-off: U12/U13 expose the raw declarations; U16-U19 implement the
 wrappers. This is the first approach to validate; D8 (high-level API
 shape) remains open.
 
+## D12 — pxdgen flag and class delivery through Meson
+Store: qemu:D12
+Signed: 2026-12-06, user
+Resolution: Use a per-header compile-class manifest: each binding header
+is generated with the flags of the translation-unit class that compiles
+it. Add a repeatable `--clang-arg` passthrough to pxdgen. Pass the flags
+and header set through Meson: first reuse an existing header/define
+collection; if none covers the binding headers, add a dedicated collection
+to the top-level meson files behind a configure option, so a default build
+does not depend on pxdgen or libclang. Check the existing Meson header
+sets before adding a new one.
+On sign-off: U9 checks the existing Meson header/define collections and
+designs the gated integration; U7 builds the per-header class manifest
+and the fixture harness; U8 adds `--clang-arg` in R1 and keeps the
+refactor stages byte-identical.
+
 Format for a signed decision:
 
 ```

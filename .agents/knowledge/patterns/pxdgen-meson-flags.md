@@ -224,13 +224,12 @@ build dependency.
 
 ## Open decisions for the user
 
-1. **Compile class per pxd tree:** common, system, system_arm,
-   per-target, or a hybrid tree plus target overlay. The classes
-   conflict; a wrong class can poison types yet write identical output.
-2. **Flag delivery to pxdgen:** keep the `-I`/`-D` mapping or add a
-   `--clang-arg` passthrough in U8.
-3. **U9 option** (script, `custom_target` or flags file) and whether
-   pxdgen plus pinned libclang may become a build dependency.
+1. ~~**Compile class per pxd tree**~~ — resolved by D12: a per-header
+   compile-class manifest.
+2. ~~**Flag delivery**~~ — resolved by D12: a repeatable `--clang-arg`.
+3. ~~**U9 option**~~ — resolved by D12: pass flags/headers through
+   Meson; reuse an existing header/define collection or add a dedicated
+   one behind an option. U9 checks the existing sets first.
 4. **The `-r -w` and forced-include choices** remain separate from the
    Meson-derived flags; they are not build-derived.
 
