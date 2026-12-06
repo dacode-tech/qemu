@@ -1,0 +1,3 @@
+ROOT FUNCTION_DECL loop_set_guard @FIXTURES@/s05b_prototype_only_tag/loop.h:6:6
+FWD Forward_Decl_3 new STRUCT_DECL MemReentrancyGuard @FIXTURES@/s05b_prototype_only_tag/loop.h:6:28
+ROOT FUNCTION_DECL loop_poll @FIXTURES@/s05b_prototype_only_tag/loop.h:7:5

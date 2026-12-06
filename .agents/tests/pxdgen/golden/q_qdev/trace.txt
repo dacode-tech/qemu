@@ -1,0 +1,165 @@
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/core/qdev.h:73:1) @QEMU_SRC@/include/hw/core/qdev.h:73:1
+ROOT TYPEDEF_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT TYPEDEF_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT TYPEDEF_DECL DeviceState_autoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT TYPEDEF_DECL DeviceState_listautoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
+ROOT TYPEDEF_DECL DeviceState_slistautoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
+ROOT TYPEDEF_DECL DeviceState_queueautoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
+ROOT FUNCTION_DECL glib_autoptr_clear_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL DEVICE @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL DEVICE_GET_CLASS @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT FUNCTION_DECL DEVICE_CLASS @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT ENUM_DECL DeviceCategory @QEMU_SRC@/include/hw/core/qdev.h:80:14
+ROOT TYPEDEF_DECL DeviceCategory @QEMU_SRC@/include/hw/core/qdev.h:92:3
+ROOT TYPEDEF_DECL DeviceRealize @QEMU_SRC@/include/hw/core/qdev.h:94:16
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT TYPEDEF_DECL DeviceUnrealize @QEMU_SRC@/include/hw/core/qdev.h:95:16
+ROOT TYPEDEF_DECL DeviceReset @QEMU_SRC@/include/hw/core/qdev.h:96:16
+ROOT TYPEDEF_DECL BusRealize @QEMU_SRC@/include/hw/core/qdev.h:97:16
+FWD Forward_Decl_0 new STRUCT_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:16
+FWD Forward_Decl_2 new TYPEDEF_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:25
+ROOT TYPEDEF_DECL BusUnrealize @QEMU_SRC@/include/hw/core/qdev.h:98:16
+ROOT TYPEDEF_DECL DeviceSyncConfig @QEMU_SRC@/include/hw/core/qdev.h:99:15
+ROOT STRUCT_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:113:8
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
+FWD Forward_Decl_0 new STRUCT_DECL Property @QEMU_SRC@/include/qemu/typedefs.h:93:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Property @QEMU_SRC@/include/qemu/typedefs.h:93:25
+IMP Imported_2 new TYPEDEF_DECL uint16_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:25:20
+FWD Forward_Decl_0 new STRUCT_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:16
+FWD Forward_Decl_2 new TYPEDEF_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:35
+ROOT TYPEDEF_DECL NamedGPIOList @QEMU_SRC@/include/hw/core/qdev.h:189:30
+ROOT STRUCT_DECL NamedGPIOList @QEMU_SRC@/include/hw/core/qdev.h:191:8
+FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq @QEMU_SRC@/include/qemu/typedefs.h:135:26
+ROOT TYPEDEF_DECL Clock @QEMU_SRC@/include/hw/core/qdev.h:199:22
+ROOT TYPEDEF_DECL NamedClockList @QEMU_SRC@/include/hw/core/qdev.h:200:31
+ROOT STRUCT_DECL NamedClockList @QEMU_SRC@/include/hw/core/qdev.h:202:8
+ROOT STRUCT_DECL NamedGPIOListHead @QEMU_SRC@/include/hw/core/qdev.h:210:9
+ROOT TYPEDEF_DECL NamedGPIOListHead @QEMU_SRC@/include/hw/core/qdev.h:210:37
+ROOT STRUCT_DECL NamedClockListHead @QEMU_SRC@/include/hw/core/qdev.h:211:9
+ROOT TYPEDEF_DECL NamedClockListHead @QEMU_SRC@/include/hw/core/qdev.h:211:38
+ROOT STRUCT_DECL BusStateHead @QEMU_SRC@/include/hw/core/qdev.h:212:9
+ROOT TYPEDEF_DECL BusStateHead @QEMU_SRC@/include/hw/core/qdev.h:212:32
+ROOT STRUCT_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:220:8
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
+IMP Imported_2 new TYPEDEF_DECL int64_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:27:19
+FWD Forward_Decl_0 new STRUCT_DECL ResettableState @QEMU_SRC@/include/hw/core/resettable.h:25:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ResettableState @QEMU_SRC@/include/hw/core/resettable.h:25:32
+FWD Forward_Decl_0 new STRUCT_DECL MemReentrancyGuard @QEMU_SRC@/include/qemu/mem-reentrancy.h:6:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemReentrancyGuard @QEMU_SRC@/include/qemu/mem-reentrancy.h:8:3
+ROOT TYPEDEF_DECL DeviceListener @QEMU_SRC@/include/hw/core/qdev.h:298:31
+ROOT STRUCT_DECL DeviceListener @QEMU_SRC@/include/hw/core/qdev.h:299:8
+FWD Forward_Decl_0 new STRUCT_DECL QDict @QEMU_SRC@/include/qemu/typedefs.h:96:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QDict @QEMU_SRC@/include/qemu/typedefs.h:96:22
+FWD Forward_Decl_0 new STRUCT_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:385:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:388:3
+ROOT FUNCTION_DECL BUS @QEMU_SRC@/include/hw/core/qdev.h:317:1
+ROOT FUNCTION_DECL BUS_GET_CLASS @QEMU_SRC@/include/hw/core/qdev.h:317:1
+FWD Forward_Decl_0 new STRUCT_DECL BusClass @QEMU_SRC@/include/qemu/typedefs.h:37:16
+FWD Forward_Decl_2 new TYPEDEF_DECL BusClass @QEMU_SRC@/include/qemu/typedefs.h:37:25
+ROOT FUNCTION_DECL BUS_CLASS @QEMU_SRC@/include/hw/core/qdev.h:317:1
+ROOT STRUCT_DECL BusClass @QEMU_SRC@/include/hw/core/qdev.h:320:8
+FWD Forward_Decl_0 new STRUCT_DECL MonitorHMP @QEMU_SRC@/include/monitor/hmp.h:22:1
+FWD Forward_Decl_2 new TYPEDEF_DECL MonitorHMP @QEMU_SRC@/include/monitor/hmp.h:22:1
+ROOT STRUCT_DECL BusChild @QEMU_SRC@/include/hw/core/qdev.h:357:16
+FWD Forward_Decl_1.5 new STRUCT_DECL rcu_head @QEMU_SRC@/include/qemu/rcu.h:138:8
+ROOT TYPEDEF_DECL BusChild @QEMU_SRC@/include/hw/core/qdev.h:362:3
+ROOT UNION_DECL BusChildHead @QEMU_SRC@/include/hw/core/qdev.h:366:9
+ROOT TYPEDEF_DECL BusChildHead @QEMU_SRC@/include/hw/core/qdev.h:366:33
+ROOT STRUCT_DECL BusStateEntry @QEMU_SRC@/include/hw/core/qdev.h:367:9
+ROOT TYPEDEF_DECL BusStateEntry @QEMU_SRC@/include/hw/core/qdev.h:367:31
+ROOT STRUCT_DECL BusState @QEMU_SRC@/include/hw/core/qdev.h:380:8
+FWD Forward_Decl_0 new STRUCT_DECL HotplugHandler @QEMU_SRC@/include/hw/core/hotplug.h:25:16
+FWD Forward_Decl_2 new TYPEDEF_DECL HotplugHandler @QEMU_SRC@/include/hw/core/hotplug.h:25:31
+ROOT FUNCTION_DECL qdev_new @QEMU_SRC@/include/hw/core/qdev.h:419:14
+ROOT FUNCTION_DECL qdev_try_new @QEMU_SRC@/include/hw/core/qdev.h:431:14
+ROOT FUNCTION_DECL qdev_is_realized @QEMU_SRC@/include/hw/core/qdev.h:440:20
+ROOT FUNCTION_DECL qdev_realize @QEMU_SRC@/include/hw/core/qdev.h:462:6
+ROOT FUNCTION_DECL qdev_realize_and_unref @QEMU_SRC@/include/hw/core/qdev.h:490:6
+ROOT FUNCTION_DECL qdev_unrealize @QEMU_SRC@/include/hw/core/qdev.h:511:6
+ROOT FUNCTION_DECL qdev_set_legacy_instance_id @QEMU_SRC@/include/hw/core/qdev.h:512:6
+ROOT FUNCTION_DECL qdev_get_bus_hotplug_handler @QEMU_SRC@/include/hw/core/qdev.h:514:23
+ROOT FUNCTION_DECL qdev_get_machine_hotplug_handler @QEMU_SRC@/include/hw/core/qdev.h:515:23
+ROOT FUNCTION_DECL qdev_hotplug_allowed @QEMU_SRC@/include/hw/core/qdev.h:516:6
+ROOT FUNCTION_DECL qdev_hotunplug_allowed @QEMU_SRC@/include/hw/core/qdev.h:517:6
+ROOT FUNCTION_DECL qdev_get_hotplug_handler @QEMU_SRC@/include/hw/core/qdev.h:529:23
+ROOT FUNCTION_DECL qdev_unplug @QEMU_SRC@/include/hw/core/qdev.h:530:6
+ROOT FUNCTION_DECL qdev_sync_config @QEMU_SRC@/include/hw/core/qdev.h:531:5
+ROOT FUNCTION_DECL qdev_simple_device_unplug_cb @QEMU_SRC@/include/hw/core/qdev.h:532:6
+ROOT FUNCTION_DECL qdev_machine_creation_done @QEMU_SRC@/include/hw/core/qdev.h:534:6
+ROOT FUNCTION_DECL qdev_machine_modified @QEMU_SRC@/include/hw/core/qdev.h:535:6
+ROOT FUNCTION_DECL qdev_add_unplug_blocker @QEMU_SRC@/include/hw/core/qdev.h:543:6
+ROOT FUNCTION_DECL qdev_del_unplug_blocker @QEMU_SRC@/include/hw/core/qdev.h:552:6
+ROOT FUNCTION_DECL qdev_unplug_blocked @QEMU_SRC@/include/hw/core/qdev.h:563:6
+ROOT ENUM_DECL GpioPolarity @QEMU_SRC@/include/hw/core/qdev.h:576:9
+ROOT TYPEDEF_DECL GpioPolarity @QEMU_SRC@/include/hw/core/qdev.h:579:3
+ROOT FUNCTION_DECL qdev_get_gpio_in @QEMU_SRC@/include/hw/core/qdev.h:601:10
+ROOT FUNCTION_DECL qdev_get_gpio_in_named @QEMU_SRC@/include/hw/core/qdev.h:621:10
+ROOT FUNCTION_DECL qdev_connect_gpio_out @QEMU_SRC@/include/hw/core/qdev.h:652:6
+ROOT FUNCTION_DECL qdev_connect_gpio_out_named @QEMU_SRC@/include/hw/core/qdev.h:680:6
+ROOT FUNCTION_DECL qdev_get_gpio_out_connector @QEMU_SRC@/include/hw/core/qdev.h:701:10
+ROOT FUNCTION_DECL qdev_intercept_gpio_out @QEMU_SRC@/include/hw/core/qdev.h:723:10
+ROOT FUNCTION_DECL qdev_get_child_bus @QEMU_SRC@/include/hw/core/qdev.h:726:11
+ROOT FUNCTION_DECL qdev_init_gpio_in @QEMU_SRC@/include/hw/core/qdev.h:747:6
+FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq_handler @QEMU_SRC@/include/qemu/typedefs.h:140:16
+ROOT FUNCTION_DECL qdev_init_gpio_out @QEMU_SRC@/include/hw/core/qdev.h:776:6
+ROOT FUNCTION_DECL qdev_init_gpio_out_named @QEMU_SRC@/include/hw/core/qdev.h:789:6
+ROOT FUNCTION_DECL qdev_init_gpio_in_named_with_opaque @QEMU_SRC@/include/hw/core/qdev.h:800:6
+ROOT FUNCTION_DECL qdev_init_gpio_in_named @QEMU_SRC@/include/hw/core/qdev.h:815:20
+ROOT FUNCTION_DECL qdev_pass_gpios @QEMU_SRC@/include/hw/core/qdev.h:841:6
+ROOT FUNCTION_DECL qdev_get_parent_bus @QEMU_SRC@/include/hw/core/qdev.h:844:11
+ROOT FUNCTION_DECL qdev_find_recursive @QEMU_SRC@/include/hw/core/qdev.h:848:14
+ROOT TYPEDEF_DECL qbus_walkerfn @QEMU_SRC@/include/hw/core/qdev.h:851:14
+ROOT TYPEDEF_DECL qdev_walkerfn @QEMU_SRC@/include/hw/core/qdev.h:852:14
+ROOT FUNCTION_DECL qbus_init @QEMU_SRC@/include/hw/core/qdev.h:854:6
+IMP Import_1.5 new TYPEDEF_DECL size_t @LLVM@/lib/clang/23/include/__stddef_size_t.h:18:23
+ROOT FUNCTION_DECL qbus_new @QEMU_SRC@/include/hw/core/qdev.h:856:11
+ROOT FUNCTION_DECL qbus_realize @QEMU_SRC@/include/hw/core/qdev.h:857:6
+ROOT FUNCTION_DECL qbus_unrealize @QEMU_SRC@/include/hw/core/qdev.h:858:6
+ROOT FUNCTION_DECL qbus_walk_children @QEMU_SRC@/include/hw/core/qdev.h:863:5
+ROOT FUNCTION_DECL qdev_walk_children @QEMU_SRC@/include/hw/core/qdev.h:867:5
+ROOT FUNCTION_DECL device_cold_reset @QEMU_SRC@/include/hw/core/qdev.h:879:6
+ROOT FUNCTION_DECL bus_cold_reset @QEMU_SRC@/include/hw/core/qdev.h:888:6
+ROOT FUNCTION_DECL device_is_in_reset @QEMU_SRC@/include/hw/core/qdev.h:896:6
+ROOT FUNCTION_DECL bus_is_in_reset @QEMU_SRC@/include/hw/core/qdev.h:904:6
+ROOT FUNCTION_DECL sysbus_get_default @QEMU_SRC@/include/hw/core/qdev.h:907:11
+ROOT FUNCTION_DECL qdev_get_fw_dev_path @QEMU_SRC@/include/hw/core/qdev.h:909:7
+ROOT FUNCTION_DECL qdev_get_own_fw_dev_path_from_handler @QEMU_SRC@/include/hw/core/qdev.h:910:7
+ROOT FUNCTION_DECL device_class_set_props_n @QEMU_SRC@/include/hw/core/qdev.h:946:6
+ROOT FUNCTION_DECL device_class_set_parent_realize @QEMU_SRC@/include/hw/core/qdev.h:969:6
+ROOT FUNCTION_DECL device_class_set_legacy_reset @QEMU_SRC@/include/hw/core/qdev.h:984:6
+ROOT FUNCTION_DECL device_class_set_parent_unrealize @QEMU_SRC@/include/hw/core/qdev.h:999:6
+ROOT FUNCTION_DECL qdev_get_vmsd @QEMU_SRC@/include/hw/core/qdev.h:1003:27
+ROOT FUNCTION_DECL qdev_fw_name @QEMU_SRC@/include/hw/core/qdev.h:1005:13
+ROOT FUNCTION_DECL qdev_assert_realized_properly @QEMU_SRC@/include/hw/core/qdev.h:1007:6
+ROOT FUNCTION_DECL qdev_get_machine @QEMU_SRC@/include/hw/core/qdev.h:1008:9
+ROOT FUNCTION_DECL qdev_create_fake_machine @QEMU_SRC@/include/hw/core/qdev.h:1018:6
+ROOT FUNCTION_DECL machine_get_container @QEMU_SRC@/include/hw/core/qdev.h:1028:9
+ROOT FUNCTION_DECL qdev_get_human_name @QEMU_SRC@/include/hw/core/qdev.h:1041:7
+ROOT FUNCTION_DECL qdev_set_parent_bus @QEMU_SRC@/include/hw/core/qdev.h:1044:6
+ROOT VAR_DECL qdev_hot_removed @QEMU_SRC@/include/hw/core/qdev.h:1046:13
+ROOT FUNCTION_DECL qdev_get_dev_path @QEMU_SRC@/include/hw/core/qdev.h:1067:7
+ROOT FUNCTION_DECL qbus_set_hotplug_handler @QEMU_SRC@/include/hw/core/qdev.h:1069:6
+ROOT FUNCTION_DECL qbus_set_bus_hotplug_handler @QEMU_SRC@/include/hw/core/qdev.h:1070:6
+ROOT FUNCTION_DECL qbus_is_hotpluggable @QEMU_SRC@/include/hw/core/qdev.h:1072:20
+ROOT FUNCTION_DECL qbus_mark_full @QEMU_SRC@/include/hw/core/qdev.h:1106:20
+ROOT FUNCTION_DECL device_listener_register @QEMU_SRC@/include/hw/core/qdev.h:1111:6
+ROOT FUNCTION_DECL device_listener_unregister @QEMU_SRC@/include/hw/core/qdev.h:1112:6
+ROOT FUNCTION_DECL qdev_should_hide_device @QEMU_SRC@/include/hw/core/qdev.h:1125:6
+ROOT ENUM_DECL MachineInitPhase @QEMU_SRC@/include/hw/core/qdev.h:1127:14
+ROOT TYPEDEF_DECL MachineInitPhase @QEMU_SRC@/include/hw/core/qdev.h:1158:3
+ROOT FUNCTION_DECL phase_check @QEMU_SRC@/include/hw/core/qdev.h:1160:6
+ROOT FUNCTION_DECL phase_advance @QEMU_SRC@/include/hw/core/qdev.h:1161:6

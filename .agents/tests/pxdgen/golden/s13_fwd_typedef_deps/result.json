@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s13_fwd_typedef_deps",
+  "-P",
+  "@FIXTURES@/s13_fwd_typedef_deps",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s13_fwd_typedef_deps/out",
+  "@FIXTURES@/s13_fwd_typedef_deps/user.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "user.pxd": "9b38e1de8b2bcbe5cc398541d3a5a866bcd0cd7f4a4a3e0f973353c39a53b179"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 2,
+ "trace_sha256": "bc538b9f4521c10d744deb9d6535d9cc7bc3db775598b442f91bfee5488dc3d0"
+}

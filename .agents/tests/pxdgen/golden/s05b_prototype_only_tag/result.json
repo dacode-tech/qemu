@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s05b_prototype_only_tag",
+  "-P",
+  "@FIXTURES@/s05b_prototype_only_tag",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s05b_prototype_only_tag/out",
+  "@FIXTURES@/s05b_prototype_only_tag/loop.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "loop.pxd": "584887ea64e3acc16eb1ca8a0e25152e28d2c4001ec7725918d0075e7534e860"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 1,
+ "trace_sha256": "7743ff4bbf6f8c9ad63ff5404e7dbbb4b9faad35a3ea5903369c6e6253a0d524"
+}

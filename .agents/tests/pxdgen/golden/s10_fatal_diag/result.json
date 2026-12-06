@@ -1,0 +1,31 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s10_fatal_diag",
+  "-P",
+  "@FIXTURES@/s10_fatal_diag",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s10_fatal_diag/out",
+  "@FIXTURES@/s10_fatal_diag/fatal.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [
+  "Fatal: <SourceLocation file '@FIXTURES@/s10_fatal_diag/fatal.h', line 6, column 10> 's10-does-not-exist.h' file not found"
+ ],
+ "exception": false,
+ "files": {
+  "fatal.pxd": "a4287c24cfa7d5e773d3b4fe869ca6c7befa10efa1e55bfe70e1a5641a2233fe"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "5e69eb3f1588ffc619c03127ddae713bcb74c464ffa7555091c87fee50aad28d"
+}

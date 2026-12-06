@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s04_tag_in_struct",
+  "-P",
+  "@FIXTURES@/s04_tag_in_struct",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s04_tag_in_struct_relpath/out",
+  "board.h"
+ ],
+ "cwd": "@FIXTURES@/s04_tag_in_struct",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "board.pxd": "d1df5c0beaaaaa039ad87b1e031f240d961da36d29ce19f36ea9113263aa93b0"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 1,
+ "trace_sha256": "4d86ff6d5a1bc5009e72de01596527e2a8d17c2e2dd9d6ad793acb9240e26359"
+}

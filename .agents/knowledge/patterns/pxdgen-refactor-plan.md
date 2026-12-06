@@ -322,6 +322,10 @@ U8 fixes after the stages:
   `-icpu.h` is not needed.
 - **F8** rc on fatal diagnostics, stderr-only prints, makedirs race.
 - **F9** remaining contract items (`G_GNUC_PRINTF` variadic, macros).
+- **N1** (U7, 2026-12-06): a forwarded pointer or function typedef
+  drops the types it names (`qemu_irq`, `ObjectPropertyAccessor`, glib
+  `GSourceFunc`); qdev, qdev-properties and chardev fail. U8 must fix
+  it or fold it into F2/F3; the `s13` fixture reproduces it.
 
 ## Impact on U6/U7/U8
 

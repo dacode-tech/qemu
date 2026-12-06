@@ -1,0 +1,4 @@
+ROOT STRUCT_DECL MachineState @FIXTURES@/s04_tag_in_struct/board.h:6:16
+FWD Forward_Decl_3 new STRUCT_DECL NVDIMMState @FIXTURES@/s04_tag_in_struct/board.h:8:12
+ROOT TYPEDEF_DECL MachineState @FIXTURES@/s04_tag_in_struct/board.h:9:3
+ROOT FUNCTION_DECL machine_init_nvdimms @FIXTURES@/s04_tag_in_struct/board.h:10:6

@@ -1,0 +1,77 @@
+ROOT TYPEDEF_DECL Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT STRUCT_DECL MonitorClass @QEMU_SRC@/include/monitor/monitor.h:11:1
+FWD Forward_Decl_3 new STRUCT_DECL MonitorClass @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT TYPEDEF_DECL MonitorClass @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT TYPEDEF_DECL Monitor_autoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT TYPEDEF_DECL Monitor_listautoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
+ROOT TYPEDEF_DECL Monitor_slistautoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
+ROOT TYPEDEF_DECL Monitor_queueautoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
+ROOT FUNCTION_DECL glib_autoptr_clear_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL MONITOR @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL MONITOR_GET_CLASS @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT FUNCTION_DECL MONITOR_CLASS @QEMU_SRC@/include/monitor/monitor.h:11:1
+ROOT STRUCT_DECL MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+FWD Forward_Decl_3 new STRUCT_DECL MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT TYPEDEF_DECL MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT STRUCT_DECL MonitorQMPClass @QEMU_SRC@/include/monitor/monitor.h:14:1
+FWD Forward_Decl_3 new STRUCT_DECL MonitorQMPClass @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT TYPEDEF_DECL MonitorQMPClass @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT TYPEDEF_DECL MonitorQMP_autoptr @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT TYPEDEF_DECL MonitorQMP_listautoptr @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT TYPEDEF_DECL MonitorQMP_slistautoptr @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT TYPEDEF_DECL MonitorQMP_queueautoptr @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL glib_autoptr_clear_MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_MonitorQMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL MONITOR_QMP @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL MONITOR_QMP_GET_CLASS @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT FUNCTION_DECL MONITOR_QMP_CLASS @QEMU_SRC@/include/monitor/monitor.h:14:1
+ROOT STRUCT_DECL MonitorOptions @QEMU_SRC@/include/monitor/monitor.h:16:16
+FWD Forward_Decl_3 new STRUCT_DECL MonitorOptions @QEMU_SRC@/include/monitor/monitor.h:16:16
+ROOT TYPEDEF_DECL MonitorOptions @QEMU_SRC@/include/monitor/monitor.h:16:31
+ROOT VAR_DECL qemu_mon_opts @QEMU_SRC@/include/monitor/monitor.h:20:21
+FWD Forward_Decl_0 new STRUCT_DECL QemuOptsList @QEMU_SRC@/include/qemu/typedefs.h:104:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuOptsList @QEMU_SRC@/include/qemu/typedefs.h:104:29
+ROOT FUNCTION_DECL monitor_cur @QEMU_SRC@/include/monitor/monitor.h:22:10
+ROOT FUNCTION_DECL monitor_set_cur @QEMU_SRC@/include/monitor/monitor.h:23:10
+FWD Forward_Decl_0 new STRUCT_DECL Coroutine @QEMU_SRC@/include/qemu/coroutine-core.h:57:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Coroutine @QEMU_SRC@/include/qemu/coroutine-core.h:57:26
+ROOT FUNCTION_DECL monitor_init_globals @QEMU_SRC@/include/monitor/monitor.h:25:6
+ROOT FUNCTION_DECL monitor_init_globals_core @QEMU_SRC@/include/monitor/monitor.h:26:6
+ROOT FUNCTION_DECL monitor_compat_id @QEMU_SRC@/include/monitor/monitor.h:27:7
+ROOT FUNCTION_DECL monitor_new_qmp @QEMU_SRC@/include/monitor/monitor.h:28:6
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT FUNCTION_DECL monitor_new @QEMU_SRC@/include/monitor/monitor.h:30:5
+ROOT FUNCTION_DECL monitor_new_opts @QEMU_SRC@/include/monitor/monitor.h:31:5
+FWD Forward_Decl_0 new STRUCT_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:25
+ROOT FUNCTION_DECL monitor_cleanup @QEMU_SRC@/include/monitor/monitor.h:32:6
+ROOT FUNCTION_DECL monitor_suspend @QEMU_SRC@/include/monitor/monitor.h:34:6
+ROOT FUNCTION_DECL monitor_resume @QEMU_SRC@/include/monitor/monitor.h:35:6
+ROOT FUNCTION_DECL monitor_get_fd @QEMU_SRC@/include/monitor/monitor.h:37:5
+ROOT FUNCTION_DECL monitor_fd_param @QEMU_SRC@/include/monitor/monitor.h:38:5
+ROOT FUNCTION_DECL monitor_puts @QEMU_SRC@/include/monitor/monitor.h:40:5
+ROOT FUNCTION_DECL monitor_flush @QEMU_SRC@/include/monitor/monitor.h:41:6
+ROOT FUNCTION_DECL monitor_puts_locked @QEMU_SRC@/include/monitor/monitor.h:43:5
+ROOT FUNCTION_DECL monitor_flush_locked @QEMU_SRC@/include/monitor/monitor.h:44:6
+ROOT FUNCTION_DECL monitor_fdset_add_fd @QEMU_SRC@/include/monitor/monitor.h:46:12
+FWD Forward_Decl_0 new STRUCT_DECL AddfdInfo @QEMU_BUILD@/qapi/qapi-types-misc.h:41:16
+FWD Forward_Decl_2 new TYPEDEF_DECL AddfdInfo @QEMU_BUILD@/qapi/qapi-types-misc.h:41:26
+IMP Imported_2 new TYPEDEF_DECL int64_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:27:19
+ROOT FUNCTION_DECL monitor_fdset_dup_fd_add @QEMU_SRC@/include/monitor/monitor.h:48:5
+ROOT FUNCTION_DECL monitor_fdset_dup_fd_remove @QEMU_SRC@/include/monitor/monitor.h:49:6

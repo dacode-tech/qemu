@@ -1,0 +1,2 @@
+ROOT FUNCTION_DECL loop_set_guard @FIXTURES@/s05_prototype_scope_tag/loop.h:11:6
+ROOT FUNCTION_DECL loop_poll @FIXTURES@/s05_prototype_scope_tag/loop.h:12:5

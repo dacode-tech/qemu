@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s05_prototype_scope_tag",
+  "-P",
+  "@FIXTURES@/s05_prototype_scope_tag",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s05_prototype_scope_tag/out",
+  "@FIXTURES@/s05_prototype_scope_tag/loop.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "loop.pxd": "9fa499d17738a6be401a0c625ad802034da92d3f7d68b3093aa892fe474f92df"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "971ace3ae7fb1165dcb2e68b5b099c9b174b19b8b8afba97e16307b8dce65094"
+}

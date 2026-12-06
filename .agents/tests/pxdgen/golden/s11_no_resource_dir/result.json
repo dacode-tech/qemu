@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s11_no_resource_dir",
+  "-P",
+  "@FIXTURES@/s11_no_resource_dir",
+  "-o",
+  "@SCRATCH@/work/s11_no_resource_dir/out",
+  "@FIXTURES@/s11_no_resource_dir/sizes.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [
+  "Fatal: <SourceLocation file '@FIXTURES@/s11_no_resource_dir/sizes.h', line 5, column 10> 'stddef.h' file not found"
+ ],
+ "exception": false,
+ "files": {
+  "sizes.pxd": "9b269dc0e6cd0f354d0d57600c48419b6fd45d32e6f38236e650a6c2b5034619"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "872f45b4de6c057a5346dfcd0ea523f1e87a6ba6cfef197ad3b194a71987d7e4"
+}

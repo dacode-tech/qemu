@@ -1,0 +1,4 @@
+ROOT FUNCTION_DECL monitor_puts @FIXTURES@/s02b_opaque_typedef_elsewhere/monitor.h:6:5
+FWD Forward_Decl_0 new STRUCT_DECL Monitor @FIXTURES@/s02b_opaque_typedef_elsewhere/types.h:6:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Monitor @FIXTURES@/s02b_opaque_typedef_elsewhere/types.h:6:24
+ROOT FUNCTION_DECL monitor_cur @FIXTURES@/s02b_opaque_typedef_elsewhere/monitor.h:7:10

@@ -1,0 +1,764 @@
+ROOT FUNCTION_DECL arm_exception_name @QEMU_SRC@/target/arm/cpu.h:70:13
+ROOT STRUCT_DECL DynamicGDBFeatureInfo @QEMU_SRC@/target/arm/cpu.h:131:16
+FWD Forward_Decl_0 new STRUCT_DECL GDBFeature @QEMU_SRC@/include/exec/gdbstub.h:4:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GDBFeature @QEMU_SRC@/include/exec/gdbstub.h:11:3
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+ROOT TYPEDEF_DECL DynamicGDBFeatureInfo @QEMU_SRC@/target/arm/cpu.h:138:3
+ROOT STRUCT_DECL ARMGenericTimer @QEMU_SRC@/target/arm/cpu.h:141:16
+IMP Imported_2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+ROOT TYPEDEF_DECL ARMGenericTimer @QEMU_SRC@/target/arm/cpu.h:144:3
+ROOT STRUCT_DECL ARMPACKey @QEMU_SRC@/target/arm/cpu.h:147:16
+ROOT TYPEDEF_DECL ARMPACKey @QEMU_SRC@/target/arm/cpu.h:149:3
+ROOT STRUCT_DECL CPUARMTBFlags @QEMU_SRC@/target/arm/cpu.h:152:16
+ROOT TYPEDEF_DECL CPUARMTBFlags @QEMU_SRC@/target/arm/cpu.h:155:3
+ROOT STRUCT_DECL ARMMMUFaultInfo @QEMU_SRC@/target/arm/cpu.h:157:16
+FWD Forward_Decl_3 new STRUCT_DECL ARMMMUFaultInfo @QEMU_SRC@/target/arm/cpu.h:157:16
+ROOT TYPEDEF_DECL ARMMMUFaultInfo @QEMU_SRC@/target/arm/cpu.h:157:32
+ROOT STRUCT_DECL NVICState @QEMU_SRC@/target/arm/cpu.h:159:16
+FWD Forward_Decl_3 new STRUCT_DECL NVICState @QEMU_SRC@/target/arm/cpu.h:159:16
+ROOT TYPEDEF_DECL NVICState @QEMU_SRC@/target/arm/cpu.h:159:26
+ROOT ENUM_DECL ARMFPStatusFlavour @QEMU_SRC@/target/arm/cpu.h:212:14
+ROOT TYPEDEF_DECL ARMFPStatusFlavour @QEMU_SRC@/target/arm/cpu.h:223:3
+ROOT ENUM_DECL ARMHaltReason @QEMU_SRC@/target/arm/cpu.h:235:9
+ROOT TYPEDEF_DECL ARMHaltReason @QEMU_SRC@/target/arm/cpu.h:240:3
+ROOT STRUCT_DECL CPUArchState @QEMU_SRC@/target/arm/cpu.h:242:16
+FWD Forward_Decl_0 new STRUCT_DECL GICv5PendingIrq @QEMU_SRC@/include/hw/intc/arm_gicv5_types.h:103:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GICv5PendingIrq @QEMU_SRC@/include/hw/intc/arm_gicv5_types.h:106:3
+IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
+FWD Forward_Decl_0 new STRUCT_DECL ARMVectorReg @QEMU_SRC@/target/arm/vector-type.h:35:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ARMVectorReg @QEMU_SRC@/target/arm/vector-type.h:37:3
+FWD Forward_Decl_0 new STRUCT_DECL ARMPredicateReg @QEMU_SRC@/target/arm/vector-type.h:40:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ARMPredicateReg @QEMU_SRC@/target/arm/vector-type.h:42:3
+FWD Forward_Decl_0 new STRUCT_DECL float_status @QEMU_SRC@/include/fpu/softfloat-types.h:404:16
+FWD Forward_Decl_2 new TYPEDEF_DECL float_status @QEMU_SRC@/include/fpu/softfloat-types.h:453:3
+FWD Forward_Decl_1.5 new STRUCT_DECL CPUBreakpoint @QEMU_SRC@/include/exec/breakpoint.h:29:16
+FWD Forward_Decl_1.5 new STRUCT_DECL CPUWatchpoint @QEMU_SRC@/include/exec/breakpoint.h:35:16
+FWD Forward_Decl_3 new STRUCT_DECL struct (unnamed at @QEMU_SRC@/target/arm/cpu.h:775:5) @QEMU_SRC@/target/arm/cpu.h:775:5
+FWD Forward_Decl_3 new STRUCT_DECL arm_boot_info @QEMU_SRC@/target/arm/cpu.h:816:18
+ROOT TYPEDEF_DECL CPUARMState @QEMU_SRC@/target/arm/cpu.h:831:3
+ROOT FUNCTION_DECL set_feature @QEMU_SRC@/target/arm/cpu.h:833:20
+ROOT FUNCTION_DECL unset_feature @QEMU_SRC@/target/arm/cpu.h:838:20
+ROOT TYPEDEF_DECL ARMELChangeHookFn @QEMU_SRC@/target/arm/cpu.h:848:14
+FWD Forward_Decl_0 new STRUCT_DECL ArchCPU @QEMU_SRC@/include/qemu/typedefs.h:30:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ARMCPU @QEMU_SRC@/target/arm/cpu-qom.h:27:1
+ROOT TYPEDEF_DECL ARMELChangeHook @QEMU_SRC@/target/arm/cpu.h:849:32
+ROOT STRUCT_DECL ARMELChangeHook @QEMU_SRC@/target/arm/cpu.h:850:8
+ROOT ENUM_DECL ARMPSCIState @QEMU_SRC@/target/arm/cpu.h:858:14
+ROOT TYPEDEF_DECL ARMPSCIState @QEMU_SRC@/target/arm/cpu.h:862:3
+ROOT TYPEDEF_DECL ARMISARegisters @QEMU_SRC@/target/arm/cpu.h:864:32
+FWD Forward_Decl_1.5 new STRUCT_DECL ARMISARegisters @QEMU_SRC@/target/arm/cpu.h:1121:12
+ROOT STRUCT_DECL ARMVQMap @QEMU_SRC@/target/arm/cpu.h:875:9
+ROOT TYPEDEF_DECL ARMVQMap @QEMU_SRC@/target/arm/cpu.h:877:3
+ROOT STRUCT_DECL ArchCPU @QEMU_SRC@/target/arm/cpu.h:948:8
+FWD Forward_Decl_0 new STRUCT_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:16
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:25
+FWD Forward_Decl_0 new STRUCT_DECL _GHashTable /usr/include/glib-2.0/glib/ghash.h:40:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GHashTable /usr/include/glib-2.0/glib/ghash.h:40:29
+IMP Imported_2 new TYPEDEF_DECL int32_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:26:19
+FWD Forward_Decl_0 new STRUCT_DECL QEMUTimer @QEMU_SRC@/include/qemu/typedefs.h:107:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QEMUTimer @QEMU_SRC@/include/qemu/typedefs.h:107:26
+FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq @QEMU_SRC@/include/qemu/typedefs.h:135:26
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
+FWD Forward_Decl_0 new ENUM_DECL OnOffAuto @QEMU_BUILD@/qapi/qapi-types-common.h:29:14
+FWD Forward_Decl_2 new TYPEDEF_DECL OnOffAuto @QEMU_BUILD@/qapi/qapi-types-common.h:34:3
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+FWD Forward_Decl_3 new STRUCT_DECL ARMCPRegMigTolerance @QEMU_SRC@/target/arm/cpu.h:1184:5
+ROOT STRUCT_DECL ARMCPUInfo @QEMU_SRC@/target/arm/cpu.h:1208:16
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
+ROOT TYPEDEF_DECL ARMCPUInfo @QEMU_SRC@/target/arm/cpu.h:1213:3
+ROOT STRUCT_DECL ARMCPUClass @QEMU_SRC@/target/arm/cpu.h:1222:8
+FWD Forward_Decl_0 new STRUCT_DECL CPUClass @QEMU_SRC@/include/hw/core/cpu.h:65:16
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUClass @QEMU_SRC@/include/hw/core/cpu.h:65:25
+FWD Forward_Decl_1.5 new TYPEDEF_DECL DeviceRealize @QEMU_SRC@/include/hw/core/qdev.h:94:16
+FWD Forward_Decl_0 new STRUCT_DECL ResettablePhases @QEMU_SRC@/include/hw/core/resettable.h:111:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ResettablePhases @QEMU_SRC@/include/hw/core/resettable.h:115:3
+ROOT FUNCTION_DECL get_dczid_bs @QEMU_SRC@/target/arm/cpu.h:1230:23
+ROOT FUNCTION_DECL set_dczid_bs @QEMU_SRC@/target/arm/cpu.h:1235:20
+ROOT FUNCTION_DECL arm_gt_ptimer_cb @QEMU_SRC@/target/arm/cpu.h:1243:6
+ROOT FUNCTION_DECL arm_gt_vtimer_cb @QEMU_SRC@/target/arm/cpu.h:1244:6
+ROOT FUNCTION_DECL arm_gt_htimer_cb @QEMU_SRC@/target/arm/cpu.h:1245:6
+ROOT FUNCTION_DECL arm_gt_stimer_cb @QEMU_SRC@/target/arm/cpu.h:1246:6
+ROOT FUNCTION_DECL arm_gt_hvtimer_cb @QEMU_SRC@/target/arm/cpu.h:1247:6
+ROOT FUNCTION_DECL arm_gt_sel2timer_cb @QEMU_SRC@/target/arm/cpu.h:1248:6
+ROOT FUNCTION_DECL arm_gt_sel2vtimer_cb @QEMU_SRC@/target/arm/cpu.h:1249:6
+ROOT FUNCTION_DECL gt_cntfrq_period_ns @QEMU_SRC@/target/arm/cpu.h:1251:14
+ROOT FUNCTION_DECL gt_rme_post_el_change @QEMU_SRC@/target/arm/cpu.h:1252:6
+ROOT FUNCTION_DECL arm_build_mp_affinity @QEMU_SRC@/target/arm/cpu.h:1269:10
+ROOT VAR_DECL vmstate_arm_cpu @QEMU_SRC@/target/arm/cpu.h:1272:33
+FWD Forward_Decl_0 new STRUCT_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:16
+FWD Forward_Decl_2 new TYPEDEF_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:35
+ROOT FUNCTION_DECL arm_cpu_do_interrupt @QEMU_SRC@/target/arm/cpu.h:1274:6
+ROOT FUNCTION_DECL arm_v7m_cpu_do_interrupt @QEMU_SRC@/target/arm/cpu.h:1275:6
+ROOT STRUCT_DECL ARMGranuleProtectionConfig @QEMU_SRC@/target/arm/cpu.h:1277:16
+FWD Forward_Decl_0 new STRUCT_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:16
+FWD Forward_Decl_2 new TYPEDEF_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:29
+ROOT TYPEDEF_DECL ARMGranuleProtectionConfig @QEMU_SRC@/target/arm/cpu.h:1290:3
+ROOT FUNCTION_DECL arm_granule_protection_check @QEMU_SRC@/target/arm/cpu.h:1307:6
+FWD Forward_Decl_0 new ENUM_DECL ARMSecuritySpace @QEMU_SRC@/include/hw/arm/arm-security.h:18:15
+FWD Forward_Decl_2 new TYPEDEF_DECL ARMSecuritySpace @QEMU_SRC@/include/hw/arm/arm-security.h:23:3
+ROOT FUNCTION_DECL arm_cpu_gdb_read_register @QEMU_SRC@/target/arm/cpu.h:1314:5
+FWD Forward_Decl_0 new STRUCT_DECL _GByteArray /usr/include/glib-2.0/glib/garray.h:40:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GByteArray /usr/include/glib-2.0/glib/garray.h:40:28
+ROOT FUNCTION_DECL arm_cpu_gdb_write_register @QEMU_SRC@/target/arm/cpu.h:1315:5
+ROOT FUNCTION_DECL arm_cpu_write_elf64_note @QEMU_SRC@/target/arm/cpu.h:1317:5
+FWD Forward_Decl_1.5 new TYPEDEF_DECL WriteCoreDumpFunction @QEMU_SRC@/include/hw/core/cpu.h:40:15
+FWD Forward_Decl_0 new STRUCT_DECL DumpState @QEMU_SRC@/include/qemu/typedefs.h:51:16
+FWD Forward_Decl_2 new TYPEDEF_DECL DumpState @QEMU_SRC@/include/qemu/typedefs.h:51:26
+ROOT FUNCTION_DECL arm_cpu_write_elf32_note @QEMU_SRC@/target/arm/cpu.h:1319:5
+ROOT FUNCTION_DECL arm_emulate_firmware_reset @QEMU_SRC@/target/arm/cpu.h:1342:6
+ROOT FUNCTION_DECL aarch64_cpu_gdb_read_register @QEMU_SRC@/target/arm/cpu.h:1344:5
+ROOT FUNCTION_DECL aarch64_cpu_gdb_write_register @QEMU_SRC@/target/arm/cpu.h:1345:5
+ROOT FUNCTION_DECL aarch64_sve_narrow_vq @QEMU_SRC@/target/arm/cpu.h:1346:6
+ROOT FUNCTION_DECL aarch64_sve_change_el @QEMU_SRC@/target/arm/cpu.h:1347:6
+ROOT FUNCTION_DECL aarch64_set_svcr @QEMU_SRC@/target/arm/cpu.h:1349:6
+ROOT FUNCTION_DECL sve_bswap64 @QEMU_SRC@/target/arm/cpu.h:1360:25
+ROOT FUNCTION_DECL aarch64_sync_32_to_64 @QEMU_SRC@/target/arm/cpu.h:1375:6
+ROOT FUNCTION_DECL aarch64_sync_64_to_32 @QEMU_SRC@/target/arm/cpu.h:1376:6
+ROOT FUNCTION_DECL fp_exception_el @QEMU_SRC@/target/arm/cpu.h:1378:5
+ROOT FUNCTION_DECL sve_exception_el @QEMU_SRC@/target/arm/cpu.h:1379:5
+ROOT FUNCTION_DECL sme_exception_el @QEMU_SRC@/target/arm/cpu.h:1380:5
+ROOT FUNCTION_DECL sve_vqm1_for_el_sm @QEMU_SRC@/target/arm/cpu.h:1392:10
+ROOT FUNCTION_DECL sve_vqm1_for_el @QEMU_SRC@/target/arm/cpu.h:1395:10
+ROOT FUNCTION_DECL is_a64 @QEMU_SRC@/target/arm/cpu.h:1397:20
+ROOT FUNCTION_DECL pmu_op_start @QEMU_SRC@/target/arm/cpu.h:1410:6
+ROOT FUNCTION_DECL pmu_op_finish @QEMU_SRC@/target/arm/cpu.h:1411:6
+ROOT FUNCTION_DECL arm_pmu_timer_cb @QEMU_SRC@/target/arm/cpu.h:1416:6
+ROOT FUNCTION_DECL pmu_pre_el_change @QEMU_SRC@/target/arm/cpu.h:1421:6
+ROOT FUNCTION_DECL pmu_post_el_change @QEMU_SRC@/target/arm/cpu.h:1422:6
+ROOT FUNCTION_DECL pmu_init @QEMU_SRC@/target/arm/cpu.h:1431:6
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1629:1) @QEMU_SRC@/target/arm/cpu.h:1629:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1629:1) @QEMU_SRC@/target/arm/cpu.h:1629:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1629:1) @QEMU_SRC@/target/arm/cpu.h:1629:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1630:1) @QEMU_SRC@/target/arm/cpu.h:1630:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1630:1) @QEMU_SRC@/target/arm/cpu.h:1630:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1630:1) @QEMU_SRC@/target/arm/cpu.h:1630:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1633:1) @QEMU_SRC@/target/arm/cpu.h:1633:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1633:1) @QEMU_SRC@/target/arm/cpu.h:1633:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1633:1) @QEMU_SRC@/target/arm/cpu.h:1633:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1634:1) @QEMU_SRC@/target/arm/cpu.h:1634:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1634:1) @QEMU_SRC@/target/arm/cpu.h:1634:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1634:1) @QEMU_SRC@/target/arm/cpu.h:1634:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1635:1) @QEMU_SRC@/target/arm/cpu.h:1635:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1635:1) @QEMU_SRC@/target/arm/cpu.h:1635:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:1635:1) @QEMU_SRC@/target/arm/cpu.h:1635:1
+ROOT FUNCTION_DECL write_v7m_exception @QEMU_SRC@/target/arm/cpu.h:1640:6
+ROOT FUNCTION_DECL aarch64_pstate_mode @QEMU_SRC@/target/arm/cpu.h:1643:28
+ROOT FUNCTION_DECL pstate_read @QEMU_SRC@/target/arm/cpu.h:1652:24
+ROOT FUNCTION_DECL pstate_write @QEMU_SRC@/target/arm/cpu.h:1662:20
+ROOT FUNCTION_DECL cpsr_read @QEMU_SRC@/target/arm/cpu.h:1674:10
+ROOT ENUM_DECL CPSRWriteType @QEMU_SRC@/target/arm/cpu.h:1676:14
+ROOT TYPEDEF_DECL CPSRWriteType @QEMU_SRC@/target/arm/cpu.h:1682:3
+ROOT FUNCTION_DECL cpsr_write @QEMU_SRC@/target/arm/cpu.h:1690:6
+ROOT FUNCTION_DECL xpsr_read @QEMU_SRC@/target/arm/cpu.h:1694:24
+ROOT FUNCTION_DECL xpsr_write @QEMU_SRC@/target/arm/cpu.h:1707:20
+ROOT FUNCTION_DECL vfp_get_fpscr @QEMU_SRC@/target/arm/cpu.h:1867:10
+ROOT FUNCTION_DECL vfp_set_fpscr @QEMU_SRC@/target/arm/cpu.h:1868:6
+ROOT FUNCTION_DECL vfp_get_fpsr @QEMU_SRC@/target/arm/cpu.h:1944:10
+ROOT FUNCTION_DECL vfp_get_fpcr @QEMU_SRC@/target/arm/cpu.h:1952:10
+ROOT FUNCTION_DECL vfp_set_fpsr @QEMU_SRC@/target/arm/cpu.h:1959:6
+ROOT FUNCTION_DECL vfp_set_fpcr @QEMU_SRC@/target/arm/cpu.h:1966:6
+ROOT ENUM_DECL arm_cpu_mode @QEMU_SRC@/target/arm/cpu.h:1968:6
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2000:1) @QEMU_SRC@/target/arm/cpu.h:2000:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2000:1) @QEMU_SRC@/target/arm/cpu.h:2000:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2000:1) @QEMU_SRC@/target/arm/cpu.h:2000:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2001:1) @QEMU_SRC@/target/arm/cpu.h:2001:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2001:1) @QEMU_SRC@/target/arm/cpu.h:2001:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2001:1) @QEMU_SRC@/target/arm/cpu.h:2001:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2002:1) @QEMU_SRC@/target/arm/cpu.h:2002:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2002:1) @QEMU_SRC@/target/arm/cpu.h:2002:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2002:1) @QEMU_SRC@/target/arm/cpu.h:2002:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2003:1) @QEMU_SRC@/target/arm/cpu.h:2003:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2003:1) @QEMU_SRC@/target/arm/cpu.h:2003:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2003:1) @QEMU_SRC@/target/arm/cpu.h:2003:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2004:1) @QEMU_SRC@/target/arm/cpu.h:2004:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2004:1) @QEMU_SRC@/target/arm/cpu.h:2004:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2004:1) @QEMU_SRC@/target/arm/cpu.h:2004:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2005:1) @QEMU_SRC@/target/arm/cpu.h:2005:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2005:1) @QEMU_SRC@/target/arm/cpu.h:2005:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2005:1) @QEMU_SRC@/target/arm/cpu.h:2005:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2006:1) @QEMU_SRC@/target/arm/cpu.h:2006:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2006:1) @QEMU_SRC@/target/arm/cpu.h:2006:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2006:1) @QEMU_SRC@/target/arm/cpu.h:2006:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2007:1) @QEMU_SRC@/target/arm/cpu.h:2007:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2007:1) @QEMU_SRC@/target/arm/cpu.h:2007:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2007:1) @QEMU_SRC@/target/arm/cpu.h:2007:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2008:1) @QEMU_SRC@/target/arm/cpu.h:2008:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2008:1) @QEMU_SRC@/target/arm/cpu.h:2008:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2008:1) @QEMU_SRC@/target/arm/cpu.h:2008:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2009:1) @QEMU_SRC@/target/arm/cpu.h:2009:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2009:1) @QEMU_SRC@/target/arm/cpu.h:2009:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2009:1) @QEMU_SRC@/target/arm/cpu.h:2009:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2010:1) @QEMU_SRC@/target/arm/cpu.h:2010:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2010:1) @QEMU_SRC@/target/arm/cpu.h:2010:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2010:1) @QEMU_SRC@/target/arm/cpu.h:2010:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2011:1) @QEMU_SRC@/target/arm/cpu.h:2011:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2011:1) @QEMU_SRC@/target/arm/cpu.h:2011:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2011:1) @QEMU_SRC@/target/arm/cpu.h:2011:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2014:1) @QEMU_SRC@/target/arm/cpu.h:2014:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2014:1) @QEMU_SRC@/target/arm/cpu.h:2014:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2014:1) @QEMU_SRC@/target/arm/cpu.h:2014:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2015:1) @QEMU_SRC@/target/arm/cpu.h:2015:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2015:1) @QEMU_SRC@/target/arm/cpu.h:2015:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2015:1) @QEMU_SRC@/target/arm/cpu.h:2015:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2016:1) @QEMU_SRC@/target/arm/cpu.h:2016:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2016:1) @QEMU_SRC@/target/arm/cpu.h:2016:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2016:1) @QEMU_SRC@/target/arm/cpu.h:2016:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2017:1) @QEMU_SRC@/target/arm/cpu.h:2017:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2017:1) @QEMU_SRC@/target/arm/cpu.h:2017:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2017:1) @QEMU_SRC@/target/arm/cpu.h:2017:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2020:1) @QEMU_SRC@/target/arm/cpu.h:2020:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2020:1) @QEMU_SRC@/target/arm/cpu.h:2020:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2020:1) @QEMU_SRC@/target/arm/cpu.h:2020:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2021:1) @QEMU_SRC@/target/arm/cpu.h:2021:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2021:1) @QEMU_SRC@/target/arm/cpu.h:2021:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2021:1) @QEMU_SRC@/target/arm/cpu.h:2021:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2022:1) @QEMU_SRC@/target/arm/cpu.h:2022:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2022:1) @QEMU_SRC@/target/arm/cpu.h:2022:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2022:1) @QEMU_SRC@/target/arm/cpu.h:2022:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2023:1) @QEMU_SRC@/target/arm/cpu.h:2023:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2023:1) @QEMU_SRC@/target/arm/cpu.h:2023:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2023:1) @QEMU_SRC@/target/arm/cpu.h:2023:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2024:1) @QEMU_SRC@/target/arm/cpu.h:2024:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2024:1) @QEMU_SRC@/target/arm/cpu.h:2024:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2024:1) @QEMU_SRC@/target/arm/cpu.h:2024:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2025:1) @QEMU_SRC@/target/arm/cpu.h:2025:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2025:1) @QEMU_SRC@/target/arm/cpu.h:2025:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2025:1) @QEMU_SRC@/target/arm/cpu.h:2025:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2026:1) @QEMU_SRC@/target/arm/cpu.h:2026:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2026:1) @QEMU_SRC@/target/arm/cpu.h:2026:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2026:1) @QEMU_SRC@/target/arm/cpu.h:2026:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2027:1) @QEMU_SRC@/target/arm/cpu.h:2027:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2027:1) @QEMU_SRC@/target/arm/cpu.h:2027:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2027:1) @QEMU_SRC@/target/arm/cpu.h:2027:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2028:1) @QEMU_SRC@/target/arm/cpu.h:2028:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2028:1) @QEMU_SRC@/target/arm/cpu.h:2028:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2028:1) @QEMU_SRC@/target/arm/cpu.h:2028:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2031:1) @QEMU_SRC@/target/arm/cpu.h:2031:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2031:1) @QEMU_SRC@/target/arm/cpu.h:2031:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2031:1) @QEMU_SRC@/target/arm/cpu.h:2031:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2032:1) @QEMU_SRC@/target/arm/cpu.h:2032:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2032:1) @QEMU_SRC@/target/arm/cpu.h:2032:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2032:1) @QEMU_SRC@/target/arm/cpu.h:2032:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2033:1) @QEMU_SRC@/target/arm/cpu.h:2033:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2033:1) @QEMU_SRC@/target/arm/cpu.h:2033:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2033:1) @QEMU_SRC@/target/arm/cpu.h:2033:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2034:1) @QEMU_SRC@/target/arm/cpu.h:2034:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2034:1) @QEMU_SRC@/target/arm/cpu.h:2034:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2034:1) @QEMU_SRC@/target/arm/cpu.h:2034:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2035:1) @QEMU_SRC@/target/arm/cpu.h:2035:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2035:1) @QEMU_SRC@/target/arm/cpu.h:2035:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2035:1) @QEMU_SRC@/target/arm/cpu.h:2035:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2036:1) @QEMU_SRC@/target/arm/cpu.h:2036:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2036:1) @QEMU_SRC@/target/arm/cpu.h:2036:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2036:1) @QEMU_SRC@/target/arm/cpu.h:2036:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2039:1) @QEMU_SRC@/target/arm/cpu.h:2039:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2039:1) @QEMU_SRC@/target/arm/cpu.h:2039:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2039:1) @QEMU_SRC@/target/arm/cpu.h:2039:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2040:1) @QEMU_SRC@/target/arm/cpu.h:2040:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2040:1) @QEMU_SRC@/target/arm/cpu.h:2040:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2040:1) @QEMU_SRC@/target/arm/cpu.h:2040:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2041:1) @QEMU_SRC@/target/arm/cpu.h:2041:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2041:1) @QEMU_SRC@/target/arm/cpu.h:2041:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2041:1) @QEMU_SRC@/target/arm/cpu.h:2041:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2042:1) @QEMU_SRC@/target/arm/cpu.h:2042:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2042:1) @QEMU_SRC@/target/arm/cpu.h:2042:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2042:1) @QEMU_SRC@/target/arm/cpu.h:2042:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2043:1) @QEMU_SRC@/target/arm/cpu.h:2043:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2043:1) @QEMU_SRC@/target/arm/cpu.h:2043:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2043:1) @QEMU_SRC@/target/arm/cpu.h:2043:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2044:1) @QEMU_SRC@/target/arm/cpu.h:2044:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2044:1) @QEMU_SRC@/target/arm/cpu.h:2044:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2044:1) @QEMU_SRC@/target/arm/cpu.h:2044:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2045:1) @QEMU_SRC@/target/arm/cpu.h:2045:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2045:1) @QEMU_SRC@/target/arm/cpu.h:2045:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2045:1) @QEMU_SRC@/target/arm/cpu.h:2045:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2048:1) @QEMU_SRC@/target/arm/cpu.h:2048:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2048:1) @QEMU_SRC@/target/arm/cpu.h:2048:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2048:1) @QEMU_SRC@/target/arm/cpu.h:2048:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2049:1) @QEMU_SRC@/target/arm/cpu.h:2049:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2049:1) @QEMU_SRC@/target/arm/cpu.h:2049:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2049:1) @QEMU_SRC@/target/arm/cpu.h:2049:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2050:1) @QEMU_SRC@/target/arm/cpu.h:2050:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2050:1) @QEMU_SRC@/target/arm/cpu.h:2050:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2050:1) @QEMU_SRC@/target/arm/cpu.h:2050:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2051:1) @QEMU_SRC@/target/arm/cpu.h:2051:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2051:1) @QEMU_SRC@/target/arm/cpu.h:2051:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2051:1) @QEMU_SRC@/target/arm/cpu.h:2051:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2052:1) @QEMU_SRC@/target/arm/cpu.h:2052:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2052:1) @QEMU_SRC@/target/arm/cpu.h:2052:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2052:1) @QEMU_SRC@/target/arm/cpu.h:2052:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2053:1) @QEMU_SRC@/target/arm/cpu.h:2053:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2053:1) @QEMU_SRC@/target/arm/cpu.h:2053:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2053:1) @QEMU_SRC@/target/arm/cpu.h:2053:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2054:1) @QEMU_SRC@/target/arm/cpu.h:2054:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2054:1) @QEMU_SRC@/target/arm/cpu.h:2054:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2054:1) @QEMU_SRC@/target/arm/cpu.h:2054:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2057:1) @QEMU_SRC@/target/arm/cpu.h:2057:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2057:1) @QEMU_SRC@/target/arm/cpu.h:2057:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2057:1) @QEMU_SRC@/target/arm/cpu.h:2057:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2058:1) @QEMU_SRC@/target/arm/cpu.h:2058:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2058:1) @QEMU_SRC@/target/arm/cpu.h:2058:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2058:1) @QEMU_SRC@/target/arm/cpu.h:2058:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2059:1) @QEMU_SRC@/target/arm/cpu.h:2059:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2059:1) @QEMU_SRC@/target/arm/cpu.h:2059:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2059:1) @QEMU_SRC@/target/arm/cpu.h:2059:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2062:1) @QEMU_SRC@/target/arm/cpu.h:2062:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2062:1) @QEMU_SRC@/target/arm/cpu.h:2062:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2062:1) @QEMU_SRC@/target/arm/cpu.h:2062:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2063:1) @QEMU_SRC@/target/arm/cpu.h:2063:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2063:1) @QEMU_SRC@/target/arm/cpu.h:2063:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2063:1) @QEMU_SRC@/target/arm/cpu.h:2063:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2064:1) @QEMU_SRC@/target/arm/cpu.h:2064:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2064:1) @QEMU_SRC@/target/arm/cpu.h:2064:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2064:1) @QEMU_SRC@/target/arm/cpu.h:2064:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2067:1) @QEMU_SRC@/target/arm/cpu.h:2067:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2067:1) @QEMU_SRC@/target/arm/cpu.h:2067:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2067:1) @QEMU_SRC@/target/arm/cpu.h:2067:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2068:1) @QEMU_SRC@/target/arm/cpu.h:2068:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2068:1) @QEMU_SRC@/target/arm/cpu.h:2068:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2068:1) @QEMU_SRC@/target/arm/cpu.h:2068:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2069:1) @QEMU_SRC@/target/arm/cpu.h:2069:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2069:1) @QEMU_SRC@/target/arm/cpu.h:2069:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2069:1) @QEMU_SRC@/target/arm/cpu.h:2069:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2070:1) @QEMU_SRC@/target/arm/cpu.h:2070:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2070:1) @QEMU_SRC@/target/arm/cpu.h:2070:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2070:1) @QEMU_SRC@/target/arm/cpu.h:2070:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2071:1) @QEMU_SRC@/target/arm/cpu.h:2071:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2071:1) @QEMU_SRC@/target/arm/cpu.h:2071:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2071:1) @QEMU_SRC@/target/arm/cpu.h:2071:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2074:1) @QEMU_SRC@/target/arm/cpu.h:2074:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2074:1) @QEMU_SRC@/target/arm/cpu.h:2074:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2074:1) @QEMU_SRC@/target/arm/cpu.h:2074:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2075:1) @QEMU_SRC@/target/arm/cpu.h:2075:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2075:1) @QEMU_SRC@/target/arm/cpu.h:2075:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2075:1) @QEMU_SRC@/target/arm/cpu.h:2075:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2076:1) @QEMU_SRC@/target/arm/cpu.h:2076:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2076:1) @QEMU_SRC@/target/arm/cpu.h:2076:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2076:1) @QEMU_SRC@/target/arm/cpu.h:2076:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2077:1) @QEMU_SRC@/target/arm/cpu.h:2077:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2077:1) @QEMU_SRC@/target/arm/cpu.h:2077:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2077:1) @QEMU_SRC@/target/arm/cpu.h:2077:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2078:1) @QEMU_SRC@/target/arm/cpu.h:2078:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2078:1) @QEMU_SRC@/target/arm/cpu.h:2078:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2078:1) @QEMU_SRC@/target/arm/cpu.h:2078:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2079:1) @QEMU_SRC@/target/arm/cpu.h:2079:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2079:1) @QEMU_SRC@/target/arm/cpu.h:2079:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2079:1) @QEMU_SRC@/target/arm/cpu.h:2079:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2080:1) @QEMU_SRC@/target/arm/cpu.h:2080:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2080:1) @QEMU_SRC@/target/arm/cpu.h:2080:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2080:1) @QEMU_SRC@/target/arm/cpu.h:2080:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2081:1) @QEMU_SRC@/target/arm/cpu.h:2081:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2081:1) @QEMU_SRC@/target/arm/cpu.h:2081:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2081:1) @QEMU_SRC@/target/arm/cpu.h:2081:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2084:1) @QEMU_SRC@/target/arm/cpu.h:2084:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2084:1) @QEMU_SRC@/target/arm/cpu.h:2084:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2084:1) @QEMU_SRC@/target/arm/cpu.h:2084:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2085:1) @QEMU_SRC@/target/arm/cpu.h:2085:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2085:1) @QEMU_SRC@/target/arm/cpu.h:2085:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2085:1) @QEMU_SRC@/target/arm/cpu.h:2085:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2086:1) @QEMU_SRC@/target/arm/cpu.h:2086:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2086:1) @QEMU_SRC@/target/arm/cpu.h:2086:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2086:1) @QEMU_SRC@/target/arm/cpu.h:2086:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2089:1) @QEMU_SRC@/target/arm/cpu.h:2089:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2089:1) @QEMU_SRC@/target/arm/cpu.h:2089:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2089:1) @QEMU_SRC@/target/arm/cpu.h:2089:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2090:1) @QEMU_SRC@/target/arm/cpu.h:2090:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2090:1) @QEMU_SRC@/target/arm/cpu.h:2090:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2090:1) @QEMU_SRC@/target/arm/cpu.h:2090:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2091:1) @QEMU_SRC@/target/arm/cpu.h:2091:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2091:1) @QEMU_SRC@/target/arm/cpu.h:2091:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2091:1) @QEMU_SRC@/target/arm/cpu.h:2091:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2092:1) @QEMU_SRC@/target/arm/cpu.h:2092:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2092:1) @QEMU_SRC@/target/arm/cpu.h:2092:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2092:1) @QEMU_SRC@/target/arm/cpu.h:2092:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2093:1) @QEMU_SRC@/target/arm/cpu.h:2093:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2093:1) @QEMU_SRC@/target/arm/cpu.h:2093:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2093:1) @QEMU_SRC@/target/arm/cpu.h:2093:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2095:1) @QEMU_SRC@/target/arm/cpu.h:2095:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2095:1) @QEMU_SRC@/target/arm/cpu.h:2095:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2095:1) @QEMU_SRC@/target/arm/cpu.h:2095:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2096:1) @QEMU_SRC@/target/arm/cpu.h:2096:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2096:1) @QEMU_SRC@/target/arm/cpu.h:2096:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2096:1) @QEMU_SRC@/target/arm/cpu.h:2096:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2101:1) @QEMU_SRC@/target/arm/cpu.h:2101:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2101:1) @QEMU_SRC@/target/arm/cpu.h:2101:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2101:1) @QEMU_SRC@/target/arm/cpu.h:2101:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2104:1) @QEMU_SRC@/target/arm/cpu.h:2104:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2104:1) @QEMU_SRC@/target/arm/cpu.h:2104:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2104:1) @QEMU_SRC@/target/arm/cpu.h:2104:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2105:1) @QEMU_SRC@/target/arm/cpu.h:2105:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2105:1) @QEMU_SRC@/target/arm/cpu.h:2105:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2105:1) @QEMU_SRC@/target/arm/cpu.h:2105:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2106:1) @QEMU_SRC@/target/arm/cpu.h:2106:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2106:1) @QEMU_SRC@/target/arm/cpu.h:2106:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2106:1) @QEMU_SRC@/target/arm/cpu.h:2106:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2107:1) @QEMU_SRC@/target/arm/cpu.h:2107:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2107:1) @QEMU_SRC@/target/arm/cpu.h:2107:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2107:1) @QEMU_SRC@/target/arm/cpu.h:2107:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2108:1) @QEMU_SRC@/target/arm/cpu.h:2108:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2108:1) @QEMU_SRC@/target/arm/cpu.h:2108:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2108:1) @QEMU_SRC@/target/arm/cpu.h:2108:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2109:1) @QEMU_SRC@/target/arm/cpu.h:2109:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2109:1) @QEMU_SRC@/target/arm/cpu.h:2109:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2109:1) @QEMU_SRC@/target/arm/cpu.h:2109:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2110:1) @QEMU_SRC@/target/arm/cpu.h:2110:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2110:1) @QEMU_SRC@/target/arm/cpu.h:2110:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2110:1) @QEMU_SRC@/target/arm/cpu.h:2110:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2111:1) @QEMU_SRC@/target/arm/cpu.h:2111:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2111:1) @QEMU_SRC@/target/arm/cpu.h:2111:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2111:1) @QEMU_SRC@/target/arm/cpu.h:2111:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2112:1) @QEMU_SRC@/target/arm/cpu.h:2112:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2112:1) @QEMU_SRC@/target/arm/cpu.h:2112:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2112:1) @QEMU_SRC@/target/arm/cpu.h:2112:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2113:1) @QEMU_SRC@/target/arm/cpu.h:2113:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2113:1) @QEMU_SRC@/target/arm/cpu.h:2113:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2113:1) @QEMU_SRC@/target/arm/cpu.h:2113:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2114:1) @QEMU_SRC@/target/arm/cpu.h:2114:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2114:1) @QEMU_SRC@/target/arm/cpu.h:2114:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2114:1) @QEMU_SRC@/target/arm/cpu.h:2114:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2115:1) @QEMU_SRC@/target/arm/cpu.h:2115:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2115:1) @QEMU_SRC@/target/arm/cpu.h:2115:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2115:1) @QEMU_SRC@/target/arm/cpu.h:2115:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2116:1) @QEMU_SRC@/target/arm/cpu.h:2116:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2116:1) @QEMU_SRC@/target/arm/cpu.h:2116:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2116:1) @QEMU_SRC@/target/arm/cpu.h:2116:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2117:1) @QEMU_SRC@/target/arm/cpu.h:2117:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2117:1) @QEMU_SRC@/target/arm/cpu.h:2117:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2117:1) @QEMU_SRC@/target/arm/cpu.h:2117:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2118:1) @QEMU_SRC@/target/arm/cpu.h:2118:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2118:1) @QEMU_SRC@/target/arm/cpu.h:2118:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2118:1) @QEMU_SRC@/target/arm/cpu.h:2118:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2119:1) @QEMU_SRC@/target/arm/cpu.h:2119:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2119:1) @QEMU_SRC@/target/arm/cpu.h:2119:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2119:1) @QEMU_SRC@/target/arm/cpu.h:2119:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2120:1) @QEMU_SRC@/target/arm/cpu.h:2120:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2120:1) @QEMU_SRC@/target/arm/cpu.h:2120:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2120:1) @QEMU_SRC@/target/arm/cpu.h:2120:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2121:1) @QEMU_SRC@/target/arm/cpu.h:2121:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2121:1) @QEMU_SRC@/target/arm/cpu.h:2121:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2121:1) @QEMU_SRC@/target/arm/cpu.h:2121:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2133:1) @QEMU_SRC@/target/arm/cpu.h:2133:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2133:1) @QEMU_SRC@/target/arm/cpu.h:2133:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2133:1) @QEMU_SRC@/target/arm/cpu.h:2133:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2134:1) @QEMU_SRC@/target/arm/cpu.h:2134:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2134:1) @QEMU_SRC@/target/arm/cpu.h:2134:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2134:1) @QEMU_SRC@/target/arm/cpu.h:2134:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2135:1) @QEMU_SRC@/target/arm/cpu.h:2135:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2135:1) @QEMU_SRC@/target/arm/cpu.h:2135:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2135:1) @QEMU_SRC@/target/arm/cpu.h:2135:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2137:1) @QEMU_SRC@/target/arm/cpu.h:2137:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2137:1) @QEMU_SRC@/target/arm/cpu.h:2137:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2137:1) @QEMU_SRC@/target/arm/cpu.h:2137:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2138:1) @QEMU_SRC@/target/arm/cpu.h:2138:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2138:1) @QEMU_SRC@/target/arm/cpu.h:2138:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2138:1) @QEMU_SRC@/target/arm/cpu.h:2138:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2139:1) @QEMU_SRC@/target/arm/cpu.h:2139:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2139:1) @QEMU_SRC@/target/arm/cpu.h:2139:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2139:1) @QEMU_SRC@/target/arm/cpu.h:2139:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2140:1) @QEMU_SRC@/target/arm/cpu.h:2140:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2140:1) @QEMU_SRC@/target/arm/cpu.h:2140:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2140:1) @QEMU_SRC@/target/arm/cpu.h:2140:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2141:1) @QEMU_SRC@/target/arm/cpu.h:2141:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2141:1) @QEMU_SRC@/target/arm/cpu.h:2141:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2141:1) @QEMU_SRC@/target/arm/cpu.h:2141:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2142:1) @QEMU_SRC@/target/arm/cpu.h:2142:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2142:1) @QEMU_SRC@/target/arm/cpu.h:2142:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2142:1) @QEMU_SRC@/target/arm/cpu.h:2142:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2143:1) @QEMU_SRC@/target/arm/cpu.h:2143:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2143:1) @QEMU_SRC@/target/arm/cpu.h:2143:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2143:1) @QEMU_SRC@/target/arm/cpu.h:2143:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2144:1) @QEMU_SRC@/target/arm/cpu.h:2144:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2144:1) @QEMU_SRC@/target/arm/cpu.h:2144:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2144:1) @QEMU_SRC@/target/arm/cpu.h:2144:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2145:1) @QEMU_SRC@/target/arm/cpu.h:2145:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2145:1) @QEMU_SRC@/target/arm/cpu.h:2145:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2145:1) @QEMU_SRC@/target/arm/cpu.h:2145:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2146:1) @QEMU_SRC@/target/arm/cpu.h:2146:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2146:1) @QEMU_SRC@/target/arm/cpu.h:2146:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2146:1) @QEMU_SRC@/target/arm/cpu.h:2146:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2147:1) @QEMU_SRC@/target/arm/cpu.h:2147:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2147:1) @QEMU_SRC@/target/arm/cpu.h:2147:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2147:1) @QEMU_SRC@/target/arm/cpu.h:2147:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2148:1) @QEMU_SRC@/target/arm/cpu.h:2148:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2148:1) @QEMU_SRC@/target/arm/cpu.h:2148:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2148:1) @QEMU_SRC@/target/arm/cpu.h:2148:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2149:1) @QEMU_SRC@/target/arm/cpu.h:2149:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2149:1) @QEMU_SRC@/target/arm/cpu.h:2149:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2149:1) @QEMU_SRC@/target/arm/cpu.h:2149:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2150:1) @QEMU_SRC@/target/arm/cpu.h:2150:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2150:1) @QEMU_SRC@/target/arm/cpu.h:2150:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2150:1) @QEMU_SRC@/target/arm/cpu.h:2150:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2151:1) @QEMU_SRC@/target/arm/cpu.h:2151:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2151:1) @QEMU_SRC@/target/arm/cpu.h:2151:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2151:1) @QEMU_SRC@/target/arm/cpu.h:2151:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2152:1) @QEMU_SRC@/target/arm/cpu.h:2152:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2152:1) @QEMU_SRC@/target/arm/cpu.h:2152:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2152:1) @QEMU_SRC@/target/arm/cpu.h:2152:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2153:1) @QEMU_SRC@/target/arm/cpu.h:2153:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2153:1) @QEMU_SRC@/target/arm/cpu.h:2153:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2153:1) @QEMU_SRC@/target/arm/cpu.h:2153:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2154:1) @QEMU_SRC@/target/arm/cpu.h:2154:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2154:1) @QEMU_SRC@/target/arm/cpu.h:2154:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2154:1) @QEMU_SRC@/target/arm/cpu.h:2154:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2155:1) @QEMU_SRC@/target/arm/cpu.h:2155:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2155:1) @QEMU_SRC@/target/arm/cpu.h:2155:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2155:1) @QEMU_SRC@/target/arm/cpu.h:2155:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2157:1) @QEMU_SRC@/target/arm/cpu.h:2157:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2157:1) @QEMU_SRC@/target/arm/cpu.h:2157:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2157:1) @QEMU_SRC@/target/arm/cpu.h:2157:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2158:1) @QEMU_SRC@/target/arm/cpu.h:2158:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2158:1) @QEMU_SRC@/target/arm/cpu.h:2158:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2158:1) @QEMU_SRC@/target/arm/cpu.h:2158:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2159:1) @QEMU_SRC@/target/arm/cpu.h:2159:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2159:1) @QEMU_SRC@/target/arm/cpu.h:2159:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2159:1) @QEMU_SRC@/target/arm/cpu.h:2159:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2161:1) @QEMU_SRC@/target/arm/cpu.h:2161:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2161:1) @QEMU_SRC@/target/arm/cpu.h:2161:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2161:1) @QEMU_SRC@/target/arm/cpu.h:2161:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2162:1) @QEMU_SRC@/target/arm/cpu.h:2162:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2162:1) @QEMU_SRC@/target/arm/cpu.h:2162:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2162:1) @QEMU_SRC@/target/arm/cpu.h:2162:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2163:1) @QEMU_SRC@/target/arm/cpu.h:2163:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2163:1) @QEMU_SRC@/target/arm/cpu.h:2163:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2163:1) @QEMU_SRC@/target/arm/cpu.h:2163:1
+ROOT ENUM_DECL arm_features @QEMU_SRC@/target/arm/cpu.h:2169:6
+ROOT FUNCTION_DECL arm_feature @QEMU_SRC@/target/arm/cpu.h:2226:19
+ROOT FUNCTION_DECL arm_cpu_finalize_features @QEMU_SRC@/target/arm/cpu.h:2231:6
+ROOT FUNCTION_DECL arm_security_space_below_el3 @QEMU_SRC@/target/arm/cpu.h:2243:18
+ROOT FUNCTION_DECL arm_is_secure_below_el3 @QEMU_SRC@/target/arm/cpu.h:2252:20
+ROOT FUNCTION_DECL arm_is_el3_or_mon @QEMU_SRC@/target/arm/cpu.h:2259:20
+ROOT FUNCTION_DECL arm_security_space @QEMU_SRC@/target/arm/cpu.h:2281:18
+ROOT FUNCTION_DECL arm_is_secure @QEMU_SRC@/target/arm/cpu.h:2289:20
+ROOT FUNCTION_DECL arm_is_el2_enabled_secstate @QEMU_SRC@/target/arm/cpu.h:2298:20
+ROOT FUNCTION_DECL arm_is_el2_enabled @QEMU_SRC@/target/arm/cpu.h:2306:20
+ROOT FUNCTION_DECL arm_hcr_el2_eff_secstate @QEMU_SRC@/target/arm/cpu.h:2355:10
+ROOT FUNCTION_DECL arm_hcr_el2_eff @QEMU_SRC@/target/arm/cpu.h:2356:10
+ROOT FUNCTION_DECL arm_hcr_el2_nvx_eff @QEMU_SRC@/target/arm/cpu.h:2357:10
+ROOT FUNCTION_DECL arm_hcrx_el2_eff @QEMU_SRC@/target/arm/cpu.h:2358:10
+ROOT FUNCTION_DECL access_secure_reg @QEMU_SRC@/target/arm/cpu.h:2368:6
+ROOT FUNCTION_DECL arm_phys_excp_target_el @QEMU_SRC@/target/arm/cpu.h:2370:10
+ROOT FUNCTION_DECL arm_highest_el @QEMU_SRC@/target/arm/cpu.h:2374:19
+ROOT FUNCTION_DECL arm_v7m_is_handler_mode @QEMU_SRC@/target/arm/cpu.h:2386:20
+ROOT FUNCTION_DECL write_list_to_cpustate @QEMU_SRC@/target/arm/cpu.h:2405:6
+ROOT FUNCTION_DECL write_cpustate_to_list @QEMU_SRC@/target/arm/cpu.h:2428:6
+ROOT ENUM_DECL ARMASIdx @QEMU_SRC@/target/arm/cpu.h:2438:14
+ROOT TYPEDEF_DECL ARMASIdx @QEMU_SRC@/target/arm/cpu.h:2444:3
+ROOT FUNCTION_DECL arm_space_to_phys @QEMU_SRC@/target/arm/cpu.h:2446:25
+FWD Forward_Decl_0 new ENUM_DECL ARMMMUIdx @QEMU_SRC@/target/arm/mmuidx.h:137:14
+FWD Forward_Decl_2 new TYPEDEF_DECL ARMMMUIdx @QEMU_SRC@/target/arm/mmuidx.h:198:3
+ROOT FUNCTION_DECL arm_phys_to_space @QEMU_SRC@/target/arm/cpu.h:2457:32
+ROOT FUNCTION_DECL arm_v7m_csselr_razwi @QEMU_SRC@/target/arm/cpu.h:2463:20
+ROOT FUNCTION_DECL arm_sctlr_b @QEMU_SRC@/target/arm/cpu.h:2471:20
+ROOT FUNCTION_DECL arm_sctlr @QEMU_SRC@/target/arm/cpu.h:2484:10
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2508:1) @QEMU_SRC@/target/arm/cpu.h:2508:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2508:1) @QEMU_SRC@/target/arm/cpu.h:2508:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2508:1) @QEMU_SRC@/target/arm/cpu.h:2508:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2509:1) @QEMU_SRC@/target/arm/cpu.h:2509:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2509:1) @QEMU_SRC@/target/arm/cpu.h:2509:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2509:1) @QEMU_SRC@/target/arm/cpu.h:2509:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2510:1) @QEMU_SRC@/target/arm/cpu.h:2510:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2510:1) @QEMU_SRC@/target/arm/cpu.h:2510:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2510:1) @QEMU_SRC@/target/arm/cpu.h:2510:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2511:1) @QEMU_SRC@/target/arm/cpu.h:2511:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2511:1) @QEMU_SRC@/target/arm/cpu.h:2511:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2511:1) @QEMU_SRC@/target/arm/cpu.h:2511:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2512:1) @QEMU_SRC@/target/arm/cpu.h:2512:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2512:1) @QEMU_SRC@/target/arm/cpu.h:2512:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2512:1) @QEMU_SRC@/target/arm/cpu.h:2512:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2514:1) @QEMU_SRC@/target/arm/cpu.h:2514:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2514:1) @QEMU_SRC@/target/arm/cpu.h:2514:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2514:1) @QEMU_SRC@/target/arm/cpu.h:2514:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2516:1) @QEMU_SRC@/target/arm/cpu.h:2516:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2516:1) @QEMU_SRC@/target/arm/cpu.h:2516:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2516:1) @QEMU_SRC@/target/arm/cpu.h:2516:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2517:1) @QEMU_SRC@/target/arm/cpu.h:2517:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2517:1) @QEMU_SRC@/target/arm/cpu.h:2517:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2517:1) @QEMU_SRC@/target/arm/cpu.h:2517:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2518:1) @QEMU_SRC@/target/arm/cpu.h:2518:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2518:1) @QEMU_SRC@/target/arm/cpu.h:2518:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2518:1) @QEMU_SRC@/target/arm/cpu.h:2518:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2519:1) @QEMU_SRC@/target/arm/cpu.h:2519:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2519:1) @QEMU_SRC@/target/arm/cpu.h:2519:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2519:1) @QEMU_SRC@/target/arm/cpu.h:2519:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2520:1) @QEMU_SRC@/target/arm/cpu.h:2520:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2520:1) @QEMU_SRC@/target/arm/cpu.h:2520:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2520:1) @QEMU_SRC@/target/arm/cpu.h:2520:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2525:1) @QEMU_SRC@/target/arm/cpu.h:2525:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2525:1) @QEMU_SRC@/target/arm/cpu.h:2525:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2525:1) @QEMU_SRC@/target/arm/cpu.h:2525:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2526:1) @QEMU_SRC@/target/arm/cpu.h:2526:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2526:1) @QEMU_SRC@/target/arm/cpu.h:2526:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2526:1) @QEMU_SRC@/target/arm/cpu.h:2526:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2531:1) @QEMU_SRC@/target/arm/cpu.h:2531:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2531:1) @QEMU_SRC@/target/arm/cpu.h:2531:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2531:1) @QEMU_SRC@/target/arm/cpu.h:2531:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2532:1) @QEMU_SRC@/target/arm/cpu.h:2532:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2532:1) @QEMU_SRC@/target/arm/cpu.h:2532:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2532:1) @QEMU_SRC@/target/arm/cpu.h:2532:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2533:1) @QEMU_SRC@/target/arm/cpu.h:2533:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2533:1) @QEMU_SRC@/target/arm/cpu.h:2533:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2533:1) @QEMU_SRC@/target/arm/cpu.h:2533:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2534:1) @QEMU_SRC@/target/arm/cpu.h:2534:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2534:1) @QEMU_SRC@/target/arm/cpu.h:2534:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2534:1) @QEMU_SRC@/target/arm/cpu.h:2534:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2535:1) @QEMU_SRC@/target/arm/cpu.h:2535:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2535:1) @QEMU_SRC@/target/arm/cpu.h:2535:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2535:1) @QEMU_SRC@/target/arm/cpu.h:2535:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2541:1) @QEMU_SRC@/target/arm/cpu.h:2541:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2541:1) @QEMU_SRC@/target/arm/cpu.h:2541:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2541:1) @QEMU_SRC@/target/arm/cpu.h:2541:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2546:1) @QEMU_SRC@/target/arm/cpu.h:2546:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2546:1) @QEMU_SRC@/target/arm/cpu.h:2546:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2546:1) @QEMU_SRC@/target/arm/cpu.h:2546:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2552:1) @QEMU_SRC@/target/arm/cpu.h:2552:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2552:1) @QEMU_SRC@/target/arm/cpu.h:2552:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2552:1) @QEMU_SRC@/target/arm/cpu.h:2552:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2554:1) @QEMU_SRC@/target/arm/cpu.h:2554:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2554:1) @QEMU_SRC@/target/arm/cpu.h:2554:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2554:1) @QEMU_SRC@/target/arm/cpu.h:2554:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2560:1) @QEMU_SRC@/target/arm/cpu.h:2560:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2560:1) @QEMU_SRC@/target/arm/cpu.h:2560:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2560:1) @QEMU_SRC@/target/arm/cpu.h:2560:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2562:1) @QEMU_SRC@/target/arm/cpu.h:2562:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2562:1) @QEMU_SRC@/target/arm/cpu.h:2562:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2562:1) @QEMU_SRC@/target/arm/cpu.h:2562:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2564:1) @QEMU_SRC@/target/arm/cpu.h:2564:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2564:1) @QEMU_SRC@/target/arm/cpu.h:2564:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2564:1) @QEMU_SRC@/target/arm/cpu.h:2564:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2566:1) @QEMU_SRC@/target/arm/cpu.h:2566:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2566:1) @QEMU_SRC@/target/arm/cpu.h:2566:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2566:1) @QEMU_SRC@/target/arm/cpu.h:2566:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2568:1) @QEMU_SRC@/target/arm/cpu.h:2568:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2568:1) @QEMU_SRC@/target/arm/cpu.h:2568:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2568:1) @QEMU_SRC@/target/arm/cpu.h:2568:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2570:1) @QEMU_SRC@/target/arm/cpu.h:2570:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2570:1) @QEMU_SRC@/target/arm/cpu.h:2570:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2570:1) @QEMU_SRC@/target/arm/cpu.h:2570:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2572:1) @QEMU_SRC@/target/arm/cpu.h:2572:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2572:1) @QEMU_SRC@/target/arm/cpu.h:2572:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2572:1) @QEMU_SRC@/target/arm/cpu.h:2572:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2577:1) @QEMU_SRC@/target/arm/cpu.h:2577:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2577:1) @QEMU_SRC@/target/arm/cpu.h:2577:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2577:1) @QEMU_SRC@/target/arm/cpu.h:2577:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2578:1) @QEMU_SRC@/target/arm/cpu.h:2578:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2578:1) @QEMU_SRC@/target/arm/cpu.h:2578:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2578:1) @QEMU_SRC@/target/arm/cpu.h:2578:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2580:1) @QEMU_SRC@/target/arm/cpu.h:2580:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2580:1) @QEMU_SRC@/target/arm/cpu.h:2580:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2580:1) @QEMU_SRC@/target/arm/cpu.h:2580:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2581:1) @QEMU_SRC@/target/arm/cpu.h:2581:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2581:1) @QEMU_SRC@/target/arm/cpu.h:2581:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2581:1) @QEMU_SRC@/target/arm/cpu.h:2581:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2582:1) @QEMU_SRC@/target/arm/cpu.h:2582:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2582:1) @QEMU_SRC@/target/arm/cpu.h:2582:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2582:1) @QEMU_SRC@/target/arm/cpu.h:2582:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2583:1) @QEMU_SRC@/target/arm/cpu.h:2583:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2583:1) @QEMU_SRC@/target/arm/cpu.h:2583:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2583:1) @QEMU_SRC@/target/arm/cpu.h:2583:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2584:1) @QEMU_SRC@/target/arm/cpu.h:2584:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2584:1) @QEMU_SRC@/target/arm/cpu.h:2584:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2584:1) @QEMU_SRC@/target/arm/cpu.h:2584:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2585:1) @QEMU_SRC@/target/arm/cpu.h:2585:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2585:1) @QEMU_SRC@/target/arm/cpu.h:2585:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2585:1) @QEMU_SRC@/target/arm/cpu.h:2585:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2586:1) @QEMU_SRC@/target/arm/cpu.h:2586:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2586:1) @QEMU_SRC@/target/arm/cpu.h:2586:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2586:1) @QEMU_SRC@/target/arm/cpu.h:2586:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2587:1) @QEMU_SRC@/target/arm/cpu.h:2587:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2587:1) @QEMU_SRC@/target/arm/cpu.h:2587:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2587:1) @QEMU_SRC@/target/arm/cpu.h:2587:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2588:1) @QEMU_SRC@/target/arm/cpu.h:2588:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2588:1) @QEMU_SRC@/target/arm/cpu.h:2588:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2588:1) @QEMU_SRC@/target/arm/cpu.h:2588:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2589:1) @QEMU_SRC@/target/arm/cpu.h:2589:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2589:1) @QEMU_SRC@/target/arm/cpu.h:2589:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2589:1) @QEMU_SRC@/target/arm/cpu.h:2589:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2590:1) @QEMU_SRC@/target/arm/cpu.h:2590:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2590:1) @QEMU_SRC@/target/arm/cpu.h:2590:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2590:1) @QEMU_SRC@/target/arm/cpu.h:2590:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2591:1) @QEMU_SRC@/target/arm/cpu.h:2591:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2591:1) @QEMU_SRC@/target/arm/cpu.h:2591:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2591:1) @QEMU_SRC@/target/arm/cpu.h:2591:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2592:1) @QEMU_SRC@/target/arm/cpu.h:2592:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2592:1) @QEMU_SRC@/target/arm/cpu.h:2592:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2592:1) @QEMU_SRC@/target/arm/cpu.h:2592:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2593:1) @QEMU_SRC@/target/arm/cpu.h:2593:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2593:1) @QEMU_SRC@/target/arm/cpu.h:2593:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2593:1) @QEMU_SRC@/target/arm/cpu.h:2593:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2595:1) @QEMU_SRC@/target/arm/cpu.h:2595:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2595:1) @QEMU_SRC@/target/arm/cpu.h:2595:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2595:1) @QEMU_SRC@/target/arm/cpu.h:2595:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2596:1) @QEMU_SRC@/target/arm/cpu.h:2596:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2596:1) @QEMU_SRC@/target/arm/cpu.h:2596:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2596:1) @QEMU_SRC@/target/arm/cpu.h:2596:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2597:1) @QEMU_SRC@/target/arm/cpu.h:2597:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2597:1) @QEMU_SRC@/target/arm/cpu.h:2597:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2597:1) @QEMU_SRC@/target/arm/cpu.h:2597:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2598:1) @QEMU_SRC@/target/arm/cpu.h:2598:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2598:1) @QEMU_SRC@/target/arm/cpu.h:2598:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2598:1) @QEMU_SRC@/target/arm/cpu.h:2598:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2599:1) @QEMU_SRC@/target/arm/cpu.h:2599:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2599:1) @QEMU_SRC@/target/arm/cpu.h:2599:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2599:1) @QEMU_SRC@/target/arm/cpu.h:2599:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2600:1) @QEMU_SRC@/target/arm/cpu.h:2600:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2600:1) @QEMU_SRC@/target/arm/cpu.h:2600:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2600:1) @QEMU_SRC@/target/arm/cpu.h:2600:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2601:1) @QEMU_SRC@/target/arm/cpu.h:2601:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2601:1) @QEMU_SRC@/target/arm/cpu.h:2601:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2601:1) @QEMU_SRC@/target/arm/cpu.h:2601:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2602:1) @QEMU_SRC@/target/arm/cpu.h:2602:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2602:1) @QEMU_SRC@/target/arm/cpu.h:2602:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2602:1) @QEMU_SRC@/target/arm/cpu.h:2602:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2604:1) @QEMU_SRC@/target/arm/cpu.h:2604:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2604:1) @QEMU_SRC@/target/arm/cpu.h:2604:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2604:1) @QEMU_SRC@/target/arm/cpu.h:2604:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2605:1) @QEMU_SRC@/target/arm/cpu.h:2605:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2605:1) @QEMU_SRC@/target/arm/cpu.h:2605:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2605:1) @QEMU_SRC@/target/arm/cpu.h:2605:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2606:1) @QEMU_SRC@/target/arm/cpu.h:2606:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2606:1) @QEMU_SRC@/target/arm/cpu.h:2606:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2606:1) @QEMU_SRC@/target/arm/cpu.h:2606:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2607:1) @QEMU_SRC@/target/arm/cpu.h:2607:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2607:1) @QEMU_SRC@/target/arm/cpu.h:2607:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2607:1) @QEMU_SRC@/target/arm/cpu.h:2607:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2608:1) @QEMU_SRC@/target/arm/cpu.h:2608:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2608:1) @QEMU_SRC@/target/arm/cpu.h:2608:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2608:1) @QEMU_SRC@/target/arm/cpu.h:2608:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2609:1) @QEMU_SRC@/target/arm/cpu.h:2609:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2609:1) @QEMU_SRC@/target/arm/cpu.h:2609:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2609:1) @QEMU_SRC@/target/arm/cpu.h:2609:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2610:1) @QEMU_SRC@/target/arm/cpu.h:2610:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2610:1) @QEMU_SRC@/target/arm/cpu.h:2610:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2610:1) @QEMU_SRC@/target/arm/cpu.h:2610:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2611:1) @QEMU_SRC@/target/arm/cpu.h:2611:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2611:1) @QEMU_SRC@/target/arm/cpu.h:2611:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2611:1) @QEMU_SRC@/target/arm/cpu.h:2611:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2612:1) @QEMU_SRC@/target/arm/cpu.h:2612:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2612:1) @QEMU_SRC@/target/arm/cpu.h:2612:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2612:1) @QEMU_SRC@/target/arm/cpu.h:2612:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2613:1) @QEMU_SRC@/target/arm/cpu.h:2613:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2613:1) @QEMU_SRC@/target/arm/cpu.h:2613:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2613:1) @QEMU_SRC@/target/arm/cpu.h:2613:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2614:1) @QEMU_SRC@/target/arm/cpu.h:2614:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2614:1) @QEMU_SRC@/target/arm/cpu.h:2614:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2614:1) @QEMU_SRC@/target/arm/cpu.h:2614:1
+ROOT FUNCTION_DECL sve_vq @QEMU_SRC@/target/arm/cpu.h:2644:19
+ROOT FUNCTION_DECL sme_vq @QEMU_SRC@/target/arm/cpu.h:2655:19
+ROOT FUNCTION_DECL bswap_code @QEMU_SRC@/target/arm/cpu.h:2660:20
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/target/arm/cpu.h:2676:1) @QEMU_SRC@/target/arm/cpu.h:2676:1
+ROOT FUNCTION_DECL arm_asidx_from_attrs @QEMU_SRC@/target/arm/cpu.h:2684:19
+FWD Forward_Decl_0 new STRUCT_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:25:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:71:3
+ROOT FUNCTION_DECL arm_addressspace @QEMU_SRC@/target/arm/cpu.h:2693:29
+ROOT FUNCTION_DECL arm_register_pre_el_change_hook @QEMU_SRC@/target/arm/cpu.h:2709:6
+ROOT FUNCTION_DECL arm_register_el_change_hook @QEMU_SRC@/target/arm/cpu.h:2721:6
+ROOT FUNCTION_DECL arm_rebuild_hflags @QEMU_SRC@/target/arm/cpu.h:2728:6
+ROOT FUNCTION_DECL aa32_vfp_dreg @QEMU_SRC@/target/arm/cpu.h:2734:25
+ROOT FUNCTION_DECL aa32_vfp_qreg @QEMU_SRC@/target/arm/cpu.h:2743:25
+ROOT FUNCTION_DECL aa64_vfp_qreg @QEMU_SRC@/target/arm/cpu.h:2752:25
+ROOT VAR_DECL pred_esz_masks @QEMU_SRC@/target/arm/cpu.h:2758:23

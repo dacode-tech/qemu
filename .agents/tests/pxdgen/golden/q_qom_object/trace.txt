@@ -1,0 +1,187 @@
+ROOT STRUCT_DECL TypeImpl @QEMU_SRC@/include/qom/object.h:21:8
+FWD Forward_Decl_3 new STRUCT_DECL TypeImpl @QEMU_SRC@/include/qom/object.h:21:8
+ROOT TYPEDEF_DECL Type @QEMU_SRC@/include/qom/object.h:22:26
+ROOT TYPEDEF_DECL TypeInfo @QEMU_SRC@/include/qom/object.h:24:25
+ROOT TYPEDEF_DECL InterfaceClass @QEMU_SRC@/include/qom/object.h:26:31
+ROOT TYPEDEF_DECL InterfaceInfo @QEMU_SRC@/include/qom/object.h:27:30
+ROOT TYPEDEF_DECL ObjectProperty @QEMU_SRC@/include/qom/object.h:32:31
+ROOT TYPEDEF_DECL ObjectPropertyAccessor @QEMU_SRC@/include/qom/object.h:44:15
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
+FWD Forward_Decl_0 new STRUCT_DECL Visitor @QEMU_SRC@/include/qemu/typedefs.h:125:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Visitor @QEMU_SRC@/include/qemu/typedefs.h:125:24
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT TYPEDEF_DECL ObjectPropertyResolve @QEMU_SRC@/include/qom/object.h:65:18
+ROOT TYPEDEF_DECL ObjectPropertyRelease @QEMU_SRC@/include/qom/object.h:77:15
+ROOT TYPEDEF_DECL ObjectPropertyInit @QEMU_SRC@/include/qom/object.h:88:15
+ROOT STRUCT_DECL ObjectProperty @QEMU_SRC@/include/qom/object.h:90:8
+FWD Forward_Decl_0 new STRUCT_DECL QAPITypeInfo @QEMU_SRC@/include/qapi/qapi-type-info.h:19:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QAPITypeInfo @QEMU_SRC@/include/qapi/qapi-type-info.h:23:3
+FWD Forward_Decl_0 new STRUCT_DECL QObject @QEMU_SRC@/include/qemu/typedefs.h:112:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QObject @QEMU_SRC@/include/qemu/typedefs.h:112:24
+ROOT TYPEDEF_DECL ObjectUnparent @QEMU_SRC@/include/qom/object.h:112:15
+ROOT TYPEDEF_DECL ObjectFree @QEMU_SRC@/include/qom/object.h:120:15
+ROOT STRUCT_DECL ObjectClass @QEMU_SRC@/include/qom/object.h:130:8
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
+FWD Forward_Decl_0 new STRUCT_DECL _GHashTable /usr/include/glib-2.0/glib/ghash.h:40:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GHashTable /usr/include/glib-2.0/glib/ghash.h:40:29
+ROOT STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+ROOT STRUCT_DECL TypeInfo @QEMU_SRC@/include/qom/object.h:484:8
+IMP Import_1.5 new TYPEDEF_DECL size_t @LLVM@/lib/clang/23/include/__stddef_size_t.h:18:23
+ROOT STRUCT_DECL InterfaceInfo @QEMU_SRC@/include/qom/object.h:577:8
+ROOT STRUCT_DECL InterfaceClass @QEMU_SRC@/include/qom/object.h:592:8
+ROOT FUNCTION_DECL object_new_with_class @QEMU_SRC@/include/qom/object.h:631:9
+ROOT FUNCTION_DECL object_new @QEMU_SRC@/include/qom/object.h:643:9
+ROOT FUNCTION_DECL object_new_with_props @QEMU_SRC@/include/qom/object.h:691:9
+ROOT FUNCTION_DECL object_new_with_propv @QEMU_SRC@/include/qom/object.h:707:9
+FWD Forward_Decl_1.5 new TYPEDEF_DECL __builtin_va_list <nofile>
+FWD Forward_Decl_2.2 new TYPEDEF_DECL __gnuc_va_list @LLVM@/lib/clang/23/include/__stdarg___gnuc_va_list.h:12:27
+FWD Forward_Decl_2 new TYPEDEF_DECL va_list /usr/include/stdio.h:57:24
+ROOT FUNCTION_DECL object_new_with_props_from_qdict @QEMU_SRC@/include/qom/object.h:725:9
+FWD Forward_Decl_0 new STRUCT_DECL QDict @QEMU_SRC@/include/qemu/typedefs.h:96:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QDict @QEMU_SRC@/include/qemu/typedefs.h:96:22
+ROOT FUNCTION_DECL object_new_with_props_parentless @QEMU_SRC@/include/qom/object.h:743:9
+ROOT FUNCTION_DECL object_new_with_propv_parentless @QEMU_SRC@/include/qom/object.h:758:9
+ROOT FUNCTION_DECL object_new_with_props_from_qdict_parentless @QEMU_SRC@/include/qom/object.h:774:9
+ROOT FUNCTION_DECL object_set_props @QEMU_SRC@/include/qom/object.h:813:6
+ROOT FUNCTION_DECL object_set_propv @QEMU_SRC@/include/qom/object.h:825:6
+ROOT FUNCTION_DECL object_set_props_from_qdict @QEMU_SRC@/include/qom/object.h:839:6
+ROOT FUNCTION_DECL object_set_props_from_keyval @QEMU_SRC@/include/qom/object.h:855:6
+ROOT FUNCTION_DECL object_initialize @QEMU_SRC@/include/qom/object.h:868:6
+ROOT FUNCTION_DECL object_initialize_child_with_props @QEMU_SRC@/include/qom/object.h:893:6
+ROOT FUNCTION_DECL object_initialize_child_with_propsv @QEMU_SRC@/include/qom/object.h:912:6
+ROOT FUNCTION_DECL object_initialize_child_internal @QEMU_SRC@/include/qom/object.h:934:6
+ROOT FUNCTION_DECL object_dynamic_cast @QEMU_SRC@/include/qom/object.h:948:9
+ROOT FUNCTION_DECL object_dynamic_cast_assert @QEMU_SRC@/include/qom/object.h:964:9
+ROOT FUNCTION_DECL object_get_class @QEMU_SRC@/include/qom/object.h:973:14
+ROOT FUNCTION_DECL object_get_typename @QEMU_SRC@/include/qom/object.h:981:13
+ROOT FUNCTION_DECL type_register_static @QEMU_SRC@/include/qom/object.h:989:6
+ROOT FUNCTION_DECL type_register_static_array @QEMU_SRC@/include/qom/object.h:999:6
+ROOT FUNCTION_DECL type_print_class_properties @QEMU_SRC@/include/qom/object.h:1022:6
+ROOT FUNCTION_DECL object_class_dynamic_cast_assert @QEMU_SRC@/include/qom/object.h:1038:14
+ROOT FUNCTION_DECL object_class_dynamic_cast @QEMU_SRC@/include/qom/object.h:1057:14
+ROOT FUNCTION_DECL object_class_get_parent @QEMU_SRC@/include/qom/object.h:1066:14
+ROOT FUNCTION_DECL object_class_get_name @QEMU_SRC@/include/qom/object.h:1074:13
+ROOT FUNCTION_DECL object_class_is_abstract @QEMU_SRC@/include/qom/object.h:1082:6
+ROOT FUNCTION_DECL object_class_is_secure @QEMU_SRC@/include/qom/object.h:1090:6
+ROOT FUNCTION_DECL object_class_by_name @QEMU_SRC@/include/qom/object.h:1098:14
+ROOT FUNCTION_DECL module_object_class_by_name @QEMU_SRC@/include/qom/object.h:1110:14
+ROOT FUNCTION_DECL object_class_foreach @QEMU_SRC@/include/qom/object.h:1112:6
+ROOT FUNCTION_DECL object_class_get_list @QEMU_SRC@/include/qom/object.h:1123:9
+ROOT FUNCTION_DECL object_class_get_list_sorted @QEMU_SRC@/include/qom/object.h:1134:9
+ROOT FUNCTION_DECL object_ref @QEMU_SRC@/include/qom/object.h:1145:9
+ROOT FUNCTION_DECL object_unref @QEMU_SRC@/include/qom/object.h:1154:6
+ROOT FUNCTION_DECL object_property_try_add @QEMU_SRC@/include/qom/object.h:1190:17
+ROOT FUNCTION_DECL object_property_add @QEMU_SRC@/include/qom/object.h:1224:17
+ROOT FUNCTION_DECL object_property_del @QEMU_SRC@/include/qom/object.h:1240:6
+ROOT FUNCTION_DECL object_class_property_add @QEMU_SRC@/include/qom/object.h:1242:17
+ROOT FUNCTION_DECL object_property_set_default_bool @QEMU_SRC@/include/qom/object.h:1257:6
+ROOT FUNCTION_DECL object_property_set_default_str @QEMU_SRC@/include/qom/object.h:1266:6
+ROOT FUNCTION_DECL object_property_set_default_list @QEMU_SRC@/include/qom/object.h:1274:6
+ROOT FUNCTION_DECL object_property_set_default_int @QEMU_SRC@/include/qom/object.h:1283:6
+IMP Imported_2 new TYPEDEF_DECL int64_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:27:19
+ROOT FUNCTION_DECL object_property_set_default_uint @QEMU_SRC@/include/qom/object.h:1292:6
+IMP Imported_2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+ROOT FUNCTION_DECL object_property_find @QEMU_SRC@/include/qom/object.h:1303:17
+ROOT FUNCTION_DECL object_property_find_err @QEMU_SRC@/include/qom/object.h:1315:17
+ROOT FUNCTION_DECL object_class_property_find @QEMU_SRC@/include/qom/object.h:1328:17
+ROOT FUNCTION_DECL object_class_property_find_err @QEMU_SRC@/include/qom/object.h:1341:17
+ROOT STRUCT_DECL ObjectPropertyIterator @QEMU_SRC@/include/qom/object.h:1345:16
+FWD Forward_Decl_0 new STRUCT_DECL _GHashTableIter /usr/include/glib-2.0/glib/ghash.h:46:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GHashTableIter /usr/include/glib-2.0/glib/ghash.h:46:32
+ROOT TYPEDEF_DECL ObjectPropertyIterator @QEMU_SRC@/include/qom/object.h:1348:3
+ROOT FUNCTION_DECL object_property_iter_init @QEMU_SRC@/include/qom/object.h:1374:6
+ROOT FUNCTION_DECL object_class_property_iter_init @QEMU_SRC@/include/qom/object.h:1391:6
+ROOT FUNCTION_DECL object_property_iter_next @QEMU_SRC@/include/qom/object.h:1406:17
+ROOT FUNCTION_DECL object_unparent @QEMU_SRC@/include/qom/object.h:1408:6
+ROOT FUNCTION_DECL object_property_get @QEMU_SRC@/include/qom/object.h:1422:6
+ROOT FUNCTION_DECL object_property_set_str @QEMU_SRC@/include/qom/object.h:1436:6
+ROOT FUNCTION_DECL object_property_get_str @QEMU_SRC@/include/qom/object.h:1449:7
+ROOT FUNCTION_DECL object_property_set_link @QEMU_SRC@/include/qom/object.h:1467:6
+ROOT FUNCTION_DECL object_property_get_link @QEMU_SRC@/include/qom/object.h:1480:9
+ROOT FUNCTION_DECL object_property_set_bool @QEMU_SRC@/include/qom/object.h:1494:6
+ROOT FUNCTION_DECL object_property_get_bool @QEMU_SRC@/include/qom/object.h:1506:6
+ROOT FUNCTION_DECL object_property_set_int @QEMU_SRC@/include/qom/object.h:1520:6
+ROOT FUNCTION_DECL object_property_get_int @QEMU_SRC@/include/qom/object.h:1532:9
+ROOT FUNCTION_DECL object_property_set_uint @QEMU_SRC@/include/qom/object.h:1546:6
+ROOT FUNCTION_DECL object_property_get_uint @QEMU_SRC@/include/qom/object.h:1558:10
+ROOT FUNCTION_DECL object_property_get_enum @QEMU_SRC@/include/qom/object.h:1572:5
+ROOT FUNCTION_DECL object_property_set @QEMU_SRC@/include/qom/object.h:1588:6
+ROOT FUNCTION_DECL object_property_parse @QEMU_SRC@/include/qom/object.h:1602:6
+ROOT FUNCTION_DECL object_property_print @QEMU_SRC@/include/qom/object.h:1615:7
+ROOT FUNCTION_DECL object_property_get_type @QEMU_SRC@/include/qom/object.h:1626:13
+ROOT FUNCTION_DECL object_get_root @QEMU_SRC@/include/qom/object.h:1634:9
+ROOT FUNCTION_DECL object_get_container @QEMU_SRC@/include/qom/object.h:1644:9
+ROOT FUNCTION_DECL object_get_objects_root @QEMU_SRC@/include/qom/object.h:1656:9
+ROOT FUNCTION_DECL object_get_internal_root @QEMU_SRC@/include/qom/object.h:1667:9
+ROOT FUNCTION_DECL object_get_canonical_path_component @QEMU_SRC@/include/qom/object.h:1677:13
+ROOT FUNCTION_DECL object_get_canonical_path @QEMU_SRC@/include/qom/object.h:1687:7
+ROOT FUNCTION_DECL object_resolve_path @QEMU_SRC@/include/qom/object.h:1712:9
+ROOT FUNCTION_DECL object_resolve_path_type @QEMU_SRC@/include/qom/object.h:1732:9
+ROOT FUNCTION_DECL object_resolve_type_unambiguous @QEMU_SRC@/include/qom/object.h:1746:9
+ROOT FUNCTION_DECL object_resolve_path_at @QEMU_SRC@/include/qom/object.h:1758:9
+ROOT FUNCTION_DECL object_resolve_path_component @QEMU_SRC@/include/qom/object.h:1770:9
+ROOT FUNCTION_DECL object_property_try_add_child @QEMU_SRC@/include/qom/object.h:1791:17
+ROOT FUNCTION_DECL object_property_add_child @QEMU_SRC@/include/qom/object.h:1803:17
+ROOT ENUM_DECL ObjectPropertyLinkFlags @QEMU_SRC@/include/qom/object.h:1806:9
+ROOT TYPEDEF_DECL ObjectPropertyLinkFlags @QEMU_SRC@/include/qom/object.h:1813:3
+ROOT FUNCTION_DECL object_property_allow_set_link @QEMU_SRC@/include/qom/object.h:1826:6
+ROOT FUNCTION_DECL object_property_add_link @QEMU_SRC@/include/qom/object.h:1859:17
+ROOT FUNCTION_DECL object_class_property_add_link @QEMU_SRC@/include/qom/object.h:1892:17
+IMP Import_1.5 new TYPEDEF_DECL ptrdiff_t @LLVM@/lib/clang/23/include/__stddef_ptrdiff_t.h:18:26
+ROOT FUNCTION_DECL object_resolve_and_typecheck @QEMU_SRC@/include/qom/object.h:1913:9
+ROOT FUNCTION_DECL object_property_add_str @QEMU_SRC@/include/qom/object.h:1929:17
+ROOT FUNCTION_DECL object_class_property_add_str @QEMU_SRC@/include/qom/object.h:1946:17
+ROOT FUNCTION_DECL object_property_add_bool @QEMU_SRC@/include/qom/object.h:1964:17
+ROOT FUNCTION_DECL object_class_property_add_bool @QEMU_SRC@/include/qom/object.h:1980:17
+ROOT FUNCTION_DECL object_property_add_enum @QEMU_SRC@/include/qom/object.h:1999:17
+ROOT FUNCTION_DECL object_class_property_add_enum @QEMU_SRC@/include/qom/object.h:2019:17
+ROOT ENUM_DECL ObjectPropertyFlags @QEMU_SRC@/include/qom/object.h:2026:9
+ROOT TYPEDEF_DECL ObjectPropertyFlags @QEMU_SRC@/include/qom/object.h:2033:3
+ROOT FUNCTION_DECL object_class_property_add_bool_ptr @QEMU_SRC@/include/qom/object.h:2048:17
+ROOT FUNCTION_DECL object_property_add_uint8_ptr @QEMU_SRC@/include/qom/object.h:2065:17
+IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
+ROOT FUNCTION_DECL object_class_property_add_uint8_ptr @QEMU_SRC@/include/qom/object.h:2082:17
+ROOT FUNCTION_DECL object_class_static_property_add_uint8_ptr @QEMU_SRC@/include/qom/object.h:2105:17
+ROOT FUNCTION_DECL object_property_add_uint16_ptr @QEMU_SRC@/include/qom/object.h:2122:17
+IMP Imported_2 new TYPEDEF_DECL uint16_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:25:20
+ROOT FUNCTION_DECL object_class_property_add_uint16_ptr @QEMU_SRC@/include/qom/object.h:2139:17
+ROOT FUNCTION_DECL object_class_static_property_add_uint16_ptr @QEMU_SRC@/include/qom/object.h:2162:17
+ROOT FUNCTION_DECL object_property_add_uint32_ptr @QEMU_SRC@/include/qom/object.h:2179:17
+ROOT FUNCTION_DECL object_class_property_add_uint32_ptr @QEMU_SRC@/include/qom/object.h:2196:17
+ROOT FUNCTION_DECL object_class_static_property_add_uint32_ptr @QEMU_SRC@/include/qom/object.h:2219:17
+ROOT FUNCTION_DECL object_property_add_uint64_ptr @QEMU_SRC@/include/qom/object.h:2236:17
+ROOT FUNCTION_DECL object_class_property_add_uint64_ptr @QEMU_SRC@/include/qom/object.h:2253:17
+ROOT FUNCTION_DECL object_class_static_property_add_uint64_ptr @QEMU_SRC@/include/qom/object.h:2276:17
+ROOT ENUM_DECL ObjectPropertyAliasFlags @QEMU_SRC@/include/qom/object.h:2281:9
+ROOT TYPEDEF_DECL ObjectPropertyAliasFlags @QEMU_SRC@/include/qom/object.h:2284:3
+ROOT FUNCTION_DECL object_property_add_alias @QEMU_SRC@/include/qom/object.h:2303:17
+ROOT FUNCTION_DECL object_class_property_add_alias @QEMU_SRC@/include/qom/object.h:2321:1
+ROOT FUNCTION_DECL object_property_set_alias @QEMU_SRC@/include/qom/object.h:2340:6
+ROOT FUNCTION_DECL object_property_add_const_link @QEMU_SRC@/include/qom/object.h:2359:17
+ROOT FUNCTION_DECL object_property_set_description @QEMU_SRC@/include/qom/object.h:2372:6
+ROOT FUNCTION_DECL object_class_property_set_description @QEMU_SRC@/include/qom/object.h:2385:6
+ROOT FUNCTION_DECL object_child_foreach @QEMU_SRC@/include/qom/object.h:2402:5
+ROOT FUNCTION_DECL object_child_foreach_recursive @QEMU_SRC@/include/qom/object.h:2420:5
+ROOT FUNCTION_DECL object_property_add_new_container @QEMU_SRC@/include/qom/object.h:2434:9
+ROOT FUNCTION_DECL object_property_help @QEMU_SRC@/include/qom/object.h:2446:7
+ROOT FUNCTION_DECL object_class_check_security @QEMU_SRC@/include/qom/object.h:2460:6
+ROOT TYPEDEF_DECL Object_autoptr @QEMU_SRC@/include/qom/object.h:2462:1
+ROOT TYPEDEF_DECL Object_listautoptr @QEMU_SRC@/include/qom/object.h:2462:1
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
+ROOT TYPEDEF_DECL Object_slistautoptr @QEMU_SRC@/include/qom/object.h:2462:1
+ROOT TYPEDEF_DECL Object_queueautoptr @QEMU_SRC@/include/qom/object.h:2462:1
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
+ROOT FUNCTION_DECL glib_autoptr_clear_Object @QEMU_SRC@/include/qom/object.h:2462:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_Object @QEMU_SRC@/include/qom/object.h:2462:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_Object @QEMU_SRC@/include/qom/object.h:2462:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_Object @QEMU_SRC@/include/qom/object.h:2462:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_Object @QEMU_SRC@/include/qom/object.h:2462:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_Object @QEMU_SRC@/include/qom/object.h:2462:1

@@ -221,6 +221,10 @@ acceptance criterion.
   fix with `get_definition()`.
 - An elaborated `struct X *` reference must resolve to a declared `X`;
   it must not become `Outer.X` or be dropped. **Violated.**
+- A forwarded pointer or function typedef must keep the types it
+  names. The current generator drops them (`qemu_irq`,
+  `ObjectPropertyAccessor`, `GSourceFunc`); the U7 `s13` fixture
+  reproduces it. **Violated** (N1).
 - `typedef struct X X` yields a forward declaration plus a usable
   definition; `typedef` of an anonymous struct, union or enum must be
   valid Cython and valid C. `cdef enum Name:` / `cdef union Name:` for

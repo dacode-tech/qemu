@@ -1,0 +1,4 @@
+ROOT STRUCT_DECL CtrlReg @FIXTURES@/s06_bitfields/regs.h:6:16
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+ROOT TYPEDEF_DECL CtrlReg @FIXTURES@/s06_bitfields/regs.h:11:3
+ROOT FUNCTION_DECL ctrl_write @FIXTURES@/s06_bitfields/regs.h:12:6

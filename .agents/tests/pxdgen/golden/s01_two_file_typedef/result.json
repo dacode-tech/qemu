@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s01_two_file_typedef",
+  "-P",
+  "@FIXTURES@/s01_two_file_typedef",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s01_two_file_typedef/out",
+  "@FIXTURES@/s01_two_file_typedef/obj.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "obj.pxd": "70f07272630613450b5fb311a010d252bfbe31d25e2f22a4e201ece3afffb7ab"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 2,
+ "trace_sha256": "db4ce16e3c132748398d6666e32ec28ffa1e035403c806e972cfbad57abbc741"
+}

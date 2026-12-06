@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s07_anon_member",
+  "-P",
+  "@FIXTURES@/s07_anon_member",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s07_anon_member/out",
+  "@FIXTURES@/s07_anon_member/fx.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "fx.pxd": "9978541447bf99474e0dc2249da968b38ac73fca9fa49ce46c9a9cfcadad7a6e"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "24ff1ef227b401e451ebda7ee3b88f5a74879e5367827b1cb9e74805291417a7"
+}

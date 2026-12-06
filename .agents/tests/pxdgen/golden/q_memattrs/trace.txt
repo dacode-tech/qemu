@@ -1,0 +1,6 @@
+ROOT STRUCT_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:25:16
+IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
+IMP Imported_2 new TYPEDEF_DECL uint16_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:25:20
+ROOT TYPEDEF_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:71:3
+ROOT TYPEDEF_DECL MemTxResult @QEMU_SRC@/include/exec/memattrs.h:91:18
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20

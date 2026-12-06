@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s06_bitfields",
+  "-P",
+  "@FIXTURES@/s06_bitfields",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s06_bitfields/out",
+  "@FIXTURES@/s06_bitfields/regs.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "regs.pxd": "02c92856ee8a83c4510d670066d4beb6a9afbfae14ade6c65446f6288fb93887"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 1,
+ "trace_sha256": "9208d2f0f8ab13b6520c06d72a805531022b706aabc71f9a4626d7272a7cf857"
+}

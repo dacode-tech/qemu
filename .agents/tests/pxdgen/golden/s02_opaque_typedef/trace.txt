@@ -1,0 +1,3 @@
+ROOT TYPEDEF_DECL Monitor @FIXTURES@/s02_opaque_typedef/monitor.h:11:1
+ROOT FUNCTION_DECL monitor_puts @FIXTURES@/s02_opaque_typedef/monitor.h:12:5
+ROOT FUNCTION_DECL monitor_cur @FIXTURES@/s02_opaque_typedef/monitor.h:13:10

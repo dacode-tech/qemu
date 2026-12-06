@@ -1,0 +1,49 @@
+ROOT ENUM_DECL ErrorClass @QEMU_SRC@/include/qapi/error.h:283:14
+ROOT TYPEDEF_DECL ErrorClass @QEMU_SRC@/include/qapi/error.h:289:3
+ROOT FUNCTION_DECL error_get_pretty @QEMU_SRC@/include/qapi/error.h:294:13
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT FUNCTION_DECL error_get_class @QEMU_SRC@/include/qapi/error.h:301:12
+ROOT FUNCTION_DECL error_setg_internal @QEMU_SRC@/include/qapi/error.h:321:6
+ROOT FUNCTION_DECL error_setg_errno_internal @QEMU_SRC@/include/qapi/error.h:337:6
+ROOT FUNCTION_DECL error_propagate @QEMU_SRC@/include/qapi/error.h:375:6
+ROOT FUNCTION_DECL error_propagate_prepend @QEMU_SRC@/include/qapi/error.h:385:6
+ROOT FUNCTION_DECL error_vprepend @QEMU_SRC@/include/qapi/error.h:393:6
+FWD Forward_Decl_1.5 new TYPEDEF_DECL __builtin_va_list <nofile>
+FWD Forward_Decl_2.2 new TYPEDEF_DECL __gnuc_va_list @LLVM@/lib/clang/23/include/__stdarg___gnuc_va_list.h:12:27
+FWD Forward_Decl_2 new TYPEDEF_DECL va_list /usr/include/stdio.h:57:24
+ROOT FUNCTION_DECL error_prepend @QEMU_SRC@/include/qapi/error.h:400:6
+ROOT FUNCTION_DECL error_append_hint @QEMU_SRC@/include/qapi/error.h:417:6
+ROOT FUNCTION_DECL error_setg_file_open_internal @QEMU_SRC@/include/qapi/error.h:426:6
+ROOT FUNCTION_DECL error_copy @QEMU_SRC@/include/qapi/error.h:433:8
+ROOT FUNCTION_DECL error_free @QEMU_SRC@/include/qapi/error.h:439:6
+ROOT FUNCTION_DECL error_free_poisoned @QEMU_SRC@/include/qapi/error.h:458:1
+ROOT TYPEDEF_DECL Error_autoptr @QEMU_SRC@/include/qapi/error.h:459:1
+ROOT TYPEDEF_DECL Error_listautoptr @QEMU_SRC@/include/qapi/error.h:459:1
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
+ROOT TYPEDEF_DECL Error_slistautoptr @QEMU_SRC@/include/qapi/error.h:459:1
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
+ROOT TYPEDEF_DECL Error_queueautoptr @QEMU_SRC@/include/qapi/error.h:459:1
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
+ROOT FUNCTION_DECL glib_autoptr_clear_Error @QEMU_SRC@/include/qapi/error.h:459:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_Error @QEMU_SRC@/include/qapi/error.h:459:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_Error @QEMU_SRC@/include/qapi/error.h:459:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_Error @QEMU_SRC@/include/qapi/error.h:459:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_Error @QEMU_SRC@/include/qapi/error.h:459:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_Error @QEMU_SRC@/include/qapi/error.h:459:1
+ROOT FUNCTION_DECL error_free_or_abort @QEMU_SRC@/include/qapi/error.h:464:6
+ROOT FUNCTION_DECL warn_report_err @QEMU_SRC@/include/qapi/error.h:470:6
+ROOT FUNCTION_DECL error_report_err @QEMU_SRC@/include/qapi/error.h:476:6
+ROOT FUNCTION_DECL warn_reportf_err @QEMU_SRC@/include/qapi/error.h:481:6
+ROOT FUNCTION_DECL error_reportf_err @QEMU_SRC@/include/qapi/error.h:487:6
+ROOT FUNCTION_DECL warn_report_err_once_cond @QEMU_SRC@/include/qapi/error.h:494:6
+ROOT FUNCTION_DECL error_set_internal @QEMU_SRC@/include/qapi/error.h:510:6
+ROOT STRUCT_DECL ErrorPropagator @QEMU_SRC@/include/qapi/error.h:543:16
+ROOT TYPEDEF_DECL ErrorPropagator @QEMU_SRC@/include/qapi/error.h:546:3
+ROOT FUNCTION_DECL error_propagator_cleanup @QEMU_SRC@/include/qapi/error.h:548:20
+ROOT FUNCTION_DECL glib_auto_cleanup_ErrorPropagator @QEMU_SRC@/include/qapi/error.h:553:1
+ROOT VAR_DECL error_abort @QEMU_SRC@/include/qapi/error.h:559:15
+ROOT VAR_DECL error_fatal @QEMU_SRC@/include/qapi/error.h:565:15

@@ -1,0 +1,318 @@
+ROOT STRUCT_DECL AccelCPUState @QEMU_SRC@/include/qemu/typedefs.h:24:16
+FWD Forward_Decl_3 new STRUCT_DECL AccelCPUState @QEMU_SRC@/include/qemu/typedefs.h:24:16
+ROOT TYPEDEF_DECL AccelCPUState @QEMU_SRC@/include/qemu/typedefs.h:24:30
+ROOT STRUCT_DECL AccelOpsClass @QEMU_SRC@/include/qemu/typedefs.h:25:16
+FWD Forward_Decl_3 new STRUCT_DECL AccelOpsClass @QEMU_SRC@/include/qemu/typedefs.h:25:16
+ROOT TYPEDEF_DECL AccelOpsClass @QEMU_SRC@/include/qemu/typedefs.h:25:30
+ROOT STRUCT_DECL AccelState @QEMU_SRC@/include/qemu/typedefs.h:26:16
+FWD Forward_Decl_3 new STRUCT_DECL AccelState @QEMU_SRC@/include/qemu/typedefs.h:26:16
+ROOT TYPEDEF_DECL AccelState @QEMU_SRC@/include/qemu/typedefs.h:26:27
+ROOT STRUCT_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:16
+FWD Forward_Decl_3 new STRUCT_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:16
+ROOT TYPEDEF_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:29
+ROOT STRUCT_DECL AioContext @QEMU_SRC@/include/qemu/typedefs.h:28:16
+FWD Forward_Decl_3 new STRUCT_DECL AioContext @QEMU_SRC@/include/qemu/typedefs.h:28:16
+ROOT TYPEDEF_DECL AioContext @QEMU_SRC@/include/qemu/typedefs.h:28:27
+ROOT STRUCT_DECL Aml @QEMU_SRC@/include/qemu/typedefs.h:29:16
+FWD Forward_Decl_3 new STRUCT_DECL Aml @QEMU_SRC@/include/qemu/typedefs.h:29:16
+ROOT TYPEDEF_DECL Aml @QEMU_SRC@/include/qemu/typedefs.h:29:20
+ROOT STRUCT_DECL ArchCPU @QEMU_SRC@/include/qemu/typedefs.h:30:16
+FWD Forward_Decl_3 new STRUCT_DECL ArchCPU @QEMU_SRC@/include/qemu/typedefs.h:30:16
+ROOT TYPEDEF_DECL ArchCPU @QEMU_SRC@/include/qemu/typedefs.h:30:24
+ROOT STRUCT_DECL ArchDumpInfo @QEMU_SRC@/include/qemu/typedefs.h:31:16
+FWD Forward_Decl_3 new STRUCT_DECL ArchDumpInfo @QEMU_SRC@/include/qemu/typedefs.h:31:16
+ROOT TYPEDEF_DECL ArchDumpInfo @QEMU_SRC@/include/qemu/typedefs.h:31:29
+ROOT STRUCT_DECL BdrvDirtyBitmap @QEMU_SRC@/include/qemu/typedefs.h:32:16
+FWD Forward_Decl_3 new STRUCT_DECL BdrvDirtyBitmap @QEMU_SRC@/include/qemu/typedefs.h:32:16
+ROOT TYPEDEF_DECL BdrvDirtyBitmap @QEMU_SRC@/include/qemu/typedefs.h:32:32
+ROOT STRUCT_DECL BdrvDirtyBitmapIter @QEMU_SRC@/include/qemu/typedefs.h:33:16
+FWD Forward_Decl_3 new STRUCT_DECL BdrvDirtyBitmapIter @QEMU_SRC@/include/qemu/typedefs.h:33:16
+ROOT TYPEDEF_DECL BdrvDirtyBitmapIter @QEMU_SRC@/include/qemu/typedefs.h:33:36
+ROOT STRUCT_DECL BlockBackend @QEMU_SRC@/include/qemu/typedefs.h:34:16
+FWD Forward_Decl_3 new STRUCT_DECL BlockBackend @QEMU_SRC@/include/qemu/typedefs.h:34:16
+ROOT TYPEDEF_DECL BlockBackend @QEMU_SRC@/include/qemu/typedefs.h:34:29
+ROOT STRUCT_DECL BlockBackendRootState @QEMU_SRC@/include/qemu/typedefs.h:35:16
+FWD Forward_Decl_3 new STRUCT_DECL BlockBackendRootState @QEMU_SRC@/include/qemu/typedefs.h:35:16
+ROOT TYPEDEF_DECL BlockBackendRootState @QEMU_SRC@/include/qemu/typedefs.h:35:38
+ROOT STRUCT_DECL BlockDriverState @QEMU_SRC@/include/qemu/typedefs.h:36:16
+FWD Forward_Decl_3 new STRUCT_DECL BlockDriverState @QEMU_SRC@/include/qemu/typedefs.h:36:16
+ROOT TYPEDEF_DECL BlockDriverState @QEMU_SRC@/include/qemu/typedefs.h:36:33
+ROOT STRUCT_DECL BusClass @QEMU_SRC@/include/qemu/typedefs.h:37:16
+FWD Forward_Decl_3 new STRUCT_DECL BusClass @QEMU_SRC@/include/qemu/typedefs.h:37:16
+ROOT TYPEDEF_DECL BusClass @QEMU_SRC@/include/qemu/typedefs.h:37:25
+ROOT STRUCT_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:16
+FWD Forward_Decl_3 new STRUCT_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:16
+ROOT TYPEDEF_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:25
+ROOT STRUCT_DECL Chardev @QEMU_SRC@/include/qemu/typedefs.h:39:16
+FWD Forward_Decl_3 new STRUCT_DECL Chardev @QEMU_SRC@/include/qemu/typedefs.h:39:16
+ROOT TYPEDEF_DECL Chardev @QEMU_SRC@/include/qemu/typedefs.h:39:24
+ROOT STRUCT_DECL Clock @QEMU_SRC@/include/qemu/typedefs.h:40:16
+FWD Forward_Decl_3 new STRUCT_DECL Clock @QEMU_SRC@/include/qemu/typedefs.h:40:16
+ROOT TYPEDEF_DECL Clock @QEMU_SRC@/include/qemu/typedefs.h:40:22
+ROOT STRUCT_DECL ConfidentialGuestSupport @QEMU_SRC@/include/qemu/typedefs.h:41:16
+FWD Forward_Decl_3 new STRUCT_DECL ConfidentialGuestSupport @QEMU_SRC@/include/qemu/typedefs.h:41:16
+ROOT TYPEDEF_DECL ConfidentialGuestSupport @QEMU_SRC@/include/qemu/typedefs.h:41:41
+ROOT STRUCT_DECL CPUArchState @QEMU_SRC@/include/qemu/typedefs.h:42:16
+FWD Forward_Decl_3 new STRUCT_DECL CPUArchState @QEMU_SRC@/include/qemu/typedefs.h:42:16
+ROOT TYPEDEF_DECL CPUArchState @QEMU_SRC@/include/qemu/typedefs.h:42:29
+ROOT STRUCT_DECL CPUPluginState @QEMU_SRC@/include/qemu/typedefs.h:43:16
+FWD Forward_Decl_3 new STRUCT_DECL CPUPluginState @QEMU_SRC@/include/qemu/typedefs.h:43:16
+ROOT TYPEDEF_DECL CPUPluginState @QEMU_SRC@/include/qemu/typedefs.h:43:31
+ROOT STRUCT_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:16
+FWD Forward_Decl_3 new STRUCT_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:16
+ROOT TYPEDEF_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:25
+ROOT STRUCT_DECL CPUTLBEntryFull @QEMU_SRC@/include/qemu/typedefs.h:45:16
+FWD Forward_Decl_3 new STRUCT_DECL CPUTLBEntryFull @QEMU_SRC@/include/qemu/typedefs.h:45:16
+ROOT TYPEDEF_DECL CPUTLBEntryFull @QEMU_SRC@/include/qemu/typedefs.h:45:32
+ROOT STRUCT_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:16
+FWD Forward_Decl_3 new STRUCT_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:16
+ROOT TYPEDEF_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:28
+ROOT STRUCT_DECL DirtyBitmapSnapshot @QEMU_SRC@/include/qemu/typedefs.h:47:16
+FWD Forward_Decl_3 new STRUCT_DECL DirtyBitmapSnapshot @QEMU_SRC@/include/qemu/typedefs.h:47:16
+ROOT TYPEDEF_DECL DirtyBitmapSnapshot @QEMU_SRC@/include/qemu/typedefs.h:47:36
+ROOT STRUCT_DECL DisasContextBase @QEMU_SRC@/include/qemu/typedefs.h:48:16
+FWD Forward_Decl_3 new STRUCT_DECL DisasContextBase @QEMU_SRC@/include/qemu/typedefs.h:48:16
+ROOT TYPEDEF_DECL DisasContextBase @QEMU_SRC@/include/qemu/typedefs.h:48:33
+ROOT STRUCT_DECL DisplayChangeListener @QEMU_SRC@/include/qemu/typedefs.h:49:16
+FWD Forward_Decl_3 new STRUCT_DECL DisplayChangeListener @QEMU_SRC@/include/qemu/typedefs.h:49:16
+ROOT TYPEDEF_DECL DisplayChangeListener @QEMU_SRC@/include/qemu/typedefs.h:49:38
+ROOT STRUCT_DECL DriveInfo @QEMU_SRC@/include/qemu/typedefs.h:50:16
+FWD Forward_Decl_3 new STRUCT_DECL DriveInfo @QEMU_SRC@/include/qemu/typedefs.h:50:16
+ROOT TYPEDEF_DECL DriveInfo @QEMU_SRC@/include/qemu/typedefs.h:50:26
+ROOT STRUCT_DECL DumpState @QEMU_SRC@/include/qemu/typedefs.h:51:16
+FWD Forward_Decl_3 new STRUCT_DECL DumpState @QEMU_SRC@/include/qemu/typedefs.h:51:16
+ROOT TYPEDEF_DECL DumpState @QEMU_SRC@/include/qemu/typedefs.h:51:26
+ROOT STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_3 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+ROOT TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT STRUCT_DECL EventNotifier @QEMU_SRC@/include/qemu/typedefs.h:53:16
+FWD Forward_Decl_3 new STRUCT_DECL EventNotifier @QEMU_SRC@/include/qemu/typedefs.h:53:16
+ROOT TYPEDEF_DECL EventNotifier @QEMU_SRC@/include/qemu/typedefs.h:53:30
+ROOT STRUCT_DECL FlatView @QEMU_SRC@/include/qemu/typedefs.h:54:16
+FWD Forward_Decl_3 new STRUCT_DECL FlatView @QEMU_SRC@/include/qemu/typedefs.h:54:16
+ROOT TYPEDEF_DECL FlatView @QEMU_SRC@/include/qemu/typedefs.h:54:25
+ROOT STRUCT_DECL FWCfgState @QEMU_SRC@/include/qemu/typedefs.h:55:16
+FWD Forward_Decl_3 new STRUCT_DECL FWCfgState @QEMU_SRC@/include/qemu/typedefs.h:55:16
+ROOT TYPEDEF_DECL FWCfgState @QEMU_SRC@/include/qemu/typedefs.h:55:27
+ROOT STRUCT_DECL GuestPhysBlockList @QEMU_SRC@/include/qemu/typedefs.h:56:16
+FWD Forward_Decl_3 new STRUCT_DECL GuestPhysBlockList @QEMU_SRC@/include/qemu/typedefs.h:56:16
+ROOT TYPEDEF_DECL GuestPhysBlockList @QEMU_SRC@/include/qemu/typedefs.h:56:35
+ROOT STRUCT_DECL HostMemoryBackend @QEMU_SRC@/include/qemu/typedefs.h:57:16
+FWD Forward_Decl_3 new STRUCT_DECL HostMemoryBackend @QEMU_SRC@/include/qemu/typedefs.h:57:16
+ROOT TYPEDEF_DECL HostMemoryBackend @QEMU_SRC@/include/qemu/typedefs.h:57:34
+ROOT STRUCT_DECL I2CBus @QEMU_SRC@/include/qemu/typedefs.h:58:16
+FWD Forward_Decl_3 new STRUCT_DECL I2CBus @QEMU_SRC@/include/qemu/typedefs.h:58:16
+ROOT TYPEDEF_DECL I2CBus @QEMU_SRC@/include/qemu/typedefs.h:58:23
+ROOT STRUCT_DECL I2SCodec @QEMU_SRC@/include/qemu/typedefs.h:59:16
+FWD Forward_Decl_3 new STRUCT_DECL I2SCodec @QEMU_SRC@/include/qemu/typedefs.h:59:16
+ROOT TYPEDEF_DECL I2SCodec @QEMU_SRC@/include/qemu/typedefs.h:59:25
+ROOT STRUCT_DECL IgvmCfg @QEMU_SRC@/include/qemu/typedefs.h:60:16
+FWD Forward_Decl_3 new STRUCT_DECL IgvmCfg @QEMU_SRC@/include/qemu/typedefs.h:60:16
+ROOT TYPEDEF_DECL IgvmCfg @QEMU_SRC@/include/qemu/typedefs.h:60:24
+ROOT STRUCT_DECL IOMMUMemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:61:16
+FWD Forward_Decl_3 new STRUCT_DECL IOMMUMemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:61:16
+ROOT TYPEDEF_DECL IOMMUMemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:61:34
+ROOT STRUCT_DECL ISABus @QEMU_SRC@/include/qemu/typedefs.h:62:16
+FWD Forward_Decl_3 new STRUCT_DECL ISABus @QEMU_SRC@/include/qemu/typedefs.h:62:16
+ROOT TYPEDEF_DECL ISABus @QEMU_SRC@/include/qemu/typedefs.h:62:23
+ROOT STRUCT_DECL ISADevice @QEMU_SRC@/include/qemu/typedefs.h:63:16
+FWD Forward_Decl_3 new STRUCT_DECL ISADevice @QEMU_SRC@/include/qemu/typedefs.h:63:16
+ROOT TYPEDEF_DECL ISADevice @QEMU_SRC@/include/qemu/typedefs.h:63:26
+ROOT STRUCT_DECL IsaDma @QEMU_SRC@/include/qemu/typedefs.h:64:16
+FWD Forward_Decl_3 new STRUCT_DECL IsaDma @QEMU_SRC@/include/qemu/typedefs.h:64:16
+ROOT TYPEDEF_DECL IsaDma @QEMU_SRC@/include/qemu/typedefs.h:64:23
+ROOT STRUCT_DECL JSONWriter @QEMU_SRC@/include/qemu/typedefs.h:65:16
+FWD Forward_Decl_3 new STRUCT_DECL JSONWriter @QEMU_SRC@/include/qemu/typedefs.h:65:16
+ROOT TYPEDEF_DECL JSONWriter @QEMU_SRC@/include/qemu/typedefs.h:65:27
+ROOT STRUCT_DECL MACAddr @QEMU_SRC@/include/qemu/typedefs.h:66:16
+FWD Forward_Decl_3 new STRUCT_DECL MACAddr @QEMU_SRC@/include/qemu/typedefs.h:66:16
+ROOT TYPEDEF_DECL MACAddr @QEMU_SRC@/include/qemu/typedefs.h:66:24
+ROOT STRUCT_DECL MachineClass @QEMU_SRC@/include/qemu/typedefs.h:67:16
+FWD Forward_Decl_3 new STRUCT_DECL MachineClass @QEMU_SRC@/include/qemu/typedefs.h:67:16
+ROOT TYPEDEF_DECL MachineClass @QEMU_SRC@/include/qemu/typedefs.h:67:29
+ROOT STRUCT_DECL MachineState @QEMU_SRC@/include/qemu/typedefs.h:68:16
+FWD Forward_Decl_3 new STRUCT_DECL MachineState @QEMU_SRC@/include/qemu/typedefs.h:68:16
+ROOT TYPEDEF_DECL MachineState @QEMU_SRC@/include/qemu/typedefs.h:68:29
+ROOT STRUCT_DECL MemoryListener @QEMU_SRC@/include/qemu/typedefs.h:69:16
+FWD Forward_Decl_3 new STRUCT_DECL MemoryListener @QEMU_SRC@/include/qemu/typedefs.h:69:16
+ROOT TYPEDEF_DECL MemoryListener @QEMU_SRC@/include/qemu/typedefs.h:69:31
+ROOT STRUCT_DECL MemoryMappingList @QEMU_SRC@/include/qemu/typedefs.h:70:16
+FWD Forward_Decl_3 new STRUCT_DECL MemoryMappingList @QEMU_SRC@/include/qemu/typedefs.h:70:16
+ROOT TYPEDEF_DECL MemoryMappingList @QEMU_SRC@/include/qemu/typedefs.h:70:34
+ROOT STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
+FWD Forward_Decl_3 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
+ROOT TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
+ROOT STRUCT_DECL MemoryRegionCache @QEMU_SRC@/include/qemu/typedefs.h:72:16
+FWD Forward_Decl_3 new STRUCT_DECL MemoryRegionCache @QEMU_SRC@/include/qemu/typedefs.h:72:16
+ROOT TYPEDEF_DECL MemoryRegionCache @QEMU_SRC@/include/qemu/typedefs.h:72:34
+ROOT STRUCT_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:16
+FWD Forward_Decl_3 new STRUCT_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:16
+ROOT TYPEDEF_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:36
+ROOT STRUCT_DECL MigrationIncomingState @QEMU_SRC@/include/qemu/typedefs.h:74:16
+FWD Forward_Decl_3 new STRUCT_DECL MigrationIncomingState @QEMU_SRC@/include/qemu/typedefs.h:74:16
+ROOT TYPEDEF_DECL MigrationIncomingState @QEMU_SRC@/include/qemu/typedefs.h:74:39
+ROOT STRUCT_DECL MigrationState @QEMU_SRC@/include/qemu/typedefs.h:75:16
+FWD Forward_Decl_3 new STRUCT_DECL MigrationState @QEMU_SRC@/include/qemu/typedefs.h:75:16
+ROOT TYPEDEF_DECL MigrationState @QEMU_SRC@/include/qemu/typedefs.h:75:31
+ROOT STRUCT_DECL Monitor @QEMU_SRC@/include/qemu/typedefs.h:76:16
+FWD Forward_Decl_3 new STRUCT_DECL Monitor @QEMU_SRC@/include/qemu/typedefs.h:76:16
+ROOT TYPEDEF_DECL Monitor @QEMU_SRC@/include/qemu/typedefs.h:76:24
+ROOT STRUCT_DECL MonitorDef @QEMU_SRC@/include/qemu/typedefs.h:77:16
+FWD Forward_Decl_3 new STRUCT_DECL MonitorDef @QEMU_SRC@/include/qemu/typedefs.h:77:16
+ROOT TYPEDEF_DECL MonitorDef @QEMU_SRC@/include/qemu/typedefs.h:77:27
+ROOT STRUCT_DECL MSIMessage @QEMU_SRC@/include/qemu/typedefs.h:78:16
+FWD Forward_Decl_3 new STRUCT_DECL MSIMessage @QEMU_SRC@/include/qemu/typedefs.h:78:16
+ROOT TYPEDEF_DECL MSIMessage @QEMU_SRC@/include/qemu/typedefs.h:78:27
+ROOT STRUCT_DECL NetClientState @QEMU_SRC@/include/qemu/typedefs.h:79:16
+FWD Forward_Decl_3 new STRUCT_DECL NetClientState @QEMU_SRC@/include/qemu/typedefs.h:79:16
+ROOT TYPEDEF_DECL NetClientState @QEMU_SRC@/include/qemu/typedefs.h:79:31
+ROOT STRUCT_DECL NetFilterState @QEMU_SRC@/include/qemu/typedefs.h:80:16
+FWD Forward_Decl_3 new STRUCT_DECL NetFilterState @QEMU_SRC@/include/qemu/typedefs.h:80:16
+ROOT TYPEDEF_DECL NetFilterState @QEMU_SRC@/include/qemu/typedefs.h:80:31
+ROOT STRUCT_DECL NICInfo @QEMU_SRC@/include/qemu/typedefs.h:81:16
+FWD Forward_Decl_3 new STRUCT_DECL NICInfo @QEMU_SRC@/include/qemu/typedefs.h:81:16
+ROOT TYPEDEF_DECL NICInfo @QEMU_SRC@/include/qemu/typedefs.h:81:24
+ROOT STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_3 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+ROOT TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
+ROOT STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_3 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+ROOT TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
+ROOT STRUCT_DECL PCIBridge @QEMU_SRC@/include/qemu/typedefs.h:84:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIBridge @QEMU_SRC@/include/qemu/typedefs.h:84:16
+ROOT TYPEDEF_DECL PCIBridge @QEMU_SRC@/include/qemu/typedefs.h:84:26
+ROOT STRUCT_DECL PCIBus @QEMU_SRC@/include/qemu/typedefs.h:85:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIBus @QEMU_SRC@/include/qemu/typedefs.h:85:16
+ROOT TYPEDEF_DECL PCIBus @QEMU_SRC@/include/qemu/typedefs.h:85:23
+ROOT STRUCT_DECL PCIDevice @QEMU_SRC@/include/qemu/typedefs.h:86:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIDevice @QEMU_SRC@/include/qemu/typedefs.h:86:16
+ROOT TYPEDEF_DECL PCIDevice @QEMU_SRC@/include/qemu/typedefs.h:86:26
+ROOT STRUCT_DECL PCIEPort @QEMU_SRC@/include/qemu/typedefs.h:87:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIEPort @QEMU_SRC@/include/qemu/typedefs.h:87:16
+ROOT TYPEDEF_DECL PCIEPort @QEMU_SRC@/include/qemu/typedefs.h:87:25
+ROOT STRUCT_DECL PCIESlot @QEMU_SRC@/include/qemu/typedefs.h:88:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIESlot @QEMU_SRC@/include/qemu/typedefs.h:88:16
+ROOT TYPEDEF_DECL PCIESlot @QEMU_SRC@/include/qemu/typedefs.h:88:25
+ROOT STRUCT_DECL PCIExpressDevice @QEMU_SRC@/include/qemu/typedefs.h:89:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIExpressDevice @QEMU_SRC@/include/qemu/typedefs.h:89:16
+ROOT TYPEDEF_DECL PCIExpressDevice @QEMU_SRC@/include/qemu/typedefs.h:89:33
+ROOT STRUCT_DECL PCIExpressHost @QEMU_SRC@/include/qemu/typedefs.h:90:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIExpressHost @QEMU_SRC@/include/qemu/typedefs.h:90:16
+ROOT TYPEDEF_DECL PCIExpressHost @QEMU_SRC@/include/qemu/typedefs.h:90:31
+ROOT STRUCT_DECL PCIHostDeviceAddress @QEMU_SRC@/include/qemu/typedefs.h:91:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIHostDeviceAddress @QEMU_SRC@/include/qemu/typedefs.h:91:16
+ROOT TYPEDEF_DECL PCIHostDeviceAddress @QEMU_SRC@/include/qemu/typedefs.h:91:37
+ROOT STRUCT_DECL PCIHostState @QEMU_SRC@/include/qemu/typedefs.h:92:16
+FWD Forward_Decl_3 new STRUCT_DECL PCIHostState @QEMU_SRC@/include/qemu/typedefs.h:92:16
+ROOT TYPEDEF_DECL PCIHostState @QEMU_SRC@/include/qemu/typedefs.h:92:29
+ROOT STRUCT_DECL Property @QEMU_SRC@/include/qemu/typedefs.h:93:16
+FWD Forward_Decl_3 new STRUCT_DECL Property @QEMU_SRC@/include/qemu/typedefs.h:93:16
+ROOT TYPEDEF_DECL Property @QEMU_SRC@/include/qemu/typedefs.h:93:25
+ROOT STRUCT_DECL PropertyInfo @QEMU_SRC@/include/qemu/typedefs.h:94:16
+FWD Forward_Decl_3 new STRUCT_DECL PropertyInfo @QEMU_SRC@/include/qemu/typedefs.h:94:16
+ROOT TYPEDEF_DECL PropertyInfo @QEMU_SRC@/include/qemu/typedefs.h:94:29
+ROOT STRUCT_DECL QBool @QEMU_SRC@/include/qemu/typedefs.h:95:16
+FWD Forward_Decl_3 new STRUCT_DECL QBool @QEMU_SRC@/include/qemu/typedefs.h:95:16
+ROOT TYPEDEF_DECL QBool @QEMU_SRC@/include/qemu/typedefs.h:95:22
+ROOT STRUCT_DECL QDict @QEMU_SRC@/include/qemu/typedefs.h:96:16
+FWD Forward_Decl_3 new STRUCT_DECL QDict @QEMU_SRC@/include/qemu/typedefs.h:96:16
+ROOT TYPEDEF_DECL QDict @QEMU_SRC@/include/qemu/typedefs.h:96:22
+ROOT STRUCT_DECL QEMUBH @QEMU_SRC@/include/qemu/typedefs.h:97:16
+FWD Forward_Decl_3 new STRUCT_DECL QEMUBH @QEMU_SRC@/include/qemu/typedefs.h:97:16
+ROOT TYPEDEF_DECL QEMUBH @QEMU_SRC@/include/qemu/typedefs.h:97:23
+ROOT STRUCT_DECL QemuConsole @QEMU_SRC@/include/qemu/typedefs.h:98:16
+FWD Forward_Decl_3 new STRUCT_DECL QemuConsole @QEMU_SRC@/include/qemu/typedefs.h:98:16
+ROOT TYPEDEF_DECL QemuConsole @QEMU_SRC@/include/qemu/typedefs.h:98:28
+ROOT STRUCT_DECL QemuInputEvent @QEMU_SRC@/include/qemu/typedefs.h:99:16
+FWD Forward_Decl_3 new STRUCT_DECL QemuInputEvent @QEMU_SRC@/include/qemu/typedefs.h:99:16
+ROOT TYPEDEF_DECL QemuInputEvent @QEMU_SRC@/include/qemu/typedefs.h:99:31
+ROOT STRUCT_DECL QEMUCursor @QEMU_SRC@/include/qemu/typedefs.h:100:16
+FWD Forward_Decl_3 new STRUCT_DECL QEMUCursor @QEMU_SRC@/include/qemu/typedefs.h:100:16
+ROOT TYPEDEF_DECL QEMUCursor @QEMU_SRC@/include/qemu/typedefs.h:100:27
+ROOT STRUCT_DECL QEMUFile @QEMU_SRC@/include/qemu/typedefs.h:101:16
+FWD Forward_Decl_3 new STRUCT_DECL QEMUFile @QEMU_SRC@/include/qemu/typedefs.h:101:16
+ROOT TYPEDEF_DECL QEMUFile @QEMU_SRC@/include/qemu/typedefs.h:101:25
+ROOT STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:16
+FWD Forward_Decl_3 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:16
+ROOT TYPEDEF_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:26
+ROOT STRUCT_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:16
+FWD Forward_Decl_3 new STRUCT_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:16
+ROOT TYPEDEF_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:25
+ROOT STRUCT_DECL QemuOptsList @QEMU_SRC@/include/qemu/typedefs.h:104:16
+FWD Forward_Decl_3 new STRUCT_DECL QemuOptsList @QEMU_SRC@/include/qemu/typedefs.h:104:16
+ROOT TYPEDEF_DECL QemuOptsList @QEMU_SRC@/include/qemu/typedefs.h:104:29
+ROOT STRUCT_DECL QEMUSGList @QEMU_SRC@/include/qemu/typedefs.h:105:16
+FWD Forward_Decl_3 new STRUCT_DECL QEMUSGList @QEMU_SRC@/include/qemu/typedefs.h:105:16
+ROOT TYPEDEF_DECL QEMUSGList @QEMU_SRC@/include/qemu/typedefs.h:105:27
+ROOT STRUCT_DECL QemuSpin @QEMU_SRC@/include/qemu/typedefs.h:106:16
+FWD Forward_Decl_3 new STRUCT_DECL QemuSpin @QEMU_SRC@/include/qemu/typedefs.h:106:16
+ROOT TYPEDEF_DECL QemuSpin @QEMU_SRC@/include/qemu/typedefs.h:106:25
+ROOT STRUCT_DECL QEMUTimer @QEMU_SRC@/include/qemu/typedefs.h:107:16
+FWD Forward_Decl_3 new STRUCT_DECL QEMUTimer @QEMU_SRC@/include/qemu/typedefs.h:107:16
+ROOT TYPEDEF_DECL QEMUTimer @QEMU_SRC@/include/qemu/typedefs.h:107:26
+ROOT STRUCT_DECL QEMUTimerListGroup @QEMU_SRC@/include/qemu/typedefs.h:108:16
+FWD Forward_Decl_3 new STRUCT_DECL QEMUTimerListGroup @QEMU_SRC@/include/qemu/typedefs.h:108:16
+ROOT TYPEDEF_DECL QEMUTimerListGroup @QEMU_SRC@/include/qemu/typedefs.h:108:35
+ROOT STRUCT_DECL QList @QEMU_SRC@/include/qemu/typedefs.h:109:16
+FWD Forward_Decl_3 new STRUCT_DECL QList @QEMU_SRC@/include/qemu/typedefs.h:109:16
+ROOT TYPEDEF_DECL QList @QEMU_SRC@/include/qemu/typedefs.h:109:22
+ROOT STRUCT_DECL QNull @QEMU_SRC@/include/qemu/typedefs.h:110:16
+FWD Forward_Decl_3 new STRUCT_DECL QNull @QEMU_SRC@/include/qemu/typedefs.h:110:16
+ROOT TYPEDEF_DECL QNull @QEMU_SRC@/include/qemu/typedefs.h:110:22
+ROOT STRUCT_DECL QNum @QEMU_SRC@/include/qemu/typedefs.h:111:16
+FWD Forward_Decl_3 new STRUCT_DECL QNum @QEMU_SRC@/include/qemu/typedefs.h:111:16
+ROOT TYPEDEF_DECL QNum @QEMU_SRC@/include/qemu/typedefs.h:111:21
+ROOT STRUCT_DECL QObject @QEMU_SRC@/include/qemu/typedefs.h:112:16
+FWD Forward_Decl_3 new STRUCT_DECL QObject @QEMU_SRC@/include/qemu/typedefs.h:112:16
+ROOT TYPEDEF_DECL QObject @QEMU_SRC@/include/qemu/typedefs.h:112:24
+ROOT STRUCT_DECL QString @QEMU_SRC@/include/qemu/typedefs.h:113:16
+FWD Forward_Decl_3 new STRUCT_DECL QString @QEMU_SRC@/include/qemu/typedefs.h:113:16
+ROOT TYPEDEF_DECL QString @QEMU_SRC@/include/qemu/typedefs.h:113:24
+ROOT STRUCT_DECL RAMBlock @QEMU_SRC@/include/qemu/typedefs.h:114:16
+FWD Forward_Decl_3 new STRUCT_DECL RAMBlock @QEMU_SRC@/include/qemu/typedefs.h:114:16
+ROOT TYPEDEF_DECL RAMBlock @QEMU_SRC@/include/qemu/typedefs.h:114:25
+ROOT STRUCT_DECL Range @QEMU_SRC@/include/qemu/typedefs.h:115:16
+FWD Forward_Decl_3 new STRUCT_DECL Range @QEMU_SRC@/include/qemu/typedefs.h:115:16
+ROOT TYPEDEF_DECL Range @QEMU_SRC@/include/qemu/typedefs.h:115:22
+ROOT STRUCT_DECL ReservedRegion @QEMU_SRC@/include/qemu/typedefs.h:116:16
+FWD Forward_Decl_3 new STRUCT_DECL ReservedRegion @QEMU_SRC@/include/qemu/typedefs.h:116:16
+ROOT TYPEDEF_DECL ReservedRegion @QEMU_SRC@/include/qemu/typedefs.h:116:31
+ROOT STRUCT_DECL SaveCompletePrecopyThreadData @QEMU_SRC@/include/qemu/typedefs.h:117:16
+FWD Forward_Decl_3 new STRUCT_DECL SaveCompletePrecopyThreadData @QEMU_SRC@/include/qemu/typedefs.h:117:16
+ROOT TYPEDEF_DECL SaveCompletePrecopyThreadData @QEMU_SRC@/include/qemu/typedefs.h:117:46
+ROOT STRUCT_DECL SHPCDevice @QEMU_SRC@/include/qemu/typedefs.h:118:16
+FWD Forward_Decl_3 new STRUCT_DECL SHPCDevice @QEMU_SRC@/include/qemu/typedefs.h:118:16
+ROOT TYPEDEF_DECL SHPCDevice @QEMU_SRC@/include/qemu/typedefs.h:118:27
+ROOT STRUCT_DECL SSIBus @QEMU_SRC@/include/qemu/typedefs.h:119:16
+FWD Forward_Decl_3 new STRUCT_DECL SSIBus @QEMU_SRC@/include/qemu/typedefs.h:119:16
+ROOT TYPEDEF_DECL SSIBus @QEMU_SRC@/include/qemu/typedefs.h:119:23
+ROOT STRUCT_DECL TCGCPUOps @QEMU_SRC@/include/qemu/typedefs.h:120:16
+FWD Forward_Decl_3 new STRUCT_DECL TCGCPUOps @QEMU_SRC@/include/qemu/typedefs.h:120:16
+ROOT TYPEDEF_DECL TCGCPUOps @QEMU_SRC@/include/qemu/typedefs.h:120:26
+ROOT STRUCT_DECL TCGHelperInfo @QEMU_SRC@/include/qemu/typedefs.h:121:16
+FWD Forward_Decl_3 new STRUCT_DECL TCGHelperInfo @QEMU_SRC@/include/qemu/typedefs.h:121:16
+ROOT TYPEDEF_DECL TCGHelperInfo @QEMU_SRC@/include/qemu/typedefs.h:121:30
+ROOT STRUCT_DECL TaskState @QEMU_SRC@/include/qemu/typedefs.h:122:16
+FWD Forward_Decl_3 new STRUCT_DECL TaskState @QEMU_SRC@/include/qemu/typedefs.h:122:16
+ROOT TYPEDEF_DECL TaskState @QEMU_SRC@/include/qemu/typedefs.h:122:26
+ROOT STRUCT_DECL TranslationBlock @QEMU_SRC@/include/qemu/typedefs.h:123:16
+FWD Forward_Decl_3 new STRUCT_DECL TranslationBlock @QEMU_SRC@/include/qemu/typedefs.h:123:16
+ROOT TYPEDEF_DECL TranslationBlock @QEMU_SRC@/include/qemu/typedefs.h:123:33
+ROOT STRUCT_DECL VirtIODevice @QEMU_SRC@/include/qemu/typedefs.h:124:16
+FWD Forward_Decl_3 new STRUCT_DECL VirtIODevice @QEMU_SRC@/include/qemu/typedefs.h:124:16
+ROOT TYPEDEF_DECL VirtIODevice @QEMU_SRC@/include/qemu/typedefs.h:124:29
+ROOT STRUCT_DECL Visitor @QEMU_SRC@/include/qemu/typedefs.h:125:16
+FWD Forward_Decl_3 new STRUCT_DECL Visitor @QEMU_SRC@/include/qemu/typedefs.h:125:16
+ROOT TYPEDEF_DECL Visitor @QEMU_SRC@/include/qemu/typedefs.h:125:24
+ROOT STRUCT_DECL VMChangeStateEntry @QEMU_SRC@/include/qemu/typedefs.h:126:16
+FWD Forward_Decl_3 new STRUCT_DECL VMChangeStateEntry @QEMU_SRC@/include/qemu/typedefs.h:126:16
+ROOT TYPEDEF_DECL VMChangeStateEntry @QEMU_SRC@/include/qemu/typedefs.h:126:35
+ROOT STRUCT_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:16
+FWD Forward_Decl_3 new STRUCT_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:16
+ROOT TYPEDEF_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:35
+ROOT STRUCT_DECL IRQState @QEMU_SRC@/include/qemu/typedefs.h:135:16
+FWD Forward_Decl_3 new STRUCT_DECL IRQState @QEMU_SRC@/include/qemu/typedefs.h:135:16
+ROOT TYPEDEF_DECL qemu_irq @QEMU_SRC@/include/qemu/typedefs.h:135:26
+ROOT TYPEDEF_DECL qemu_irq_handler @QEMU_SRC@/include/qemu/typedefs.h:140:16
+ROOT TYPEDEF_DECL MigrationLoadThread @QEMU_SRC@/include/qemu/typedefs.h:141:16
+ROOT TYPEDEF_DECL SaveCompletePrecopyThreadHandler @QEMU_SRC@/include/qemu/typedefs.h:143:16

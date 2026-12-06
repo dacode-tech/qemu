@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s08_variadic_attr",
+  "-P",
+  "@FIXTURES@/s08_variadic_attr",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s08_variadic_attr/out",
+  "@FIXTURES@/s08_variadic_attr/log.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "log.pxd": "c45b7d3ba90626bf5b8e83fd3b8c807613306050e1351a26f3df5f5b54b4cf7e"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "49f358ba3adf22748c08364405e79f5fdb72de7c54361797ba6d67d9317b0872"
+}

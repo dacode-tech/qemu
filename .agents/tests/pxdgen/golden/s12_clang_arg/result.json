@@ -1,0 +1,28 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s12_clang_arg",
+  "-P",
+  "@FIXTURES@/s12_clang_arg",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "--clang-arg=-DPXD_SYN_FLAG=1",
+  "-o",
+  "@SCRATCH@/work/s12_clang_arg/out",
+  "@FIXTURES@/s12_clang_arg/flagged.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {},
+ "rc": 2,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

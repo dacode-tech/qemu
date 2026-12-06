@@ -1,0 +1,1 @@
+ROOT FUNCTION_DECL after_fatal @FIXTURES@/s10_fatal_diag/fatal.h:7:5

@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s02_opaque_typedef",
+  "-P",
+  "@FIXTURES@/s02_opaque_typedef",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s02_opaque_typedef/out",
+  "@FIXTURES@/s02_opaque_typedef/monitor.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "monitor.pxd": "098d764ac8d17ec21288ad89ae893ae9d8b3bbaa910acc8695b4659189c1bfc5"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "d1c212b0f265479faf8207d797ae7e6418e5f4cb51d7d125cad46398b520485d"
+}

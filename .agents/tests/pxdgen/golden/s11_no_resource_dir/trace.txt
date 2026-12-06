@@ -1,0 +1,3 @@
+ROOT FUNCTION_DECL sizes_len @FIXTURES@/s11_no_resource_dir/sizes.h:9:8
+ROOT FUNCTION_DECL sizes_ok @FIXTURES@/s11_no_resource_dir/sizes.h:10:6
+ROOT FUNCTION_DECL sizes_vlog @FIXTURES@/s11_no_resource_dir/sizes.h:11:6

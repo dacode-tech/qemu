@@ -1,0 +1,3 @@
+ROOT FUNCTION_DECL log_printf @FIXTURES@/s08_variadic_attr/log.h:8:6
+ROOT FUNCTION_DECL obj_new_props @FIXTURES@/s08_variadic_attr/log.h:10:7
+ROOT FUNCTION_DECL plain_variadic @FIXTURES@/s08_variadic_attr/log.h:11:6

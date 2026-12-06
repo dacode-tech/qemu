@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s03_scalar_whitelist",
+  "-P",
+  "@FIXTURES@/s03_scalar_whitelist",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s03_scalar_plain/out",
+  "@FIXTURES@/s03_scalar_whitelist/board.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "board.pxd": "a38331acefca2ef48302c47622b07559c8f556f899fcd8edaa6af0af9466c651"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 5,
+ "trace_sha256": "f43a08f6af5693e58b6cccd190440ef9843ca8a4033b661ca76454c6176e3187"
+}
