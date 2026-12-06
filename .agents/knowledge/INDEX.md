@@ -48,6 +48,7 @@
 | [`pyqemu-prototype`](patterns/pyqemu-prototype.md) | qemu-old prototype build, generated trees, manual fixes |
 | [`pxdgen-analysis`](patterns/pxdgen-analysis.md) | fork pipeline, defects, output shape, toolchain install |
 | [`pxdgen-contract`](patterns/pxdgen-contract.md) | U6 output contract, open choices, U7 fixture implications |
+| [`pxdgen-refactor-plan`](patterns/pxdgen-refactor-plan.md) | U52 recovered invocation, hand edits, re-run matrix, recursion/refactor plan |
 | [`renode-model`](patterns/renode-model.md) | machine definitions, SVD and Python peripheral reference |
 | [`qemu-esp-wifi-bt`](patterns/qemu-esp-wifi-bt.md) | Espressif Wi-Fi/Bluetooth and host bridging reference |
 

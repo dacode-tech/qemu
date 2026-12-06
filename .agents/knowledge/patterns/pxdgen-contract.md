@@ -18,8 +18,21 @@ authoritative.
 - This note signs nothing. The "Open choices" section is the list of
   decisions the user must settle; none may be implemented past.
 - Evidence is marked **O** (a command was run and the output seen) or
-  **I** (read from code). The probe scratch area is
-  `/tmp/opencode/u6-probe/`; it is evidence, not a deliverable.
+  **I** (read from code). The probe scratch areas are
+  `/tmp/opencode/u6-probe/` and `/tmp/opencode/u6b-probe/`; they are
+  evidence, not deliverables.
+
+## Layer scope
+
+- The generated `.pxd` tree is the **low-level** Cython layer:
+  `cdef extern` declarations for QEMU types and functions. It is not
+  the user-facing API.
+- Hand-written `.pyx`/`.py` classes and the QEMU initialization
+  sequence sit above it (E4, `qemu:U16`-`U20`). The generated layer
+  must expose the raw init functions and types those wrappers call; it
+  must not hide the lifetime or error rules the wrappers need.
+- This contract governs the generated layer only. The class API is a
+  separate design.
 
 ## Pinned inputs
 
@@ -31,9 +44,9 @@ toolchain, QEMU revision and flag list.
 | Generator | `/media/2TB/mouse/qemu/pxdgen` @ `246b7af` **plus** the uncommitted `src/pxdgen/cursors.py:121` edit (disables the `# F:` debug `yield`) |
 | Toolchain | LLVM/libclang 23.1.7 at `/media/2TB/mouse/qemu/toolchains/llvm-23.1.7`; matching Python bindings from the same tag |
 | Runner | `/media/2TB/mouse/qemu/toolchains/pxdgen-venv`: Python 3.14.4, Cython 3.3.2, `fork` start method |
-| QEMU | `pyqemu` @ `b0108ebe30`; `include/` identical in the `qemu-u51` build tree |
+| QEMU | `pyqemu` @ `4064636418`; `include/` identical in the `qemu-u51` build tree |
 | Build data | `qemu-u51/build-default` (arm-softmmu) for `config-host.h`, `qapi/`, `trace/` |
-| Flags | absolute header; `-p/-P` on `include`, repo root and build dir; `-I` clang resource dir, build, `qapi`, `trace`, host includes, glib, pixman; `-D CONFIG_SOFTMMU -D COMPILING_SYSTEM_VS_USER`; `-i qemu/osdep.h` |
+| Flags | two profiles; the minimal one is `run.sh` below, the recovered 2025 one is in the U52 note |
 
 The canonical probe invocation is `/tmp/opencode/u6-probe/run.sh`:
 
@@ -55,6 +68,24 @@ PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 \
 puts the 23.1.7 bindings and the fork's `src`/`scripts` on `sys.path`,
 and calls `_pxdgen.main()`; the fork has no `__main__`.
 
+### Profiles
+
+Two flag profiles are in play; which is canonical is open choice `0`.
+
+- **Minimal (U6):** the `run.sh` above. Clang resource dir explicit;
+  `-i qemu/osdep.h`; `-D CONFIG_SOFTMMU`; no `-r`, no `-w`.
+- **Recovered 2025 (`gen.sh`):** `-r -w` on `include`, build and
+  trace; the union of the current `rust/bindings/*-sys/wrapper.h` `-i`
+  set (38 headers); `-ipthread.h`; `-icpu.h`; `COMPILING_PER_TARGET`
+  and the target `CONFIG_*` defines. It reproduces the 2025 qemu-old
+  tree; it makes every pxd target-specific.
+
+The toolchain is part of the semantics, not just the spelling:
+libclang 23 returns the forward declaration as the canonical
+underlying type for `typedef struct S S; struct S { ... }`, where 21
+returns the definition. The 2025 tree used libclang 18.1.3 and PyPI
+clang 17.0.6 bindings. See the U52 note.
+
 ## Empirical basis
 
 The heavy probe ran the fork on 20 current QEMU headers in file mode and
@@ -68,18 +99,25 @@ and with `gcc -fsyntax-only` (no link, no runtime).
 - **O:** two runs with the same inputs are byte-identical. File mode
   and directory mode differ, and per-file output depends on the batch
   (`_pxdgen.py:139`); directory mode `-j 8` is stable on repeat.
-- **O:** a relative header path writes 0 B (`cursors.py:975`). An
-  absolute path is required. A missing clang resource dir still writes
-  a pxd (13,163 B) but with wrong types (`int` for `size_t`, `int` for
+- **O:** the U50 smoke test saw 0 B with a relative header path, but
+  the recovered profile does **not** reproduce it (`_pxdgen.py:132`
+  applies `abspath`; a path relative to the QEMU root produced full
+  output). Keep path resolution explicit and a fixture; do not state
+  "0 B" as a current defect. A missing clang resource dir still writes
+  a pxd (13,163 B) with wrong types (`int` for `size_t`, `int` for
   `bool`) and rc=0.
 - **O:** the consumer probe `p_cons2` (QOM root/unref, `object_new_with_props`
   with `&err` and a NULL sentinel, `error_get_pretty`/`error_free`,
   `object_class_get_list`) passes Cython and C. It needs no generated
   header beyond `qom/object.h`, `qemu/typedefs.h` and `qapi/error.h`.
-- **O:** `Object`, `ObjectClass` and `Property` fields are unusable: the
-  same file emits a leading opaque `ctypedef struct Object: pass`
-  (`object.pxd:12`) before the full definition (`object.pxd:81`), and
-  Cython binds the first. `qdev-properties.pxd` has the same shape.
+- **O:** `Object`, `ObjectClass` and `Property` fields are unusable on
+  libclang 23: the same file emits a leading opaque
+  `ctypedef struct Object: pass` (`object.pxd:12`) before the full
+  definition (`object.pxd:81`), and Cython binds the first. This is a
+  libclang >= 22 TagType change: `utt.get_declaration()` returns the
+  forward declaration where 21 returns the definition. Fix with
+  `get_definition()` (U52 F1). `qdev-properties.pxd` has the same
+  shape.
 - **O:** cross-module same-name structs are accepted by Cython 3.3.2:
   `hr.Object*` and `qo.Object*` interchange, and `qemu.typedefs.Object*`
   equals `qom.object.Object*` in a call. This corrects the inferred
@@ -97,16 +135,38 @@ and with `gcc -fsyntax-only` (no link, no runtime).
 - **O:** `target/arm/cpu.h` emits `ctypedef struct struct (unnamed at
   /media/2TB/.../cpu.h:775:5)`, leaking an absolute host path and
   failing Cython with a syntax error.
-- **O:** `hw/core/boards.h`, `hw/core/cpu.h`, `hw/core/qdev.h`,
-  `hw/core/sysbus.h`, `system/memory.h`, `qemu/main-loop.h` and
-  `monitor/monitor.h` do not cimport cleanly (dotted struct tags,
-  elaborated `struct X *` parameters, `IRQState`, `Clock`, `Monitor`,
-  `__int128`).
+- **O:** under the minimal profile, `hw/core/boards.h`,
+  `hw/core/cpu.h`, `hw/core/qdev.h`, `hw/core/sysbus.h`,
+  `system/memory.h`, `qemu/main-loop.h` and `monitor/monitor.h` do not
+  cimport cleanly. Under the recovered profile `qemu/main-loop.h` and
+  `monitor/monitor.h` pass; `boards.h`, `target/arm/cpu.h` and
+  `memory.h` still fail (`ram_addr_t`/`hwaddr`, anonymous-record
+  spelling, `__int128`). The full matrix is in the U52 note.
 - **O:** macro output with `-f defines` is only usable for integers,
   hex and floats. Strings and expressions become `const int` with no
   value; function-like macros become `const int F(...)`; the C compile
   fails when a string macro is used. Unknown `-f` values are ignored
   silently.
+- **O:** two parallel runs into one `-o` crash with `FileExistsError`
+  (TOCTOU at `_pxdgen.py:76-77` and `:300-301`).
+
+### Recovered 2025 profile (U52)
+
+- **O:** the operative command was `python/pyqemu/gen.sh`, not the
+  stale `README.md` copy; it used `-r -w`, the `rust/wrapper.h` `-i`
+  set and `-icpu.h`, with libclang 18.1.3 and the 17.0.6 bindings.
+- **O:** exactly one generated file was hand-edited:
+  `qemu/hw/boards.pxd`, with two hunks — the missing `ram_addr_t` and
+  `hwaddr` scalar typedefs, and the dotted `MachineState.NVDIMMState`
+  tag. Both are generator defects and both are reproduced by the
+  recovered profile; `README.md:113-114` names exactly them.
+- **O:** the recovered profile clears the `main-loop.h` and
+  `monitor/monitor.h` cimport failures; `boards.h` and
+  `target/arm/cpu.h` persist; `memory.h` changes failure class.
+- **I:** the scalar-typedef drop is the gap at `cursors.py:1252-1273`
+  and `:1169-1175`; the dotted tag is `utils.py:366-409`.
+- The 2025 tree is not canonical. Its two edits are the first U7
+  expected-failure cases and the first U8 regression proof.
 
 ## Contract
 
@@ -124,8 +184,11 @@ acceptance criterion.
 - The output contains no absolute host path, in an include string, a
   type name or a comment. **Violated** (`unnamed at <path>`; the `# F:`
   line at HEAD also leaks paths and hash seeds).
-- Input headers must be absolute; the generator must reject a relative
-  path instead of writing 0 B. **Violated** (0 B, rc=0).
+- Path resolution must be explicit and reproducible: the header path,
+  the `-p`/`-P` roots and the cwd are recorded, and a relative input
+  must either resolve deterministically or be rejected with a
+  diagnostic. The 0 B case from U50 did not reproduce under the
+  recovered profile; keep a fixture. **Open until pinned.**
 
 ### 2. Include strings
 
@@ -139,7 +202,10 @@ acceptance criterion.
 
 - A C type is one Cython type across the tree. A pointer to it is
   usable wherever the header is cimported, and its fields are visible
-  in its defining module. **Violated** (opaque-first self-shadow).
+  in its defining module. **Violated** on libclang >= 22 (the
+  opaque-first self-shadow; 21 passes). The cause is the TagType
+  canonical-declaration change, not the forward-declaration style;
+  fix with `get_definition()`.
 - An elaborated `struct X *` reference must resolve to a declared `X`;
   it must not become `Outer.X` or be dropped. **Violated.**
 - `typedef struct X X` yields a forward declaration plus a usable
@@ -196,6 +262,8 @@ acceptance criterion.
 - Same generator state, toolchain, QEMU revision, flags, header batch
   and absolute path produce byte-identical output. Different batches
   must not change a file. **Partially violated** (batch-dependent).
+- Concurrent runs must not race on one output directory. **Violated**
+  (`FileExistsError`, `_pxdgen.py:76-77`, `:300-301`).
 - The generator records its own inputs in a manifest next to the tree.
 
 ### 9. Generated tree is an output
@@ -210,12 +278,26 @@ acceptance criterion.
 These block implementation. Each option is listed with its evidence and
 tradeoff; none is chosen here.
 
+### 0. Canonical flag profile (blocks U7/U8)
+
+1. **Minimal U6 profile:** the `run.sh` flags; general, but leaves
+   `main-loop.h` and `monitor.h` failing until F7/F2.
+2. **Recovered 2025 profile:** `-r -w`, the `rust/wrapper.h` `-i` set,
+   `-icpu.h`, target defines. Reproduces the working 2025 tree, but
+   every pxd becomes target-specific and the `-i` context is large.
+3. **Hybrid:** the minimal profile for the target-independent tree and
+   the recovered profile only for target headers. Needs a split rule.
+
+This choice fixes what "golden" means in U7 and which defects U8 must
+fix first.
+
 ### a. Cross-header type identity (blocks U7/U12)
 
 1. **Local opaque re-declarations (current).** Cython 3.3.2 accepts
    same-name structs across modules, so pointers work today. Needs the
-   self-shadow fix, elaborated-tag handling and duplicate-scalar
-   cleanup. Relies on an undocumented Cython behaviour; pin Cython.
+   F1 self-shadow fix, F4 elaborated-tag handling and F3
+   duplicate-scalar cleanup. Relies on an undocumented Cython
+   behaviour; pin Cython.
 2. **Transitive cimports** (the pre-`246b7af` style). One canonical
    declaration. Risks import cycles; the prototype's 982 "not a type
    identifier" errors came from this style (`pyqemu-prototype.md:190`).
@@ -256,7 +338,9 @@ its constants, and it currently produces no file without `-f defines`.
 
 QOM ref/unref, borrowed `Object *` and the GIL boundary must all be
 covered; the pyqemu skill forbids a high-level wrapper that hides an
-ownership rule the low-level API requires.
+ownership rule the low-level API requires. The stated layer split
+(generated pxd = low-level, classes above) points at options 1 or 2;
+confirm before implementing.
 
 ### d. Error handling (blocks U13)
 
@@ -270,12 +354,16 @@ ownership rule the low-level API requires.
 Also decide whether `&error_fatal`/`&error_abort` may be reachable from
 Python at all; they `exit()` or `abort()` (`pyqemu-prototype.md:135`).
 The consumer probe uses a local `Error *`, a NULL sentinel and
-`error_get_pretty`/`error_free`; that shape works today.
+`error_get_pretty`/`error_free`; that shape works today. The layer
+split suggests options 1 or 2; the generated pxd must not emit
+`except` clauses without a shim.
 
 ### e. Manual deviations (blocks U8/U9)
 
 1. Encode every fix in the generator; zero hand edits. Matches the D2
-   spirit, costs generator work for every case.
+   spirit, costs generator work for every case. The 2025 tree needed
+   exactly two such fixes, both reproducible generator defects, which
+   is evidence for this option.
 2. A patch/overlay directory applied after generation, reviewed and
    pinned by the fixtures.
 3. A sidecar hand pxd per module that overrides or extends
@@ -298,6 +386,9 @@ and the GPLv3 tool is part of this choice, not a settled fact.
    Build-time generation makes pxdgen and the pinned libclang a build
    dependency; that is a new external dependency and needs an explicit
    user decision.
+4. The recovered profile includes `-icpu.h` and target `-I`, so every
+   pxd is target-specific. Either accept per-target trees or split the
+   target-independent and target-dependent headers (choice 0).
 
 ### g. Lower-stakes decisions
 
@@ -314,17 +405,16 @@ and the GPLv3 tool is part of this choice, not a settled fact.
 
 The prototype init sequence compiles and C-compiles today for
 `qom.object`, `qemu.typedefs`, `qapi.error` and the init headers
-(`p_cons2`). The minimum binding is blocked by:
+(`p_cons2`). The hand-written class layer needs the raw init functions
+(`qemu_init_subsystems`, `module_call_init`, `qemu_init_main_loop`,
+`cpu_timers_init`, `trace_init_*`, `error_init`, `qemu_init_exec_dir`,
+`os_setup_limits`), plus the types below.
 
-- `Object`/`ObjectClass`/`Property` field access (open choice a plus
-  the self-shadow fix);
-- `qemu/main-loop.h` (`MemReentrancyGuard` from an elaborated
-  parameter);
-- `hw/core/boards.h` (`MachineState.NVDIMMState*` dotted tag);
-- `monitor/monitor.h` (`Monitor` is only a commented typedef);
-- `target/arm/cpu.h` (absolute-path `unnamed at` type);
-- `system/memory.h` (`__int128`).
-
+Under the minimal profile the blockers are field access, `main-loop.h`,
+`boards.h`, `monitor.h`, `target/arm/cpu.h` and `memory.h`. Under the
+recovered profile `main-loop.h` and `monitor.h` pass; the remaining
+blockers are `boards.h` (F3/F4), `target/arm/cpu.h` (F5) and
+`memory.h` (F3/F6), plus Object field access on libclang >= 22 (F1).
 These are the first U8 fixes and the first U7 expected-failure cases.
 
 ## Fixture implications for U7
@@ -333,9 +423,16 @@ These are the first U8 fixes and the first U7 expected-failure cases.
   `hw/core/register.h`, `hw/core/registerfields.h` (with `-f defines`),
   `hw/core/qdev.h`, `hw/core/qdev-properties.h`, `hw/core/boards.h`,
   `system/memory.h`, `exec/memattrs.h`, `qemu/main-loop.h`,
-  `monitor/monitor.h`, `trace/control.h`, `target/arm/cpu.h`, plus one
-  synthetic C header for bitfields, anonymous members, variadics and
-  function pointers.
+  `monitor/monitor.h`, `trace/control.h`, `target/arm/cpu.h`, plus
+  synthetic C headers for bitfields, anonymous members, variadics,
+  function pointers, and the five U52 cases: two-file
+  typedef/definition, opaque typedef with no definition, scalar
+  typedef in a whitelisted header, tag first declared inside a struct,
+  prototype-scope tag.
+- Two profiles (choice `0`) on the pinned toolchain; optionally a
+  21.1.8 lane to separate toolchain regressions (new dependency, user
+  call). A trace-capture harness and a byte-identical old-vs-new check
+  for every refactor stage.
 - Each golden pins: the fork commit and the `cursors.py:121` working-tree
   state (content or patch hash), libclang 23.1.7 and matching bindings,
   Cython 3.3.2, Python 3.14.4 with `fork`, the QEMU revision, the
@@ -353,7 +450,9 @@ These are the first U8 fixes and the first U7 expected-failure cases.
 
 - rc=0 does not mean success: a fatal clang diagnostic writes a wrong
   pxd and exits 0.
-- A relative header path silently writes 0 B.
+- A relative header path produced 0 B in the U50 smoke test but did
+  not reproduce under the recovered profile; keep path resolution
+  explicit and a fixture.
 - The clang resource dir must be passed explicitly, or `stdarg.h` is not
   found and the types are wrong.
 - The C compile always needs `-include qemu/osdep.h`.
@@ -362,23 +461,39 @@ These are the first U8 fixes and the first U7 expected-failure cases.
 - Do not commit generated pxds; do not copy GPLv3 pxdgen code into QEMU.
 - The probe used a build dir from the modified `qemu-u51` worktree;
   U7 must use a clean configured tree or record the configuration.
+- The 2025 invocation is `gen.sh`, not the README copy; `-icpu.h`
+  force-includes `target/arm/cpu.h` and makes every pxd
+  target-specific.
+- The only 2025 hand edits are `hw/boards.pxd:6-7` and `:286`; both
+  are generator defects reproduced by the recovered profile.
+- Two parallel runs into one `-o` crash with `FileExistsError`.
+- libclang 21 and 23 disagree on the canonical underlying
+  declaration; the toolchain is part of the contract's semantics.
 
 ## Review checklist
 
-1. Choose a–f (g can be deferred to U8 if the requirement list is
-   accepted). In particular: type identity, macro policy, ownership,
-   error convention and deviation location.
-2. Confirm the contract requirements, or name the ones to relax.
-3. Confirm the U7 header set and whether `-f defines` is in the first
-   batch.
-4. Confirm that the two stale inferred claims in
+1. Choose `0` (canonical profile) and a–f (g can be deferred to U8 if
+   the requirement list is accepted). In particular: the profile,
+   toolchain lane, type identity, macro policy, ownership/error
+   ownership, deviation location and layout.
+2. Confirm the layer split: generated `.pxd` is low-level; the classes
+   and init sequence are the hand-written consumer.
+3. Confirm the contract requirements, or name the ones to relax.
+4. Confirm the U7 header set, the two-profile matrix and whether
+   `-f defines` is in the first batch.
+5. Confirm that the two stale inferred claims in
    `pxdgen-analysis.md` (cross-module identity at :233; blanket
    variadic loss at :219) are superseded by this note.
+6. Approve the U52 refactor stages R0-R7 and the U8 fix order; note
+   that F3 waits on choice `a`.
 
 ## References
 
 - `.agents/knowledge/patterns/pxdgen-analysis.md` — baseline analysis;
   two claims superseded above.
+- `.agents/knowledge/patterns/pxdgen-refactor-plan.md` — U52: recovered
+  invocation, hand-edit evidence, re-run matrix, recursion map and
+  refactor stages.
 - `.agents/knowledge/patterns/pyqemu-prototype.md` — prototype build,
   manual fixes, cycle and `error_fatal` evidence.
 - `.agents/decisions.md` — `qemu:D2`.
