@@ -218,6 +218,10 @@ role.
 
 ## Upstream and dependency boundary
 
+- **Scope (user, 2026-12-06):** this is a fork; upstream QEMU submission
+  of the build-system changes is deferred and out of scope for the
+  pyqemu work. The wrapper and Meson block are accepted for the fork;
+  upstream-facing polish is postponed.
 - Any new option is a configure-visible interface (`--enable-*`) and an
   upstream `meson.build` change; the `python_bindings` precedent is
   local, not upstream.
