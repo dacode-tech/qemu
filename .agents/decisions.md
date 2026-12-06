@@ -5,7 +5,7 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions as of 2026-12-05:
+Open decisions as of 2026-12-06:
 
 | Store id | Decision | Gates | Recommendation (draft) |
 |---|---|---|---|
@@ -53,6 +53,32 @@ implements SVD parsing and register-map generation. The design input is
 already recorded in `.agents/knowledge/patterns/renode-model.md`
 ("User intent for SVD") and in the `qemu:U22` body. U21 remains gated
 by U3 (user review) and U5 (synthesis) in the store.
+
+## D10 — pxdgen target, generation policy and refactor shape
+Store: qemu:D10
+Signed: 2026-12-06, user
+Resolution: Target LLVM/clang 23.1.7, the latest upstream stable.
+Generated .pxd files are never hand-edited: any required hand-made
+struct or defining declaration is traced to the generator gap and fixed
+in pxdgen; the two 2025 `hw/boards.pxd` edits become regression fixtures.
+Derive the preprocessor/compile flag set from the QEMU Meson build per
+target, not from hand-maintained profiles. Refactor pxdgen's declaration
+collection to an iterative worklist/explicit stack; keep only bounded
+structural renderers recursive unless separately decided.
+On sign-off: U53 derives the per-target flags from Meson; U7 builds the
+goldens on 23.1.7; U8 runs R1-R7 (behaviour-preserving) then F1-F9. The
+21 lane is not taken unless separately requested.
+
+## D11 — Layer boundary: raw generated pxd, wrapper-owned lifetime and errors
+Store: qemu:D11
+Signed: 2026-12-06, user
+Resolution: The generated .pxd tree stays raw Cython declarations.
+Lifetime tracking (QOM ref/unref, borrowed pointers, GIL) and error
+conversion (`Error **`, return conventions, no `error_fatal`/`error_abort`
+reachable from Python) live in the hand-written wrapper layer above it.
+On sign-off: U12/U13 expose the raw declarations; U16-U19 implement the
+wrappers. This is the first approach to validate; D8 (high-level API
+shape) remains open.
 
 Format for a signed decision:
 

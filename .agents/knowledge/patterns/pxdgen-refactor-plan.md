@@ -1,6 +1,6 @@
 # pxdgen refactor plan from qemu-old's tree and invocation
 
-Store: `qemu:U52` · Epic: E2 · Status: draft for user review · 2026-12-06
+Store: `qemu:U52` · Epic: E2 · Status: draft; D10/D11 applied, choices a/b/f/g open · 2026-12-06
 
 ## When to Use
 
@@ -21,8 +21,8 @@ plan. It is a local design record; QEMU policy stays authoritative.
 - The generated layer must expose the raw init functions and types the
   wrappers call (`qemu_init_subsystems`, `module_call_init`,
   `qemu_init_main_loop`, `object_get_root`, `error_*` and friends).
-  Lifetime and error conventions for the wrappers remain open choice
-  `c`/`d` in the contract; the generated layer must not hide them.
+  D11: the generated layer stays raw; the wrappers own lifetime and
+  error conventions.
 
 ## Recovered qemu-old invocation
 
@@ -118,9 +118,11 @@ Profiles: **U23** = the U6 probe flags with 23.1.7; **U21** = the same
 with the 17.0.6 bindings + libclang 21; **R23** = the recovered `gen.sh`
 flags adapted to the current tree with 23.1.7; **R21** = recovered
 flags with 21. The R adaptation uses the union of the current
-`rust/bindings/*-sys/wrapper.h` `-i` set (38 headers), `-ipthread.h`,
+`rust/bindings/*-sys/wrapper.h` `-i` set (37 unique headers, U53
+correction), `-ipthread.h`,
 `-icpu.h`, `COMPILING_PER_TARGET`, `CONFIG_TARGET`/`DEVICES`, and
-`-r -w` on `include`, build and trace. Data:
+`-r -w` on `include`, build and trace. The union is 37 unique includes;
+U53 records the correction. Data:
 `qemu-u51/build-default` (`include/` identical to this checkout).
 
 | Header | U23 | R23 | Verdict |
@@ -150,6 +152,18 @@ flags with 21. The R adaptation uses the union of the current
 - **O:** R23 has no clang errors/fatals on the 8 headers; the
   unconditional `Skip in_imports=...` stdout from `cursors.py:1227`
   remains for `boards.h` and `memory.h`.
+
+### U53: Meson-derived flags
+
+U53 derived the build include paths and defines from Meson's
+`compile_commands.json`. On the key headers that set is byte-identical
+to the U6 U23 profile; the R23 differences in the matrix above come
+from `-r -w`, the forced `-i` set and `COMPILING_PER_TARGET`, not
+build flags. The build has five compile classes; the class per tree is
+open. The current `rust/bindings/*-sys/wrapper.h` union is 37 unique
+includes, not 38; it changes only `qemu/main-loop.h`, and
+`-i qemu/mem-reentrancy.h` alone is sufficient. `-icpu.h` is not
+needed for the key headers.
 
 Root causes:
 
@@ -224,7 +238,9 @@ children in reverse order).
 
 ## Refactor plan
 
-The design is a proposal, not a decision.
+D10 signs the iterative worklist approach; the stage details remain a
+proposal. R0's goldens use the Meson-derived profile from U53, not the
+historical recovered flags.
 
 Visit item type: `Visit(cursor, parent, import_parent, depth)` or
 `Finish(label, cursor, parent, import_parent, decl, utt_decl)`; push
@@ -299,7 +315,9 @@ U8 fixes after the stages:
 - **F5** anonymous records: `is_anonymous()` naming/hoisting; never
   `Type.spelling` `unnamed at <abs path>`.
 - **F6** `__int128`/host-ABI mapping.
-- **F7** prototype-scope tags opaque, or the `-i` context documented.
+- **F7** prototype-scope tags opaque, or the `-i` context documented;
+  U53: `-i qemu/mem-reentrancy.h` is sufficient for `main-loop.h`, and
+  `-icpu.h` is not needed.
 - **F8** rc on fatal diagnostics, stderr-only prints, makedirs race.
 - **F9** remaining contract items (`G_GNUC_PRINTF` variadic, macros).
 
@@ -310,32 +328,39 @@ U8 fixes after the stages:
   relative-path claim; split the cimport failures by profile; add the
   two hand-edit cases as fixtures; scope the contract to the low-level
   layer.
-- **U7:** a 2-profile matrix (U6 minimal, recovered) on the pinned
-  toolchain; optionally a 21 lane to separate toolchain regressions
-  (new dependency, user's call). Add synthetic cases: two-file
+- **U7:** the Meson-derived per-target profile (D10) on 23.1.7; the U6
+  minimal and recovered profiles remain as historical comparison
+  goldens. No 21 lane. Add synthetic cases: two-file
   typedef/definition; opaque typedef with no definition; scalar
   typedef in a whitelisted header; tag first declared inside a struct;
   prototype-scope tag. Add a trace-capture harness and a
   `-f defines` fixture.
-- **U8:** R1-R7 first, then F1/F2/F4/F5; F3 waits on decision `a`.
-  The two 2025 hand edits become the regression that they are no
-  longer needed.
+- **U8:** R1-R7 first (iterative declaration collection), then
+  F1/F2/F4/F5; F3 waits on decision `a`. Generated files are never
+  hand-edited; the two 2025 hand edits become the regression that they
+  are no longer needed.
 
 ## Open decisions
 
-1. **Canonical flag profile:** the U6 minimal profile or the recovered
-   `gen.sh` profile (`-r -w`, the `-i` set, `-icpu.h`). The recovered
-   one makes every pxd target-specific and reproduces the 2025 tree;
-   the minimal one is more general but needs F7/`-i` context.
-2. **Toolchain:** stay on 23.1.7 and fix F1, or also keep a 21 lane.
-3. **Structural recursion:** keep `block()`/`full_type_repr` recursive
-   (proposed) or convert them too.
+1. ~~**Canonical flag profile**~~ — resolved by D10: derive it from the
+   QEMU Meson build per target (U53). The recovered `gen.sh` profile is
+   the input to that derivation, not the target.
+2. ~~**Toolchain**~~ — resolved by D10: 23.1.7 only; no 21 lane unless
+   separately requested.
+3. **Structural recursion:** D10 makes declaration collection
+   iterative. Whether `block()`/`full_type_repr` also become loops is
+   still open; they are bounded structural renderers.
 4. **Error/rc semantics (F8):** change the exit-on-fatal behaviour now
    or keep it behind a flag.
-5. **U6 open choices `a`-`f`:** type identity (F3 depends on it),
-   macros, ownership/error ownership (the layer split above implies
-   the wrappers unless the contract says otherwise), deviation
-   location, layout/build placement.
+5. **U6 open choices:** `a` (type identity; F3 depends on it), `b`
+   (macros), `f` (layout/build placement), `g`. `c`/`d` are resolved
+   by D11 (wrappers) and `e` by D10 (generator fixes only).
+6. **Compile class per tree and flag delivery:** U53 found five
+   classes and pxdgen CLI limits. Choose the class per tree and
+   whether U8 adds `--clang-arg`.
+7. **U9 integration and build dependency:** script reading
+   `compile_commands.json`, Meson `custom_target`, or a configure-time
+   flags file; whether pxdgen/libclang become build dependencies.
 
 ## Unknowns
 

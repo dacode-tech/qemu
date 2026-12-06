@@ -1,6 +1,6 @@
 # pxdgen output contract
 
-Store: `qemu:U6` · Epic: E2 · Status: draft for user review · 2026-12-06
+Store: `qemu:U6` · Epic: E2 · Status: draft; D10/D11 signed, choices a/b/f/g open · 2026-12-06
 
 ## When to Use
 
@@ -15,6 +15,11 @@ authoritative.
 - `qemu:D2` is signed: the modified fork remains an external
   GPL-3.0-or-later tool; generated `.pxd` files are build artifacts;
   no pxdgen code is vendored into QEMU.
+- `qemu:D10` and `qemu:D11` were signed 2026-12-06: target clang
+  23.1.7, no hand edits, Meson-derived per-target flags, iterative
+  declaration collection; the generated pxd stays raw and the
+  hand-written wrappers own lifetime and errors. See
+  `.agents/decisions.md`.
 - This note signs nothing. The "Open choices" section is the list of
   decisions the user must settle; none may be implemented past.
 - Evidence is marked **O** (a command was run and the output seen) or
@@ -46,7 +51,7 @@ toolchain, QEMU revision and flag list.
 | Runner | `/media/2TB/mouse/qemu/toolchains/pxdgen-venv`: Python 3.14.4, Cython 3.3.2, `fork` start method |
 | QEMU | `pyqemu` @ `4064636418`; `include/` identical in the `qemu-u51` build tree |
 | Build data | `qemu-u51/build-default` (arm-softmmu) for `config-host.h`, `qapi/`, `trace/` |
-| Flags | two profiles; the minimal one is `run.sh` below, the recovered 2025 one is in the U52 note |
+| Flags | Meson-derived include paths and defines from `compile_commands.json` (D10, U53); the `-r`/`-w`/`-i` context is separate |
 
 The canonical probe invocation is `/tmp/opencode/u6-probe/run.sh`:
 
@@ -70,7 +75,15 @@ and calls `_pxdgen.main()`; the fork has no `__main__`.
 
 ### Profiles
 
-Two flag profiles are in play; which is canonical is open choice `0`.
+D10 fixes the target and the flag source: LLVM/clang 23.1.7 only, and
+the include paths/defines come from Meson's `compile_commands.json`
+(written at configure time; no build needed). U53 shows five compile
+classes per target, so "the per-target flags" is not one set; the
+class per tree is part of open choice f. The derived set is
+byte-identical to the minimal U6 profile; the recovered 2025
+differences come from `-r -w`, the forced `-i` set and
+`COMPILING_PER_TARGET`, not build flags. The two profiles below are
+historical comparison inputs.
 
 - **Minimal (U6):** the `run.sh` above. Clang resource dir explicit;
   `-i qemu/osdep.h`; `-D CONFIG_SOFTMMU`; no `-r`, no `-w`.
@@ -268,28 +281,33 @@ acceptance criterion.
 
 ### 9. Generated tree is an output
 
-- Never hand-edit a generated tree and call it source. A deviation is
-  either a generator fix, an overlay applied after generation, or a
-  sidecar file; the choice and its location are open (e).
+- Never hand-edit a generated tree and call it source. D10 fixes the
+  policy: every required declaration is generated; the 2025
+  `hw/boards.pxd` edits are regression fixtures.
 - The generated tree is not committed as source (D2).
+
+### 10. Build flags
+
+- The generator must accept the build's preprocessing flag set, either
+  through a complete mapping or a `--clang-arg` passthrough. The
+  current CLI accepts only `-I`, `-D`, `-i`, `-x`, `-P`;
+  `-isystem`, `-include`, `-std`, `-O*`, `-m*`, `-U` and joined forms
+  are misparsed or rejected. **Violated** (U53).
+- The flag source is Meson's `compile_commands.json`; the class per
+  tree is open choice f. The `-r`/`-w` and `-i` context is recorded
+  separately, not smuggled into the build flags.
 
 ## Open choices for the user
 
-These block implementation. Each option is listed with its evidence and
-tradeoff; none is chosen here.
+The remaining open choices block implementation. Each option is listed
+with its evidence and tradeoff; the resolved ones are marked.
 
-### 0. Canonical flag profile (blocks U7/U8)
+### 0. Canonical flag profile (resolved: D10)
 
-1. **Minimal U6 profile:** the `run.sh` flags; general, but leaves
-   `main-loop.h` and `monitor.h` failing until F7/F2.
-2. **Recovered 2025 profile:** `-r -w`, the `rust/wrapper.h` `-i` set,
-   `-icpu.h`, target defines. Reproduces the working 2025 tree, but
-   every pxd becomes target-specific and the `-i` context is large.
-3. **Hybrid:** the minimal profile for the target-independent tree and
-   the recovered profile only for target headers. Needs a split rule.
-
-This choice fixes what "golden" means in U7 and which defects U8 must
-fix first.
+D10: derive the flag set from the QEMU Meson build per target. The
+minimal and recovered profiles are historical comparison inputs; U53
+produces the extraction procedure and U7 pins the result. No 21 lane
+unless separately requested.
 
 ### a. Cross-header type identity (blocks U7/U12)
 
@@ -302,9 +320,9 @@ fix first.
    declaration. Risks import cycles; the prototype's 982 "not a type
    identifier" errors came from this style (`pyqemu-prototype.md:190`).
    Needs a cycle-breaking rule.
-3. **Hand-written common pxd** for `qemu/typedefs.h` plus glib/libc
-   scalars, cimported everywhere. Stable identity for a small surface;
-   manual drift against the header.
+3. ~~**Hand-written common pxd**~~ — excluded by D10: no hand-made
+   declarations in the generated layer. A generated `qemu/typedefs.pxd`
+   is option 4.
 4. **Hybrid:** generate `qemu/typedefs.pxd` once and use opaque
    declarations elsewhere.
 
@@ -313,7 +331,8 @@ by a hand layer, and what U7's goldens must prove.
 
 ### b. Macro emission (blocks U7/U8)
 
-1. No macros; a hand pxd for the constants actually needed.
+1. ~~No macros; a hand pxd for the constants actually needed.~~
+   Excluded by D10; the constants must be generated or omitted.
 2. `-f defines` restricted to integer/hex/float, with the rest dropped
    and reported.
 3. Typed emission: strings as `const char*`, function-like macros from
@@ -324,7 +343,11 @@ by a hand layer, and what U7's goldens must prove.
 `hw/core/registerfields.h` is the forcing case: the register API needs
 its constants, and it currently produces no file without `-f defines`.
 
-### c. Ownership and lifetime (blocks U12/U13)
+### c. Ownership and lifetime (resolved: D11 — wrapper layer)
+
+D11: the generated pxd stays raw; the hand-written wrapper layer owns
+ref/unref, borrowed pointers and the GIL. The options below are
+historical; revisit if the first binding shows otherwise.
 
 1. Not in the pxd; the hand-written wrapper documents ownership per
    API. Simplest, but the low-level API then hides the rule.
@@ -342,7 +365,11 @@ ownership rule the low-level API requires. The stated layer split
 (generated pxd = low-level, classes above) points at options 1 or 2;
 confirm before implementing.
 
-### d. Error handling (blocks U13)
+### d. Error handling (resolved: D11 — wrapper layer)
+
+D11: the wrapper layer owns `Error **` conversion and return
+conventions; `error_fatal`/`error_abort` must not be reachable from
+Python. The options below are historical.
 
 1. Wrapper-only: no Cython `except` clauses in generated code.
 2. A convention table in the hand layer: which functions set `Error **`,
@@ -358,7 +385,12 @@ The consumer probe uses a local `Error *`, a NULL sentinel and
 split suggests options 1 or 2; the generated pxd must not emit
 `except` clauses without a shim.
 
-### e. Manual deviations (blocks U8/U9)
+### e. Manual deviations (resolved: D10 — generator fixes only)
+
+D10: generated files are never hand-edited; every required declaration
+is traced to the generator gap and fixed in pxdgen. The 2025
+`hw/boards.pxd` edits are regression fixtures. The options below are
+historical.
 
 1. Encode every fix in the generator; zero hand edits. Matches the D2
    spirit, costs generator work for every case. The 2025 tree needed
@@ -375,6 +407,16 @@ reviewable). The licence of generated text derived from QEMU headers
 and the GPLv3 tool is part of this choice, not a settled fact.
 
 ### f. Layout and build placement (blocks U9/U12)
+
+The flag source is fixed by D10 (Meson per target); U53 shows five
+compile classes and no single per-target set. The remaining questions
+are the class per tree, the flag delivery and where generation runs.
+U53 adds: the compile class (common/system/system_arm/per-target, or a
+hybrid tree plus target overlay); the flag delivery (the current
+`-I`/`-D` mapping or a `--clang-arg` passthrough in U8); and the U9
+integration (script reading `compile_commands.json`, Meson
+`custom_target`, or a configure-time flags file). The build-dependency
+question is part of the last.
 
 1. Mirror `include/` as the current tree does, or use a package prefix.
    The prototype hit a `qemu` name clash with QEMU's own
@@ -429,10 +471,14 @@ These are the first U8 fixes and the first U7 expected-failure cases.
   typedef/definition, opaque typedef with no definition, scalar
   typedef in a whitelisted header, tag first declared inside a struct,
   prototype-scope tag.
-- Two profiles (choice `0`) on the pinned toolchain; optionally a
-  21.1.8 lane to separate toolchain regressions (new dependency, user
-  call). A trace-capture harness and a byte-identical old-vs-new check
+- The Meson-derived per-target profile (D10) on 23.1.7; the minimal and
+  recovered profiles are historical comparison goldens. No 21 lane
+  (D10). A trace-capture harness and a byte-identical old-vs-new check
   for every refactor stage.
+- The five compile classes (common, system, system_arm, common_arm,
+  per-target) and the class-per-tree choice; pin the anchor TU and the
+  full flag mapping. Include the argparse traps (`-pthread`,
+  `-isystem`, `-std`) as fixtures for the flag-delivery change.
 - Each golden pins: the fork commit and the `cursors.py:121` working-tree
   state (content or patch hash), libclang 23.1.7 and matching bindings,
   Cython 3.3.2, Python 3.14.4 with `fork`, the QEMU revision, the
@@ -464,28 +510,37 @@ These are the first U8 fixes and the first U7 expected-failure cases.
 - The 2025 invocation is `gen.sh`, not the README copy; `-icpu.h`
   force-includes `target/arm/cpu.h` and makes every pxd
   target-specific.
+- `compile_commands.json` is written at configure time; no build is
+  needed. There are five compile classes, not one per-target set; a
+  wrong class can emit poisoned identifiers and still write identical
+  output with rc=0.
+- pxdgen misparses `-pthread`, `-isystem`, `-std`, `-m*`, `-U` and
+  joined forms; flags must be mapped or passed through `--clang-arg`.
 - The only 2025 hand edits are `hw/boards.pxd:6-7` and `:286`; both
   are generator defects reproduced by the recovered profile.
 - Two parallel runs into one `-o` crash with `FileExistsError`.
 - libclang 21 and 23 disagree on the canonical underlying
-  declaration; the toolchain is part of the contract's semantics.
+  declaration; 23.1.7 is the target and 21 is a historical comparison
+  only.
 
 ## Review checklist
 
-1. Choose `0` (canonical profile) and a–f (g can be deferred to U8 if
-   the requirement list is accepted). In particular: the profile,
-   toolchain lane, type identity, macro policy, ownership/error
-   ownership, deviation location and layout.
-2. Confirm the layer split: generated `.pxd` is low-level; the classes
-   and init sequence are the hand-written consumer.
+1. Remaining open choices: `a` (type identity; a3 excluded), `b`
+   (macros; b1 excluded), `f` (layout/build placement) and `g`.
+2. D10/D11 are applied: 23.1.7 only, Meson-derived flags, no hand
+   edits, raw pxd with wrapper-owned lifetime/errors, iterative
+   declaration collection.
 3. Confirm the contract requirements, or name the ones to relax.
-4. Confirm the U7 header set, the two-profile matrix and whether
-   `-f defines` is in the first batch.
+4. Confirm the U7 header set, the Meson-derived profile and the five
+   U52 synthetic cases.
 5. Confirm that the two stale inferred claims in
    `pxdgen-analysis.md` (cross-module identity at :233; blanket
    variadic loss at :219) are superseded by this note.
-6. Approve the U52 refactor stages R0-R7 and the U8 fix order; note
-   that F3 waits on choice `a`.
+6. Approve the U52 refactor stages R0-R7 and the U8 fix order; F3
+   waits on choice `a`.
+7. Choose the compile class per tree, the flag delivery (mapping vs
+   `--clang-arg`) and the U9 integration option, including whether
+   pxdgen/libclang may become a build dependency.
 
 ## References
 
@@ -494,9 +549,11 @@ These are the first U8 fixes and the first U7 expected-failure cases.
 - `.agents/knowledge/patterns/pxdgen-refactor-plan.md` — U52: recovered
   invocation, hand-edit evidence, re-run matrix, recursion map and
   refactor stages.
+- `.agents/knowledge/patterns/pxdgen-meson-flags.md` — U53: flag source,
+  compile classes, derived set and U9 options.
 - `.agents/knowledge/patterns/pyqemu-prototype.md` — prototype build,
   manual fixes, cycle and `error_fatal` evidence.
-- `.agents/decisions.md` — `qemu:D2`.
+- `.agents/decisions.md` — `qemu:D2`, `qemu:D10`, `qemu:D11`.
 - Store tasks `qemu:U6`, `qemu:U7`, `qemu:U8`, `qemu:U12`, `qemu:U14`.
 - `docs/devel/qom.rst`, `docs/devel/qdev-api.rst`, `docs/devel/memory.rst`
   — ownership, realize and memory-map rules the bindings must expose.
