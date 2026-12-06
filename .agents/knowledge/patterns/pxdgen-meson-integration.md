@@ -1,6 +1,6 @@
 # pxdgen Meson integration
 
-Store: `qemu:U9` · Epic: E2 · Decision: D12 · Status: analysis for user decision · 2026-12-06
+Store: `qemu:U9` · Epic: E2 · Decisions: D12, D13 · Status: option A selected, implementation in progress · 2026-12-06
 
 ## When to Use
 
@@ -55,11 +55,11 @@ and the driver entry point are open.
 - **O** `keyval.load` accepts path keys such as `qom/object.h=common`,
   so it suits a class manifest.
 
-## Proposed shape (not chosen)
+## Selected shape (D13: option A)
 
-1. A new feature option (for example `pxdgen`, disabled) in
-   `meson_options.txt`; regenerate `scripts/meson-buildoptions.sh`
-   with `make update-buildoptions`.
+1. A new `pxdgen` feature option (disabled) in `meson_options.txt`;
+   regenerate `scripts/meson-buildoptions.sh` with
+   `make update-buildoptions`.
 2. When enabled: `find_program(driver, required: option)`; a `keyval`
    manifest `header=class` in the source; place the block after all
    subdirs/targets near `:4646`.
@@ -67,12 +67,23 @@ and the driver entry point are open.
    `compile_commands.json` path and the manifest; the driver maps the
    class anchor TU to `--clang-arg`; an `alias_target`; no default
    build.
+4. A QEMU-side mapping script (for example `scripts/pxdgen-gen.py`)
+   reads the compdb and the class manifest, maps each header's anchor
+   TU to `--clang-arg`, and invokes the fork's `pxdgen` console script.
+   The manifest and header set are QEMU source files, not `.agents/`
+   paths; the generated tree lives under the build directory.
+   `setup.py:34-35` already defines the `pxdgen` console entry point;
+   the local venv needs `pip install -e` of the fork.
+5. If the compdb dependency proves brittle, fall back to C as a
+   convenience `run_target`; the U7 fixtures remain the byte-identity
+   gate.
 
 ## Options
 
 - **A. Gated `custom_target` reading the compdb at build time.**
-  Regeneration is tracked; staleness comes from the compdb string or
-  `build_always_stale`. The closest to D12 "through Meson".
+  **Selected (D13).** Regeneration is tracked; staleness comes from the
+  compdb string or `build_always_stale`. The closest to D12 "through
+  Meson".
 - **B. Record `{class: c_args}` beside the existing Meson lists.**
   Drift-free defines; include dirs still need the compdb; touches the
   upstream target loops.
@@ -97,14 +108,15 @@ role.
 
 ## Open questions
 
-1. A separate `pxdgen` option, or fold into `python_bindings`? Option
-   type (feature vs path string) and how the libclang directory is
-   passed.
-2. A vs B vs C; class anchors (TU names) vs Meson-recorded `c_args`;
-   manifest location (source tree vs the pyqemu branch).
-3. Driver entry point: a console script in the fork (U8) or a
-   GPL-2.0 QEMU-side driver.
-4. Output tree per target/class (contract choice f).
+1. The `pxdgen` feature option is selected. The libclang path/option
+   form (environment vs a configure string) is fixed by the
+   implementation.
+2. A is selected; C is the fallback. The manifest lives in the QEMU
+   source tree.
+3. The driver is the fork's `pxdgen` console script invoked by a
+   QEMU-side mapping script; the fork stays external.
+4. Output tree per target/class remains open (contract choice f); use
+   a build-directory layout for the first implementation.
 
 ## Evidence
 

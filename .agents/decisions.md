@@ -96,6 +96,22 @@ designs the gated integration; U7 builds the per-header class manifest
 and the fixture harness; U8 adds `--clang-arg` in R1 and keeps the
 refactor stages byte-identical.
 
+## D13 — pxdgen Meson integration mechanism
+Store: qemu:D13
+Signed: 2026-12-06, user
+Resolution: Option A. Add a `pxdgen` feature option, disabled by
+default, and a dedicated header/define collection in the top-level
+Meson files. When enabled, a `custom_target` reads
+`compile_commands.json` at build time, orders on `genh`, maps each
+header's class anchor TU to `--clang-arg`, and stays out of the default
+graph. The fork remains an external GPL-3.0-or-later tool; a QEMU-side
+mapping script invokes its `pxdgen` console script. If the compdb
+dependency proves brittle, fall back to option C as a convenience
+target while the U7 fixtures remain the byte-identity gate.
+On sign-off: U9 implements the option, the collection, the mapping
+script and the custom_target; the default build is unchanged and the
+external dependency is gated.
+
 Format for a signed decision:
 
 ```
