@@ -2,9 +2,9 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "246b7af",
-    "pxdgen_dirty_files": ["src/pxdgen/cursors.py"],
-    "pxdgen_diff_sha256": "575a420e9e6750ba61e7ade69563e0c2c4bb728d012bd41fc7aa4f744b095cbd",
+    "pxdgen_head": "0035bd4",
+    "pxdgen_dirty_files": [],
+    "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "pxdgen_cursors_sha256": "75ef16688d5756bd23b6af25a5b8abdb19510506ee65c44036ba66a0eb0d23f2",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
@@ -116,9 +116,10 @@
     {"id": "s11_no_resource_dir", "synthetic": "s11_no_resource_dir/sizes.h", "no_resource_dir": true, "hard_error": true,
      "xfail": {"hard_error": "F8"}, "why": "missing clang resource dir: fatal stddef.h, pxd written with wrong types, rc=0"},
     {"id": "s12_clang_arg", "synthetic": "s12_clang_arg/flagged.h", "args": ["--clang-arg=-DPXD_SYN_FLAG=1"],
-     "xfail": {"cimport": "R1", "stub": "R1", "cc": "R1"},
-     "checks": [{"type": "rc", "xfail": "R1", "why": "D12 --clang-arg passthrough does not exist yet (U8 R1): argparse rc=2"},
-                {"type": "contains", "pattern": "flagged_on(", "xfail": "R1", "why": "build flags reach clang only through --clang-arg (D12)"}]},
+     "xfail": {"cc": "H1"},
+     "why": "R1 added --clang-arg; the C stub still needs -DPXD_SYN_FLAG=1 and run_cc only passes -I (H1 harness gap)",
+     "checks": [{"type": "rc", "why": "R1: the passthrough is accepted and generation succeeds"},
+                {"type": "contains", "pattern": "flagged_on(", "why": "R1: build flags reach clang through --clang-arg (D12)"}]},
     {"id": "s13_fwd_typedef_deps", "synthetic": "s13_fwd_typedef_deps/user.h",
      "xfail": {"cimport": "N1", "stub": "N1"}, "why": "U7 finding N1: a forwarded pointer/function typedef drops the typedefs it names"}
   ]

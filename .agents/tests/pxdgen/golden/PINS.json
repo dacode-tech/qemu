@@ -5,11 +5,9 @@
  "libclang_version": "23.1.7",
  "mode": "file mode, one header per run, -j 1, PYTHONHASHSEED=0, fork start method",
  "pxdgen_cursors_sha256": "75ef16688d5756bd23b6af25a5b8abdb19510506ee65c44036ba66a0eb0d23f2",
- "pxdgen_diff_sha256": "575a420e9e6750ba61e7ade69563e0c2c4bb728d012bd41fc7aa4f744b095cbd",
- "pxdgen_dirty_files": [
-  "src/pxdgen/cursors.py"
- ],
- "pxdgen_head": "246b7af",
+ "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "pxdgen_dirty_files": [],
+ "pxdgen_head": "0035bd4",
  "python_version": "3.14.4",
  "qemu_include_sha256": "d0828e4a1cbb879a16c0b73fe1cb54e238d1f8588b6d1e17d2c3560b400ef985",
  "qemu_revision": "59519ef1d8",

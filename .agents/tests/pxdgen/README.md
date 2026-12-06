@@ -70,7 +70,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `246b7af` plus the uncommitted `src/pxdgen/cursors.py:121` edit; `git diff` sha256 `575a420e9e6750ba61e7ade69563e0c2c4bb728d012bd41fc7aa4f744b095cbd`, `cursors.py` sha256 `75ef16688d5756bd23b6af25a5b8abdb19510506ee65c44036ba66a0eb0d23f2` |
+| Fork | `0035bd4` (R1) on top of `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `75ef16688d5756bd23b6af25a5b8abdb19510506ee65c44036ba66a0eb0d23f2` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -217,7 +217,7 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `s09_macros` | `-f defines`: int, hex, float, string, function-like, expression | `cc` F9, `c0_stub` F9 (string as int), `c1_absent` F9 (`const int MAC_FN(...)`) |
 | `s10_fatal_diag` | missing `#include` | `hard_error` F8 (pxd written, rc=0) |
 | `s11_no_resource_dir` | no clang resource dir | `hard_error` F8 (fatal `stddef.h`, pxd written, rc=0) |
-| `s12_clang_arg` | `--clang-arg=-DPXD_SYN_FLAG=1` | `cimport`/`stub`/`cc`/`c0_rc`/`c1_contains` R1 (D12 passthrough missing; argparse rc=2) |
+| `s12_clang_arg` | `--clang-arg=-DPXD_SYN_FLAG=1` | `cc` H1 (the C stub needs `-DPXD_SYN_FLAG=1` and `run_cc` only passes `-I`); R1's passthrough now passes `cimport`/`stub`/`c0_rc`/`c1_contains` |
 | `s13_fwd_typedef_deps` | forwarded pointer/function typedef (`GSourceFunc`, `qemu_irq`) | `cimport`/`stub` N1 |
 
 `N1` is a U7 finding with no U52 id yet: "typedef of a pointer or

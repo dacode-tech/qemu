@@ -1,0 +1,2 @@
+ROOT FUNCTION_DECL flagged_on @FIXTURES@/s12_clang_arg/flagged.h:7:5
+ROOT FUNCTION_DECL flagged_always @FIXTURES@/s12_clang_arg/flagged.h:9:5

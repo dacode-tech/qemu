@@ -20,9 +20,11 @@
  "cwd": "@SCRATCH@",
  "diagnostics": [],
  "exception": false,
- "files": {},
- "rc": 2,
+ "files": {
+  "flagged.pxd": "5fe6192c4a0d607c8411bc524a43be4756783a50834ad73ffdec0bf69cbf3370"
+ },
+ "rc": 0,
  "stdout": "",
  "trace_events": 0,
- "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ "trace_sha256": "3d0f683d30078bdf12b6476aa6eca5666b372cde710a3f75a4508da33e7befd1"
 }
