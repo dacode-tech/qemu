@@ -129,7 +129,7 @@
   "hw/core/boards.pxd": "7cbae03439fad2043ba7c6fe0c4311861b6865157b71934873cbf748577e631c"
  },
  "rc": 0,
- "stdout": "    Skip in_imports=False in_fwd=True no_decl=False\n",
+ "stdout": "",
  "trace_events": 65,
  "trace_sha256": "1cce8c6abf0bd61af96324d1ac4983dedc8d0461c12548fe6c3db9f5be1dd151"
 }

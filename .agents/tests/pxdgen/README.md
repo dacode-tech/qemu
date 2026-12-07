@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `9f6c60b08cd3705ab7725c62345ee0b33c1a3ecdd15adf8f2cdd4dbed9350a87` |
+| Fork | `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `0f868735487698a75a27cb3185fcce17b91d86330653d4b24220f9ef79b056ec` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -194,9 +194,9 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `q_registerfields` | `hw/core/registerfields.h`, `-f defines` | `cc` F9 (`REG32` as `const int`) |
 | `q_qdev` | `hw/core/qdev.h` | `cimport`/`stub` N1 (`IRQState`) |
 | `q_qdev_properties` | `hw/core/qdev-properties.h` | `cimport`/`stub` N1 (`Visitor`) |
-| `q_boards` | `hw/core/boards.h` | `stdout_empty` F8; `cimport`/`stub`/`c0_absent` F4 (2025 hunk 2) |
+| `q_boards` | `hw/core/boards.h` | `cimport`/`stub`/`c0_absent` F4 (2025 hunk 2); `stdout_empty` passes since F8a |
 | `q_boards_rw` | `hw/core/boards.h`, `-r -w include/** build/** trace/**` | `cimport`/`stub`/`c0_regex`/`c1_regex` F3 (2025 hunk 1: `ram_addr_t`, `hwaddr`); `c2_absent` F4 (hunk 2) |
-| `q_memory` | `system/memory.h` | `stdout_empty` F8; `cimport`/`stub` F6 (`__int128`) |
+| `q_memory` | `system/memory.h` | `cimport`/`stub` F6 (`__int128`); `stdout_empty` passes since F8a |
 | `q_memattrs` | `exec/memattrs.h` | none |
 | `q_main_loop` | `qemu/main-loop.h` | `cimport`/`stub` F7 (`MemReentrancyGuard`) |
 | `q_monitor` | `monitor/monitor.h` | `cimport`/`stub` F2 (`Monitor`) |
@@ -241,6 +241,24 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-07, F8a)
+
+Fork `5879c1d` (F8a: `-v/--verbose` threaded to
+`Namespace`/`DeclCollector`; the collector debug trace, including the
+`Skip in_imports` line, is printed only when verbose), default inputs,
+after `run.py regen -k q_boards` and `-k q_memory`:
+
+```
+$ python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=196 SKIP=15 XFAIL=49
+```
+
+`q_boards` and `q_memory` `stdout_empty` now pass (F8 markers removed;
+the `hard_error` F8 markers of `s10`/`s11` stay). No `.pxd` golden byte
+changed; only the `stdout` field of `q_boards/result.json` and
+`q_memory/result.json` becomes empty. The `q_boards stdout_empty` line
+in the 2026-12-06 `--no-xfail` listing below no longer fails.
 
 ## Recorded runs (2026-12-07, F1)
 
