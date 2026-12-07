@@ -394,11 +394,14 @@ omitted; the instantiated `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK`
 constants are a separate item (`qemu:U64`). b3/b4 cannot represent the
 declaration macros faithfully.
 
-Implemented by `qemu:U70` (fork `d4a5dcc`, review round `bcf8df1`):
-with `-f defines` only an object-like macro whose whole body is one
-numeric literal, optionally negated and optionally wrapped in any
-number of balanced outer parentheses, is emitted with its value. The
-outer parentheses are stripped; `#define X (5)` is emitted as 5.
+Implemented by `qemu:U70` (fork `d4a5dcc`, review round `bcf8df1`)
+and widened by `qemu:U74` (fork `66bc744`): with `-f defines` an
+object-like macro whose whole body is one numeric literal, optionally
+negated and optionally wrapped in any number of balanced outer
+parentheses, is emitted with its value. The outer parentheses are
+stripped; `#define X (5)` is emitted as 5. COMMENT tokens inside the
+body are ignored, and the literal must be exactly one token, so
+`1 2` is not read as 12.
 
 - decimal, octal or hex integers with an optional `u`/`U` and
   `l`/`L`/`ll`/`LL` suffix in either order (`42`, `010`, `0x1F`,
@@ -413,16 +416,16 @@ outer parentheses are stripped; `#define X (5)` is emitted as 5.
 Function-like, empty, string/character, general expressions, invalid
 (`123f`) and other macros are dropped and each is reported once on
 stderr, in source order and without `-v`, only for a header that is
-written: `[PxdGen].......Dropped macro NAME (REASON) at
+written: `[PxdGen] warning: dropped macro NAME (REASON) at
 FILE:LINE`, REASON one of `function-like`, `empty`, `string`,
 `non-numeric`. stdout stays empty under `-o`. User decision 2026-12-07
 (`qemu:U74`): best effort. Any number of balanced outer parentheses
 around a supported numeric literal is accepted, with an optional leading
 unary `+`/`-`; identifiers, unary operators other than `+`/`-` and
 general constant expressions are not evaluated. Every dropped macro is
-reported at warning level, never silently. The implementation, the
-`mixed.h` fixtures and the golden refresh are the U74 work order.
-`registerfields.h` now
+reported at warning level, never silently. Implemented in the fork at
+`66bc744`; the `mixed.h` fixtures pin `(5)`, `(-5)`, `((5))`, the
+comment and one-token cases. `registerfields.h` now
 yields a valid pxd whose extern block is `pass` (every macro is
 function-like or the include guard); adding it to the U9 manifest is
 `qemu:U55`.

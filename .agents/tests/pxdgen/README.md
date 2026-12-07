@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `644c8f2dc9f69b8ad5d4b02d911ef3d8f130a2c7622d619ac5093d47493e9d50` |
+| Fork | `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `33846ba590227d6ad1fa107d64a28770292f11a816ca7253a4815aeb5f89bfee` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -243,6 +243,32 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-07, U74)
+
+Fork `66bc744` (U74: best effort for b2. `-f defines` strips any
+number of balanced outer parentheses around the whole macro body and
+accepts one leading unary `+`/`-`; COMMENT tokens are ignored and the
+literal must be one token; general expressions, function-like, empty,
+string and invalid macros are dropped and reported as
+`[PxdGen] warning: dropped macro NAME (REASON) at FILE:LINE`), default
+inputs, after `run.py regen`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 96 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=207 SKIP=15 XFAIL=45
+```
+
+`regen` changes only `golden/PINS.json` (`pxdgen_head`,
+`pxdgen_cursors_sha256`); `manifest.json` is updated to the same pins.
+Every `.pxd`, `trace.txt`, `result.json` and profile is byte-identical
+to `bcf8df1`: `q_registerfields` and `s09_macros` have no
+parenthesised or signed numeric macro, and the U7 checks do not pin
+the drop-line text. The `(5)`/`(-5)`/`((5))` and comment/two-literal
+edge cases are covered by the fork's `test_macros.py`, not by this
+corpus.
 
 ## Recorded runs (2026-12-07, U70)
 
