@@ -86,7 +86,6 @@ FWD Forward_Decl_0 new ENUM_DECL BlockInterfaceType @QEMU_SRC@/include/system/bl
 FWD Forward_Decl_2 new TYPEDEF_DECL BlockInterfaceType @QEMU_SRC@/include/system/blockdev.h:25:3
 FWD Forward_Decl_0 new STRUCT_DECL _GPtrArray /usr/include/glib-2.0/glib/garray.h:55:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GPtrArray /usr/include/glib-2.0/glib/garray.h:41:27
-FWD Forward_Decl_2.2 dup TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL ram_addr_t @QEMU_SRC@/include/system/ram_addr.h:21:18
 FWD Forward_Decl_0 new STRUCT_DECL strList @QEMU_BUILD@/qapi/qapi-builtin-types.h:64:8
 FWD Forward_Decl_2 new TYPEDEF_DECL strList @QEMU_BUILD@/qapi/qapi-builtin-types.h:18:24

@@ -119,7 +119,6 @@ ROOT FUNCTION_DECL memory_region_init_io @QEMU_SRC@/include/system/memory.h:1104
 ROOT FUNCTION_DECL memory_region_init_ram_flags_nomigrate @QEMU_SRC@/include/system/memory.h:1130:6
 ROOT FUNCTION_DECL memory_region_init_resizeable_ram @QEMU_SRC@/include/system/memory.h:1160:6
 ROOT FUNCTION_DECL memory_region_init_ram_from_file @QEMU_SRC@/include/system/memory.h:1194:6
-FWD Forward_Decl_2.2 dup TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL ram_addr_t @QEMU_SRC@/include/system/ram_addr.h:21:18
 ROOT FUNCTION_DECL memory_region_init_ram_from_fd @QEMU_SRC@/include/system/memory.h:1225:6
 ROOT FUNCTION_DECL memory_region_init_ram_ptr @QEMU_SRC@/include/system/memory.h:1249:6

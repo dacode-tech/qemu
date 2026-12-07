@@ -2,7 +2,6 @@ ROOT STRUCT_DECL MachineClass @FIXTURES@/s03_scalar_whitelist/board.h:8:16
 FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint64_t /usr/include/x86_64-linux-gnu/bits/types.h:45:27
 FWD Forward_Decl_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL ram_addr_t @FIXTURES@/s03_scalar_whitelist/cpu-common.h:6:18
-FWD Forward_Decl_2.2 dup TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL hwaddr @FIXTURES@/s03_scalar_whitelist/hwaddr.h:6:18
 ROOT TYPEDEF_DECL MachineClass @FIXTURES@/s03_scalar_whitelist/board.h:11:3
 ROOT FUNCTION_DECL machine_set_base @FIXTURES@/s03_scalar_whitelist/board.h:12:6

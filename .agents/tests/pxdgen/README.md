@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `0f868735487698a75a27cb3185fcce17b91d86330653d4b24220f9ef79b056ec` |
+| Fork | `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `4cf3ffac4903ceb97dbd167262a970d31ff849424abf5e39c60b1fd6acf74147` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -136,9 +136,11 @@ FWD Forward_Decl_2 new TYPEDEF_DECL Obj @FIXTURES@/s01_two_file_typedef/types.h:
 
 The label is the fork's own decision label, read from the inserted
 `Requirement` since R3; values without a label are handled by the
-`cursors.py` line map in `drive.py`. The U8 refactor stages must keep this trace
-identical, as well as the pxd. A stage that changes the insertion sites
-or the label source must keep the recovered trace text unchanged.
+`cursors.py` line map in `drive.py`.  The U8 refactor stages must keep
+this trace identical, as well as the pxd; R6 is the exception, removing
+one duplicate forward insertion from three fixtures (see its recorded
+run).  A stage that changes the insertion sites or the label source
+must keep the recovered trace text unchanged.
 
 ## Per-header class manifest (D12)
 
@@ -241,6 +243,32 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-07, R6)
+
+Fork `f1d6ad0` (R6: Cursor-keyed `seen` at `98fe169`, duplicate
+forward insertions recorded as DROPs), default inputs:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 75 tests ... OK (skipped=2, expected failures=3)
+$ python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=196 SKIP=15 XFAIL=49
+```
+
+`DeclCollector._record` keeps the first insertion for a same-mode
+forward declaration and records a repeat as a DROP, so every TYPE_REF
+site is visited without re-inserting a key.  The output indexes and
+every `.pxd` byte are unchanged.  The trace loses three duplicate
+forward insertions that predate R6 (a repeated `Forward_Decl 2.2`
+alias for `uint64_t`): `q_boards` 65 -> 64, `q_memory` 61 -> 60
+and `s03_scalar_plain` 5 -> 4, one `dup` line each.  `q_boards_rw`
+stays at 38 events: the guard turns its 38 R6 re-inserts into DROPs,
+which the trace does not log.  `result.json` changes only
+`trace_events` and `trace_sha256`; `stdout` stays empty.  U9 plain
+`ninja pxdgen` rc=0, 14 pxds, stamp
+`e9f8c79cbd2bdaf60a1b2fadfdc6beb9e3e76c38ea11aa9fec45a569ab48f296`
+unchanged.
 
 ## Recorded runs (2026-12-07, F8a)
 
