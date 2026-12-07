@@ -290,13 +290,17 @@ concurrency — read the one the task actually touches, not all of them.
   identity comes from `git config`; the human owns the sign-off.
 - Agent-authored content that is committed gets `AI-used-for:` before
   `Signed-off-by:` — `code`, `tests`, `docs`, optionally with a short
-  parenthetical. Do not name a model or tool.
+  parenthetical. Prefer a short reason: `AI-used-for: code
+  (refactoring)` or `AI-used-for: tests (fixture refresh)`. Do not name
+  a model or tool.
 - A local agent commit message is a draft. Include the configured draft
   marker in the body and tell the human to rewrite it before posting.
-- Do not add `Reviewed-by:` from an AI review. Do not add
+- For QEMU commits, do not add `Reviewed-by:` from an AI review, or
   `Assisted-by:`, `Co-authored-by:` or `Generated-by:`.
-- No commit, comment or document may contain an AI/tool attribution
-  other than the QEMU `AI-used-for:` trailer.
+- For QEMU commits, no commit, comment or document may contain an
+  AI/tool attribution other than the QEMU `AI-used-for:` trailer. The
+  external pxdgen fork is a separate GPL-3.0-or-later project outside
+  QEMU's rules; the user's convention there is `Assisted-by: AI`.
 
 ### Security boundary
 
@@ -399,14 +403,18 @@ own docs are the standard.
 9. **Scope** — unrelated edits, drive-by reformatting, lint fixes in
    files the change did not otherwise need to touch.
 10. **Policy** — no forged trailers, no AI-written maintainer-facing
-    text presented as final, `AI-used-for:` present when required,
-    `Signed-off-by:` by the human, no model/tool names, potential
-    vulnerabilities not reported publicly.
+    text presented as final, `AI-used-for:` present when required with
+    a short reason, `Signed-off-by:` by the human, no model/tool names,
+    potential vulnerabilities not reported publicly. QEMU commits use
+    only `AI-used-for:`; the external pxdgen fork uses
+    `Assisted-by: AI` by user decision.
 
 ## Forbidden content — check every time, these are automatic `high`
 
-- `Assisted-by:`, `Co-authored-by:`, `Generated-by:`, or a model/tool
-  name in a commit message, comment, doc or TODO entry.
+- In a QEMU commit: `Assisted-by:`, `Co-authored-by:`,
+  `Generated-by:`, or a model/tool name in a commit message, comment,
+  doc or TODO entry. (The external pxdgen fork uses `Assisted-by: AI`
+  by user decision.)
 - A `Reviewed-by:` trailer produced by an AI review, or for a review
   that did not happen.
 - Maintainer-facing text (cover letter, commit message, review reply,

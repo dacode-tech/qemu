@@ -56,14 +56,18 @@ own docs are the standard.
 9. **Scope** — unrelated edits, drive-by reformatting, lint fixes in
    files the change did not otherwise need to touch.
 10. **Policy** — no forged trailers, no AI-written maintainer-facing
-    text presented as final, `AI-used-for:` present when required,
-    `Signed-off-by:` by the human, no model/tool names, potential
-    vulnerabilities not reported publicly.
+    text presented as final, `AI-used-for:` present when required with
+    a short reason, `Signed-off-by:` by the human, no model/tool names,
+    potential vulnerabilities not reported publicly. QEMU commits use
+    only `AI-used-for:`; the external pxdgen fork uses
+    `Assisted-by: AI` by user decision.
 
 ## Forbidden content — check every time, these are automatic `high`
 
-- `Assisted-by:`, `Co-authored-by:`, `Generated-by:`, or a model/tool
-  name in a commit message, comment, doc or TODO entry.
+- In a QEMU commit: `Assisted-by:`, `Co-authored-by:`,
+  `Generated-by:`, or a model/tool name in a commit message, comment,
+  doc or TODO entry. (The external pxdgen fork uses `Assisted-by: AI`
+  by user decision.)
 - A `Reviewed-by:` trailer produced by an AI review, or for a review
   that did not happen.
 - Maintainer-facing text (cover letter, commit message, review reply,

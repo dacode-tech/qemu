@@ -289,13 +289,17 @@ concurrency — read the one the task actually touches, not all of them.
   identity comes from `git config`; the human owns the sign-off.
 - Agent-authored content that is committed gets `AI-used-for:` before
   `Signed-off-by:` — `code`, `tests`, `docs`, optionally with a short
-  parenthetical. Do not name a model or tool.
+  parenthetical. Prefer a short reason: `AI-used-for: code
+  (refactoring)` or `AI-used-for: tests (fixture refresh)`. Do not name
+  a model or tool.
 - A local agent commit message is a draft. Include the configured draft
   marker in the body and tell the human to rewrite it before posting.
-- Do not add `Reviewed-by:` from an AI review. Do not add
+- For QEMU commits, do not add `Reviewed-by:` from an AI review, or
   `Assisted-by:`, `Co-authored-by:` or `Generated-by:`.
-- No commit, comment or document may contain an AI/tool attribution
-  other than the QEMU `AI-used-for:` trailer.
+- For QEMU commits, no commit, comment or document may contain an
+  AI/tool attribution other than the QEMU `AI-used-for:` trailer. The
+  external pxdgen fork is a separate GPL-3.0-or-later project outside
+  QEMU's rules; the user's convention there is `Assisted-by: AI`.
 
 ### Security boundary
 
