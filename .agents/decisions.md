@@ -70,6 +70,12 @@ Note (2026-12-07, user): the fork-suite C++ template defect B1 is
 tracked as F10 (qemu:U67); B2 is a fixture/contract mismatch, fixed by
 qemu:U68 with no generator change. The F1-F9 fix list above therefore
 extends to F10 for C++ template rendering.
+Note (2026-12-07, user): b2 is best-effort. Strip any number of
+balanced outer parentheses around a supported numeric literal and
+accept an optional leading unary `+`/`-`; identifiers, other unary
+operators and general constant expressions are not evaluated. Every
+macro that cannot be emitted is reported at warning level, never
+silently. Implementation and fixtures are qemu:U74.
 
 ## D11 — Layer boundary: raw generated pxd, wrapper-owned lifetime and errors
 Store: qemu:D11
