@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `4cf3ffac4903ceb97dbd167262a970d31ff849424abf5e39c60b1fd6acf74147` |
+| Fork | `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `4cf3ffac4903ceb97dbd167262a970d31ff849424abf5e39c60b1fd6acf74147` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -243,6 +243,23 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-07, R7)
+
+Fork `f75d238` (R7: `get_underlying_type` and `find_namespaces` are
+loops; `block()`/`lines()` and `full_type_repr` stay recursive),
+default inputs (`QEMU_SRC` = this checkout), after `run.py regen`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 87 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=196 SKIP=15 XFAIL=49
+```
+
+`regen` changes only `golden/PINS.json` (`pxdgen_head`); every `.pxd`,
+`trace.txt` and `result.json` is byte-identical to R6.  `cursors.py`
+is untouched, so its sha256 is unchanged.
 
 ## Recorded runs (2026-12-07, R6)
 
