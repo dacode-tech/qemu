@@ -188,8 +188,9 @@ bindings that match the library on `sys.path`.
 - The tree covers **14 of the 15** U7 headers.
   `include/hw/core/registerfields.h` is left out (comment in
   `scripts/pxdgen-headers.txt`): it is macro-only, pxdgen writes
-  nothing without `-f defines`, and the macro policy is open choice b.
-  Follow-up: add it once choice b is decided.
+  nothing without `-f defines`. Choice b is settled (b2) and
+  implemented in the fork by `qemu:U70`; adding the header is
+  `qemu:U55`.
 
 ### Fallback to option C
 
@@ -241,8 +242,8 @@ role.
    QEMU-side mapping script; the fork stays external.
 4. Output tree per target/class remains open (contract choice f); use
    a build-directory layout for the first implementation.
-5. `scripts/pxdgen-headers.txt` omits `hw/core/registerfields.h` until
-   the macro policy (U6 choice b) is decided; tracked as `qemu:U55`.
+5. `scripts/pxdgen-headers.txt` omits `hw/core/registerfields.h`; the
+   policy is settled (b2, `qemu:U70`); adding it is `qemu:U55`.
 6. Lower-stakes follow-ups: **settled 2026-12-07**: keep
    `pxdgen_program` (the configure option, not a machine-file
    `[binaries]` entry); keep one tree per target, reconsidering

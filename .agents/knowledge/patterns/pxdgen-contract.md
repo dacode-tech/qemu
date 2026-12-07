@@ -163,7 +163,8 @@ and with `gcc -fsyntax-only` (no link, no runtime).
   hex and floats. Strings and expressions become `const int` with no
   value; function-like macros become `const int F(...)`; the C compile
   fails when a string macro is used. Unknown `-f` values are ignored
-  silently.
+  silently. (Pre-b2 evidence; `qemu:U70`, fork `bcf8df1`, now emits
+  only the numeric forms and drops and reports the rest, see b below.)
 - **O:** two parallel runs into one `-o` crash with `FileExistsError`
   (TOCTOU at `_pxdgen.py:76-77` and `:300-301`).
 
@@ -392,6 +393,31 @@ the numeric constants. The function-like `REG32`/`FIELD` macros are
 omitted; the instantiated `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK`
 constants are a separate item (`qemu:U64`). b3/b4 cannot represent the
 declaration macros faithfully.
+
+Implemented by `qemu:U70` (fork `d4a5dcc`, review round `bcf8df1`):
+with `-f defines` only an object-like macro whose whole body is one
+unparenthesised numeric literal, optionally negated, is emitted with
+its value:
+
+- decimal, octal or hex integers with an optional `u`/`U` and
+  `l`/`L`/`ll`/`LL` suffix in either order (`42`, `010`, `0x1F`,
+  `5L`, `1UL`, `3LL`, `1ULL`, `0xFFUL`): `const long long` with
+  `ll`/`LL`, else `const long`; `unsigned` with a `u`/`U` suffix or
+  for an unsuffixed hex literal, never when negated (`-0x1` is
+  `const long`);
+- decimal floats with a dot and/or an exponent and an optional
+  `f`/`F`/`l`/`L` suffix (`1.5`, `1.`, `.5`, `1e3`, `1E-3`, `1.5L`):
+  `const double`, suffix stripped.
+
+Function-like, empty, string/character, parenthesised (`(5)`, pending
+user confirmation of that b2 reading), invalid (`123f`) and other
+macros are dropped and each is reported once on stderr, in source
+order and without `-v`, only for a header that is written: `[PxdGen].......Dropped macro NAME (REASON) at
+FILE:LINE`, REASON one of `function-like`, `empty`, `string`,
+`non-numeric`. stdout stays empty under `-o`. `registerfields.h` now
+yields a valid pxd whose extern block is `pass` (every macro is
+function-like or the include guard); adding it to the U9 manifest is
+`qemu:U55`.
 
 1. ~~No macros; a hand pxd for the constants actually needed.~~
    Excluded by D10; the constants must be generated or omitted.

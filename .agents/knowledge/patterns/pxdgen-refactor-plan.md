@@ -323,6 +323,8 @@ U8 fixes after the stages:
   `-icpu.h` is not needed.
 - **F8** rc on fatal diagnostics, stderr-only prints, makedirs race.
 - **F9** remaining contract items (`G_GNUC_PRINTF` variadic, macros).
+  The macro part (b2) is done in `qemu:U70` (fork `d4a5dcc`, `bcf8df1`); the
+  variadic and bitfield items (`s06`, `s08`) stay open.
 - **N1** (U7, 2026-12-06): a forwarded pointer or function typedef
   drops the types it names (`qemu_irq`, `ObjectPropertyAccessor`, glib
   `GSourceFunc`); qdev, qdev-properties and chardev fail. U8 must fix

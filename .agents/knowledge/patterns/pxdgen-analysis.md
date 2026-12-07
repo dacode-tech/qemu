@@ -222,6 +222,9 @@ Read from the code; no output was generated on this host.
   - Integers become `const long N = …`, hex becomes `const unsigned long N = …` with the `u`/`U` suffix kept, floats become `const double N = …`.
   - Anything else becomes `const int N` with no value. Function-like macros become `const int NAME(...)` (`cursors.py:490-507`).
   - None of these forms is validated against Cython.
+  - (Pre-fix state. Since `qemu:U70`, fork `bcf8df1`, the non-numeric
+    and function-like macros are dropped and reported on stderr; see
+    `pxdgen-contract.md` b.)
 - **Comments**: no doc comments and no source locations.
   - The only comments are `#  ` prefixes on unsupported declarations: block pointers, `typename`, `decltype`, unsupported operators (`cursors.py:417-418`, `:593-603`, `:812-813`).
   - The location-tagging debug lines are commented out (`cursors.py:121`, `:841`).

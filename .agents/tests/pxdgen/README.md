@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `4cf3ffac4903ceb97dbd167262a970d31ff849424abf5e39c60b1fd6acf74147` |
+| Fork | `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `644c8f2dc9f69b8ad5d4b02d911ef3d8f130a2c7622d619ac5093d47493e9d50` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -193,7 +193,7 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `q_typedefs` | `qemu/typedefs.h` | none |
 | `q_qapi_error` | `qapi/error.h` | none |
 | `q_register` | `hw/core/register.h` | none |
-| `q_registerfields` | `hw/core/registerfields.h`, `-f defines` | `cc` F9 (`REG32` as `const int`) |
+| `q_registerfields` | `hw/core/registerfields.h`, `-f defines` | none (`cc` passes since U70; every macro is dropped and reported, the extern block is `pass`; `c0`/`c1_absent` `REG32`/`FIELD`) |
 | `q_qdev` | `hw/core/qdev.h` | `cimport`/`stub` N1 (`IRQState`) |
 | `q_qdev_properties` | `hw/core/qdev-properties.h` | `cimport`/`stub` N1 (`Visitor`) |
 | `q_boards` | `hw/core/boards.h` | `cimport`/`stub`/`c0_absent` F4 (2025 hunk 2); `stdout_empty` passes since F8a |
@@ -217,7 +217,7 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `s06_bitfields` | bitfields | `c0_regex` F9 (width lost silently) |
 | `s07_anon_member` | C11 anonymous union/struct member | `c0_stub` F5 (members dropped) |
 | `s08_variadic_attr` | variadic with `G_GNUC_PRINTF(1, 2)`-style attribute | `c0_regex`/`c1_stub` F9 (`...` lost) |
-| `s09_macros` | `-f defines`: int, hex, float, string, function-like, expression | `cc` F9, `c0_stub` F9 (string as int), `c1_absent` F9 (`const int MAC_FN(...)`) |
+| `s09_macros` | `-f defines`: int, hex, float, string, function-like, expression | none (since U70: `c0_stub` uses the numeric constants, `c1`-`c3_absent` `MAC_FN`/`MAC_STR`/`MAC_EXPR`, `c4`-`c6_contains` the typed values) |
 | `s10_fatal_diag` | missing `#include` | `hard_error` F8 (pxd written, rc=0) |
 | `s11_no_resource_dir` | no clang resource dir | `hard_error` F8 (fatal `stddef.h`, pxd written, rc=0) |
 | `s12_clang_arg` | `--clang-arg=-DPXD_SYN_FLAG=1` | `cc` H1 (the C stub needs `-DPXD_SYN_FLAG=1` and `run_cc` only passes `-I`); R1's passthrough now passes `cimport`/`stub`/`c0_rc`/`c1_contains` |
@@ -243,6 +243,53 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-07, U70)
+
+Fork `d4a5dcc` (U70: the settled b2 macro policy; with `-f defines`
+only an unparenthesised, optionally negated numeric literal is
+emitted: a decimal/octal/hex integer with an optional `u` and
+`l`/`ll` suffix, or a decimal float with a dot and/or an exponent and
+an optional `f`/`l` suffix; every other macro, including `(5)` and
+`123f`, is dropped and reported on stderr as
+`[PxdGen].......Dropped macro NAME (REASON) at FILE:LINE`), default
+inputs, after `run.py regen -k q_registerfields` and `-k s09_macros`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 93 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=207 SKIP=15 XFAIL=45
+```
+
+The F9 markers on `q_registerfields` (`cc`) and `s09_macros` (`cc`,
+`c0_stub`, `c1_absent`) are removed; `use_macros.pyx` no longer uses
+`MAC_STR`; seven checks are added (two `absent` on
+`q_registerfields`, two `absent` and three `contains` on
+`s09_macros`). Golden changes: `registerfields.pxd` loses its 39
+`const int` macro lines and becomes `pass`; `consts.pxd` loses
+`S09_CONSTS_H`, `MAC_STR`, `MAC_FN(...)` and `MAC_EXPR`; the two
+`result.json` files change only the pxd hash; `PINS.json` changes
+`pxdgen_head`, `pxdgen_cursors_sha256` and `synthetic_sha256` (the
+`.pyx` edit). No trace and no other fixture changed. The include
+guards are dropped as `empty`. The `s06`/`s08` F9 markers are other
+defects and stay.
+
+Review round, fork `bcf8df1` (the suffix, negated-literal and float
+forms above; the drop report moved after the module-path lookup, so a
+skipped header reports nothing; one `Macro` per cursor), fresh
+scratch, check then full `run.py regen`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 96 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=207 SKIP=15 XFAIL=45
+```
+
+Every `.pxd`, `trace.txt`, `result.json` and profile is
+byte-identical to `d4a5dcc`; `regen` changes only `golden/PINS.json`
+(`pxdgen_head`, `pxdgen_cursors_sha256`).
 
 ## Recorded runs (2026-12-07, R7)
 
