@@ -1,6 +1,6 @@
 # pxdgen output contract
 
-Store: `qemu:U6` · Epic: E2 · Status: agreed 2026-12-07 (a1, b2, f, g); D10/D11 signed · 2026-12-07
+Store: `qemu:U6` · Epic: E2 · Status: agreed 2026-12-07 (a1, b2 widened by U74, f, g); D10/D11 signed · 2026-12-07
 
 ## When to Use
 
@@ -396,8 +396,9 @@ declaration macros faithfully.
 
 Implemented by `qemu:U70` (fork `d4a5dcc`, review round `bcf8df1`):
 with `-f defines` only an object-like macro whose whole body is one
-unparenthesised numeric literal, optionally negated, is emitted with
-its value:
+numeric literal, optionally negated and optionally wrapped in one outer
+pair of parentheses, is emitted with its value. The parenthesis pair is
+stripped; `#define X (5)` is emitted as 5.
 
 - decimal, octal or hex integers with an optional `u`/`U` and
   `l`/`L`/`ll`/`LL` suffix in either order (`42`, `010`, `0x1F`,
@@ -409,12 +410,14 @@ its value:
   `f`/`F`/`l`/`L` suffix (`1.5`, `1.`, `.5`, `1e3`, `1E-3`, `1.5L`):
   `const double`, suffix stripped.
 
-Function-like, empty, string/character, parenthesised (`(5)`, pending
-user confirmation of that b2 reading), invalid (`123f`) and other
+Function-like, empty, string/character, invalid (`123f`) and other
 macros are dropped and each is reported once on stderr, in source
 order and without `-v`, only for a header that is written: `[PxdGen].......Dropped macro NAME (REASON) at
 FILE:LINE`, REASON one of `function-like`, `empty`, `string`,
-`non-numeric`. stdout stays empty under `-o`. `registerfields.h` now
+`non-numeric`. stdout stays empty under `-o`. User decision 2026-12-07
+(`qemu:U74`): widen the reading so one outer parenthesis pair around a
+lone numeric literal is accepted; the implementation, `mixed.h` fixture
+and golden refresh are the U74 work order. `registerfields.h` now
 yields a valid pxd whose extern block is `pass` (every macro is
 function-like or the include guard); adding it to the U9 manifest is
 `qemu:U55`.

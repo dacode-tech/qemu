@@ -5,23 +5,8 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions as of 2026-12-06:
-
-| Store id | Decision | Gates | Recommendation (draft) |
-|---|---|---|---|
-| `qemu:D1` | Multi-instance isolation strategy | binding boundary, shared-library split, subprocess isolation, two-machine test | Start with subprocess isolation for correctness; deliver the hybrid incrementally |
-
-
-| `qemu:D4` | Python peripheral execution model | peripheral API, MemoryRegion bridge, lifecycle, error/GIL handling | Main-loop callbacks first; measure before an iothread |
-| `qemu:D5` | RTC and synchronization semantics | sync design, performance mode, clock-synchronized mode, RTC policy, measurement | Clock-synchronized with configurable quantization; emulated-timeline RTC by default, host-clock mode optional |
-| `qemu:D6` | Remote interconnect transport and protocol | link abstraction, local/remote link, external bridge, fault tests | Dedicated link protocol on QEMU transport primitives, with per-simulator adapters |
-| `qemu:D7` | Wi-Fi/Bluetooth model and host bridging | Wi-Fi/BT model, virtual device, host bridge, security note | Both, selectable backend, starting with the virtual model |
-| `qemu:D8` | High-level Python API shape | high-level object model and wrappers | Hybrid: expose QOM objects with Pythonic helpers on top |
-| `qemu:D9` | Reference-tree reuse and licence boundary | external bridge, Wi-Fi/BT reuse | Behavioural reference for Renode/Simics; qemu-esp only after a licence/provenance review |
-
-Sign a decision through the todo-mcp tool (`decision_update` with
-`status: signed` and a `resolution`), then record it below with its work
-order.
+Open decisions: none. All 13 dossiers are signed as of 2026-12-07; the
+signed record follows.
 
 ---
 
@@ -133,6 +118,92 @@ Note (2026-12-07, user): keep the `pxdgen_program` configure option
 target, reconsidering per-base-arch only if qemu:U62 shows a material
 duplication cost; keep `build_always_stale`, with a depfile to be
 verified later (qemu:U69).
+
+## D1 — Multi-instance isolation strategy
+Store: qemu:D1
+Signed: 2026-12-07, user
+Resolution: Start with subprocess isolation: one machine per Python
+subprocess with an IPC link, so QOM type/root state and module
+initialization stay process-local. Then share more target-independent
+libraries and state incrementally toward the hybrid; full factoring of
+QEMU mutable globals into an explicit per-instance object is a later
+upstream-compatible refactor. The consequences for the bindings and the
+Machine API are in
+`.agents/knowledge/patterns/multi-instance-isolation.md`.
+On sign-off: U31 inventory; U32 decision (satisfied by this record);
+U33 shared-library split; U34 subprocess isolation and IPC; U35
+two-machine isolation test. The staged sharing/factoring follow-up is
+qemu:U75.
+
+## D4 — Python peripheral execution model
+Store: qemu:D4
+Signed: 2026-12-07, user
+Resolution: Start with main-loop-only Python callbacks; measure before
+introducing an iothread. Free-threaded CPython and Cython nogil are an
+orthogonal later evaluation (qemu:U76), not a dependency of the first
+peripheral implementation. The wrapper layer owns lifetime and error
+conversion; no Python exception crosses a C callback (D11).
+On sign-off: U26 peripheral API; U27 MemoryRegion bridge; U28
+realize/reset/unrealize; U29 error and GIL boundary; U30 example and
+test. The free-threading evaluation is U76.
+
+## D5 — RTC and synchronization semantics
+Store: qemu:D5
+Signed: 2026-12-07, user
+Resolution: Clock-synchronized mode with configurable quantization and
+an emulated-timeline RTC by default; performance mode, host-clock RTC
+and an explicit skew policy are options.
+On sign-off: U45 writes
+`.agents/knowledge/patterns/synchronization-design.md` with the modes,
+quantization, CPU-frequency-aware pacing and RTC semantics; U46-U49
+implement and measure. No code before U45 review.
+
+## D6 — Remote interconnect transport and protocol
+Store: qemu:D6
+Signed: 2026-12-07, user
+Resolution: A dedicated link protocol with serialization and
+authentication, built on QEMU's transport primitives, with
+per-simulator adapters behind the link abstraction.
+On sign-off: U36 defines the link abstraction and wire protocol; U37
+local link; U38 remote network link; U39 external emulator/Verilog
+bridge; U40 tests and fault injection.
+
+## D7 — Wi-Fi/Bluetooth model and host bridging
+Store: qemu:D7
+Signed: 2026-12-07, user
+Resolution: Provide both a fully virtual Wi-Fi/Bluetooth model and a
+host bridge, with a selectable backend; start with the virtual model
+for deterministic tests. The security boundary is the host-bridge and
+trust-boundary section of
+`.agents/knowledge/patterns/qemu-esp-wifi-bt.md`.
+On sign-off: U41 decision (satisfied by this record); U42 virtual
+device; U43 host bridge; U44 security-boundary note. Host-visible USB
+hub (U77) and user-space vSwitch (U78) are separate evaluations; they
+are not part of the first D7 implementation.
+
+## D8 — High-level Python API shape
+Store: qemu:D8
+Signed: 2026-12-07, user
+Resolution: Hybrid: expose QOM objects and layer Pythonic helpers on
+top, so ownership stays visible. The generated .pxd stays raw and the
+wrapper layer owns lifetime and error conversion (D11).
+On sign-off: U16 designs the high-level object model; U17 Machine/CPU/
+Memory wrappers; U18 Device/Bus wrappers; U19 error and lifetime
+wrappers; U20 runnable example and docs.
+
+## D9 — Reference-tree reuse and licence boundary
+Store: qemu:D9
+Signed: 2026-12-07, user
+Resolution: Renode and Simics are behavioural references only.
+qemu-esp implementation code is reusable only after a per-file licence
+and provenance review, with the record QEMU policy requires. The
+qemu-esp models will have their own wrappers and pxdgen bindings in the
+separate qemu-esp fork, so those generated bindings do not create a
+licence boundary for pyqemu. The ten ESP32 mask-ROM images remain
+without a stated source/licence and are not reused.
+On sign-off: U4 is closed (2026-12-07); U42/U43 implement the virtual
+and host sides; any qemu-esp code reuse needs a per-file record before
+it lands. The bindings for the qemu-esp models stay in that fork.
 
 Format for a signed decision:
 
