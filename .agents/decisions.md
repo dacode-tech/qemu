@@ -68,6 +68,9 @@ structural renderers recursive unless separately decided.
 On sign-off: U53 derives the per-target flags from Meson; U7 builds the
 goldens on 23.1.7; U8 runs R1-R7 (behaviour-preserving) then F1-F9. The
 21 lane is not taken unless separately requested.
+Note (2026-12-07, user): R4 was taken, then F1 before R7 (R4 -> F1 ->
+R7); R7 is re-pinned on the post-F1 goldens (qemu:U59). This reorders
+the work, not the policy.
 
 ## D11 — Layer boundary: raw generated pxd, wrapper-owned lifetime and errors
 Store: qemu:D11
