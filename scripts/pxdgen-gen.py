@@ -4,11 +4,12 @@
 # Generate Cython .pxd declarations for a set of QEMU headers with the
 # external pxdgen tool.
 #
-# Each header is listed in a manifest ("header=class") together with a
-# compile class.  A class names an anchor translation unit; the header
+# Each header is listed in a manifest ("header=class[,flag]") together
+# with a compile class.  A class names an anchor translation unit; the header
 # is parsed with the preprocessor flags that compile_commands.json
 # records for that anchor, so that it sees the same defines and include
-# directories as the code that uses it.
+# directories as the code that uses it.  The optional flag "defines"
+# also makes pxdgen write the header's macros (pxdgen -f defines).
 #
 # pxdgen is run as a separate program; nothing from it is imported here.
 
@@ -47,6 +48,9 @@ PP_FLAGS = re.compile(r'-(std=.*|m.*|O.*|f(PIE|PIC|pie|pic)|'
 # Include directory search order of the compiler
 INCLUDE_ORDER = ('-iquote', '-I', '-isystem', '-idirafter')
 
+# Manifest flags and the pxdgen options they add
+FLAGS = {'defines': ['-f', 'defines']}
+
 DIAG = re.compile(r'^\[Clang\]\.*(Error|Fatal): ')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 
@@ -64,9 +68,12 @@ def parse_manifest(path):
             if not line or line.startswith('#'):
                 continue
             if '=' not in line:
-                error(f'{path}:{n}: expected header=class')
-            header, cls = (s.strip() for s in line.split('=', 1))
-            headers.append((header, cls))
+                error(f'{path}:{n}: expected header=class[,flag]')
+            header, spec = (s.strip() for s in line.split('=', 1))
+            cls, *flag = (s.strip() for s in spec.split(','))
+            if len(flag) > 1:
+                error(f'{path}:{n}: expected header=class[,flag]')
+            headers.append((header, cls, flag[0] if flag else None))
     return headers
 
 
@@ -208,7 +215,7 @@ def resource_dir(libclang):
     return dirs[0]
 
 
-def run_pxdgen(args, header, flags, resdir, outdir):
+def run_pxdgen(args, header, flag, flags, resdir, outdir):
     includes, defines, clang_args = flags
     srcinc = os.path.join(args.source_root, 'include')
     cmd = [args.pxdgen, '-L', args.libclang, '-x', 'c', '-j', '1',
@@ -221,6 +228,8 @@ def run_pxdgen(args, header, flags, resdir, outdir):
     for d in defines:
         cmd += ['-D', d]
     cmd += ['-i', 'qemu/osdep.h']
+    if flag:
+        cmd += FLAGS[flag]
     for a in clang_args:
         cmd.append('--clang-arg=' + a)
     cmd += ['-o', outdir, os.path.join(args.source_root, header)]
@@ -246,7 +255,7 @@ def main():
     ap.add_argument('--compdb', required=True,
                     help='compile_commands.json')
     ap.add_argument('--manifest', required=True,
-                    help='header=class manifest')
+                    help='header=class[,flag] manifest')
     ap.add_argument('--source-root', required=True)
     ap.add_argument('--build-root', required=True)
     ap.add_argument('--arch', required=True,
@@ -268,13 +277,15 @@ def main():
 
     target_dir = 'target/' + args.arch + '/'
     headers = []
-    for header, cls in parse_manifest(args.manifest):
+    for header, cls, flag in parse_manifest(args.manifest):
         if header.startswith('target/') and \
            not header.startswith(target_dir):
             continue
         if cls not in classes:
             error(f'{header}: unknown class {cls}')
-        headers.append((header, cls))
+        if flag is not None and flag not in FLAGS:
+            error(f'{header}: unknown flag {flag}')
+        headers.append((header, cls, flag))
 
     parent = os.path.dirname(os.path.abspath(args.output_dir)) or '.'
     os.makedirs(parent, exist_ok=True)
@@ -285,11 +296,11 @@ def main():
     try:
         tree = os.path.join(stage, 'tree')
         os.makedirs(tree)
-        for n, (header, cls) in enumerate(headers):
+        for n, (header, cls, flag) in enumerate(headers):
             flags = compdb.flags(cls, classes[cls], args.source_root)
             out = os.path.join(stage, str(n))
             os.makedirs(out)
-            run_pxdgen(args, header, flags, resdir, out)
+            run_pxdgen(args, header, flag, flags, resdir, out)
             collect(header, out, tree)
         install(tree, stage, args.output_dir, args.stamp)
     finally:

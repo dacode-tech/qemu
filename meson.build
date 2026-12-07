@@ -4843,10 +4843,21 @@ if have_pxdgen
   }
   pxdgen_manifest = files('scripts/pxdgen-headers.txt')
   pxdgen_headers = keyval.load(pxdgen_manifest)
-  foreach header, class : pxdgen_headers
+  foreach header, value : pxdgen_headers
+    # "class[,flag]"; the only flag is "defines" (pxdgen -f defines)
+    spec = value.split(',')
+    class = spec[0].strip()
     if class not in pxdgen_classes and class != 'system_target'
       error('scripts/pxdgen-headers.txt: ' + header +
             ': unknown class ' + class)
+    endif
+    if spec.length() > 2
+      error('scripts/pxdgen-headers.txt: ' + header +
+            ': expected header=class[,flag]')
+    endif
+    if spec.length() == 2 and spec[1].strip() != 'defines'
+      error('scripts/pxdgen-headers.txt: ' + header +
+            ': unknown flag ' + spec[1].strip())
     endif
     files(header)
   endforeach
