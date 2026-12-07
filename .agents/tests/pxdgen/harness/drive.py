@@ -13,8 +13,10 @@
 # forward_declarations / project_imports dicts, in order, as
 #   <FWD|IMP> <label> <new|dup> <cursor kind> <name> <location>
 # The label is the pxdgen debug label ("Forward_Decl 0", "Imported 2", ...)
-# that sits next to the insertion site; it is recovered by reading the
-# fork's cursors.py at run time, so no fork edit is needed.  Insertion
+# of the insertion site.  It is read from the inserted Requirement's
+# `label` (fork R3 onwards); for a value without one it falls back to the
+# `+Label` debug print next to the insertion line in the fork's cursors.py,
+# read at run time, so no fork edit is needed.  Insertion
 # order is the output order, so this is the trace the U8 refactor stages
 # must keep identical.
 import multiprocessing
@@ -95,7 +97,10 @@ if TRACE:
             super().__setitem__(key, value)
             fr = sys._getframe(1)
             if fr.f_code.co_filename == CURSORS_FILE:
-                label = LABELS.get(fr.f_lineno, fr.f_code.co_name)
+                # Since R4 one emitter inserts for every site; the value is
+                # the Requirement, which carries the same label.
+                label = (getattr(value, 'label', None)
+                         or LABELS.get(fr.f_lineno, fr.f_code.co_name))
             else:
                 label = 'external'
             label = label.replace(' ', '_')

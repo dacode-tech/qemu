@@ -20,8 +20,9 @@ D12 are in `.agents/decisions.md`.
 - The harness never writes to the pxdgen fork, the QEMU sources or the
   build tree. Scratch output goes to `$PXDGEN_SCRATCH`.
 - The harness imports the GPL-3.0-or-later fork at run time. It does not
-  vendor fork code: `harness/drive.py` wraps one method and reads
-  `cursors.py` to map line numbers to labels.
+  vendor fork code: `harness/drive.py` wraps one method and reads the
+  label from the inserted `Requirement`; for values without a label
+  (pre-R3) it falls back to a `cursors.py` line map.
 
 ## Commands
 
@@ -70,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `6ca0a0290db4593b08991c7cf3b8ba0fdd1ae7c8224f45c7c57aafe3fbc057c0` |
+| Fork | `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `42716d372a231eb319aac084a213d503cb9d5437c504cd0b23a26f40badd9b77` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -133,11 +134,11 @@ FWD Forward_Decl_0 new STRUCT_DECL Obj @FIXTURES@/s01_two_file_typedef/types.h:6
 FWD Forward_Decl_2 new TYPEDEF_DECL Obj @FIXTURES@/s01_two_file_typedef/types.h:6:20
 ```
 
-The label is the fork's own debug label at the insertion site. It is
-recovered from `cursors.py` at run time, so it needs no fork edit. The
-U8 refactor stages R2-R5 must keep this trace identical, as well as the
-pxd. Once a stage moves the insertion sites, the label recovery in
-`drive.py` has to follow them.
+The label is the fork's own decision label, read from the inserted
+`Requirement` since R3; values without a label are handled by the
+`cursors.py` line map in `drive.py`. The U8 refactor stages must keep this trace
+identical, as well as the pxd. A stage that changes the insertion sites
+or the label source must keep the recovered trace text unchanged.
 
 ## Per-header class manifest (D12)
 
