@@ -1,6 +1,6 @@
 # pxdgen flags from the Meson build
 
-Store: `qemu:U53` · Epic: E2 · Status: draft for user review · 2026-12-06
+Store: `qemu:U53` · Epic: E2 · Status: reviewed 2026-12-07 · 2026-12-07
 
 ## When to Use
 
@@ -8,8 +8,9 @@ Read before `qemu:U7` (fixtures) and `qemu:U9` (build integration).
 D10 fixes the flag source: the include paths and defines come from the
 configured QEMU Meson build, not from hand-maintained profiles. This
 note records the source, the filters, the compile classes, the derived
-flag set and the U9 options. It does not choose the class-per-tree or
-the build-integration option.
+flag set and the U9 options. D12 settled the per-header class manifest
+and `--clang-arg`; D13 settled the build-integration mechanism
+(option A).
 
 ## What this does and does not solve
 
@@ -22,7 +23,8 @@ the build-integration option.
   `-r -w`, the 37-header `-i` set and `COMPILING_PER_TARGET`, not
   because of build include paths or defines.
 - The build has **five compile classes per target**; there is no single
-  "arm-softmmu flag set". Choosing the class per pxd tree is open.
+  "arm-softmmu flag set". D12 settles the class per pxd tree as a
+  per-header manifest.
 
 ## Flag source
 
@@ -202,9 +204,11 @@ Pinned 23.1.7, fork `246b7af` + working tree (`cursors.py` sha256
 
 ## U9 options
 
-None is chosen. The cross-cutting question is whether pxdgen (GPLv3,
-unpackaged) plus pinned libclang 23.1.7 and its bindings become a QEMU
-build dependency.
+Resolved by D12/D13: option 2 (a Meson `custom_target`), gated behind a
+disabled `pxdgen` feature, reading `compile_commands.json` at build
+time. The options below are kept as the record. The cross-cutting
+question was whether pxdgen (GPLv3, unpackaged) plus pinned libclang
+23.1.7 and its bindings become a QEMU build dependency.
 
 1. **Script reading `compile_commands.json` after configure**, calling
    pxdgen outside Meson (or as a `run_target`). Smallest Meson impact;
@@ -227,11 +231,12 @@ build dependency.
 1. ~~**Compile class per pxd tree**~~ — resolved by D12: a per-header
    compile-class manifest.
 2. ~~**Flag delivery**~~ — resolved by D12: a repeatable `--clang-arg`.
-3. ~~**U9 option**~~ — resolved by D12: pass flags/headers through
-   Meson; reuse an existing header/define collection or add a dedicated
-   one behind an option. U9 checks the existing sets first.
-4. **The `-r -w` and forced-include choices** remain separate from the
-   Meson-derived flags; they are not build-derived.
+3. ~~**U9 option**~~ — resolved by D13: option A, a gated
+   `custom_target` reading `compile_commands.json` at build time. D12
+   supplies the manifest and `--clang-arg`.
+4. ~~**The `-r -w` and forced-include choices**~~ — confirmed
+   2026-12-07: they remain separate from the Meson-derived flags; they
+   are not build-derived. U7/U9 use the explicit `-i qemu/osdep.h`.
 
 ## Risks
 
@@ -246,8 +251,9 @@ build dependency.
 - `config-poison.h` depends on `--target-list`; trace headers embed
   the build layout in `#line`.
 - The `system_arm` anchor may move in QEMU's single-binary refactor.
-- U52 counted 38 forced includes; U53 counts 37 unique. The extra is
-  probably a duplicate `qemu/osdep.h`; confirm during U7.
+- U52 counted 38 forced includes; U53 counts 37 unique. Accepted as
+  historical on 2026-12-07: U7/U9 settled the operative set as the
+  explicit `-i qemu/osdep.h`; the 2025 count is not reproduced.
 
 ## Evidence hygiene
 

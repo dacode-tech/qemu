@@ -1,6 +1,6 @@
 # pxdgen refactor plan from qemu-old's tree and invocation
 
-Store: `qemu:U52` · Epic: E2 · Status: draft; D10/D11 applied, choices a/b/f/g open · 2026-12-06
+Store: `qemu:U52` · Epic: E2 · Status: reviewed 2026-12-07; D10/D11 applied, a1/b2/f/g settled by the contract · 2026-12-07
 
 ## When to Use
 
@@ -23,6 +23,7 @@ plan. It is a local design record; QEMU policy stays authoritative.
   `qemu_init_main_loop`, `object_get_root`, `error_*` and friends).
   D11: the generated layer stays raw; the wrappers own lifetime and
   error conventions.
+- The user confirmed this split on 2026-12-07.
 
 ## Recovered qemu-old invocation
 
@@ -160,7 +161,7 @@ U53 derived the build include paths and defines from Meson's
 to the U6 U23 profile; the R23 differences in the matrix above come
 from `-r -w`, the forced `-i` set and `COMPILING_PER_TARGET`, not
 build flags. The build has five compile classes; the class per tree is
-open. The current `rust/bindings/*-sys/wrapper.h` union is 37 unique
+a per-header manifest (D12). The current `rust/bindings/*-sys/wrapper.h` union is 37 unique
 includes, not 38; it changes only `qemu/main-loop.h`, and
 `-i qemu/mem-reentrancy.h` alone is sufficient. `-icpu.h` is not
 needed for the key headers.
@@ -260,8 +261,8 @@ post-children `Forward_Decl 4`). Prove byte-identical output with an
 event trace (label + declaration location), not only a pxd diff.
 
 Cycles: key `seen` by Cursor (`hash` plus `clang_equalCursors`), not
-an int; no cimport cycles exist today (only `STD_IMPORT`s). If open
-choice `a2` (transitive cimports) is chosen, build the module graph and
+an int; no cimport cycles exist today (only `STD_IMPORT`s). If a2
+(transitive cimports) is ever chosen, build the module graph and
 break cycles with an iterative SCC, forward-declaring inside an SCC.
 Never forward-declare a declaration whose `get_definition()` is among
 the children.
@@ -310,8 +311,8 @@ U8 fixes after the stages:
 - **F2** opaque typedef with no definition -> `ctypedef struct X: pass`
   instead of `# ctypedef X X` (`Monitor`).
 - **F3** scalar typedefs from valid headers under `-w`
-  (`hwaddr`, `ram_addr_t`, `Int128`, `MemTxResult`); **blocked by open
-  choice `a`**.
+  (`hwaddr`, `ram_addr_t`, `Int128`, `MemTxResult`); depends on the
+  a1 implementation (settled 2026-12-07).
 - **F4** no lexical-parent dotting for C tag names
   (`NVDIMMState`, `ArchCPU.struct`).
 - **F5** anonymous records: `is_anonymous()` naming/hoisting; never
@@ -352,9 +353,9 @@ U8 fixes after the stages:
   prototype-scope tag. Add a trace-capture harness and a
   `-f defines` fixture.
 - **U8:** R1-R7 first (iterative declaration collection), then
-  F1/F2/F4/F5; F3 waits on decision `a`. Generated files are never
-  hand-edited; the two 2025 hand edits become the regression that they
-  are no longer needed.
+  F1/F2/F4/F5; F3 waits on the a1 implementation. Generated files are
+  never hand-edited; the two 2025 hand edits become the regression that
+  they are no longer needed.
 
 ## Open decisions
 
@@ -363,14 +364,15 @@ U8 fixes after the stages:
    the input to that derivation, not the target.
 2. ~~**Toolchain**~~ — resolved by D10: 23.1.7 only; no 21 lane unless
    separately requested.
-3. **Structural recursion:** D10 makes declaration collection
-   iterative. Whether `block()`/`full_type_repr` also become loops is
-   still open; they are bounded structural renderers.
-4. **Error/rc semantics (F8):** change the exit-on-fatal behaviour now
-   or keep it behind a flag.
-5. **U6 open choices:** `a` (type identity; F3 depends on it), `b`
-   (macros), `f` (layout/build placement), `g`. `c`/`d` are resolved
-   by D11 (wrappers) and `e` by D10 (generator fixes only).
+3. ~~**Structural recursion:**~~ resolved 2026-12-07: R7 converts
+   only `get_underlying_type` and `find_namespaces`; `block()`/
+   `lines()` and `full_type_repr` stay recursive as bounded structural
+   renderers (`qemu:U59`).
+4. ~~**Error/rc semantics (F8):**~~ resolved 2026-12-07: the
+   exit-on-fatal change stays behind a flag at first.
+5. ~~**U6 open choices:**~~ resolved by the contract (2026-12-07):
+   a1, b2, f and g are settled; `c`/`d` are resolved by D11 and `e`
+   by D10. F3 now depends on the a1 implementation, not a choice.
 6. ~~**Compile class per tree and flag delivery**~~ — resolved by D12:
    a per-header class manifest and a repeatable `--clang-arg`.
 7. ~~**U9 integration**~~ — resolved by D12: pass flags/headers through
