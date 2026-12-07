@@ -326,6 +326,16 @@ U8 fixes after the stages:
   drops the types it names (`qemu_irq`, `ObjectPropertyAccessor`, glib
   `GSourceFunc`); qdev, qdev-properties and chardev fail. U8 must fix
   it or fold it into F2/F3; the `s13` fixture reproduces it.
+- **F10** (2026-12-07): C++ template parameter rendering.
+  `TEMPLATE_TYPE_PARAMETER` has no `specialize()` branch, so the base
+  `CCursor.lines()` raises `NotImplementedError`; the fork suite's two
+  B1 tests (`tests/cplusplus.hpp`, `tests/gzip/include`) are the
+  coverage. C++ only; fix after the C-first path, relevance under
+  `qemu:U63` (`qemu:U67`).
+- **B2** (2026-12-07) is not an F/N generator defect: the cxml test
+  expects whitelist globs as parse roots and a top-level C
+  `__init__.pxd`, neither of which the settled contract provides.
+  Fixture fix only; no generator change (`qemu:U68`).
 
 ## Impact on U6/U7/U8
 

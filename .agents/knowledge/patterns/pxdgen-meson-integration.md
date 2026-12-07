@@ -243,12 +243,15 @@ role.
    a build-directory layout for the first implementation.
 5. `scripts/pxdgen-headers.txt` omits `hw/core/registerfields.h` until
    the macro policy (U6 choice b) is decided; tracked as `qemu:U55`.
-6. Lower-stakes follow-ups: `pxdgen_program` vs a Meson native
-   `[binaries]` entry; one tree per base arch (arm/aarch64 are
-   identical today); `build_always_stale` vs a depfile; the anchor
-   prefix depends on Meson's private `.a.p/` naming (the define
-   signature guards it); `ninja clean` leaves `pxd/`; the stamp hashes
-   `target/arm/cpu.pxd`, which embeds the checkout path (U8 F5).
+6. Lower-stakes follow-ups: **settled 2026-12-07**: keep
+   `pxdgen_program` (the configure option, not a machine-file
+   `[binaries]` entry); keep one tree per target, reconsidering
+   per-base-arch only if `qemu:U62` shows a material duplication cost;
+   keep `build_always_stale`, with a depfile to be verified later
+   (`qemu:U69`). Remaining: the anchor prefix depends on Meson's
+   private `.a.p/` naming (the define signature guards it); `ninja
+   clean` leaves `pxd/`; the stamp hashes `target/arm/cpu.pxd`, which
+   embeds the checkout path (U8 F5).
 
 ## Evidence
 

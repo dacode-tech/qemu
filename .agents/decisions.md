@@ -81,6 +81,10 @@ library bindings and their Meson delivery are qemu:U63. R6 switches
 the seen set to a Cursor key (qemu:U61). Normal pxdgen runs stay
 silent; the collector debug output is opt-in through `-v/--verbose`,
 default off (F8a, qemu:U65), and F8a precedes R6.
+Note (2026-12-07, user): the fork-suite C++ template defect B1 is
+tracked as F10 (qemu:U67); B2 is a fixture/contract mismatch, fixed by
+qemu:U68 with no generator change. The F1-F9 fix list above therefore
+extends to F10 for C++ template rendering.
 
 ## D11 — Layer boundary: raw generated pxd, wrapper-owned lifetime and errors
 Store: qemu:D11
@@ -124,6 +128,11 @@ target while the U7 fixtures remain the byte-identity gate.
 On sign-off: U9 implements the option, the collection, the mapping
 script and the custom_target; the default build is unchanged and the
 external dependency is gated.
+Note (2026-12-07, user): keep the `pxdgen_program` configure option
+(option A, not a machine-file `[binaries]` entry); keep one tree per
+target, reconsidering per-base-arch only if qemu:U62 shows a material
+duplication cost; keep `build_always_stale`, with a depfile to be
+verified later (qemu:U69).
 
 Format for a signed decision:
 
