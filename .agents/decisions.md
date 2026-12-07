@@ -71,6 +71,14 @@ goldens on 23.1.7; U8 runs R1-R7 (behaviour-preserving) then F1-F9. The
 Note (2026-12-07, user): R4 was taken, then F1 before R7 (R4 -> F1 ->
 R7); R7 is re-pinned on the post-F1 goldens (qemu:U59). This reorders
 the work, not the policy.
+Note (2026-12-07, user): U6's output-contract choices are settled in
+`.agents/knowledge/patterns/pxdgen-contract.md`: a1 (local opaque
+re-declarations; compare targets in qemu:U62), b2 (numeric `-f
+defines`, drop and report the rest; U55/U64), f (package prefix
+`pyqemu`, per-target subtree, gated build-time generation, accept
+per-target), g (recommendations plus intrinsics/system types). External
+library bindings and their Meson delivery are qemu:U63. R6 switches
+the seen set to a Cursor key (qemu:U61).
 
 ## D11 — Layer boundary: raw generated pxd, wrapper-owned lifetime and errors
 Store: qemu:D11

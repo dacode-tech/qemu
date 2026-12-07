@@ -1,6 +1,6 @@
 # pxdgen output contract
 
-Store: `qemu:U6` · Epic: E2 · Status: draft; D10/D11 signed, choices a/b/f/g open · 2026-12-06
+Store: `qemu:U6` · Epic: E2 · Status: agreed 2026-12-07 (a1, b2, f, g); D10/D11 signed · 2026-12-07
 
 ## When to Use
 
@@ -20,8 +20,12 @@ authoritative.
   declaration collection; the generated pxd stays raw and the
   hand-written wrappers own lifetime and errors. See
   `.agents/decisions.md`.
-- This note signs nothing. The "Open choices" section is the list of
-  decisions the user must settle; none may be implemented past.
+- The user settled the open choices on 2026-12-07: a1 (local opaque
+  re-declarations), b2 (numeric `-f defines`, drop and report the
+  rest), f (package prefix `pyqemu`, per-target subtree, gated
+  build-time generation, accept per-target trees) and g (the
+  recommendations below, plus external libraries and system types).
+  The section keeps the alternatives and their evidence.
 - Evidence is marked **O** (a command was run and the output seen) or
   **I** (read from code). The probe scratch areas are
   `/tmp/opencode/u6-probe/` and `/tmp/opencode/u6b-probe/`; they are
@@ -298,13 +302,46 @@ acceptance criterion.
   `-std`, `-O*`, `-m*`, `-U` and joined forms are misparsed or
   rejected. **Violated** (U53); R1 adds the passthrough.
 - The flag source is Meson's `compile_commands.json`; the class per
-  tree is open choice f. The `-r`/`-w` and `-i` context is recorded
-  separately, not smuggled into the build flags.
+  tree is choice f (settled: per-target). The `-r`/`-w` and `-i`
+  context is recorded separately, not smuggled into the build flags.
 
-## Open choices for the user
+### 11. External libraries, intrinsics and system types
 
-The remaining open choices block implementation. Each option is listed
-with its evidence and tradeoff; the resolved ones are marked.
+The generated tree must also describe the target-independent libraries
+the module links and the host/system types QEMU headers expose. This is
+not a QEMU-header-only tree:
+
+- **External libraries.** At minimum glib (`glib-2.0`, `gmodule`), the
+  forcing case: QEMU's headers use `GHashTable`, `GSList`, `GSource`,
+  `gboolean`, `guint*` throughout. The qemu-old prototype generated a
+  full `glib-2.0/` tree with `pkg-config glib-2.0 --cflags` and a
+  `-D__GLIB_H_INSIDE__` / `-w` profile (`qemu-old/python/pyqemu/README.md`,
+  "Generating headers"); it also generated `ffi` from libffi. The
+  current U9 rule does neither. The library set, the delivery through
+  Meson dependency objects (not a shell pkg-config call) and the
+  package placement are `qemu:U63`.
+- **Target independence.** These trees are host libraries: generate
+  them once per build, not per target, and link the extension against
+  the same Meson dependencies. They sit alongside the per-target QEMU
+  trees under the `pyqemu` package (e.g. `pyqemu/glib-2.0/...`).
+- **System and intrinsic types.** `stdarg.h`, `stdint.h`, `stddef.h`,
+  `__builtin_*` and `__int128` must be mapped or rejected explicitly
+  (choice g); Cython's `libc.*` and the C compiler's predefined macros
+  are the inputs. A system header that is not available on the host is
+  a hard error, not a silent `int`.
+- **Linkage.** The final Cython extension must link the same libraries
+  QEMU links (`glib`, `gmodule`, `pixman`, and libffi where QEMU uses
+  it). The Meson rule supplies include/define flags to pxdgen and
+  link/compile dependencies to the extension from one dependency set.
+
+The exact set is surveyed in `qemu:U63`; until then the U9 tree stays
+QEMU-only.
+
+## Choices (settled 2026-12-07)
+
+The user settled the remaining choices on 2026-12-07. The options and
+evidence are kept so the tradeoffs stay visible; each resolved section
+names the chosen option.
 
 ### 0. Canonical flag profile (resolved: D10)
 
@@ -314,6 +351,15 @@ produces the extraction procedure and U7 pins the result. No 21 lane
 unless separately requested.
 
 ### a. Cross-header type identity (blocks U7/U12)
+
+**Resolved 2026-12-07: a1 (local opaque re-declarations).** The shared
+`qemu/typedefs.pxd` of a4 would itself be target-dependent in general:
+the recovered per-target profile force-includes `cpu.h` and target
+`-I`/`CONFIG_*`, so a "shared" file is only shared if generated with a
+target-independent compile class and a restricted header closure. a1
+avoids that question; each target tree carries its own `typedefs.pxd`.
+The cross-target comparison is `qemu:U62`; F1 is fixed and F3/F4 remain
+the a1 costs.
 
 1. **Local opaque re-declarations (current).** Cython 3.3.2 accepts
    same-name structs across modules, so pointers work today. Needs the
@@ -334,6 +380,13 @@ The choice decides whether field access is fixed by the generator or
 by a hand layer, and what U7's goldens must prove.
 
 ### b. Macro emission (blocks U7/U8)
+
+**Resolved 2026-12-07: b2 (numeric `-f defines`, drop and report the
+rest).** This stops the invalid `const int REG32(...)` output and keeps
+the numeric constants. The function-like `REG32`/`FIELD` macros are
+omitted; the instantiated `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK`
+constants are a separate item (`qemu:U64`). b3/b4 cannot represent the
+declaration macros faithfully.
 
 1. ~~No macros; a hand pxd for the constants actually needed.~~
    Excluded by D10; the constants must be generated or omitted.
@@ -412,12 +465,18 @@ and the GPLv3 tool is part of this choice, not a settled fact.
 
 ### f. Layout and build placement (blocks U9/U12)
 
+**Resolved 2026-12-07: package prefix `pyqemu` (no clash with
+`python/qemu`), per-target subtree for the first binding, gated
+build-time generation (D13; no checked-in snapshot), and accept
+per-target trees for now.** The target-independent/overlay split is a
+later optimisation. The external-library trees and their Meson flag
+delivery are `qemu:U63`; the `registerfields.h` coverage is `qemu:U55`.
+
 The flag source is fixed by D10 (Meson per target); U53 shows five
 compile classes and no single per-target set. D12 fixes the class and
 delivery: a per-header class manifest and a repeatable `--clang-arg`
-passthrough, with the flags/header set passed through Meson. What
-remains is the tree layout and the U9 Meson integration (reuse an
-existing header/define collection or add a dedicated one, gated).
+passthrough, with the flags/header set passed through Meson. The tree
+layout is now fixed above; the U9 header/define collection remains.
 
 1. Mirror `include/` as the current tree does, or use a package prefix.
    The prototype hit a `qemu` name clash with QEMU's own
@@ -434,6 +493,10 @@ existing header/define collection or add a dedicated one, gated).
    target-independent and target-dependent headers (choice 0).
 
 ### g. Lower-stakes decisions
+
+**Resolved 2026-12-07: the recommendations below stand**, plus the
+requirement that the tree cover intrinsics, system types and external
+libraries (section 11; `qemu:U63`).
 
 - Fix the header batch per run, or make each file a pure function of
   its own header and flags. The probes show the batch changes output.
@@ -526,8 +589,8 @@ These are the first U8 fixes and the first U7 expected-failure cases.
 
 ## Review checklist
 
-1. Remaining open choices: `a` (type identity; a3 excluded), `b`
-   (macros; b1 excluded), `f` (layout/build placement) and `g`.
+1. Choices `a` (a1), `b` (b2), `f` (pyqemu prefix, per-target,
+   build-time) and `g` are settled; the alternatives are historical.
 2. D10/D11 are applied: 23.1.7 only, Meson-derived flags, no hand
    edits, raw pxd with wrapper-owned lifetime/errors, iterative
    declaration collection.
@@ -538,10 +601,12 @@ These are the first U8 fixes and the first U7 expected-failure cases.
    `pxdgen-analysis.md` (cross-module identity at :233; blanket
    variadic loss at :219) are superseded by this note.
 6. Approve the U52 refactor stages R0-R7 and the U8 fix order; F3
-   waits on choice `a`.
+   waits on choice a (now a1).
 7. D12 fixes the per-header class manifest, `--clang-arg` and the
-   Meson-native flag/header delivery. Remaining: the U9 header/define
-   collection check (reuse or add, gated) and the tree layout.
+   Meson-native flag/header delivery. The tree layout is settled
+   (pyqemu prefix, per-target). Remaining: the U9 header/define
+   collection, external libraries (`qemu:U63`) and the cross-target
+   comparison (`qemu:U62`).
 
 ## References
 
