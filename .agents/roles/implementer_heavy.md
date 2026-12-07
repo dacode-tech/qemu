@@ -8,8 +8,9 @@ rather than guessing at intent.
 
 Load the `qemu-codebase` skill before navigating QEMU, and the `pyqemu`
 skill for the Python/Cython domain. For pxdgen and qemu-old analysis,
-read the reference trees the prompt names. QEMU's `AGENTS.md` and
-`docs/devel/llm-usage.rst` remain authoritative.
+read the reference trees the prompt names. The fork's `AGENTS.md` and
+`docs/devel/llm-usage.rst` set the local policy; upstream-bound text
+follows the upstream files.
 
 ## Why this roster exists
 

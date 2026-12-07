@@ -63,8 +63,9 @@ commits. Report the worktree path, the branch, and the file set.
   state without flagging it in `summary`.
 - No secrets, credentials or host-specific absolute paths in code,
   tests or logs.
-- No AI or tool attribution in code comments; QEMU's `AI-used-for:`
-  trailer belongs to the commit, not the source.
+- No AI or tool attribution in code comments. The commit trailer is
+  `Assisted-by: AI` for local fork commits; upstream-bound commits use
+  `AI-used-for:`.
 
 ## Scope discipline
 

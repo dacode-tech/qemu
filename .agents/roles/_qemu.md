@@ -104,19 +104,17 @@
   characters, no trailing period. Body wrapped at 76.
 - `Signed-off-by:` is a DCO statement by the human. The local commit
   identity comes from `git config`; the human owns the sign-off.
-- Agent-authored content that is committed gets `AI-used-for:` before
-  `Signed-off-by:` — `code`, `tests`, `docs`, optionally with a short
-  parenthetical. Prefer a short reason: `AI-used-for: code
-  (refactoring)` or `AI-used-for: tests (fixture refresh)`. Do not name
-  a model or tool.
-- A local agent commit message is a draft. Include the configured draft
-  marker in the body and tell the human to rewrite it before posting.
-- For QEMU commits, do not add `Reviewed-by:` from an AI review, or
-  `Assisted-by:`, `Co-authored-by:` or `Generated-by:`.
-- For QEMU commits, no commit, comment or document may contain an
-  AI/tool attribution other than the QEMU `AI-used-for:` trailer. The
-  external pxdgen fork is a separate GPL-3.0-or-later project outside
-  QEMU's rules; the user's convention there is `Assisted-by: AI`.
+- Agent-authored local fork commits use `Assisted-by: AI` (no model or
+  tool name) and no draft marker.
+- Anything destined for upstream QEMU follows the upstream policy: the
+  commit message is human-written, an agent-produced draft carries the
+  configured draft marker until rewritten, and the commit uses
+  `AI-used-for:` before `Signed-off-by:` — `code`, `tests`, `docs`,
+  optionally with a short reason.
+- Never add `Generated-by:` or `Co-authored-by:` or a model/tool name.
+  In upstream QEMU commits, `Assisted-by:` is not used either.
+- Do not add `Reviewed-by:` from an AI review; it is a human
+  attestation.
 
 ### Security boundary
 

@@ -378,17 +378,19 @@ git:
   body_wrap: 76
   milestone_tag_pattern: ""
 
-  # QEMU disclosure, not the lupus no-attribution rule. Agent-authored
-  # content that is committed carries `AI-used-for:` before the
-  # Signed-off-by line. No model, tool or prompt text is named.
-  ai_used_for: true
+  # This fork does not submit local work upstream. Local fork commits
+  # may be agent-written and carry `Assisted-by: AI` (no model or tool
+  # name) with no draft marker. Anything destined for upstream QEMU
+  # follows the upstream policy: a human-written message and
+  # `AI-used-for:` before Signed-off-by.
+  ai_used_for: false                 # upstream-bound commits only
   ai_used_for_values: [code, tests, docs]
-  # The commit message is a local draft. It must say so in the body and
-  # must be rewritten by a human before it is posted upstream.
-  commit_message_is_draft: true
-  draft_marker: "Draft: this message requires human rewrite before publication."
+  commit_message_is_draft: false
+  draft_marker: "Draft: this message requires human rewrite before publication."  # upstream-bound drafts only
+  local_attribution: "Assisted-by: AI"
   forbidden_trailers:
-    - "Assisted-by: / Generated-by: / Co-authored-by: any AI tool or model"
+    - "Generated-by: / Co-authored-by: any AI tool or model; local fork commits use Assisted-by: AI"
+    - "Assisted-by: in an upstream-bound QEMU commit; upstream uses AI-used-for"
     - "Reviewed-by: for an AI review; Reviewed-by is a human attestation"
     - "Signed-off-by: for anyone but the human whose identity is configured"
 
@@ -431,8 +433,8 @@ conventions:
 # ─── Prohibited Actions ────────────────────────────────────────────────
 prohibited:
   - "Never post to the QEMU mailing lists, GitLab issues, merge requests or commit comments; interactions with maintainers are human-human"
-  - "Never write maintainer-facing text (cover letter, commit message, review reply, issue text) as final; local drafts must be marked for human rewrite"
-  - "Never add Assisted-by, Generated-by, Co-authored-by or a model/tool name; use QEMU's AI-used-for trailer only when disclosure is required"
+  - "Never write upstream-facing text (cover letter, commit message, review reply, issue text) as final; upstream-bound drafts must be marked for human rewrite. Local fork commits may be agent-written"
+  - "Local fork commits use Assisted-by: AI; never add Generated-by, Co-authored-by or a model/tool name. Upstream-bound QEMU commits use AI-used-for: only"
   - "Never add a Reviewed-by trailer for an AI review or a review that did not happen"
   - "Never report a potential vulnerability publicly; follow docs/system/security.rst and https://www.qemu.org/contribute/security-process/"
   - "Never claim checkpatch/build/test/sanitizer passed without running it and seeing it pass — report skipped instead"

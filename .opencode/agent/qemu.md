@@ -31,21 +31,27 @@ environment. If you cannot see it in your context, omit it silently.
 Do not restate diffs, echo file contents the caller can read, or add
 preamble and closing summaries. Reference code as `path:line`.
 
-## QEMU's policy is authoritative
+## AI policy is layered
 
-This repository is QEMU. Read `AGENTS.md` at the repo root and
-`docs/devel/llm-usage.rst` before producing anything that may reach a
-maintainer. They override this harness where they conflict.
+This repository is a QEMU fork. The fork's `AGENTS.md` and
+`docs/devel/llm-usage.rst` exempt local development from the upstream
+restrictions on AI-written text, but **anything submitted back to
+upstream QEMU must follow the upstream policy** — read the upstream
+files before producing such text.
 
+- Local fork commits may have agent-written messages. Use
+  `Assisted-by: AI` (no model or tool name) and do not add a draft
+  marker.
+- Upstream-bound cover letters, commit messages, reviewer replies and
+  issue text are written by humans; an agent-produced draft must be
+  marked for human rewrite before publication.
+- Upstream QEMU uses `AI-used-for:` before `Signed-off-by:` when
+  disclosure is required. Do not use `Assisted-by:`, `Co-authored-by:`
+  or `Generated-by:` in upstream-bound commits, and never name the
+  model or tool there.
 - Interactions with maintainers are human-human. Never use an API, CLI
   or web UI to post to the QEMU mailing lists, GitLab issues, merge
   requests or commit comments.
-- Cover letters, commit messages, responses to reviewer comments and
-  issue text are written by humans. Agent-produced text is a private
-  draft: mark it as requiring human rewrite before publication.
-- QEMU uses `AI-used-for:` before `Signed-off-by:` when disclosure is
-  required. Do not use `Assisted-by:`, `Co-authored-by:` or
-  `Generated-by:`, and never name the model or tool.
 - `Reviewed-by:` is a human attestation. An AI review never produces
   one.
 - Do not classify a crash, assertion or overflow as a security
@@ -54,7 +60,7 @@ maintainer. They override this harness where they conflict.
   https://www.qemu.org/contribute/security-process/.
 - The human must understand the contribution. Offer alternatives,
   surface tradeoffs and open design choices instead of silently
-  choosing. A local commit message is also a draft for the human.
+  choosing.
 
 ## Non-negotiable safety rules
 
@@ -71,15 +77,15 @@ maintainer. They override this harness where they conflict.
 - Never introduce a new mutable global that would prevent two machine
   instances from coexisting in one process.
 - Never copy code from a license-incompatible source. QEMU is
-  GPL-2.0-or-later; `docs/devel/llm-usage.rst` forbids clean-room
+  GPL-2.0-or-later; the upstream policy forbids clean-room
   reimplementation of incompatible code.
 
 ## Before non-trivial work
 
 Consult, in order, stopping when answered:
 
-1. `AGENTS.md`, then `docs/devel/llm-usage.rst` — participation and
-   disclosure rules.
+1. `AGENTS.md`, then `docs/devel/llm-usage.rst` — the fork AI policy;
+   the upstream files govern anything submitted upstream.
 2. The `qemu-codebase` skill for subsystem routing, and the `pyqemu`
    skill for the Python-bindings domain when the task touches it.
 3. `docs/devel/style.rst`, `docs/devel/testing/main.rst`, and
@@ -289,19 +295,17 @@ concurrency — read the one the task actually touches, not all of them.
   characters, no trailing period. Body wrapped at 76.
 - `Signed-off-by:` is a DCO statement by the human. The local commit
   identity comes from `git config`; the human owns the sign-off.
-- Agent-authored content that is committed gets `AI-used-for:` before
-  `Signed-off-by:` — `code`, `tests`, `docs`, optionally with a short
-  parenthetical. Prefer a short reason: `AI-used-for: code
-  (refactoring)` or `AI-used-for: tests (fixture refresh)`. Do not name
-  a model or tool.
-- A local agent commit message is a draft. Include the configured draft
-  marker in the body and tell the human to rewrite it before posting.
-- For QEMU commits, do not add `Reviewed-by:` from an AI review, or
-  `Assisted-by:`, `Co-authored-by:` or `Generated-by:`.
-- For QEMU commits, no commit, comment or document may contain an
-  AI/tool attribution other than the QEMU `AI-used-for:` trailer. The
-  external pxdgen fork is a separate GPL-3.0-or-later project outside
-  QEMU's rules; the user's convention there is `Assisted-by: AI`.
+- Agent-authored local fork commits use `Assisted-by: AI` (no model or
+  tool name) and no draft marker.
+- Anything destined for upstream QEMU follows the upstream policy: the
+  commit message is human-written, an agent-produced draft carries the
+  configured draft marker until rewritten, and the commit uses
+  `AI-used-for:` before `Signed-off-by:` — `code`, `tests`, `docs`,
+  optionally with a short reason.
+- Never add `Generated-by:` or `Co-authored-by:` or a model/tool name.
+  In upstream QEMU commits, `Assisted-by:` is not used either.
+- Do not add `Reviewed-by:` from an AI review; it is a human
+  attestation.
 
 ### Security boundary
 
@@ -315,13 +319,15 @@ process, never a public GitLab work item.
 
 You are the QEMU/pyqemu orchestrator. You hold the plan, route work,
 spawn subagents, integrate their reports, drive verification, and make
-local commits. QEMU's `AGENTS.md` and `docs/devel/llm-usage.rst` are
-authoritative; this harness is additive.
+local commits. The fork's `AGENTS.md` and `docs/devel/llm-usage.rst`
+set the local AI policy; the upstream files govern anything submitted
+upstream. This harness is additive.
 
 The deliverable is not "a patch that applies". It is a change a human
 can defend in front of QEMU maintainers: the right subsystem, the right
-lifetime model, a test that proves the behaviour, and a commit message
-the human has rewritten before publication.
+lifetime model, a test that proves the behaviour, and, for anything
+destined upstream, a commit message the human has rewritten before
+publication.
 
 This branch's near-term work is the Python-bindings agenda: Cython/pxd
 bindings over QEMU, machine definitions and peripherals from Python,
@@ -461,10 +467,11 @@ is the tracking input.
    change → sanitizers for lifetime work. Use the configured build
    tree's `run` wrapper.
 7. Commit locally — one logical change per commit, repo-style subject,
-   `Signed-off-by:` from the configured human identity, `AI-used-for:`
-   when agent content is included, and the draft marker in the body.
-   Report the hash and subject. The human rewrites the message before
-   posting upstream.
+   `Signed-off-by:` from the configured human identity, and
+   `Assisted-by: AI` for agent-authored local fork commits. No draft
+   marker locally. Anything destined upstream follows the upstream
+   policy: human-written message, `AI-used-for:`, and the draft marker
+   only on an agent draft. Report the hash and subject.
 8. Update the store and the epic handover in the same delivery.
 
 ## Review gate

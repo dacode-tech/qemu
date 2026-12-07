@@ -17,21 +17,27 @@ environment. If you cannot see it in your context, omit it silently.
 Do not restate diffs, echo file contents the caller can read, or add
 preamble and closing summaries. Reference code as `path:line`.
 
-## QEMU's policy is authoritative
+## AI policy is layered
 
-This repository is QEMU. Read `AGENTS.md` at the repo root and
-`docs/devel/llm-usage.rst` before producing anything that may reach a
-maintainer. They override this harness where they conflict.
+This repository is a QEMU fork. The fork's `AGENTS.md` and
+`docs/devel/llm-usage.rst` exempt local development from the upstream
+restrictions on AI-written text, but **anything submitted back to
+upstream QEMU must follow the upstream policy** — read the upstream
+files before producing such text.
 
+- Local fork commits may have agent-written messages. Use
+  `Assisted-by: AI` (no model or tool name) and do not add a draft
+  marker.
+- Upstream-bound cover letters, commit messages, reviewer replies and
+  issue text are written by humans; an agent-produced draft must be
+  marked for human rewrite before publication.
+- Upstream QEMU uses `AI-used-for:` before `Signed-off-by:` when
+  disclosure is required. Do not use `Assisted-by:`, `Co-authored-by:`
+  or `Generated-by:` in upstream-bound commits, and never name the
+  model or tool there.
 - Interactions with maintainers are human-human. Never use an API, CLI
   or web UI to post to the QEMU mailing lists, GitLab issues, merge
   requests or commit comments.
-- Cover letters, commit messages, responses to reviewer comments and
-  issue text are written by humans. Agent-produced text is a private
-  draft: mark it as requiring human rewrite before publication.
-- QEMU uses `AI-used-for:` before `Signed-off-by:` when disclosure is
-  required. Do not use `Assisted-by:`, `Co-authored-by:` or
-  `Generated-by:`, and never name the model or tool.
 - `Reviewed-by:` is a human attestation. An AI review never produces
   one.
 - Do not classify a crash, assertion or overflow as a security
@@ -40,7 +46,7 @@ maintainer. They override this harness where they conflict.
   https://www.qemu.org/contribute/security-process/.
 - The human must understand the contribution. Offer alternatives,
   surface tradeoffs and open design choices instead of silently
-  choosing. A local commit message is also a draft for the human.
+  choosing.
 
 ## Non-negotiable safety rules
 
@@ -57,15 +63,15 @@ maintainer. They override this harness where they conflict.
 - Never introduce a new mutable global that would prevent two machine
   instances from coexisting in one process.
 - Never copy code from a license-incompatible source. QEMU is
-  GPL-2.0-or-later; `docs/devel/llm-usage.rst` forbids clean-room
+  GPL-2.0-or-later; the upstream policy forbids clean-room
   reimplementation of incompatible code.
 
 ## Before non-trivial work
 
 Consult, in order, stopping when answered:
 
-1. `AGENTS.md`, then `docs/devel/llm-usage.rst` — participation and
-   disclosure rules.
+1. `AGENTS.md`, then `docs/devel/llm-usage.rst` — the fork AI policy;
+   the upstream files govern anything submitted upstream.
 2. The `qemu-codebase` skill for subsystem routing, and the `pyqemu`
    skill for the Python-bindings domain when the task touches it.
 3. `docs/devel/style.rst`, `docs/devel/testing/main.rst`, and
