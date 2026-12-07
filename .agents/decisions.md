@@ -78,7 +78,9 @@ defines`, drop and report the rest; U55/U64), f (package prefix
 `pyqemu`, per-target subtree, gated build-time generation, accept
 per-target), g (recommendations plus intrinsics/system types). External
 library bindings and their Meson delivery are qemu:U63. R6 switches
-the seen set to a Cursor key (qemu:U61).
+the seen set to a Cursor key (qemu:U61). Normal pxdgen runs stay
+silent; the collector debug output is opt-in through `-v/--verbose`,
+default off (F8a, qemu:U65), and F8a precedes R6.
 
 ## D11 — Layer boundary: raw generated pxd, wrapper-owned lifetime and errors
 Store: qemu:D11

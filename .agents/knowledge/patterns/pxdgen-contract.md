@@ -279,7 +279,12 @@ acceptance criterion.
 - A clang fatal diagnostic or a per-file exception is a non-zero exit
   with no pxd for the affected header. **Violated** (rc=0, output
   written).
-- Diagnostics go to stderr; no unconditional stdout. **Violated.**
+- Diagnostics go to stderr; no unconditional stdout. **Violated** by
+  the collector debug print. Resolved policy (user, 2026-12-07): normal
+  runs are silent; the collector debug output is opt-in through the
+  existing `-v/--verbose`, default off, so the generator trace stays
+  available for debugging. F8a (`qemu:U65`) implements this; F8b covers
+  the hard-error/exit behavior.
 - Same generator state, toolchain, QEMU revision, flags, header batch
   and absolute path produce byte-identical output. Different batches
   must not change a file. **Partially violated** (batch-dependent).
