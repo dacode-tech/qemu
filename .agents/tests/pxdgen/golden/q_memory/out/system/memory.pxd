@@ -4,25 +4,17 @@ from libc.stdint cimport uint8_t as uint8_t
 from libc.stdint cimport int32_t as int32_t
 
 cdef extern from "system/memory.h":
-    ctypedef struct MemoryRegion:
-        pass
     # ctypedef MemoryRegion MemoryRegion
-    ctypedef struct IOMMUMemoryRegion:
-        pass
     # ctypedef IOMMUMemoryRegion IOMMUMemoryRegion
     ctypedef struct Range:
         pass
     # ctypedef Range Range
     ctypedef __int128 __int128_t
     ctypedef __int128_t Int128
-    ctypedef struct FlatView:
-        pass
     # ctypedef FlatView FlatView
     ctypedef unsigned long __uint64_t
     ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
-    ctypedef struct AddressSpace:
-        pass
     # ctypedef AddressSpace AddressSpace
     ctypedef unsigned int __uint32_t
     ctypedef __uint32_t uint32_t
@@ -55,11 +47,7 @@ cdef extern from "system/memory.h":
     ctypedef struct RamDiscardManager:
         pass
     # ctypedef RamDiscardManager RamDiscardManager
-    ctypedef struct MemoryListener:
-        pass
     # ctypedef MemoryListener MemoryListener
-    ctypedef struct MemoryRegionSection:
-        pass
     # ctypedef MemoryRegionSection MemoryRegionSection
     ctypedef struct EventNotifier:
         pass

@@ -9,8 +9,6 @@ from libc.stdint cimport uint16_t as uint16_t
 cdef extern from "qom/object.h":
     ctypedef struct TypeImpl:
         pass
-    ctypedef struct Object:
-        pass
     # ctypedef Object Object
     ctypedef struct Visitor:
         pass
@@ -30,8 +28,6 @@ cdef extern from "qom/object.h":
     ctypedef struct _GHashTable:
         pass
     ctypedef _GHashTable GHashTable
-    ctypedef struct ObjectClass:
-        pass
     # ctypedef ObjectClass ObjectClass
     ctypedef void* __builtin_va_list
     ctypedef void* __gnuc_va_list

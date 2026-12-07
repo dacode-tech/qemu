@@ -62,10 +62,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "qom/object.pxd": "9b40d89e8181554fed7a13bfba6e6a926623203db6c73c6421bbd3223ad82232"
+  "qom/object.pxd": "6f0f3a0e471893df32ed435c185f56d726fb47511ce0f4cbfb8527142d512154"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 35,
- "trace_sha256": "a9a150ca0b2b42061e405509c0db9b9f2740d55763d2672cb0af5a42add0e139"
+ "trace_events": 33,
+ "trace_sha256": "abc6ee0d5039213111b8cae127dbb1c4b78f0a94fb547e909fc32b7d79ed5744"
 }

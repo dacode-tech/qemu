@@ -4,13 +4,13 @@ FWD Forward_Decl_3 new STRUCT_DECL MainLoopClass @QEMU_SRC@/include/qemu/main-lo
 ROOT TYPEDEF_DECL MainLoopClass @QEMU_SRC@/include/qemu/main-loop.h:35:1
 ROOT TYPEDEF_DECL MainLoop_autoptr @QEMU_SRC@/include/qemu/main-loop.h:35:1
 ROOT TYPEDEF_DECL MainLoop_listautoptr @QEMU_SRC@/include/qemu/main-loop.h:35:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL MainLoop_slistautoptr @QEMU_SRC@/include/qemu/main-loop.h:35:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL MainLoop_queueautoptr @QEMU_SRC@/include/qemu/main-loop.h:35:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_MainLoop @QEMU_SRC@/include/qemu/main-loop.h:35:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_MainLoop @QEMU_SRC@/include/qemu/main-loop.h:35:1
@@ -22,7 +22,7 @@ ROOT FUNCTION_DECL MAIN_LOOP @QEMU_SRC@/include/qemu/main-loop.h:35:1
 ROOT FUNCTION_DECL MAIN_LOOP_GET_CLASS @QEMU_SRC@/include/qemu/main-loop.h:35:1
 ROOT FUNCTION_DECL MAIN_LOOP_CLASS @QEMU_SRC@/include/qemu/main-loop.h:35:1
 ROOT STRUCT_DECL MainLoop @QEMU_SRC@/include/qemu/main-loop.h:37:8
-FWD Forward_Decl_0 new STRUCT_DECL EventLoopBase @QEMU_SRC@/include/system/event-loop-base.h:19:1
+FWD Forward_Decl_0 new STRUCT_DECL EventLoopBase @QEMU_SRC@/include/system/event-loop-base.h:30:8
 FWD Forward_Decl_2 new TYPEDEF_DECL EventLoopBase @QEMU_SRC@/include/system/event-loop-base.h:19:1
 ROOT TYPEDEF_DECL MainLoop @QEMU_SRC@/include/qemu/main-loop.h:40:25
 ROOT FUNCTION_DECL qemu_init_main_loop @QEMU_SRC@/include/qemu/main-loop.h:55:5
@@ -30,7 +30,7 @@ FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:1
 FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
 ROOT FUNCTION_DECL main_loop_wait @QEMU_SRC@/include/qemu/main-loop.h:92:6
 ROOT FUNCTION_DECL qemu_get_aio_context @QEMU_SRC@/include/qemu/main-loop.h:97:13
-FWD Forward_Decl_0 new STRUCT_DECL AioContext @QEMU_SRC@/include/qemu/typedefs.h:28:16
+FWD Forward_Decl_0 new STRUCT_DECL AioContext @QEMU_SRC@/include/qemu/aio.h:207:8
 FWD Forward_Decl_2 new TYPEDEF_DECL AioContext @QEMU_SRC@/include/qemu/typedefs.h:28:27
 ROOT FUNCTION_DECL qemu_notify_event @QEMU_SRC@/include/qemu/main-loop.h:111:6
 ROOT TYPEDEF_DECL IOReadHandler @QEMU_SRC@/include/qemu/main-loop.h:182:14
@@ -39,17 +39,17 @@ ROOT TYPEDEF_DECL IOCanReadHandler @QEMU_SRC@/include/qemu/main-loop.h:197:13
 ROOT FUNCTION_DECL qemu_set_fd_handler @QEMU_SRC@/include/qemu/main-loop.h:227:6
 FWD Forward_Decl_1.5 new TYPEDEF_DECL IOHandler @QEMU_SRC@/include/qemu/aio.h:33:14
 ROOT FUNCTION_DECL event_notifier_set_handler @QEMU_SRC@/include/qemu/main-loop.h:244:6
-FWD Forward_Decl_0 new STRUCT_DECL EventNotifier @QEMU_SRC@/include/qemu/typedefs.h:53:16
+FWD Forward_Decl_0 new STRUCT_DECL EventNotifier @QEMU_SRC@/include/qemu/event_notifier.h:21:8
 FWD Forward_Decl_2 new TYPEDEF_DECL EventNotifier @QEMU_SRC@/include/qemu/typedefs.h:53:30
 FWD Forward_Decl_1.5 new TYPEDEF_DECL EventNotifierHandler @QEMU_SRC@/include/qemu/event_notifier.h:31:14
 ROOT FUNCTION_DECL iohandler_get_g_source @QEMU_SRC@/include/qemu/main-loop.h:247:10
-FWD Forward_Decl_0 new STRUCT_DECL _GSource /usr/include/glib-2.0/glib/gmain.h:88:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSource /usr/include/glib-2.0/glib/gmain.h:269:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSource /usr/include/glib-2.0/glib/gmain.h:88:41
 ROOT FUNCTION_DECL iohandler_get_aio_context @QEMU_SRC@/include/qemu/main-loop.h:248:13
 ROOT FUNCTION_DECL rust_bql_mock_lock @QEMU_SRC@/include/qemu/main-loop.h:256:6
 ROOT FUNCTION_DECL bql_locked @QEMU_SRC@/include/qemu/main-loop.h:271:6
 ROOT FUNCTION_DECL mutex_is_bql @QEMU_SRC@/include/qemu/main-loop.h:280:6
-FWD Forward_Decl_0 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:16
+FWD Forward_Decl_0 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/thread-posix.h:7:8
 FWD Forward_Decl_2 new TYPEDEF_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:26
 ROOT FUNCTION_DECL bql_update_status @QEMU_SRC@/include/qemu/main-loop.h:289:6
 ROOT FUNCTION_DECL bql_block_unlock @QEMU_SRC@/include/qemu/main-loop.h:304:6
@@ -72,7 +72,7 @@ ROOT FUNCTION_DECL glib_listautoptr_cleanup_BQLLockAuto @QEMU_SRC@/include/qemu/
 ROOT FUNCTION_DECL glib_slistautoptr_cleanup_BQLLockAuto @QEMU_SRC@/include/qemu/main-loop.h:408:1
 ROOT FUNCTION_DECL glib_queueautoptr_cleanup_BQLLockAuto @QEMU_SRC@/include/qemu/main-loop.h:408:1
 ROOT FUNCTION_DECL qemu_cond_wait_bql @QEMU_SRC@/include/qemu/main-loop.h:420:6
-FWD Forward_Decl_0 new STRUCT_DECL QemuCond @QEMU_SRC@/include/qemu/thread.h:8:16
+FWD Forward_Decl_0 new STRUCT_DECL QemuCond @QEMU_SRC@/include/qemu/thread-posix.h:24:8
 FWD Forward_Decl_2 new TYPEDEF_DECL QemuCond @QEMU_SRC@/include/qemu/thread.h:8:25
 ROOT FUNCTION_DECL qemu_cond_timedwait_bql @QEMU_SRC@/include/qemu/main-loop.h:425:6
 ROOT FUNCTION_DECL qemu_bh_new_full @QEMU_SRC@/include/qemu/main-loop.h:433:9
@@ -83,11 +83,11 @@ ROOT FUNCTION_DECL qemu_bh_schedule_idle @QEMU_SRC@/include/qemu/main-loop.h:435
 ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/qemu/main-loop.h:437:1) @QEMU_SRC@/include/qemu/main-loop.h:437:1
 ROOT STRUCT_DECL MainLoopPoll @QEMU_SRC@/include/qemu/main-loop.h:443:16
 IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
-FWD Forward_Decl_0 new STRUCT_DECL _GArray /usr/include/glib-2.0/glib/garray.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GArray /usr/include/glib-2.0/glib/garray.h:43:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GArray /usr/include/glib-2.0/glib/garray.h:39:25
 ROOT TYPEDEF_DECL MainLoopPoll @QEMU_SRC@/include/qemu/main-loop.h:447:3
 ROOT FUNCTION_DECL main_loop_poll_add_notifier @QEMU_SRC@/include/qemu/main-loop.h:449:6
-FWD Forward_Decl_0 new STRUCT_DECL Notifier @QEMU_SRC@/include/qemu/thread.h:221:8
+FWD Forward_Decl_0 new STRUCT_DECL Notifier @QEMU_SRC@/include/qemu/notify.h:21:8
 FWD Forward_Decl_2 new TYPEDEF_DECL Notifier @QEMU_SRC@/include/qemu/notify.h:19:25
 ROOT FUNCTION_DECL main_loop_poll_remove_notifier @QEMU_SRC@/include/qemu/main-loop.h:450:6
 ROOT FUNCTION_DECL sigwinch_add_notifier @QEMU_SRC@/include/qemu/main-loop.h:453:6

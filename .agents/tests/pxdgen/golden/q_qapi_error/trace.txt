@@ -20,13 +20,13 @@ ROOT FUNCTION_DECL error_free @QEMU_SRC@/include/qapi/error.h:439:6
 ROOT FUNCTION_DECL error_free_poisoned @QEMU_SRC@/include/qapi/error.h:458:1
 ROOT TYPEDEF_DECL Error_autoptr @QEMU_SRC@/include/qapi/error.h:459:1
 ROOT TYPEDEF_DECL Error_listautoptr @QEMU_SRC@/include/qapi/error.h:459:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL Error_slistautoptr @QEMU_SRC@/include/qapi/error.h:459:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL Error_queueautoptr @QEMU_SRC@/include/qapi/error.h:459:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_Error @QEMU_SRC@/include/qapi/error.h:459:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_Error @QEMU_SRC@/include/qapi/error.h:459:1

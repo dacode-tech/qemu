@@ -3,13 +3,13 @@ ROOT TYPEDEF_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
 ROOT TYPEDEF_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:78:1
 ROOT TYPEDEF_DECL DeviceState_autoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
 ROOT TYPEDEF_DECL DeviceState_listautoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL DeviceState_slistautoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL DeviceState_queueautoptr @QEMU_SRC@/include/hw/core/qdev.h:78:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
@@ -28,12 +28,11 @@ FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:
 ROOT TYPEDEF_DECL DeviceUnrealize @QEMU_SRC@/include/hw/core/qdev.h:95:16
 ROOT TYPEDEF_DECL DeviceReset @QEMU_SRC@/include/hw/core/qdev.h:96:16
 ROOT TYPEDEF_DECL BusRealize @QEMU_SRC@/include/hw/core/qdev.h:97:16
-FWD Forward_Decl_0 new STRUCT_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:16
 FWD Forward_Decl_2 new TYPEDEF_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:25
 ROOT TYPEDEF_DECL BusUnrealize @QEMU_SRC@/include/hw/core/qdev.h:98:16
 ROOT TYPEDEF_DECL DeviceSyncConfig @QEMU_SRC@/include/hw/core/qdev.h:99:15
 ROOT STRUCT_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:113:8
-FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qom/object.h:130:8
 FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
 FWD Forward_Decl_0 new STRUCT_DECL Property @QEMU_SRC@/include/qemu/typedefs.h:93:16
 FWD Forward_Decl_2 new TYPEDEF_DECL Property @QEMU_SRC@/include/qemu/typedefs.h:93:25
@@ -53,10 +52,10 @@ ROOT TYPEDEF_DECL NamedClockListHead @QEMU_SRC@/include/hw/core/qdev.h:211:38
 ROOT STRUCT_DECL BusStateHead @QEMU_SRC@/include/hw/core/qdev.h:212:9
 ROOT TYPEDEF_DECL BusStateHead @QEMU_SRC@/include/hw/core/qdev.h:212:32
 ROOT STRUCT_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:220:8
-FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
 FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
 IMP Imported_2 new TYPEDEF_DECL int64_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:27:19
-FWD Forward_Decl_0 new STRUCT_DECL ResettableState @QEMU_SRC@/include/hw/core/resettable.h:25:16
+FWD Forward_Decl_0 new STRUCT_DECL ResettableState @QEMU_SRC@/include/hw/core/resettable.h:141:8
 FWD Forward_Decl_2 new TYPEDEF_DECL ResettableState @QEMU_SRC@/include/hw/core/resettable.h:25:32
 FWD Forward_Decl_0 new STRUCT_DECL MemReentrancyGuard @QEMU_SRC@/include/qemu/mem-reentrancy.h:6:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemReentrancyGuard @QEMU_SRC@/include/qemu/mem-reentrancy.h:8:3
@@ -68,7 +67,6 @@ FWD Forward_Decl_0 new STRUCT_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:38
 FWD Forward_Decl_2 new TYPEDEF_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:388:3
 ROOT FUNCTION_DECL BUS @QEMU_SRC@/include/hw/core/qdev.h:317:1
 ROOT FUNCTION_DECL BUS_GET_CLASS @QEMU_SRC@/include/hw/core/qdev.h:317:1
-FWD Forward_Decl_0 new STRUCT_DECL BusClass @QEMU_SRC@/include/qemu/typedefs.h:37:16
 FWD Forward_Decl_2 new TYPEDEF_DECL BusClass @QEMU_SRC@/include/qemu/typedefs.h:37:25
 ROOT FUNCTION_DECL BUS_CLASS @QEMU_SRC@/include/hw/core/qdev.h:317:1
 ROOT STRUCT_DECL BusClass @QEMU_SRC@/include/hw/core/qdev.h:320:8

@@ -6,27 +6,26 @@ ROOT TYPEDEF_DECL QEMUChrEvent @QEMU_SRC@/include/chardev/char.h:42:3
 ROOT ENUM_DECL ChardevFeature @QEMU_SRC@/include/chardev/char.h:46:9
 ROOT TYPEDEF_DECL ChardevFeature @QEMU_SRC@/include/chardev/char.h:62:3
 ROOT STRUCT_DECL Chardev @QEMU_SRC@/include/chardev/char.h:66:8
-FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
 FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
-FWD Forward_Decl_0 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:16
+FWD Forward_Decl_0 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/thread-posix.h:7:8
 FWD Forward_Decl_2 new TYPEDEF_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:26
 IMP Imported_2 new TYPEDEF_DECL uint16_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:25:20
-FWD Forward_Decl_0 new STRUCT_DECL _GSource /usr/include/glib-2.0/glib/gmain.h:88:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSource /usr/include/glib-2.0/glib/gmain.h:269:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSource /usr/include/glib-2.0/glib/gmain.h:88:41
 FWD Forward_Decl_0 new STRUCT_DECL _GMainContext /usr/include/glib-2.0/glib/gmain.h:72:16
 FWD Forward_Decl_2 new TYPEDEF_DECL GMainContext /usr/include/glib-2.0/glib/gmain.h:72:41
 ROOT FUNCTION_DECL qemu_chr_new_from_opts @QEMU_SRC@/include/chardev/char.h:95:10
-FWD Forward_Decl_0 new STRUCT_DECL Chardev @QEMU_SRC@/include/qemu/typedefs.h:39:16
 FWD Forward_Decl_2 new TYPEDEF_DECL Chardev @QEMU_SRC@/include/qemu/typedefs.h:39:24
 FWD Forward_Decl_0 new STRUCT_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:16
 FWD Forward_Decl_2 new TYPEDEF_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:25
 FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
 FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
 ROOT FUNCTION_DECL qemu_chr_parse_common @QEMU_SRC@/include/chardev/char.h:106:6
-FWD Forward_Decl_0 new STRUCT_DECL ChardevCommon @QEMU_BUILD@/qapi/qapi-types-char.h:42:16
+FWD Forward_Decl_0 new STRUCT_DECL ChardevCommon @QEMU_BUILD@/qapi/qapi-types-char.h:241:8
 FWD Forward_Decl_2 new TYPEDEF_DECL ChardevCommon @QEMU_BUILD@/qapi/qapi-types-char.h:42:30
 ROOT FUNCTION_DECL qemu_chr_parse_opts @QEMU_SRC@/include/chardev/char.h:115:17
-FWD Forward_Decl_0 new STRUCT_DECL ChardevBackend @QEMU_BUILD@/qapi/qapi-types-char.h:179:16
+FWD Forward_Decl_0 new STRUCT_DECL ChardevBackend @QEMU_BUILD@/qapi/qapi-types-char.h:695:8
 FWD Forward_Decl_2 new TYPEDEF_DECL ChardevBackend @QEMU_BUILD@/qapi/qapi-types-char.h:179:31
 ROOT FUNCTION_DECL qemu_chr_new @QEMU_SRC@/include/chardev/char.h:129:10
 ROOT FUNCTION_DECL qemu_chr_new_mux_mon @QEMU_SRC@/include/chardev/char.h:143:10
@@ -51,13 +50,13 @@ ROOT TYPEDEF_DECL Chardev @QEMU_SRC@/include/chardev/char.h:242:1
 ROOT TYPEDEF_DECL ChardevClass @QEMU_SRC@/include/chardev/char.h:242:1
 ROOT TYPEDEF_DECL Chardev_autoptr @QEMU_SRC@/include/chardev/char.h:242:1
 ROOT TYPEDEF_DECL Chardev_listautoptr @QEMU_SRC@/include/chardev/char.h:242:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL Chardev_slistautoptr @QEMU_SRC@/include/chardev/char.h:242:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL Chardev_queueautoptr @QEMU_SRC@/include/chardev/char.h:242:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_Chardev @QEMU_SRC@/include/chardev/char.h:242:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_Chardev @QEMU_SRC@/include/chardev/char.h:242:1
@@ -69,7 +68,7 @@ ROOT FUNCTION_DECL CHARDEV @QEMU_SRC@/include/chardev/char.h:242:1
 ROOT FUNCTION_DECL CHARDEV_GET_CLASS @QEMU_SRC@/include/chardev/char.h:242:1
 ROOT FUNCTION_DECL CHARDEV_CLASS @QEMU_SRC@/include/chardev/char.h:242:1
 ROOT STRUCT_DECL ChardevClass @QEMU_SRC@/include/chardev/char.h:262:8
-FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qom/object.h:130:8
 FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
 FWD Forward_Decl_0 new ENUM_DECL GIOCondition /usr/include/glib-2.0/glib/gmain.h:35:9
 FWD Forward_Decl_2 new TYPEDEF_DECL GIOCondition /usr/include/glib-2.0/glib/gmain.h:43:3

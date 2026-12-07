@@ -7,8 +7,6 @@ from libc.stdint cimport uint32_t as uint32_t
 from libc.stdint cimport int32_t as int32_t
 
 cdef extern from "hw/core/qdev-properties.h":
-    ctypedef struct PropertyInfo:
-        pass
     # ctypedef PropertyInfo PropertyInfo
     ctypedef struct QAPITypeInfo:
         pass
@@ -16,8 +14,6 @@ cdef extern from "hw/core/qdev-properties.h":
     ctypedef struct Object:
         pass
     # ctypedef Object Object
-    ctypedef struct Property:
-        pass
     # ctypedef Property Property
     ctypedef struct ObjectProperty:
         pass

@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "4cfc710",
+    "pxdgen_head": "903335d",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "42716d372a231eb319aac084a213d503cb9d5437c504cd0b23a26f40badd9b77",
+    "pxdgen_cursors_sha256": "9f6c60b08cd3705ab7725c62345ee0b33c1a3ecdd15adf8f2cdd4dbed9350a87",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -43,7 +43,7 @@
   },
   "fixtures": [
     {"id": "q_qom_object", "header": "include/qom/object.h",
-     "checks": [{"type": "stub", "pyx": "qemu_stubs/object_fields.pyx", "xfail": "F1", "why": "Object fields unusable: the opaque forward declaration shadows the definition on libclang >= 22"}]},
+     "checks": [{"type": "stub", "pyx": "qemu_stubs/object_fields.pyx"}]},
     {"id": "q_typedefs", "header": "include/qemu/typedefs.h"},
     {"id": "q_qapi_error", "header": "include/qapi/error.h"},
     {"id": "q_register", "header": "include/hw/core/register.h"},
@@ -78,7 +78,7 @@
      "xfail": {"no_abs_path": "F5", "cimport": "F5", "stub": "F5"}, "why": "anonymous record spelled 'struct (unnamed at <abs path>)'"},
 
     {"id": "s01_two_file_typedef", "synthetic": "s01_two_file_typedef/obj.h",
-     "checks": [{"type": "stub", "pyx": "s01_two_file_typedef/field_access.pyx", "xfail": "F1", "why": "libclang >= 22: the typedef's canonical declaration is the forward declaration"}]},
+     "checks": [{"type": "stub", "pyx": "s01_two_file_typedef/field_access.pyx"}]},
     {"id": "s02_opaque_typedef", "synthetic": "s02_opaque_typedef/monitor.h",
      "xfail": {"cimport": "F2", "stub": "F2"}, "why": "monitor/monitor.h shape: the typedef repeated in the main header (OBJECT_DECLARE_TYPE) with no definition anywhere"},
     {"id": "s02b_opaque_typedef_elsewhere", "synthetic": "s02b_opaque_typedef_elsewhere/monitor.h",

@@ -4,13 +4,13 @@ FWD Forward_Decl_3 new STRUCT_DECL MonitorClass @QEMU_SRC@/include/monitor/monit
 ROOT TYPEDEF_DECL MonitorClass @QEMU_SRC@/include/monitor/monitor.h:11:1
 ROOT TYPEDEF_DECL Monitor_autoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
 ROOT TYPEDEF_DECL Monitor_listautoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL Monitor_slistautoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL Monitor_queueautoptr @QEMU_SRC@/include/monitor/monitor.h:11:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
@@ -70,7 +70,7 @@ ROOT FUNCTION_DECL monitor_flush @QEMU_SRC@/include/monitor/monitor.h:41:6
 ROOT FUNCTION_DECL monitor_puts_locked @QEMU_SRC@/include/monitor/monitor.h:43:5
 ROOT FUNCTION_DECL monitor_flush_locked @QEMU_SRC@/include/monitor/monitor.h:44:6
 ROOT FUNCTION_DECL monitor_fdset_add_fd @QEMU_SRC@/include/monitor/monitor.h:46:12
-FWD Forward_Decl_0 new STRUCT_DECL AddfdInfo @QEMU_BUILD@/qapi/qapi-types-misc.h:41:16
+FWD Forward_Decl_0 new STRUCT_DECL AddfdInfo @QEMU_BUILD@/qapi/qapi-types-misc.h:144:8
 FWD Forward_Decl_2 new TYPEDEF_DECL AddfdInfo @QEMU_BUILD@/qapi/qapi-types-misc.h:41:26
 IMP Imported_2 new TYPEDEF_DECL int64_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:27:19
 ROOT FUNCTION_DECL monitor_fdset_dup_fd_add @QEMU_SRC@/include/monitor/monitor.h:48:5

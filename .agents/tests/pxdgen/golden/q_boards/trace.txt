@@ -2,13 +2,13 @@ ROOT TYPEDEF_DECL MachineState @QEMU_SRC@/include/hw/core/boards.h:25:1
 ROOT TYPEDEF_DECL MachineClass @QEMU_SRC@/include/hw/core/boards.h:25:1
 ROOT TYPEDEF_DECL MachineState_autoptr @QEMU_SRC@/include/hw/core/boards.h:25:1
 ROOT TYPEDEF_DECL MachineState_listautoptr @QEMU_SRC@/include/hw/core/boards.h:25:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL MachineState_slistautoptr @QEMU_SRC@/include/hw/core/boards.h:25:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL MachineState_queueautoptr @QEMU_SRC@/include/hw/core/boards.h:25:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_MachineState @QEMU_SRC@/include/hw/core/boards.h:25:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_MachineState @QEMU_SRC@/include/hw/core/boards.h:25:1
@@ -32,16 +32,16 @@ ROOT FUNCTION_DECL machine_dump_guest_core @QEMU_SRC@/include/hw/core/boards.h:4
 ROOT FUNCTION_DECL machine_mem_merge @QEMU_SRC@/include/hw/core/boards.h:45:6
 ROOT FUNCTION_DECL machine_require_guest_memfd_private @QEMU_SRC@/include/hw/core/boards.h:46:6
 ROOT FUNCTION_DECL machine_query_hotpluggable_cpus @QEMU_SRC@/include/hw/core/boards.h:47:22
-FWD Forward_Decl_0 new STRUCT_DECL HotpluggableCPUList @QEMU_BUILD@/qapi/qapi-types-machine.h:242:16
+FWD Forward_Decl_0 new STRUCT_DECL HotpluggableCPUList @QEMU_BUILD@/qapi/qapi-types-machine.h:737:8
 FWD Forward_Decl_2 new TYPEDEF_DECL HotpluggableCPUList @QEMU_BUILD@/qapi/qapi-types-machine.h:242:36
 ROOT FUNCTION_DECL machine_set_cpu_numa_node @QEMU_SRC@/include/hw/core/boards.h:48:6
-FWD Forward_Decl_0 new STRUCT_DECL CpuInstanceProperties @QEMU_BUILD@/qapi/qapi-types-machine.h:238:16
+FWD Forward_Decl_0 new STRUCT_DECL CpuInstanceProperties @QEMU_BUILD@/qapi/qapi-types-machine.h:703:8
 FWD Forward_Decl_2 new TYPEDEF_DECL CpuInstanceProperties @QEMU_BUILD@/qapi/qapi-types-machine.h:238:38
 ROOT FUNCTION_DECL machine_parse_smp_config @QEMU_SRC@/include/hw/core/boards.h:51:6
-FWD Forward_Decl_0 new STRUCT_DECL SMPConfiguration @QEMU_BUILD@/qapi/qapi-types-machine.h:314:16
+FWD Forward_Decl_0 new STRUCT_DECL SMPConfiguration @QEMU_BUILD@/qapi/qapi-types-machine.h:994:8
 FWD Forward_Decl_2 new TYPEDEF_DECL SMPConfiguration @QEMU_BUILD@/qapi/qapi-types-machine.h:314:33
 ROOT FUNCTION_DECL machine_parse_smp_cache @QEMU_SRC@/include/hw/core/boards.h:53:6
-FWD Forward_Decl_0 new STRUCT_DECL SmpCachePropertiesList @QEMU_BUILD@/qapi/qapi-types-machine-common.h:64:16
+FWD Forward_Decl_0 new STRUCT_DECL SmpCachePropertiesList @QEMU_BUILD@/qapi/qapi-types-machine-common.h:76:8
 FWD Forward_Decl_2 new TYPEDEF_DECL SmpCachePropertiesList @QEMU_BUILD@/qapi/qapi-types-machine-common.h:64:39
 ROOT FUNCTION_DECL machine_topo_get_cores_per_socket @QEMU_SRC@/include/hw/core/boards.h:56:14
 ROOT FUNCTION_DECL machine_topo_get_threads_per_socket @QEMU_SRC@/include/hw/core/boards.h:57:14
@@ -61,16 +61,16 @@ ROOT FUNCTION_DECL machine_find_lowest_level_cache_at_topo_level @QEMU_SRC@/incl
 ROOT FUNCTION_DECL machine_class_allow_dynamic_sysbus_dev @QEMU_SRC@/include/hw/core/boards.h:84:6
 ROOT FUNCTION_DECL device_type_is_dynamic_sysbus @QEMU_SRC@/include/hw/core/boards.h:99:6
 ROOT FUNCTION_DECL device_is_dynamic_sysbus @QEMU_SRC@/include/hw/core/boards.h:123:6
-FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:16
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:220:8
 FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
 ROOT FUNCTION_DECL machine_consume_memdev @QEMU_SRC@/include/hw/core/boards.h:129:15
-FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/system/memory.h:560:8
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
-FWD Forward_Decl_0 new STRUCT_DECL HostMemoryBackend @QEMU_SRC@/include/qemu/typedefs.h:57:16
+FWD Forward_Decl_0 new STRUCT_DECL HostMemoryBackend @QEMU_SRC@/include/system/hostmem.h:71:8
 FWD Forward_Decl_2 new TYPEDEF_DECL HostMemoryBackend @QEMU_SRC@/include/system/hostmem.h:24:1
 ROOT STRUCT_DECL CPUArchId @QEMU_SRC@/include/hw/core/boards.h:140:16
 IMP Imported_2 new TYPEDEF_DECL int64_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:27:19
-FWD Forward_Decl_0 new STRUCT_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:16
+FWD Forward_Decl_0 new STRUCT_DECL CPUState @QEMU_SRC@/include/hw/core/cpu.h:489:8
 FWD Forward_Decl_2 new TYPEDEF_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:25
 ROOT TYPEDEF_DECL CPUArchId @QEMU_SRC@/include/hw/core/boards.h:146:3
 ROOT STRUCT_DECL CPUArchIdList @QEMU_SRC@/include/hw/core/boards.h:153:9
@@ -78,38 +78,38 @@ ROOT TYPEDEF_DECL CPUArchIdList @QEMU_SRC@/include/hw/core/boards.h:156:3
 ROOT STRUCT_DECL SMPCompatProps @QEMU_SRC@/include/hw/core/boards.h:173:9
 ROOT TYPEDEF_DECL SMPCompatProps @QEMU_SRC@/include/hw/core/boards.h:183:3
 ROOT STRUCT_DECL MachineClass @QEMU_SRC@/include/hw/core/boards.h:266:8
-FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qom/object.h:130:8
 FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
 FWD Forward_Decl_0 new ENUM_DECL ResetType @QEMU_SRC@/include/hw/core/resettable.h:37:14
 FWD Forward_Decl_2 new TYPEDEF_DECL ResetType @QEMU_SRC@/include/hw/core/resettable.h:43:3
 FWD Forward_Decl_0 new ENUM_DECL BlockInterfaceType @QEMU_SRC@/include/system/blockdev.h:16:9
 FWD Forward_Decl_2 new TYPEDEF_DECL BlockInterfaceType @QEMU_SRC@/include/system/blockdev.h:25:3
-FWD Forward_Decl_0 new STRUCT_DECL _GPtrArray /usr/include/glib-2.0/glib/garray.h:41:16
+FWD Forward_Decl_0 new STRUCT_DECL _GPtrArray /usr/include/glib-2.0/glib/garray.h:55:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GPtrArray /usr/include/glib-2.0/glib/garray.h:41:27
 FWD Forward_Decl_2.2 dup TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL ram_addr_t @QEMU_SRC@/include/system/ram_addr.h:21:18
-FWD Forward_Decl_0 new STRUCT_DECL strList @QEMU_BUILD@/qapi/qapi-builtin-types.h:18:16
+FWD Forward_Decl_0 new STRUCT_DECL strList @QEMU_BUILD@/qapi/qapi-builtin-types.h:64:8
 FWD Forward_Decl_2 new TYPEDEF_DECL strList @QEMU_BUILD@/qapi/qapi-builtin-types.h:18:24
 FWD Forward_Decl_0 new STRUCT_DECL HotplugHandler @QEMU_SRC@/include/hw/core/hotplug.h:25:16
 FWD Forward_Decl_2 new TYPEDEF_DECL HotplugHandler @QEMU_SRC@/include/hw/core/hotplug.h:25:31
 ROOT STRUCT_DECL DeviceMemoryState @QEMU_SRC@/include/hw/core/boards.h:353:16
-FWD Forward_Decl_0 new STRUCT_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:16
+FWD Forward_Decl_0 new STRUCT_DECL AddressSpace @QEMU_SRC@/include/system/memory.h:899:8
 FWD Forward_Decl_2 new TYPEDEF_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:29
-FWD Forward_Decl_0 new STRUCT_DECL MemoryListener @QEMU_SRC@/include/qemu/typedefs.h:69:16
+FWD Forward_Decl_0 new STRUCT_DECL MemoryListener @QEMU_SRC@/include/system/memory.h:631:8
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryListener @QEMU_SRC@/include/qemu/typedefs.h:69:31
 ROOT TYPEDEF_DECL DeviceMemoryState @QEMU_SRC@/include/hw/core/boards.h:363:3
 ROOT STRUCT_DECL CpuTopology @QEMU_SRC@/include/hw/core/boards.h:378:16
 ROOT TYPEDEF_DECL CpuTopology @QEMU_SRC@/include/hw/core/boards.h:389:3
 ROOT STRUCT_DECL SmpCache @QEMU_SRC@/include/hw/core/boards.h:391:16
-FWD Forward_Decl_0 new STRUCT_DECL SmpCacheProperties @QEMU_BUILD@/qapi/qapi-types-machine-common.h:62:16
+FWD Forward_Decl_0 new STRUCT_DECL SmpCacheProperties @QEMU_BUILD@/qapi/qapi-types-machine-common.h:68:8
 FWD Forward_Decl_2 new TYPEDEF_DECL SmpCacheProperties @QEMU_BUILD@/qapi/qapi-types-machine-common.h:62:35
 ROOT TYPEDEF_DECL SmpCache @QEMU_SRC@/include/hw/core/boards.h:393:3
 ROOT STRUCT_DECL MachineState @QEMU_SRC@/include/hw/core/boards.h:398:8
-FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
 FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
 FWD Forward_Decl_0 new STRUCT_DECL ConfidentialGuestSupport @QEMU_SRC@/include/qemu/typedefs.h:41:16
 FWD Forward_Decl_2 new TYPEDEF_DECL ConfidentialGuestSupport @QEMU_SRC@/include/qemu/typedefs.h:41:41
-FWD Forward_Decl_0 new STRUCT_DECL BootConfiguration @QEMU_BUILD@/qapi/qapi-types-machine.h:312:16
+FWD Forward_Decl_0 new STRUCT_DECL BootConfiguration @QEMU_BUILD@/qapi/qapi-types-machine.h:977:8
 FWD Forward_Decl_2 new TYPEDEF_DECL BootConfiguration @QEMU_BUILD@/qapi/qapi-types-machine.h:312:34
 FWD Forward_Decl_0 new STRUCT_DECL AccelState @QEMU_SRC@/include/qemu/typedefs.h:26:16
 FWD Forward_Decl_2 new TYPEDEF_DECL AccelState @QEMU_SRC@/include/qemu/typedefs.h:26:27

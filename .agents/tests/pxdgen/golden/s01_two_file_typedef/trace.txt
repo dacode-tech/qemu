@@ -1,5 +1,4 @@
 ROOT STRUCT_DECL Obj @FIXTURES@/s01_two_file_typedef/obj.h:7:8
-FWD Forward_Decl_0 new STRUCT_DECL Obj @FIXTURES@/s01_two_file_typedef/types.h:6:16
 FWD Forward_Decl_2 new TYPEDEF_DECL Obj @FIXTURES@/s01_two_file_typedef/types.h:6:20
 ROOT FUNCTION_DECL obj_new @FIXTURES@/s01_two_file_typedef/obj.h:11:6
 ROOT FUNCTION_DECL obj_unref @FIXTURES@/s01_two_file_typedef/obj.h:12:6

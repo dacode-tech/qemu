@@ -6,7 +6,6 @@ ROOT TYPEDEF_DECL InterfaceClass @QEMU_SRC@/include/qom/object.h:26:31
 ROOT TYPEDEF_DECL InterfaceInfo @QEMU_SRC@/include/qom/object.h:27:30
 ROOT TYPEDEF_DECL ObjectProperty @QEMU_SRC@/include/qom/object.h:32:31
 ROOT TYPEDEF_DECL ObjectPropertyAccessor @QEMU_SRC@/include/qom/object.h:44:15
-FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
 FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
 FWD Forward_Decl_0 new STRUCT_DECL Visitor @QEMU_SRC@/include/qemu/typedefs.h:125:16
 FWD Forward_Decl_2 new TYPEDEF_DECL Visitor @QEMU_SRC@/include/qemu/typedefs.h:125:24
@@ -23,12 +22,11 @@ FWD Forward_Decl_2 new TYPEDEF_DECL QObject @QEMU_SRC@/include/qemu/typedefs.h:1
 ROOT TYPEDEF_DECL ObjectUnparent @QEMU_SRC@/include/qom/object.h:112:15
 ROOT TYPEDEF_DECL ObjectFree @QEMU_SRC@/include/qom/object.h:120:15
 ROOT STRUCT_DECL ObjectClass @QEMU_SRC@/include/qom/object.h:130:8
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 FWD Forward_Decl_0 new STRUCT_DECL _GHashTable /usr/include/glib-2.0/glib/ghash.h:40:16
 FWD Forward_Decl_2 new TYPEDEF_DECL GHashTable /usr/include/glib-2.0/glib/ghash.h:40:29
 ROOT STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
-FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
 FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
 IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
 ROOT STRUCT_DECL TypeInfo @QEMU_SRC@/include/qom/object.h:484:8
@@ -92,7 +90,7 @@ ROOT FUNCTION_DECL object_property_find_err @QEMU_SRC@/include/qom/object.h:1315
 ROOT FUNCTION_DECL object_class_property_find @QEMU_SRC@/include/qom/object.h:1328:17
 ROOT FUNCTION_DECL object_class_property_find_err @QEMU_SRC@/include/qom/object.h:1341:17
 ROOT STRUCT_DECL ObjectPropertyIterator @QEMU_SRC@/include/qom/object.h:1345:16
-FWD Forward_Decl_0 new STRUCT_DECL _GHashTableIter /usr/include/glib-2.0/glib/ghash.h:46:16
+FWD Forward_Decl_0 new STRUCT_DECL _GHashTableIter /usr/include/glib-2.0/glib/ghash.h:48:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GHashTableIter /usr/include/glib-2.0/glib/ghash.h:46:32
 ROOT TYPEDEF_DECL ObjectPropertyIterator @QEMU_SRC@/include/qom/object.h:1348:3
 ROOT FUNCTION_DECL object_property_iter_init @QEMU_SRC@/include/qom/object.h:1374:6
@@ -173,11 +171,11 @@ ROOT FUNCTION_DECL object_property_help @QEMU_SRC@/include/qom/object.h:2446:7
 ROOT FUNCTION_DECL object_class_check_security @QEMU_SRC@/include/qom/object.h:2460:6
 ROOT TYPEDEF_DECL Object_autoptr @QEMU_SRC@/include/qom/object.h:2462:1
 ROOT TYPEDEF_DECL Object_listautoptr @QEMU_SRC@/include/qom/object.h:2462:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL Object_slistautoptr @QEMU_SRC@/include/qom/object.h:2462:1
 ROOT TYPEDEF_DECL Object_queueautoptr @QEMU_SRC@/include/qom/object.h:2462:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_Object @QEMU_SRC@/include/qom/object.h:2462:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_Object @QEMU_SRC@/include/qom/object.h:2462:1

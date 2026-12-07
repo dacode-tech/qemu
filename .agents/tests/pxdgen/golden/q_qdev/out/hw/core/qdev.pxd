@@ -17,8 +17,6 @@ cdef extern from "hw/core/qdev.h":
     ctypedef struct Error:
         pass
     # ctypedef Error Error
-    ctypedef struct BusState:
-        pass
     # ctypedef BusState BusState
     ctypedef struct ObjectClass:
         pass
@@ -45,8 +43,6 @@ cdef extern from "hw/core/qdev.h":
     ctypedef struct QTailQLink:
         pass
     # ctypedef QTailQLink QTailQLink
-    ctypedef struct BusClass:
-        pass
     # ctypedef BusClass BusClass
     ctypedef struct MonitorHMP:
         pass

@@ -15,7 +15,7 @@ ROOT FUNCTION_DECL trace_event_set_state_dynamic @QEMU_SRC@/trace/control.h:125:
 ROOT FUNCTION_DECL trace_init_backends @QEMU_SRC@/trace/control.h:134:6
 ROOT FUNCTION_DECL trace_init_file @QEMU_SRC@/trace/control.h:143:6
 ROOT FUNCTION_DECL trace_list_events @QEMU_SRC@/trace/control.h:151:6
-FWD Forward_Decl_0 new STRUCT_DECL _IO_FILE /usr/include/x86_64-linux-gnu/bits/types/FILE.h:4:8
+FWD Forward_Decl_0 new STRUCT_DECL _IO_FILE /usr/include/x86_64-linux-gnu/bits/types/struct_FILE.h:51:8
 IMP Imported_2 new TYPEDEF_DECL FILE /usr/include/x86_64-linux-gnu/bits/types/FILE.h:7:25
 ROOT FUNCTION_DECL trace_enable_events @QEMU_SRC@/trace/control.h:160:6
 ROOT VAR_DECL qemu_trace_opts @QEMU_SRC@/trace/control.h:165:21

@@ -16,8 +16,6 @@ cdef extern from "chardev/char.h":
     ctypedef struct _GMainContext:
         pass
     ctypedef _GMainContext GMainContext
-    ctypedef struct Chardev:
-        pass
     # ctypedef Chardev Chardev
     ctypedef struct QemuOpts:
         pass

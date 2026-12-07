@@ -10,13 +10,13 @@ ROOT STRUCT_DECL RegisterInfo @QEMU_SRC@/include/hw/core/register.h:77:8
 ROOT TYPEDEF_DECL RegisterInfoArray @QEMU_SRC@/include/hw/core/register.h:87:1
 ROOT TYPEDEF_DECL RegisterInfoArray_autoptr @QEMU_SRC@/include/hw/core/register.h:87:1
 ROOT TYPEDEF_DECL RegisterInfoArray_listautoptr @QEMU_SRC@/include/hw/core/register.h:87:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL RegisterInfoArray_slistautoptr @QEMU_SRC@/include/hw/core/register.h:87:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL RegisterInfoArray_queueautoptr @QEMU_SRC@/include/hw/core/register.h:87:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_RegisterInfoArray @QEMU_SRC@/include/hw/core/register.h:87:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_RegisterInfoArray @QEMU_SRC@/include/hw/core/register.h:87:1
@@ -26,9 +26,9 @@ ROOT FUNCTION_DECL glib_slistautoptr_cleanup_RegisterInfoArray @QEMU_SRC@/includ
 ROOT FUNCTION_DECL glib_queueautoptr_cleanup_RegisterInfoArray @QEMU_SRC@/include/hw/core/register.h:87:1
 ROOT FUNCTION_DECL REGISTER_ARRAY @QEMU_SRC@/include/hw/core/register.h:87:1
 ROOT STRUCT_DECL RegisterInfoArray @QEMU_SRC@/include/hw/core/register.h:100:8
-FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
 FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
-FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/system/memory.h:560:8
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
 ROOT FUNCTION_DECL register_write @QEMU_SRC@/include/hw/core/register.h:121:6
 ROOT FUNCTION_DECL register_read @QEMU_SRC@/include/hw/core/register.h:133:10
@@ -37,10 +37,10 @@ ROOT FUNCTION_DECL register_init @QEMU_SRC@/include/hw/core/register.h:148:6
 ROOT FUNCTION_DECL register_write_memory @QEMU_SRC@/include/hw/core/register.h:158:6
 ROOT FUNCTION_DECL register_read_memory @QEMU_SRC@/include/hw/core/register.h:169:10
 ROOT FUNCTION_DECL register_init_block8 @QEMU_SRC@/include/hw/core/register.h:188:20
-FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:16
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:220:8
 FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
 IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
-FWD Forward_Decl_0 new STRUCT_DECL MemoryRegionOps @QEMU_SRC@/include/system/memory.h:77:16
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegionOps @QEMU_SRC@/include/system/memory.h:292:8
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegionOps @QEMU_SRC@/include/system/memory.h:77:32
 ROOT FUNCTION_DECL register_init_block32 @QEMU_SRC@/include/hw/core/register.h:196:20
 IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20

@@ -62,10 +62,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/qdev.pxd": "479b4b4e68c0f8743c9a746571fd971b19d6b7cf423ce44ade454b92aff4824e"
+  "hw/core/qdev.pxd": "42bd83aae5fbcd80f042075e77c0043bbe129749e593329fbe372e6c49dbd2fe"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 38,
- "trace_sha256": "cc1644f361872b29fc45aac3f910b3dc888c1a773da9a23748ae0df148b9606c"
+ "trace_events": 36,
+ "trace_sha256": "04d3a93e6d6f002694ef0e91263d2412a87103e443183d38fd5a91a056494176"
 }

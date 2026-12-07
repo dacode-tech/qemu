@@ -1175,8 +1175,6 @@ cdef extern from "target/arm/cpu.h":
         pass
     ctypedef struct arm_boot_info:
         pass
-    ctypedef struct ArchCPU:
-        pass
     ctypedef ArchCPU ARMCPU
     ctypedef struct ARMISARegisters:
         pass

@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `42716d372a231eb319aac084a213d503cb9d5437c504cd0b23a26f40badd9b77` |
+| Fork | `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `9f6c60b08cd3705ab7725c62345ee0b33c1a3ecdd15adf8f2cdd4dbed9350a87` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -187,7 +187,7 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 
 | Fixture | Input | Expected failures |
 |---|---|---|
-| `q_qom_object` | `qom/object.h` | `c0_stub` F1 (Object field access) |
+| `q_qom_object` | `qom/object.h` | none (`c0_stub` Object field access passes since F1, fork `667ca24`) |
 | `q_typedefs` | `qemu/typedefs.h` | none |
 | `q_qapi_error` | `qapi/error.h` | none |
 | `q_register` | `hw/core/register.h` | none |
@@ -203,7 +203,7 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `q_chardev` | `chardev/char.h` | `cimport`/`stub` N1 (`gboolean`) |
 | `q_trace_control` | `trace/control.h` | none |
 | `q_arm_cpu` | `target/arm/cpu.h` | `no_abs_path`/`cimport`/`stub` F5 (`struct (unnamed at <path>)`) |
-| `s01_two_file_typedef` | typedef and definition in two files (libclang >= 22) | `c0_stub` F1 |
+| `s01_two_file_typedef` | typedef and definition in two files (libclang >= 22) | none (`c0_stub` passes since F1, fork `667ca24`) |
 | `s02_opaque_typedef` | typedef repeated in the main header via a macro, no definition (Monitor shape) | `cimport`/`stub` F2 |
 | `s02b_opaque_typedef_elsewhere` | control: typedef only in another header | none (passes today) |
 | `s03_scalar_whitelist` | `hwaddr`/`ram_addr_t` from whitelisted headers, `-r -w` | `cimport`/`stub`/`c0_regex`/`c1_regex` F3 |
@@ -241,6 +241,28 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-07, F1)
+
+Fork `903335d` (F1: `667ca24` plus the main-header record-definition
+guard of `49e66c4`/`903335d`),
+default inputs, after `run.py regen`:
+
+```
+$ PXDGEN_FORK=/media/2TB/mouse/qemu/pxdgen-wt-r4 python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=194 SKIP=15 XFAIL=51
+```
+
+`pins:toolchain` and `pins:inputs` pass. The `q_qom_object` and
+`s01_two_file_typedef` `c0_stub` checks now pass (F1 markers removed).
+Compared with the R4 goldens, seven pxds lose only an opaque
+`ctypedef struct X: pass` that shadowed the definition in the same file
+(`qom/object` Object/ObjectClass, `hw/core/qdev` BusState/BusClass,
+`hw/core/qdev_properties` PropertyInfo/Property, `system/memory` six
+records, `chardev/char` Chardev, `target/arm/cpu` ArchCPU, `s01`
+Obj). In the traces, `Forward_Decl_0`/`Imported_2` entries point at the
+definition instead of the forward declaration. `49e66c4` and
+`903335d` change no corpus output relative to `667ca24`.
 
 ## Recorded runs (2026-12-06)
 

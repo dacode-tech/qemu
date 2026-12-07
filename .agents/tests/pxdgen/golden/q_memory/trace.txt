@@ -1,10 +1,8 @@
 ROOT ENUM_DECL device_endian @QEMU_SRC@/include/system/memory.h:30:6
 ROOT FUNCTION_DECL MEMORY_REGION @QEMU_SRC@/include/system/memory.h:41:1
-FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
 ROOT TYPEDEF_DECL IOMMUMemoryRegionClass @QEMU_SRC@/include/system/memory.h:45:39
 ROOT FUNCTION_DECL IOMMU_MEMORY_REGION @QEMU_SRC@/include/system/memory.h:46:1
-FWD Forward_Decl_0 new STRUCT_DECL IOMMUMemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:61:16
 FWD Forward_Decl_2 new TYPEDEF_DECL IOMMUMemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:61:34
 ROOT FUNCTION_DECL IOMMU_MEMORY_REGION_GET_CLASS @QEMU_SRC@/include/system/memory.h:46:1
 ROOT FUNCTION_DECL IOMMU_MEMORY_REGION_CLASS @QEMU_SRC@/include/system/memory.h:46:1
@@ -13,12 +11,11 @@ IMP Import_1.5 new TYPEDEF_DECL size_t @LLVM@/lib/clang/23/include/__stddef_size
 ROOT VAR_DECL global_dirty_tracking @QEMU_SRC@/include/system/memory.h:75:21
 ROOT TYPEDEF_DECL MemoryRegionOps @QEMU_SRC@/include/system/memory.h:77:32
 ROOT STRUCT_DECL ReservedRegion @QEMU_SRC@/include/system/memory.h:79:8
-FWD Forward_Decl_0 new STRUCT_DECL Range @QEMU_SRC@/include/qemu/typedefs.h:115:16
+FWD Forward_Decl_0 new STRUCT_DECL Range @QEMU_SRC@/include/qemu/range.h:31:8
 FWD Forward_Decl_2 new TYPEDEF_DECL Range @QEMU_SRC@/include/qemu/typedefs.h:115:22
 ROOT STRUCT_DECL MemoryRegionSection @QEMU_SRC@/include/system/memory.h:97:8
 FWD Forward_Decl_2.2 new TYPEDEF_DECL __int128_t <nofile>
 FWD Forward_Decl_2 new TYPEDEF_DECL Int128 @QEMU_SRC@/include/qemu/int128.h:10:20
-FWD Forward_Decl_0 new STRUCT_DECL FlatView @QEMU_SRC@/include/qemu/typedefs.h:54:16
 FWD Forward_Decl_2 new TYPEDEF_DECL FlatView @QEMU_SRC@/include/qemu/typedefs.h:54:25
 FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint64_t /usr/include/x86_64-linux-gnu/bits/types.h:45:27
 FWD Forward_Decl_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
@@ -27,7 +24,6 @@ ROOT TYPEDEF_DECL IOMMUTLBEntry @QEMU_SRC@/include/system/memory.h:108:30
 ROOT ENUM_DECL IOMMUAccessFlags @QEMU_SRC@/include/system/memory.h:119:9
 ROOT TYPEDEF_DECL IOMMUAccessFlags @QEMU_SRC@/include/system/memory.h:128:3
 ROOT STRUCT_DECL IOMMUTLBEntry @QEMU_SRC@/include/system/memory.h:139:8
-FWD Forward_Decl_0 new STRUCT_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:16
 FWD Forward_Decl_2 new TYPEDEF_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:29
 IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
 ROOT ENUM_DECL IOMMUNotifierFlag @QEMU_SRC@/include/system/memory.h:178:9
@@ -45,7 +41,7 @@ FWD Forward_Decl_2 new TYPEDEF_DECL MemTxResult @QEMU_SRC@/include/exec/memattrs
 FWD Forward_Decl_0 new STRUCT_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:25:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:71:3
 ROOT STRUCT_DECL MemoryRegionClass @QEMU_SRC@/include/system/memory.h:354:16
-FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:16
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qom/object.h:130:8
 FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
 ROOT TYPEDEF_DECL MemoryRegionClass @QEMU_SRC@/include/system/memory.h:357:3
 ROOT ENUM_DECL IOMMUMemoryRegionAttr @QEMU_SRC@/include/system/memory.h:360:6
@@ -60,7 +56,7 @@ ROOT STRUCT_DECL MemoryRegionIoeventfd @QEMU_SRC@/include/system/memory.h:554:16
 FWD Forward_Decl_3 new STRUCT_DECL MemoryRegionIoeventfd @QEMU_SRC@/include/system/memory.h:554:16
 ROOT TYPEDEF_DECL MemoryRegionIoeventfd @QEMU_SRC@/include/system/memory.h:554:38
 ROOT STRUCT_DECL MemoryRegion @QEMU_SRC@/include/system/memory.h:560:8
-FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
 FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
 IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
 FWD Forward_Decl_0 new STRUCT_DECL RAMBlock @QEMU_SRC@/include/qemu/typedefs.h:114:16
@@ -70,13 +66,11 @@ FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs
 IMP Imported_2 new TYPEDEF_DECL int32_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:26:19
 FWD Forward_Decl_0 new STRUCT_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:385:16
 FWD Forward_Decl_2 new TYPEDEF_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:388:3
-FWD Forward_Decl_0 new STRUCT_DECL RamDiscardManager @QEMU_SRC@/include/system/ram-discard-manager.h:17:16
+FWD Forward_Decl_0 new STRUCT_DECL RamDiscardManager @QEMU_SRC@/include/system/ram-discard-manager.h:181:8
 FWD Forward_Decl_2 new TYPEDEF_DECL RamDiscardManager @QEMU_SRC@/include/system/ram-discard-manager.h:17:34
 ROOT STRUCT_DECL IOMMUMemoryRegion @QEMU_SRC@/include/system/memory.h:611:8
 ROOT STRUCT_DECL MemoryListener @QEMU_SRC@/include/system/memory.h:631:8
-FWD Forward_Decl_0 new STRUCT_DECL MemoryListener @QEMU_SRC@/include/qemu/typedefs.h:69:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryListener @QEMU_SRC@/include/qemu/typedefs.h:69:31
-FWD Forward_Decl_0 new STRUCT_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:36
 FWD Forward_Decl_0 new STRUCT_DECL EventNotifier @QEMU_SRC@/include/qemu/typedefs.h:53:16
 FWD Forward_Decl_2 new TYPEDEF_DECL EventNotifier @QEMU_SRC@/include/qemu/typedefs.h:53:30
@@ -86,7 +80,7 @@ FWD Forward_Decl_2 new TYPEDEF_DECL QEMUBH @QEMU_SRC@/include/qemu/typedefs.h:97
 ROOT TYPEDEF_DECL AddressSpaceMapClient @QEMU_SRC@/include/system/memory.h:892:3
 ROOT STRUCT_DECL AddressSpace @QEMU_SRC@/include/system/memory.h:899:8
 FWD Forward_Decl_1.5 new STRUCT_DECL rcu_head @QEMU_SRC@/include/qemu/rcu.h:138:8
-FWD Forward_Decl_0 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:16
+FWD Forward_Decl_0 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/thread-posix.h:7:8
 FWD Forward_Decl_2 new TYPEDEF_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:26
 ROOT STRUCT_DECL AddressSpaceDispatch @QEMU_SRC@/include/system/memory.h:930:16
 FWD Forward_Decl_3 new STRUCT_DECL AddressSpaceDispatch @QEMU_SRC@/include/system/memory.h:930:16
@@ -107,13 +101,13 @@ ROOT FUNCTION_DECL memory_region_ref @QEMU_SRC@/include/system/memory.h:1074:6
 ROOT FUNCTION_DECL memory_region_unref @QEMU_SRC@/include/system/memory.h:1086:6
 ROOT TYPEDEF_DECL MemoryRegion_autoptr @QEMU_SRC@/include/system/memory.h:1088:1
 ROOT TYPEDEF_DECL MemoryRegion_listautoptr @QEMU_SRC@/include/system/memory.h:1088:1
-FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
 ROOT TYPEDEF_DECL MemoryRegion_slistautoptr @QEMU_SRC@/include/system/memory.h:1088:1
-FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:39:16
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
 ROOT TYPEDEF_DECL MemoryRegion_queueautoptr @QEMU_SRC@/include/system/memory.h:1088:1
-FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:38:16
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
 ROOT FUNCTION_DECL glib_autoptr_clear_MemoryRegion @QEMU_SRC@/include/system/memory.h:1088:1
 ROOT FUNCTION_DECL glib_autoptr_cleanup_MemoryRegion @QEMU_SRC@/include/system/memory.h:1088:1
