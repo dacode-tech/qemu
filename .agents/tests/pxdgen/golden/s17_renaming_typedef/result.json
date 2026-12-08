@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s17_renaming_typedef",
+  "-P",
+  "@FIXTURES@/s17_renaming_typedef",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s17_renaming_typedef/out",
+  "@FIXTURES@/s17_renaming_typedef/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "08ee6e1551d647fa27e0699d21418b248486257da9fa7e0fda8823aa12bc95d1"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 4,
+ "trace_sha256": "90f3662bb7e478ffd003a0a1aee40ed092ec551620169a0570d51a9c30544c3f"
+}

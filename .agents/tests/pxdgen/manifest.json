@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "6c872db",
+    "pxdgen_head": "28540a1",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "2d8640ef446efc3eef46683929e617c88bca50493b9c54ae6efa9a082d390641",
+    "pxdgen_cursors_sha256": "0031663a0bb28228a5138c4464f42408ad8a7ffec11ff388338d92d14a28d05e",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -172,6 +172,17 @@
      "why": "U90: s16_result_field_records with ext.h a parsed sibling (-r -w '**'); today Ret, Fld and VUndef are Imported 3 and pass; under the D15 main-only collector scope (qemu:U88) they must become Forward_Decl 0.7 and still pass; this golden pins that transition",
      "checks": [{"type": "contains", "pattern": "ctypedef struct Ret", "why": "U90: the function-result record stays declared with ext.h parsed (Imported 3 now, Forward_Decl 0.7 after U88)"},
                 {"type": "contains", "pattern": "ctypedef struct Fld", "why": "U90: the struct-field record stays declared with ext.h parsed (Imported 3 now, Forward_Decl 0.7 after U88)"},
-                {"type": "contains", "pattern": "ctypedef struct VUndef", "why": "U90: the variable record stays declared with ext.h parsed (Imported 3 now, Forward_Decl 0.7 after U88)"}]}
+                {"type": "contains", "pattern": "ctypedef struct VUndef", "why": "U90: the variable record stays declared with ext.h parsed (Imported 3 now, Forward_Decl 0.7 after U88)"}]},
+    {"id": "s17_renaming_typedef", "synthetic": "s17_renaming_typedef/main.h",
+     "why": "U84: main-header typedefs naming, under another name, a record declared, undefined, only in other.h: a renaming (typedef struct Foo Bar), a pointer (typedef struct PT *PTp) and a function pointer's result (typedef struct FR *(*FnRet)(struct FP *p)); file mode",
+     "checks": [{"type": "contains", "pattern": "ctypedef struct Foo", "why": "U84: a main-header renaming typedef of an undefined record declared only outside the parsed headers forwards it opaque (Forward_Decl 0.5)"},
+                {"type": "contains", "pattern": "ctypedef struct PT", "why": "U84: a main-header pointer typedef of an undefined record declared only outside the parsed headers forwards it opaque (Forward_Decl 0.5)"},
+                {"type": "contains", "pattern": "ctypedef struct FR", "why": "U84: the result record of a main-header function-pointer typedef, undefined and declared only outside the parsed headers, is forwarded opaque (Forward_Decl 0.5)"}]},
+    {"id": "s17_renaming_typedef_sibling", "synthetic": "s17_renaming_typedef/main.h",
+     "args": ["-r", "-w", "@CASE@/**"],
+     "why": "U84: s17_renaming_typedef with other.h a parsed sibling (-r -w '**'); today Foo, PT, FR and FP are Imported 3 and pass; under the D15 main-only collector scope (qemu:U88) Foo/PT/FR must become Forward_Decl 0.5 (FP Forward_Decl 0.7) and still pass; this golden pins that transition",
+     "checks": [{"type": "contains", "pattern": "ctypedef struct Foo", "why": "U84: the renamed record stays declared with other.h parsed (Imported 3 now, Forward_Decl 0.5 after U88)"},
+                {"type": "contains", "pattern": "ctypedef struct PT", "why": "U84: the pointer typedef's record stays declared with other.h parsed (Imported 3 now, Forward_Decl 0.5 after U88)"},
+                {"type": "contains", "pattern": "ctypedef struct FR", "why": "U84: the function-pointer result record stays declared with other.h parsed (Imported 3 now, Forward_Decl 0.5 after U88)"}]}
   ]
 }
