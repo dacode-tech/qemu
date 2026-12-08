@@ -79,6 +79,7 @@ ROOT FUNCTION_DECL qemu_bh_new_full @QEMU_SRC@/include/qemu/main-loop.h:433:9
 FWD Forward_Decl_0 new STRUCT_DECL QEMUBH @QEMU_SRC@/include/qemu/typedefs.h:97:16
 FWD Forward_Decl_2 new TYPEDEF_DECL QEMUBH @QEMU_SRC@/include/qemu/typedefs.h:97:23
 FWD Forward_Decl_1.5 new TYPEDEF_DECL QEMUBHFunc @QEMU_SRC@/include/qemu/aio.h:31:14
+FWD Forward_Decl_0.7 new STRUCT_DECL MemReentrancyGuard @QEMU_SRC@/include/qemu/aio.h:27:8
 ROOT FUNCTION_DECL qemu_bh_schedule_idle @QEMU_SRC@/include/qemu/main-loop.h:435:6
 ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/qemu/main-loop.h:437:1) @QEMU_SRC@/include/qemu/main-loop.h:437:1
 ROOT STRUCT_DECL MainLoopPoll @QEMU_SRC@/include/qemu/main-loop.h:443:16

@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "32a963b",
+    "pxdgen_head": "a8c12f0",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "2147e8ce1950c5e132c44ba4f0a98612758fc2ac2278dc9068daa0c74e46d75a",
+    "pxdgen_cursors_sha256": "9ddc87b00218db48eca97a9d5aba59afb2abc7910aae62a41a695a5089bd73ea",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -70,7 +70,7 @@
      "xfail": {"cimport": "F6", "stub": "F6"}, "why": "__int128 (Int128) not mapped"},
     {"id": "q_memattrs", "header": "include/exec/memattrs.h"},
     {"id": "q_main_loop", "header": "include/qemu/main-loop.h",
-     "xfail": {"cimport": "F7", "stub": "F7"}, "why": "struct MemReentrancyGuard in prototype scope; definition not included (-i qemu/mem-reentrancy.h clears it, U53)"},
+     "why": "struct MemReentrancyGuard in prototype scope; definition not included (-i qemu/mem-reentrancy.h clears it, U53); since U87 (F7 closed) it gets ctypedef struct MemReentrancyGuard: pass (Forward_Decl 0.7)"},
     {"id": "q_monitor", "header": "include/monitor/monitor.h",
      "why": "OBJECT_DECLARE_TYPE re-typedefs Monitor with no definition; the record is forwarded (Forward_Decl 0.5, F2)"},
     {"id": "q_chardev", "header": "include/chardev/char.h",
@@ -99,7 +99,7 @@
      "why": "path-resolution fixture: a relative header path from the case dir; output must equal s04_tag_in_struct (U50 0 B claim)",
      "checks": [{"type": "same_as", "fixture": "s04_tag_in_struct", "why": "relative and absolute header paths give identical output"}]},
     {"id": "s05_prototype_scope_tag", "synthetic": "s05_prototype_scope_tag/loop.h",
-     "xfail": {"cimport": "F7", "stub": "F7"}, "why": "qemu/main-loop.h shape: elaborated tag in prototype scope whose only declaration is a file-scope 'struct X;' in an included header"},
+     "why": "qemu/main-loop.h shape: elaborated tag in prototype scope whose only declaration is a file-scope 'struct X;' in an included header; since U87 (F7 closed) it gets ctypedef struct MemReentrancyGuard: pass (Forward_Decl 0.7)"},
     {"id": "s05b_prototype_only_tag", "synthetic": "s05b_prototype_only_tag/loop.h",
      "why": "control: a tag declared only in prototype scope is forward-declared and passes today"},
     {"id": "s06_bitfields", "synthetic": "s06_bitfields/regs.h",
@@ -152,6 +152,9 @@
     {"id": "s15_parsed_header_deps", "synthetic": "s15_parsed_header_deps/main.h", "args": ["-r", "-w", "@CASE@/**"],
      "why": "reproduces the U85 parsed-header gap: under -r -w the sibling header is parsed, so the U54 closure does not fire and SibCallback is forwarded without gboolean/SibHandle/gpointer/SibIrq/IRQState; also carries the U87 regression shape (a main-header parameter to a sibling undefined record)",
      "xfail": {"cimport": "U85", "stub": "U85", "cc": "U85"},
-     "checks": [{"type": "contains", "pattern": "ctypedef struct SibExternal", "why": "U87: a main-header parameter to a sibling undefined record keeps an opaque forward under the restricted scope"}]}
+     "checks": [{"type": "contains", "pattern": "ctypedef struct SibExternal", "why": "U87: a main-header parameter to a sibling undefined record keeps an opaque forward under the restricted scope"}]},
+    {"id": "s15_parsed_header_plain", "synthetic": "s15_parsed_header_deps/main.h",
+     "why": "file-mode control of s15_parsed_header_deps: sibling.h is outside the parsed set, so the U54 closure covers SibCallback and U87 forwards the undefined SibExternal named by a main-header parameter",
+     "checks": [{"type": "contains", "pattern": "ctypedef struct SibExternal", "why": "U87: a main-header parameter to an undefined record declared only outside the parsed headers gets an opaque forward (Forward_Decl 0.7)"}]}
   ]
 }

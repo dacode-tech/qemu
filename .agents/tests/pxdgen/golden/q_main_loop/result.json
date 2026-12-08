@@ -76,10 +76,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "qemu/main_loop.pxd": "46428735c1a97a065e6e0a49dec23e1b2414191a304137f815fde44cf35b5980"
+  "qemu/main_loop.pxd": "f07d7071a8e7a3c42dd695de3cd1476f863352ed5082046768a965f14f05d2e4"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 33,
- "trace_sha256": "8f5e83960393beeb6cf1e1c825f3d1845f8dd4095deb409949ee63caa2da0249"
+ "trace_events": 34,
+ "trace_sha256": "a7da3b0a2e9886ddbdb4549390c461a00517174880c7b8e2a494f67a610e2d67"
 }

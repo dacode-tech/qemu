@@ -324,7 +324,12 @@ U8 fixes after the stages:
 - **F6** `__int128`/host-ABI mapping.
 - **F7** prototype-scope tags opaque, or the `-i` context documented;
   U53: `-i qemu/mem-reentrancy.h` is sufficient for `main-loop.h`, and
-  `-icpu.h` is not needed.
+  `-icpu.h` is not needed. Done (`qemu:U87`, fork `a8c12f0`): a record
+  with no definition, declared only outside the parsed headers and named
+  by a main-header parameter, is forwarded opaque (`Forward_Decl 0.7`),
+  so `MemReentrancyGuard` renders `ctypedef struct MemReentrancyGuard:
+  pass`. `q_main_loop` and `s05_prototype_scope_tag` pass
+  `cimport`/`stub`/`cc`; their F7 xfails are removed.
 - **F8** rc on fatal diagnostics, stderr-only prints, makedirs race.
 - **F9** remaining contract items (`G_GNUC_PRINTF` variadic, macros).
   The macro part is done. b2 (`qemu:U70`, fork `d4a5dcc`/`bcf8df1`, and

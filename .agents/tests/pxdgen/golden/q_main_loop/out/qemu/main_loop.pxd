@@ -46,6 +46,8 @@ cdef extern from "qemu/main-loop.h":
         pass
     # ctypedef QEMUBH QEMUBH
     ctypedef void QEMUBHFunc(void*)
+    ctypedef struct MemReentrancyGuard:
+        pass
     ctypedef struct _GArray:
         pass
     ctypedef _GArray GArray

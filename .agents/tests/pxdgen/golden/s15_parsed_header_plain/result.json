@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s15_parsed_header_deps",
+  "-P",
+  "@FIXTURES@/s15_parsed_header_deps",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s15_parsed_header_plain/out",
+  "@FIXTURES@/s15_parsed_header_deps/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "f05c559b0e810aca575054c7e6b45e6190d829e1bfc491143fa96b16614c92ed"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 9,
+ "trace_sha256": "02ffd1dff5da894fd50cd636c2c876b7ce4b62a413c9c8eabb88a2cc1f355fca"
+}
