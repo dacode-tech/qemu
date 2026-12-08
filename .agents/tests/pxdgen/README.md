@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `4996b697c9bd06d418b8d29db5a2dec6506b9ee914dc646ea9c04c6f24d6741d` |
+| Fork | `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `2147e8ce1950c5e132c44ba4f0a98612758fc2ac2278dc9068daa0c74e46d75a` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -194,15 +194,15 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `q_qapi_error` | `qapi/error.h` | none |
 | `q_register` | `hw/core/register.h` | none |
 | `q_registerfields` | `hw/core/registerfields.h`, `-f defines` | none (`cc` passes since U70; every macro is function-like or empty, so it is dropped and reported, no D14 probe runs, and the extern block is `pass`; `c0`/`c1_absent` `REG32`/`FIELD`) |
-| `q_qdev` | `hw/core/qdev.h` | `cimport`/`stub` N1 (`IRQState`) |
-| `q_qdev_properties` | `hw/core/qdev-properties.h` | `cimport`/`stub` N1 (`Visitor`) |
+| `q_qdev` | `hw/core/qdev.h` | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`: `IRQState` forwarded before `qemu_irq`) |
+| `q_qdev_properties` | `hw/core/qdev-properties.h` | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`: `Visitor`, `Error` forwarded before `ObjectPropertyAccessor`) |
 | `q_boards` | `hw/core/boards.h` | `cimport`/`stub`/`c0_absent` F4 (2025 hunk 2); `stdout_empty` passes since F8a |
 | `q_boards_rw` | `hw/core/boards.h`, `-r -w include/** build/** trace/**` | `cimport`/`stub`/`c0_regex`/`c1_regex` F3 (2025 hunk 1: `ram_addr_t`, `hwaddr`); `c2_absent` F4 (hunk 2) |
 | `q_memory` | `system/memory.h` | `cimport`/`stub` F6 (`__int128`); `stdout_empty` passes since F8a |
 | `q_memattrs` | `exec/memattrs.h` | none |
 | `q_main_loop` | `qemu/main-loop.h` | `cimport`/`stub` F7 (`MemReentrancyGuard`) |
 | `q_monitor` | `monitor/monitor.h` | none (`cimport`/`stub`/`cc` pass since F2, fork `a583732`: `Monitor` forwarded) |
-| `q_chardev` | `chardev/char.h` | `cimport`/`stub` N1 (`gboolean`) |
+| `q_chardev` | `chardev/char.h` | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`: `gint`, `gboolean`, `gpointer` before `GSourceFunc`) |
 | `q_trace_control` | `trace/control.h` | none |
 | `q_arm_cpu` | `target/arm/cpu.h` | `no_abs_path`/`cimport`/`stub` F5 (`struct (unnamed at <path>)`) |
 | `s01_two_file_typedef` | typedef and definition in two files (libclang >= 22) | none (`c0_stub` passes since F1, fork `667ca24`) |
@@ -221,15 +221,16 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `s10_fatal_diag` | missing `#include` | `hard_error` F8 (pxd written, rc=0) |
 | `s11_no_resource_dir` | no clang resource dir | `hard_error` F8 (fatal `stddef.h`, pxd written, rc=0) |
 | `s12_clang_arg` | `--clang-arg=-DPXD_SYN_FLAG=1` | `cc` H1 (the C stub needs `-DPXD_SYN_FLAG=1` and `run_cc` only passes `-I`); R1's passthrough now passes `cimport`/`stub`/`c0_rc`/`c1_contains` |
-| `s13_fwd_typedef_deps` | forwarded pointer/function typedef (`GSourceFunc`, `qemu_irq`) | `cimport`/`stub` N1 |
+| `s13_fwd_typedef_deps` | forwarded pointer/function typedef (`GSourceFunc`, `qemu_irq`) | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`) |
 | `s14_macro_types` | `-f defines` (D14): `U`/`L`/`ULL` literals, `(1U << 5)`, `(~0ULL)`, `(1 \| 2)`, a C cast, an alias, `sizeof(int)`, a float expression, a narrow string; function-like and empty negatives | none (`c0_stub` uses every constant and C-compiles; `c1`-`c12_contains` the typed declarations; `c13_absent` no ` = `; `c14`-`c16_absent` the function-like, empty and guard macros) |
 
-`N1` is a U7 finding with no U52 id yet: "typedef of a pointer or
-function type forwarded without the types it names". In the trace,
-`qemu_irq`, `ObjectPropertyAccessor` and glib `GSourceFunc` are all
-emitted by `Forward_Decl_1.5`, and `IRQState`, `Visitor` and `gboolean`
-are never collected. It covers the qdev, qdev-properties and chardev
-cimport failures. U8 triage must give it an id or fold it into F2/F3.
+`N1` is a U7 finding: "typedef of a pointer or function type forwarded
+without the types it names" (`qemu_irq`, `ObjectPropertyAccessor`, glib
+`GSourceFunc`). U54 (fork `32a963b`) closes it in file mode: a typedef
+forwarded from outside the parsed headers is preceded by the
+declarations its declarator names, and an undefined record named there
+is forwarded as `Forward_Decl_0.7`. A typedef in another parsed header
+(directory mode) is not closed; that is qemu:U85.
 
 The 2025 `hw/boards.pxd` hand edits correspond to these fixtures:
 
@@ -244,6 +245,39 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-08, U54)
+
+Fork `32a963b` on `3e3b459` (U54, N1: forward typedef closure). When
+`classify_type_ref` forwards a typedef from outside the parsed headers
+(`Forward_Decl 1.5`), the walk first visits the typedef's declarator.
+The typedefs and records it names are required, and inserted, before
+the typedef. An undefined record named there is
+`classify_declarator_record`, `Forward_Decl 0.7`. Builtin typedefs
+(`__builtin_va_list`) are not entered, and an anonymous record behind
+a pointer is not forwarded. Run after `run.py regen`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 113 tests ... OK (skipped=2, expected failures=3)
+$ python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=251 SKIP=9 XFAIL=33
+```
+
+`q_qdev`, `q_qdev_properties`, `q_chardev` and `s13_fwd_typedef_deps`
+move `cimport`/`stub` from XFAIL N1 to PASS and `cc` from SKIP to PASS.
+Their pxd and trace gain the named declarations before the typedef:
+`IRQState` (`Forward_Decl_0.7`) in `q_qdev` and `s13`. `gint`
+(`Forward_Decl_2.2`), `gboolean` and `gpointer` come before
+`GSourceFunc` in `q_chardev`. `Visitor` and `Error` come before
+`ObjectPropertyAccessor` in `q_qdev_properties`; `Error` moves up from
+its later `qdev_prop_set_drive_err` insertion. In `q_arm_cpu`,
+`IRQState`, `DeviceState` (before `DeviceRealize`) and the `size_t`
+import (before `WriteCoreDumpFunction`) are added; its checks do not
+move (F5). `golden/PINS.json` changes `pxdgen_head` and
+`pxdgen_cursors_sha256`. No other golden changed. `q_qom_object` and
+`q_qapi_error` are byte-identical (no `__va_list_tag` forward), and
+`profiles/` is unchanged.
 
 ## Recorded runs (2026-12-08, U82)
 

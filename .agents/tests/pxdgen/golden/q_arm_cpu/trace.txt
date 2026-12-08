@@ -56,6 +56,7 @@ FWD Forward_Decl_2 new TYPEDEF_DECL GHashTable /usr/include/glib-2.0/glib/ghash.
 IMP Imported_2 new TYPEDEF_DECL int32_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:26:19
 FWD Forward_Decl_0 new STRUCT_DECL QEMUTimer @QEMU_SRC@/include/qemu/typedefs.h:107:16
 FWD Forward_Decl_2 new TYPEDEF_DECL QEMUTimer @QEMU_SRC@/include/qemu/typedefs.h:107:26
+FWD Forward_Decl_0.7 new STRUCT_DECL IRQState @QEMU_SRC@/include/qemu/typedefs.h:135:16
 FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq @QEMU_SRC@/include/qemu/typedefs.h:135:26
 FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
@@ -73,6 +74,8 @@ ROOT TYPEDEF_DECL ARMCPUInfo @QEMU_SRC@/target/arm/cpu.h:1213:3
 ROOT STRUCT_DECL ARMCPUClass @QEMU_SRC@/target/arm/cpu.h:1222:8
 FWD Forward_Decl_0 new STRUCT_DECL CPUClass @QEMU_SRC@/include/hw/core/cpu.h:158:8
 FWD Forward_Decl_2 new TYPEDEF_DECL CPUClass @QEMU_SRC@/include/hw/core/cpu.h:65:25
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:220:8
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
 FWD Forward_Decl_1.5 new TYPEDEF_DECL DeviceRealize @QEMU_SRC@/include/hw/core/qdev.h:94:16
 FWD Forward_Decl_0 new STRUCT_DECL ResettablePhases @QEMU_SRC@/include/hw/core/resettable.h:111:16
 FWD Forward_Decl_2 new TYPEDEF_DECL ResettablePhases @QEMU_SRC@/include/hw/core/resettable.h:115:3
@@ -105,6 +108,7 @@ FWD Forward_Decl_0 new STRUCT_DECL _GByteArray /usr/include/glib-2.0/glib/garray
 FWD Forward_Decl_2 new TYPEDEF_DECL GByteArray /usr/include/glib-2.0/glib/garray.h:40:28
 ROOT FUNCTION_DECL arm_cpu_gdb_write_register @QEMU_SRC@/target/arm/cpu.h:1315:5
 ROOT FUNCTION_DECL arm_cpu_write_elf64_note @QEMU_SRC@/target/arm/cpu.h:1317:5
+IMP Import_1.5 new TYPEDEF_DECL size_t @LLVM@/lib/clang/23/include/__stddef_size_t.h:18:23
 FWD Forward_Decl_1.5 new TYPEDEF_DECL WriteCoreDumpFunction @QEMU_SRC@/include/hw/core/cpu.h:40:15
 FWD Forward_Decl_0 new STRUCT_DECL DumpState @QEMU_SRC@/include/qemu/typedefs.h:51:16
 FWD Forward_Decl_2 new TYPEDEF_DECL DumpState @QEMU_SRC@/include/qemu/typedefs.h:51:26

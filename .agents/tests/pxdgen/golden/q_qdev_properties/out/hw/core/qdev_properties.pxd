@@ -21,6 +21,12 @@ cdef extern from "hw/core/qdev-properties.h":
     ctypedef struct ObjectClass:
         pass
     # ctypedef ObjectClass ObjectClass
+    ctypedef struct Visitor:
+        pass
+    # ctypedef Visitor Visitor
+    ctypedef struct Error:
+        pass
+    # ctypedef Error Error
     ctypedef void ObjectPropertyAccessor(Object*, Visitor*, const char*, void*, Error**)
     ctypedef void ObjectPropertyRelease(Object*, const char*, void*)
     ctypedef struct DeviceState:
@@ -29,9 +35,6 @@ cdef extern from "hw/core/qdev-properties.h":
     ctypedef struct BlockBackend:
         pass
     # ctypedef BlockBackend BlockBackend
-    ctypedef struct Error:
-        pass
-    # ctypedef Error Error
     ctypedef struct Chardev:
         pass
     # ctypedef Chardev Chardev

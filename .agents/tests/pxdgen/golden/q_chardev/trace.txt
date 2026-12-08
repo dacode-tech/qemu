@@ -76,6 +76,9 @@ ROOT FUNCTION_DECL qemu_chardev_new @QEMU_SRC@/include/chardev/char.h:330:10
 ROOT VAR_DECL term_escape_char @QEMU_SRC@/include/chardev/char.h:334:12
 ROOT FUNCTION_DECL qemu_chr_timeout_add_ms @QEMU_SRC@/include/chardev/char.h:336:10
 FWD Forward_Decl_1.5 new TYPEDEF_DECL guint /usr/include/glib-2.0/glib/gtypes.h:61:25
+FWD Forward_Decl_2.2 new TYPEDEF_DECL gint /usr/include/glib-2.0/glib/gtypes.h:55:16
+FWD Forward_Decl_2 new TYPEDEF_DECL gboolean /usr/include/glib-2.0/glib/gtypes.h:56:16
+FWD Forward_Decl_1.5 new TYPEDEF_DECL gpointer /usr/include/glib-2.0/glib/gtypes.h:109:15
 FWD Forward_Decl_1.5 new TYPEDEF_DECL GSourceFunc /usr/include/glib-2.0/glib/gmain.h:202:20
 ROOT FUNCTION_DECL suspend_mux_open @QEMU_SRC@/include/chardev/char.h:339:6
 ROOT FUNCTION_DECL resume_mux_open @QEMU_SRC@/include/chardev/char.h:340:6

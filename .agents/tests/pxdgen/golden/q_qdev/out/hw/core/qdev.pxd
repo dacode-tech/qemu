@@ -27,6 +27,8 @@ cdef extern from "hw/core/qdev.h":
     ctypedef struct VMStateDescription:
         pass
     # ctypedef VMStateDescription VMStateDescription
+    ctypedef struct IRQState:
+        pass
     ctypedef IRQState* qemu_irq
     ctypedef struct Clock:
         pass

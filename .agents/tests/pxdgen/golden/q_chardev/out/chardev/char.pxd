@@ -45,6 +45,9 @@ cdef extern from "chardev/char.h":
         pass
     # ctypedef GIOCondition GIOCondition
     ctypedef unsigned int guint
+    ctypedef int gint
+    ctypedef gint gboolean
+    ctypedef void* gpointer
     ctypedef gboolean (*GSourceFunc)(gpointer)
     # ctypedef CharFrontend CharFrontend
     cdef enum QEMUChrEvent:

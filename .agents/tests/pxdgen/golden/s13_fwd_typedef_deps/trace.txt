@@ -1,4 +1,7 @@
 ROOT FUNCTION_DECL user_add_timeout @FIXTURES@/s13_fwd_typedef_deps/user.h:12:6
+FWD Forward_Decl_1.5 new TYPEDEF_DECL gboolean @FIXTURES@/s13_fwd_typedef_deps/deps.h:6:13
+FWD Forward_Decl_1.5 new TYPEDEF_DECL gpointer @FIXTURES@/s13_fwd_typedef_deps/deps.h:7:15
 FWD Forward_Decl_1.5 new TYPEDEF_DECL GSourceFunc @FIXTURES@/s13_fwd_typedef_deps/deps.h:8:20
 ROOT FUNCTION_DECL user_raise @FIXTURES@/s13_fwd_typedef_deps/user.h:13:6
+FWD Forward_Decl_0.7 new STRUCT_DECL IRQState @FIXTURES@/s13_fwd_typedef_deps/deps.h:9:16
 FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq @FIXTURES@/s13_fwd_typedef_deps/deps.h:9:26

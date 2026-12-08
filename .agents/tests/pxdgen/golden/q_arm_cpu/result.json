@@ -134,10 +134,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "target/arm/cpu.pxd": "4bc98d0db61831fd9260e5cd228e4018c77e18621772b12b894c0dbc4eb4aad9"
+  "target/arm/cpu.pxd": "c172dc0ea6bc2111b64ffc4ca359e165705bd9846d4ef645d2f05e5078ecfea6"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 60,
- "trace_sha256": "b18ef16d4da152a102fa4c4883120860f4c6ba5635413134d3c9cd3bc5718775"
+ "trace_events": 64,
+ "trace_sha256": "3573f61fdf4aa9c19c787192a350269bebd356951e56540f1aa5b856561bc4d4"
 }

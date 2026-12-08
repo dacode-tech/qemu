@@ -2,6 +2,7 @@ from libc.stdint cimport uint32_t as uint32_t
 from libc.stdint cimport uint64_t as uint64_t
 from libc.stdint cimport uint8_t as uint8_t
 from libc.stdint cimport int32_t as int32_t
+from libc.stddef cimport size_t as size_t
 
 cdef extern from "target/arm/cpu.h":
     cdef enum pxdgen_anon_toplevel_0:
@@ -1187,6 +1188,8 @@ cdef extern from "target/arm/cpu.h":
     ctypedef struct QEMUTimer:
         pass
     # ctypedef QEMUTimer QEMUTimer
+    ctypedef struct IRQState:
+        pass
     ctypedef IRQState* qemu_irq
     ctypedef struct MemoryRegion:
         pass
@@ -1208,6 +1211,9 @@ cdef extern from "target/arm/cpu.h":
     ctypedef struct CPUClass:
         pass
     # ctypedef CPUClass CPUClass
+    ctypedef struct DeviceState:
+        pass
+    # ctypedef DeviceState DeviceState
     ctypedef void (*DeviceRealize)(DeviceState*, Error**)
     ctypedef struct ResettablePhases:
         pass
