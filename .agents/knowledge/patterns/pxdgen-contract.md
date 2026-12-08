@@ -345,8 +345,51 @@ not a QEMU-header-only tree:
   it). The Meson rule supplies include/define flags to pxdgen and
   link/compile dependencies to the extension from one dependency set.
 
-The exact set is surveyed in `qemu:U63`; until then the U9 tree stays
-QEMU-only.
+Surveyed in `qemu:U63` (probe 2026-12-09; details, commands and
+outputs in [`pxdgen-external-libraries.md`](pxdgen-external-libraries.md)):
+
+- **Set.** glib and gmodule are mandatory: the manifest headers reach
+  88 glib headers (including `gmodule.h`) and `glibconfig.h`, and no
+  pixman or libffi headers. They get one target-independent tree,
+  `pyqemu/glib-2.0`, with the umbrellas `glib.h`, `glib/gstdio.h`,
+  `glib/gprintf.h`, `glib-unix.h` and `gmodule.h`. `gmodule.pxd` is
+  always generated, because the header ships in the glib include
+  directory. Only the gmodule **link** follows `gmodule.found()`. pixman
+  gets a tree (class `system`) once a manifest header reaches
+  `pixman.h`. libffi gets one only if TCI becomes a binding target.
+- **Flags.** From the `compile_commands.json` entry of the `common`
+  class anchor, which carries glib through `add_project_dependencies`.
+  `meson introspect --dependencies` misreports same-name dependencies,
+  and a dependency object has no flag accessor; both are rejected.
+- **Generation.** The 2025 directory command is unusable after D15: it
+  emits clang errors and silently degrades types (`GError**` →
+  `int**`). The working recipe is pxdgen file mode per header, with the
+  umbrella context rebuilt by forced includes, excluding
+  `glib-autocleanups.h`. It gives 80 pxds, 0 clang errors,
+  repeat-identical output, 80/80 cimport and C, and 0 differences
+  against a per-umbrella declaration-set check.
+- **Layout.** Each tree is a Cython include-path root, never a package
+  component (`cimport glib.glist`, `-I <build>/pyqemu/glib-2.0`). The C
+  compile must include `glib.h` first, which `-include qemu/osdep.h`
+  (section 2) already does.
+- **Link.** The extension uses the target's `arch_deps`, the same
+  objects `qemu-system-<target>` links, so `glib`/`gmodule`, `pixman`
+  and TCI's `libffi` follow QEMU's configuration without a hand list.
+
+Open and limits:
+
+- **glib API floor (open, U12).** The tree declares the host glib
+  API. QEMU's `glib-compat.h` pins 2.66 and poisons
+  `g_list_sort`/`g_slist_sort`, so under `-include qemu/osdep.h` those
+  calls fail at C compile. Whether to accept that (consumer-side
+  enforcement) or filter the tree is an open decision; see
+  [the note](pxdgen-external-libraries.md#glib-api-floor-open-decision-for-u12).
+  This section states no rule for it.
+- **Forced-include rebuild.** It can silently lose ancestor text that
+  comes before an `#include`. For glib 2.88 the declaration-set check
+  found no name differences; types are not compared.
+- **Not built yet.** The QEMU Meson wiring and the full extension link
+  are follow-ups.
 
 ## Choices (settled 2026-12-07)
 
