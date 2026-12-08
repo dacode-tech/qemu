@@ -1,4 +1,5 @@
 ROOT TYPEDEF_DECL Monitor @QEMU_SRC@/include/monitor/monitor.h:11:1
+FWD Forward_Decl_0.5 new STRUCT_DECL Monitor @QEMU_SRC@/include/qemu/typedefs.h:76:16
 ROOT STRUCT_DECL MonitorClass @QEMU_SRC@/include/monitor/monitor.h:11:1
 FWD Forward_Decl_3 new STRUCT_DECL MonitorClass @QEMU_SRC@/include/monitor/monitor.h:11:1
 ROOT TYPEDEF_DECL MonitorClass @QEMU_SRC@/include/monitor/monitor.h:11:1

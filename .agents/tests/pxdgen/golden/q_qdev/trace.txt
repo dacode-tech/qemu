@@ -43,6 +43,7 @@ ROOT TYPEDEF_DECL NamedGPIOList @QEMU_SRC@/include/hw/core/qdev.h:189:30
 ROOT STRUCT_DECL NamedGPIOList @QEMU_SRC@/include/hw/core/qdev.h:191:8
 FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq @QEMU_SRC@/include/qemu/typedefs.h:135:26
 ROOT TYPEDEF_DECL Clock @QEMU_SRC@/include/hw/core/qdev.h:199:22
+FWD Forward_Decl_0.5 new STRUCT_DECL Clock @QEMU_SRC@/include/qemu/typedefs.h:40:16
 ROOT TYPEDEF_DECL NamedClockList @QEMU_SRC@/include/hw/core/qdev.h:200:31
 ROOT STRUCT_DECL NamedClockList @QEMU_SRC@/include/hw/core/qdev.h:202:8
 ROOT STRUCT_DECL NamedGPIOListHead @QEMU_SRC@/include/hw/core/qdev.h:210:9

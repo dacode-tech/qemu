@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `735eccf4fd0dc3c9fa04dc1c333ebd487a67a924afe10b322036c149a6bf1136` |
+| Fork | `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `4996b697c9bd06d418b8d29db5a2dec6506b9ee914dc646ea9c04c6f24d6741d` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -201,12 +201,12 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `q_memory` | `system/memory.h` | `cimport`/`stub` F6 (`__int128`); `stdout_empty` passes since F8a |
 | `q_memattrs` | `exec/memattrs.h` | none |
 | `q_main_loop` | `qemu/main-loop.h` | `cimport`/`stub` F7 (`MemReentrancyGuard`) |
-| `q_monitor` | `monitor/monitor.h` | `cimport`/`stub` F2 (`Monitor`) |
+| `q_monitor` | `monitor/monitor.h` | none (`cimport`/`stub`/`cc` pass since F2, fork `a583732`: `Monitor` forwarded) |
 | `q_chardev` | `chardev/char.h` | `cimport`/`stub` N1 (`gboolean`) |
 | `q_trace_control` | `trace/control.h` | none |
 | `q_arm_cpu` | `target/arm/cpu.h` | `no_abs_path`/`cimport`/`stub` F5 (`struct (unnamed at <path>)`) |
 | `s01_two_file_typedef` | typedef and definition in two files (libclang >= 22) | none (`c0_stub` passes since F1, fork `667ca24`) |
-| `s02_opaque_typedef` | typedef repeated in the main header via a macro, no definition (Monitor shape) | `cimport`/`stub` F2 |
+| `s02_opaque_typedef` | typedef repeated in the main header via a macro, no definition (Monitor shape) | none (`cimport`/`stub`/`cc` pass since F2, fork `a583732`; pxd byte-identical to `s02b`) |
 | `s02b_opaque_typedef_elsewhere` | control: typedef only in another header | none (passes today) |
 | `s03_scalar_whitelist` | `hwaddr`/`ram_addr_t` from whitelisted headers, `-r -w` | `cimport`/`stub`/`c0_regex`/`c1_regex` F3 |
 | `s03_scalar_plain` | control: same input without `-r -w` | none |
@@ -244,6 +244,37 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-08, U82)
+
+Fork `3e3b459` on `a583732` on `8d6a784` (U82, F2, with the review
+fix). A typedef repeated in the main header for a same-named record
+with no definition anywhere, declared outside the parsed headers and
+not a standard-library record, now forwards the record
+(`classify_opaque_typedef_record`, label `Forward_Decl 0.5`). Before,
+the walk reached the record only as a leaf under the type reference,
+and no rule decided it. Run after `run.py regen -k s02_opaque_typedef`,
+`-k q_monitor` and `-k q_qdev`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 108 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=239 SKIP=13 XFAIL=41
+```
+
+`s02_opaque_typedef` and `q_monitor` move `cimport`/`stub` from XFAIL
+F2 to PASS and `cc` from SKIP to PASS. Their pxd gains the
+`ctypedef struct Monitor:` / `pass` block and their trace one
+`FWD Forward_Decl_0.5` line; the `s02` pxd is now byte-identical to
+`s02b`. `q_qdev` has the same shape (`hw/core/qdev.h:199`
+`typedef struct Clock Clock;`), so it gains the `Clock` block and one
+trace line. Its checks do not move: `cimport`/`stub` are still XFAIL N1
+on `IRQState`. `golden/PINS.json` changes `pxdgen_head` and
+`pxdgen_cursors_sha256`. No other golden changed. `s02b` is
+byte-identical. The review fix (`3e3b459`: a `STD_IMPORTS` record such
+as `struct tm` keeps its `from libc.time cimport tm`, as on `8d6a784`)
+moves no golden byte; only `PINS.json` follows the new head.
 
 ## Recorded runs (2026-12-08, U83 review round)
 

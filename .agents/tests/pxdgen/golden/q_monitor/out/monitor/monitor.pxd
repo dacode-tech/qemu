@@ -1,6 +1,8 @@
 from libc.stdint cimport int64_t as int64_t
 
 cdef extern from "monitor/monitor.h":
+    ctypedef struct Monitor:
+        pass
     ctypedef struct MonitorClass:
         pass
     ctypedef struct _GList:

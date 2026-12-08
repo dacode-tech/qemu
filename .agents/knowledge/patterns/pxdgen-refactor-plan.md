@@ -309,7 +309,11 @@ U8 fixes after the stages:
 - **F1** `utt_decl.get_definition()` at `:1219`; fixture: two-file
   typedef/definition plus `qom/object.h` field probe.
 - **F2** opaque typedef with no definition -> `ctypedef struct X: pass`
-  instead of `# ctypedef X X` (`Monitor`).
+  instead of `# ctypedef X X` (`Monitor`). Done (`qemu:U82`, fork
+  `a583732`, review fix `3e3b459`): the record is forwarded
+  (`Forward_Decl 0.5`) and the comment stays after it, the shape the
+  typedef-elsewhere path renders; a standard-library record keeps its
+  import.
 - **F3** scalar typedefs from valid headers under `-w`
   (`hwaddr`, `ram_addr_t`, `Int128`, `MemTxResult`); depends on the
   a1 implementation (settled 2026-12-07).
