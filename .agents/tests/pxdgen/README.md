@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `9ddc87b00218db48eca97a9d5aba59afb2abc7910aae62a41a695a5089bd73ea` |
+| Fork | `6c872db` (U90 review: the same forward for a main-header variable, VAR_DECL) on `cba53a6` (U90: the U87 opaque forward also for an undefined external record named by a main-header function result or struct field, `Forward_Decl 0.7`; no existing golden changed) on `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `2d8640ef446efc3eef46683929e617c88bca50493b9c54ae6efa9a082d390641` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -225,6 +225,9 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `s14_macro_types` | `-f defines` (D14): `U`/`L`/`ULL` literals, `(1U << 5)`, `(~0ULL)`, `(1 \| 2)`, a C cast, an alias, `sizeof(int)`, a float expression, a narrow string; function-like and empty negatives | none (`c0_stub` uses every constant and C-compiles; `c1`-`c12_contains` the typed declarations; `c13_absent` no ` = `; `c14`-`c16_absent` the function-like, empty and guard macros) |
 | `s15_parsed_header_deps` | `-r -w`: a function typedef (`SibCallback`) in a parsed sibling header naming a scalar/pointer typedef chain and an undefined record; main-header parameters to a sibling undefined record and a sibling defined record | `cimport`/`stub` U85 (`'gboolean' is not a type identifier`); `cc` SKIP. `c0_contains` `ctypedef struct SibExternal` passes: the U87 shape, which must keep passing through U87/U88 |
 | `s15_parsed_header_plain` | file-mode control: `s15_parsed_header_deps/main.h` without `-r -w` | none (`cimport`/`stub`/`cc` pass since U87, fork `a8c12f0`; `c0_contains` `ctypedef struct SibExternal`, `Forward_Decl_0.7`) |
+| `s16_result_field_records` | a main-header function result (`struct Ret *get_ret(void)`), struct field (`struct Fld *f`) and variable (`extern struct VUndef *gvar`) naming records declared, undefined, only in `ext.h`; `Holder` typedef'd to avoid qemu:U92 | none (pass since U90, forks `cba53a6`/`6c872db`; `c0`-`c2_contains` `ctypedef struct Ret`/`Fld`/`VUndef`, `Forward_Decl_0.7`) |
+| `s16_result_field_records_rw` | same input, `-r -w @CASE@/main.h` (the main-only collector scope D15 gives every `-w` run) | none (pass since U90; pxd byte-identical to `s16_result_field_records`) |
+| `s16_result_field_records_sibling` | same input, `-r -w @CASE@/**`: `ext.h` is a parsed sibling | none (passes at `a8c12f0` and since: the three records are `Imported_3`; U88 must turn them into `Forward_Decl_0.7` and keep the pxd, already byte-identical to `s16_result_field_records`) |
 
 `N1` is a U7 finding: "typedef of a pointer or function type forwarded
 without the types it names" (`qemu_irq`, `ObjectPropertyAccessor`, glib
@@ -259,6 +262,71 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-08, U90)
+
+Forks `cba53a6` (function result, struct field) and `6c872db` (review
+round: variable) on `a8c12f0`. The U87 declarator-record branch admits
+a FUNCTION_DECL, FIELD_DECL and VAR_DECL parent as well as a PARM_DECL
+(`MAIN_DECLARATOR_KINDS`). `classify_declarator_record`'s `parameter`
+fact is renamed `main_declarator`. Its docstring now states exactly
+what is admitted: a reference outside the parsed headers for any listed
+parent, and one in the parsed headers only from the main header.
+Fixtures added:
+
+- `s16_result_field_records` (file mode);
+- `s16_result_field_records_rw` (`-r -w @CASE@/main.h`);
+- `s16_result_field_records_sibling` (`-r -w @CASE@/**`, with `ext.h`
+  a parsed sibling).
+
+`Holder` is typedef'd in `main.h` so the C stub can name it. A bare
+`struct Holder {...}` renders as `ctypedef struct Holder`, and gcc then
+rejects `sizeof(Holder)` as `'Holder' undeclared`. That defect is
+qemu:U92, not U90. With `QEMU_SRC` the U90 worktree:
+
+```
+$ PXDGEN_FORK=/media/2TB/mouse/qemu/pxdgen python3 .agents/tests/pxdgen/run.py --no-xfail -k s16   # a8c12f0, exit 1
+s16_result_field_records     cimport      FAIL  main.pxd:3: 'Ret' is not a type identifier
+s16_result_field_records     stub         FAIL  main.pxd:3: 'Ret' is not a type identifier
+s16_result_field_records     cc           SKIP  stub did not cythonize
+s16_result_field_records     c0_contains  FAIL  missing 'ctypedef struct Ret'
+s16_result_field_records     c1_contains  FAIL  missing 'ctypedef struct Fld'
+s16_result_field_records     c2_contains  FAIL  missing 'ctypedef struct VUndef'
+(s16_result_field_records_rw: the same six lines)
+s16_result_field_records_sibling  cimport/stub/cc/c0-c2_contains  PASS
+(plus bytes FAIL x3, pinned to the fixed fork, and pins:toolchain/pins:inputs drift)
+summary: FAIL=15 PASS=30 SKIP=2
+$ tests/run_tests.py   # in the fork, at 6c872db
+Ran 122 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py regen   # exit 0, no --force
+summary: PASS=300 SKIP=8 XFAIL=31
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0, fresh scratch
+summary: PASS=300 SKIP=8 XFAIL=31
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py --no-xfail -k s16   # exit 0
+summary: PASS=47
+```
+
+At `a8c12f0` the file-mode and `-w main.h` pxds rendered `Ret*
+get_ret()`, `Fld* f` and `extern VUndef* gvar` with no record
+declared. At `6c872db` each mode gains `ctypedef struct Ret`, `Fld`
+and `VUndef` (`pass` bodies), with one `FWD Forward_Decl_0.7` trace
+line each, and passes `cimport`/`stub`/`cc`. In
+`s16_result_field_records_sibling` the three records are `FWD
+Imported_3` at `a8c12f0` and at `6c872db`, and its pxd is already
+byte-identical to the file-mode one. U88's main-only scope must change
+only those three trace labels, to `Forward_Decl_0.7`.
+
+The full `regen` adds the three goldens and changes only
+`golden/PINS.json` (`pxdgen_head`, `pxdgen_cursors_sha256`,
+`synthetic_sha256`). Every other `.pxd`, `trace.txt`, `result.json`
+and profile is byte-identical to `a8c12f0`. The U85 xfails
+(`s15_parsed_header_deps`, `q_boards_rw`, `s03_scalar_whitelist`) stay
+for U88. The U84 shapes (`typedef struct Foo Bar;`, `typedef struct PT
+*PTp;`, and the result of a function-pointer typedef) were probed at
+`a8c12f0` and `6c872db` (`/tmp/opencode/u84probe.py`). Requirements and
+rendering are identical: Foo, PT and FR stay undeclared (qemu:U84), and
+only the typedef's parameter record FP is `Forward_Decl 0.7`, as at
+U87.
 
 ## Recorded runs (2026-12-08, U87)
 

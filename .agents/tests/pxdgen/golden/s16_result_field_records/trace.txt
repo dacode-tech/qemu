@@ -1,0 +1,7 @@
+ROOT FUNCTION_DECL get_ret @FIXTURES@/s16_result_field_records/main.h:14:13
+FWD Forward_Decl_0.7 new STRUCT_DECL Ret @FIXTURES@/s16_result_field_records/ext.h:10:8
+ROOT STRUCT_DECL Holder @FIXTURES@/s16_result_field_records/main.h:15:16
+FWD Forward_Decl_0.7 new STRUCT_DECL Fld @FIXTURES@/s16_result_field_records/ext.h:11:8
+ROOT TYPEDEF_DECL Holder @FIXTURES@/s16_result_field_records/main.h:17:3
+ROOT VAR_DECL gvar @FIXTURES@/s16_result_field_records/main.h:18:23
+FWD Forward_Decl_0.7 new STRUCT_DECL VUndef @FIXTURES@/s16_result_field_records/ext.h:12:8

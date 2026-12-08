@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "a8c12f0",
+    "pxdgen_head": "6c872db",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "9ddc87b00218db48eca97a9d5aba59afb2abc7910aae62a41a695a5089bd73ea",
+    "pxdgen_cursors_sha256": "2d8640ef446efc3eef46683929e617c88bca50493b9c54ae6efa9a082d390641",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -155,6 +155,23 @@
      "checks": [{"type": "contains", "pattern": "ctypedef struct SibExternal", "why": "U87: a main-header parameter to a sibling undefined record keeps an opaque forward under the restricted scope"}]},
     {"id": "s15_parsed_header_plain", "synthetic": "s15_parsed_header_deps/main.h",
      "why": "file-mode control of s15_parsed_header_deps: sibling.h is outside the parsed set, so the U54 closure covers SibCallback and U87 forwards the undefined SibExternal named by a main-header parameter",
-     "checks": [{"type": "contains", "pattern": "ctypedef struct SibExternal", "why": "U87: a main-header parameter to an undefined record declared only outside the parsed headers gets an opaque forward (Forward_Decl 0.7)"}]}
+     "checks": [{"type": "contains", "pattern": "ctypedef struct SibExternal", "why": "U87: a main-header parameter to an undefined record declared only outside the parsed headers gets an opaque forward (Forward_Decl 0.7)"}]},
+    {"id": "s16_result_field_records", "synthetic": "s16_result_field_records/main.h",
+     "why": "U90: the U87 parameter shape at a main-header function result (struct Ret *get_ret), struct field (struct Holder { struct Fld *f; }) and variable (extern struct VUndef *gvar); the records are declared, undefined, only in ext.h; file mode",
+     "checks": [{"type": "contains", "pattern": "ctypedef struct Ret", "why": "U90: a main-header function result to an undefined record declared only outside the parsed headers gets an opaque forward (Forward_Decl 0.7)"},
+                {"type": "contains", "pattern": "ctypedef struct Fld", "why": "U90: a main-header struct field to an undefined record declared only outside the parsed headers gets an opaque forward (Forward_Decl 0.7)"},
+                {"type": "contains", "pattern": "ctypedef struct VUndef", "why": "U90: a main-header variable to an undefined record declared only outside the parsed headers gets an opaque forward (Forward_Decl 0.7)"}]},
+    {"id": "s16_result_field_records_rw", "synthetic": "s16_result_field_records/main.h",
+     "args": ["-r", "-w", "@CASE@/main.h"],
+     "why": "U90: s16_result_field_records under -r -w main.h, the main-only collector scope D15 option 8 (U88) gives every -w run; ext.h stays external, so both forwards must survive directory mode",
+     "checks": [{"type": "contains", "pattern": "ctypedef struct Ret", "why": "U90: the function-result forward (Forward_Decl 0.7) under -r -w"},
+                {"type": "contains", "pattern": "ctypedef struct Fld", "why": "U90: the struct-field forward (Forward_Decl 0.7) under -r -w"},
+                {"type": "contains", "pattern": "ctypedef struct VUndef", "why": "U90: the variable forward (Forward_Decl 0.7) under -r -w"}]},
+    {"id": "s16_result_field_records_sibling", "synthetic": "s16_result_field_records/main.h",
+     "args": ["-r", "-w", "@CASE@/**"],
+     "why": "U90: s16_result_field_records with ext.h a parsed sibling (-r -w '**'); today Ret, Fld and VUndef are Imported 3 and pass; under the D15 main-only collector scope (qemu:U88) they must become Forward_Decl 0.7 and still pass; this golden pins that transition",
+     "checks": [{"type": "contains", "pattern": "ctypedef struct Ret", "why": "U90: the function-result record stays declared with ext.h parsed (Imported 3 now, Forward_Decl 0.7 after U88)"},
+                {"type": "contains", "pattern": "ctypedef struct Fld", "why": "U90: the struct-field record stays declared with ext.h parsed (Imported 3 now, Forward_Decl 0.7 after U88)"},
+                {"type": "contains", "pattern": "ctypedef struct VUndef", "why": "U90: the variable record stays declared with ext.h parsed (Imported 3 now, Forward_Decl 0.7 after U88)"}]}
   ]
 }

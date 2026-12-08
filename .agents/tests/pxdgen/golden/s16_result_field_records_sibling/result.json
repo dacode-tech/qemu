@@ -1,0 +1,32 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s16_result_field_records",
+  "-P",
+  "@FIXTURES@/s16_result_field_records",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-r",
+  "-w",
+  "@FIXTURES@/s16_result_field_records/**",
+  "-o",
+  "@SCRATCH@/work/s16_result_field_records_sibling/out",
+  "@FIXTURES@/s16_result_field_records/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "69ce1c477b0c76905a886519ecad76350e2dd0ea57de6386663fc377b15e3199"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 3,
+ "trace_sha256": "64a66898f87b0a2f650831b1ecb8ff3a63508040dff40978a6bfedddbd8827e1"
+}

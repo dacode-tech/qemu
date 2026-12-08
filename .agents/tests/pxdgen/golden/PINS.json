@@ -4,15 +4,15 @@
  "cython_version": "3.3.2",
  "libclang_version": "23.1.7",
  "mode": "file mode, one header per run, -j 1, PYTHONHASHSEED=0, fork start method",
- "pxdgen_cursors_sha256": "9ddc87b00218db48eca97a9d5aba59afb2abc7910aae62a41a695a5089bd73ea",
+ "pxdgen_cursors_sha256": "2d8640ef446efc3eef46683929e617c88bca50493b9c54ae6efa9a082d390641",
  "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
  "pxdgen_dirty_files": [],
- "pxdgen_head": "a8c12f0",
+ "pxdgen_head": "6c872db",
  "python_version": "3.14.4",
  "qemu_include_sha256": "d0828e4a1cbb879a16c0b73fe1cb54e238d1f8588b6d1e17d2c3560b400ef985",
  "qemu_revision": "59519ef1d8",
  "qemu_target_arm_sha256": "29f984c3512fb185cfb6574738e19fb0b9635c1cfbd53762ba01c44219553a71",
  "qemu_trace_control_sha256": "b52223cac22b5545d995a5aa3adbde93c84614d0ff27602a6bbd86693e2b9556",
- "synthetic_sha256": "2a5f815bd6d04e7a4d2a80901a726a7e27e971ba6a7d74942107e4ca888dd33c",
+ "synthetic_sha256": "7ba7ee5c623f09e830e4a1c86c3b514d3bfa639c911817ebba7af6be3ec74d2e",
  "target": "arm-softmmu"
 }
