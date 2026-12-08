@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s18_child_typedef",
+  "-P",
+  "@FIXTURES@/s18_child_typedef",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s18_child_typedef/out",
+  "@FIXTURES@/s18_child_typedef/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "9b8835dbca2041ab0f93d0692c68f79d7f539aa2d2f398aaffe456cb5829a6a1"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 1,
+ "trace_sha256": "653c08cd466229e60ee6b5cae873d5d9cdec7554daab0d4d1227ae1d03c42468"
+}

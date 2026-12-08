@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "69f2537",
+    "pxdgen_head": "0adfa56",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "c302f2b02e2ebaedf90ecae91f3dcf825314c9b97a788cc91c878508680c05da",
+    "pxdgen_cursors_sha256": "bcf2dd760f356bb63353399c288f2af851a0a0485981a82981bca72c8fc215c4",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -182,6 +182,10 @@
      "why": "U84: s17_renaming_typedef with other.h a parsed sibling (-r -w '**'); Foo, PT, FR and FP were Imported 3 before U88; under the D15 main-only collector scope (U88) Foo/PT/FR are Forward_Decl 0.5 and FP Forward_Decl 0.7, and the pxd and trace are byte-identical to s17_renaming_typedef",
      "checks": [{"type": "contains", "pattern": "ctypedef struct Foo", "why": "U84: the renamed record stays declared with other.h parsed (Forward_Decl 0.5 since U88, Imported 3 before)"},
                 {"type": "contains", "pattern": "ctypedef struct PT", "why": "U84: the pointer typedef's record stays declared with other.h parsed (Forward_Decl 0.5 since U88, Imported 3 before)"},
-                {"type": "contains", "pattern": "ctypedef struct FR", "why": "U84: the function-pointer result record stays declared with other.h parsed (Forward_Decl 0.5 since U88, Imported 3 before)"}]}
+                {"type": "contains", "pattern": "ctypedef struct FR", "why": "U84: the function-pointer result record stays declared with other.h parsed (Forward_Decl 0.5 since U88, Imported 3 before)"}]},
+    {"id": "s18_child_typedef", "synthetic": "s18_child_typedef/main.h",
+     "why": "U60: a main-header top-level typedef Foo renamed by an external typedef (other.h, file mode: typedef Foo Bar); Bar takes Forward_Decl 2, and the trace golden records that no Forward_Decl 2.2 for Foo is inserted, its definition being a namespace child",
+     "checks": [{"type": "regex", "pattern": "cdef extern from \"main.h\":\n    ctypedef Foo Bar\n", "why": "U60: Bar is forwarded (Forward_Decl 2) with no Foo alias forward ahead of it (no Forward_Decl 2.2, before U60 a '# ctypedef Foo Foo' line)"},
+                {"type": "contains", "pattern": "ctypedef struct Foo:\n        int x", "why": "U60: Foo is declared by the namespace itself, as its main-header definition"}]}
   ]
 }

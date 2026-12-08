@@ -1,0 +1,4 @@
+ROOT STRUCT_DECL Foo @FIXTURES@/s18_child_typedef/main.h:11:16
+ROOT TYPEDEF_DECL Foo @FIXTURES@/s18_child_typedef/main.h:11:31
+ROOT FUNCTION_DECL use @FIXTURES@/s18_child_typedef/main.h:13:6
+FWD Forward_Decl_2 new TYPEDEF_DECL Bar @FIXTURES@/s18_child_typedef/other.h:5:13
