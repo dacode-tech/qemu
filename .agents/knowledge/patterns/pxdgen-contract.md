@@ -372,6 +372,20 @@ avoids that question; each target tree carries its own `typedefs.pxd`.
 The cross-target comparison is `qemu:U62`; F1 is fixed and F3/F4 remain
 the a1 costs.
 
+**Directory mode (2026-12-08, D15): option 8.** In a multi-header
+`-r`/`-w` run the collector's scope is the main header only: every
+non-main header is external, exactly as in file mode.
+`Namespace.valid_headers` keeps its meaning for `find_namespaces` and
+`import_strings`; only `DeclCollector` gets the restricted scope,
+passed explicitly and not silently reusing the name. This is the
+a1-consistent reading: directory mode changes which files are
+generated, not the output semantics. U54's closure then covers a
+typedef defined in a sibling parsed header, and F3
+(`ram_addr_t`/`hwaddr` under `-w`) closes with the same change. The
+sibling-only labels (`Skip 2`, `Import 1.5`, `Imported 2/3`) become
+unreachable and retire explicitly with their classify tests.
+`q_boards_rw` becomes byte-identical to the file-mode `q_boards`.
+
 1. **Local opaque re-declarations (current).** Cython 3.3.2 accepts
    same-name structs across modules, so pointers work today. Needs the
    F1 self-shadow fix, F4 elaborated-tag handling and F3

@@ -226,6 +226,37 @@ comment, and records the remaining drop counts by reason across the
 15-header binding set. U64 remains the source for the REG32/FIELD
 instantiations.
 
+## D15 — Cross-header declarations in directory mode
+Store: qemu:D15
+Signed: 2026-12-08, user
+Resolution: Option 8, the collector-scope reading of a1. In a
+multi-header/directory (`-r`/`-w`) run the collector's scope is the
+main header only: every non-main header is external, exactly as in file
+mode. `Namespace.valid_headers` keeps its meaning for
+`find_namespaces` and `import_strings`; only `DeclCollector` gets the
+restricted scope, passed explicitly and not silently reusing the name.
+Under a1 nothing but the main header is cimported, so this is the
+a1-consistent meaning of directory mode: it changes which files are
+generated, not the output semantics. U54's forward typedef closure then
+covers a typedef defined in a sibling parsed header, and F3
+(`ram_addr_t`/`hwaddr` under `-w`) closes with the same change. The
+sibling-only labels (`Skip 2`, `Import 1.5`, `Imported 2/3`) become
+unreachable and are retired or rewritten explicitly, with their classify
+tests. Options rejected: cimport the sibling pxd (reopens a1's
+transitive-cimport failure, the 982 prototype errors and cycles),
+Type-API parallel walk (drift, same F3 hole), `extern from` the sibling
+header (rendering only), per-header driver loop (subsumed by this).
+On sign-off: U85 adds the two-parsed-header U7 fixture (it fails at
+32a963b); the undefined-external-record parameter shape (U84 family) is
+fixed first or in the same series so no `-w` shape regresses; the
+collector scope is passed explicitly; a separate commit retires the
+unreachable sibling labels and their tests; q_boards_rw and s03 are
+regenerated (q_boards_rw becomes byte-identical to q_boards), the F3
+xfails flip, and every other U7/file-mode golden stays byte-identical.
+Heavy roster. Reviewer probe: `/tmp/opencode/u85-review/` (one-line
+clone of 32a963b; two-header output matches file mode; U7 changes only
+q_boards_rw and s03; cxml gains the missing root typedef).
+
 Format for a signed decision:
 
 ```
