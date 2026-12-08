@@ -1,8 +1,8 @@
 ROOT TYPEDEF_DECL Bar @FIXTURES@/s17_renaming_typedef/main.h:14:20
-FWD Imported_3 new STRUCT_DECL Foo @FIXTURES@/s17_renaming_typedef/other.h:10:8
+FWD Forward_Decl_0.5 new STRUCT_DECL Foo @FIXTURES@/s17_renaming_typedef/other.h:10:8
 ROOT TYPEDEF_DECL PTp @FIXTURES@/s17_renaming_typedef/main.h:15:20
-FWD Imported_3 new STRUCT_DECL PT @FIXTURES@/s17_renaming_typedef/other.h:11:8
+FWD Forward_Decl_0.5 new STRUCT_DECL PT @FIXTURES@/s17_renaming_typedef/other.h:11:8
 ROOT TYPEDEF_DECL FnRet @FIXTURES@/s17_renaming_typedef/main.h:16:22
-FWD Imported_3 new STRUCT_DECL FR @FIXTURES@/s17_renaming_typedef/other.h:12:8
-FWD Imported_3 new STRUCT_DECL FP @FIXTURES@/s17_renaming_typedef/other.h:13:8
+FWD Forward_Decl_0.5 new STRUCT_DECL FR @FIXTURES@/s17_renaming_typedef/other.h:12:8
+FWD Forward_Decl_0.7 new STRUCT_DECL FP @FIXTURES@/s17_renaming_typedef/other.h:13:8
 ROOT FUNCTION_DECL use @FIXTURES@/s17_renaming_typedef/main.h:17:6

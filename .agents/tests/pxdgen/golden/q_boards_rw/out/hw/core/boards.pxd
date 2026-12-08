@@ -1,4 +1,3 @@
-from libc.stdint cimport uint64_t as uint64_t
 from libc.stdint cimport int64_t as int64_t
 from libc.stddef cimport size_t as size_t
 
@@ -14,60 +13,87 @@ cdef extern from "hw/core/boards.h":
     ctypedef _GQueue GQueue
     ctypedef struct Error:
         pass
+    # ctypedef Error Error
     ctypedef struct HotpluggableCPUList:
         pass
+    # ctypedef HotpluggableCPUList HotpluggableCPUList
     ctypedef struct CpuInstanceProperties:
         pass
+    # ctypedef CpuInstanceProperties CpuInstanceProperties
     ctypedef struct SMPConfiguration:
         pass
+    # ctypedef SMPConfiguration SMPConfiguration
     ctypedef struct SmpCachePropertiesList:
         pass
+    # ctypedef SmpCachePropertiesList SmpCachePropertiesList
     cdef enum CpuTopologyLevel:
         pass
+    # ctypedef CpuTopologyLevel CpuTopologyLevel
     cdef enum CacheLevelAndType:
         pass
+    # ctypedef CacheLevelAndType CacheLevelAndType
     ctypedef unsigned long __uint64_t
+    ctypedef __uint64_t uint64_t
+    ctypedef uint64_t hwaddr
     ctypedef struct DeviceState:
         pass
+    # ctypedef DeviceState DeviceState
     ctypedef struct MemoryRegion:
         pass
+    # ctypedef MemoryRegion MemoryRegion
     ctypedef struct HostMemoryBackend:
         pass
+    # ctypedef HostMemoryBackend HostMemoryBackend
     ctypedef struct CPUState:
         pass
+    # ctypedef CPUState CPUState
     ctypedef struct ObjectClass:
         pass
+    # ctypedef ObjectClass ObjectClass
     cdef enum ResetType:
         pass
+    # ctypedef ResetType ResetType
     cdef enum BlockInterfaceType:
         pass
+    # ctypedef BlockInterfaceType BlockInterfaceType
     ctypedef struct _GPtrArray:
         pass
     ctypedef _GPtrArray GPtrArray
+    ctypedef uint64_t ram_addr_t
     ctypedef struct strList:
         pass
+    # ctypedef strList strList
     ctypedef struct HotplugHandler:
         pass
+    # ctypedef HotplugHandler HotplugHandler
     ctypedef struct AddressSpace:
         pass
+    # ctypedef AddressSpace AddressSpace
     ctypedef struct MemoryListener:
         pass
+    # ctypedef MemoryListener MemoryListener
     ctypedef struct SmpCacheProperties:
         pass
+    # ctypedef SmpCacheProperties SmpCacheProperties
     ctypedef struct Object:
         pass
+    # ctypedef Object Object
     ctypedef struct ConfidentialGuestSupport:
         pass
+    # ctypedef ConfidentialGuestSupport ConfidentialGuestSupport
     ctypedef struct BootConfiguration:
         pass
+    # ctypedef BootConfiguration BootConfiguration
     ctypedef struct AccelState:
         pass
+    # ctypedef AccelState AccelState
     ctypedef struct NVDIMMState:
         pass
     ctypedef struct NumaState:
         pass
     ctypedef struct GlobalProperty:
         pass
+    # ctypedef GlobalProperty GlobalProperty
     # ctypedef MachineState MachineState
     # ctypedef MachineClass MachineClass
     ctypedef MachineState* MachineState_autoptr
