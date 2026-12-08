@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `69f2537` (U89: the classifier rules only a parsed non-main header reached are removed, `Import 1.5`/`Imported 2`/`Imported 3` for a project declaration; those labels name standard-library imports only, `Skip 2` kept for a main-header record; no golden changed) on `0086fc7` (U88, D15: the collector's scope is the main header only, so a `-r`/`-w` run collects exactly as file mode; `q_boards_rw`, `s03_scalar_whitelist` and `s15_parsed_header_deps` became byte-identical to their file-mode controls, F3 and U85 closed) on `28540a1` (U84: the F2 opaque forward also for an undefined record declared only outside the parsed headers behind any main-header typedef: a renaming, a pointer or a function pointer's result, `Forward_Decl 0.5`; no existing golden changed) on `6c872db` (U90 review: the same forward for a main-header variable, VAR_DECL) on `cba53a6` (U90: the U87 opaque forward also for an undefined external record named by a main-header function result or struct field, `Forward_Decl 0.7`; no existing golden changed) on `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `c302f2b02e2ebaedf90ecae91f3dcf825314c9b97a788cc91c878508680c05da` |
+| Fork | `0adfa56` (U60: the post-order Finish path skips the `Forward_Decl 2.2` underlying alias when the underlying typedef's definition is a main-header top-level child, the cycle rule the Visit path already applied; `Forward_Decl 2`, the standard import, the same-spec and external-underlying cases unchanged; new `s18_child_typedef`; no existing golden changed) on `69f2537` (U89: the classifier rules only a parsed non-main header reached are removed, `Import 1.5`/`Imported 2`/`Imported 3` for a project declaration; those labels name standard-library imports only, `Skip 2` kept for a main-header record; no golden changed) on `0086fc7` (U88, D15: the collector's scope is the main header only, so a `-r`/`-w` run collects exactly as file mode; `q_boards_rw`, `s03_scalar_whitelist` and `s15_parsed_header_deps` became byte-identical to their file-mode controls, F3 and U85 closed) on `28540a1` (U84: the F2 opaque forward also for an undefined record declared only outside the parsed headers behind any main-header typedef: a renaming, a pointer or a function pointer's result, `Forward_Decl 0.5`; no existing golden changed) on `6c872db` (U90 review: the same forward for a main-header variable, VAR_DECL) on `cba53a6` (U90: the U87 opaque forward also for an undefined external record named by a main-header function result or struct field, `Forward_Decl 0.7`; no existing golden changed) on `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `bcf2dd760f356bb63353399c288f2af851a0a0485981a82981bca72c8fc215c4` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -265,6 +265,39 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-08, U60)
+
+Fork `0adfa56` on `69f2537` (U60). The post-order Finish path
+(`classify_finish`) could still emit `Forward_Decl 2.2` for an
+underlying typedef whose definition is a top-level child of the
+namespace, violating the U52 cycle rule the Visit path already
+applied (`decl in self.children`): with main.h defining
+`typedef struct Foo { int x; } Foo;` and an external other.h declaring
+`typedef Foo Bar;`, `Foo` was forwarded as `Bar`'s underlying alias.
+`DeclCollector._finish` now computes `utt_decl in self.children`
+(`utt_decl` is already resolved to its definition in `_type_ref`) and
+passes it to `classify_finish`, which skips only the 2.2 alias; the
+outer `Forward_Decl 2`, the standard import, the same-specification
+case and an external underlying typedef (fork fixture `fd22`) are
+unchanged. The new fork fixture `fd22_child` and
+`test_forward_decl_2_2_child` pin both directions.
+
+`s18_child_typedef` is the U7 td22 shape in file mode. At `69f2537`
+its trace held `Forward_Decl_2.2` for `Foo` and its pxd a leading
+`# ctypedef Foo Foo` line; at `0adfa56` the trace has only
+`Forward_Decl_2` for `Bar`, no 2.2 event. No existing pxd, trace,
+result.json or profile changed; only the fork pins moved in
+`golden/PINS.json` and the `manifest.json` `pins`.
+
+```
+$ tests/run_tests.py   # in the fork, at 0adfa56
+Ran 126 tests ... OK (skipped=2, expected failures=3)
+$ python3 .agents/tests/pxdgen/run.py   # exit 0, fresh scratch
+summary: PASS=339 SKIP=6 XFAIL=23
+$ python3 .agents/tests/pxdgen/run.py --no-xfail -k s18   # exit 0
+summary: PASS=9
+```
 
 ## Recorded runs (2026-12-08, U89)
 

@@ -393,6 +393,13 @@ visits (a C++ namespace typedef chain) is still dropped by it, and
 `Forward_Decl 3` (a member-less main-header record) is unchanged. The
 classifiers assume the collector scope is `{main_header}`.
 
+U60 (fork `0adfa56`) applies the cycle rule at the Finish site too:
+`classify_finish` skips the `Forward_Decl 2.2` underlying alias when
+the underlying typedef's definition is a main-header top-level child
+(`utt_decl in DeclCollector.children`); the outer `Forward_Decl 2`
+remains. `Forward_Decl 2.2` therefore only names an underlying typedef
+defined outside the children, as in the `fd22` fixture.
+
 1. **Local opaque re-declarations (current).** Cython 3.3.2 accepts
    same-name structs across modules, so pointers work today. Needs the
    F1 self-shadow fix, F4 elaborated-tag handling and F3
