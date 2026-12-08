@@ -244,6 +244,10 @@ def run_pxdgen(args, header, flag, flags, resdir, outdir):
         sys.stderr.write(p.stdout + p.stderr)
         error(f'pxdgen failed on {header} (exit {p.returncode}, '
               f'{len(diags)} clang errors)\ncommand: {shlex.join(cmd)}')
+    elif p.stderr.strip():
+        # Warnings (the dropped-macro report) stay visible in the build
+        # log; only a failure or a clang diagnostic is an error here.
+        sys.stderr.write(p.stderr)
 
 
 def main():
