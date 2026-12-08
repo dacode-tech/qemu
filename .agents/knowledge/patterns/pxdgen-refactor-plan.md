@@ -295,7 +295,11 @@ Stages (behaviour-preserving first):
   identical.
 - **R4:** extract `classify()` from `:1179-1304` with one unit fixture
   per label (`Forward_Decl` 0/1.5/2/2.2/3/4, `Imported` 2/3,
-  `Import` 1.5, `Skip` 1/2/3). Pinned identical.
+  `Import` 1.5, `Skip` 1/2/3). Pinned identical. (Since U89 the
+  `Imported` 2/3 and `Import` 1.5 rules for a parsed non-main header
+  are gone with the main-only collector scope of D15; those labels
+  name standard-library imports only, and `Skip` 2 a main-header
+  record.)
 - **R5:** `Requirement` records replace `force_forward`. Pinned
   identical.
 - **R6:** Cursor-keyed `seen`; any diff on the corpus is a collision

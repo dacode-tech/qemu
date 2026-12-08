@@ -381,10 +381,17 @@ passed explicitly and not silently reusing the name. This is the
 a1-consistent reading: directory mode changes which files are
 generated, not the output semantics. U54's closure then covers a
 typedef defined in a sibling parsed header, and F3
-(`ram_addr_t`/`hwaddr` under `-w`) closes with the same change. The
-sibling-only labels (`Skip 2`, `Import 1.5`, `Imported 2/3`) become
-unreachable and retire explicitly with their classify tests.
-`q_boards_rw` becomes byte-identical to the file-mode `q_boards`.
+(`ram_addr_t`/`hwaddr` under `-w`) closes with the same change.
+`q_boards_rw` is byte-identical to the file-mode `q_boards` (U88, fork
+`0086fc7`). U89 (fork `69f2537`) removed the classifier rules only a
+parsed non-main header reached: `Import 1.5` in `classify_type_ref`,
+`Imported 3` in `classify_leaf` and `Imported 2` (underlying) in
+`classify_finish` for a project declaration. Those three labels now
+mean a standard-library import only. `Skip 2` is kept: a main-header
+record reached as the child of a main-header typedef that no root
+visits (a C++ namespace typedef chain) is still dropped by it, and
+`Forward_Decl 3` (a member-less main-header record) is unchanged. The
+classifiers assume the collector scope is `{main_header}`.
 
 1. **Local opaque re-declarations (current).** Cython 3.3.2 accepts
    same-name structs across modules, so pointers work today. Needs the
