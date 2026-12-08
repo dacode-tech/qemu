@@ -14,12 +14,13 @@ code). Nothing in `meson.build`, `scripts/` or the fork was changed.
 
 ## Result
 
-- **Binding (pxd) set:** glib and gmodule, always, as one
-  target-independent tree `pyqemu/glib-2.0` with five umbrellas:
-  `glib.h`, `glib/gstdio.h`, `glib/gprintf.h`, `glib-unix.h` and
-  `gmodule.h`. Only the gmodule **link** follows `gmodule.found()`.
-  pixman and libffi get no tree today: the manifest headers do not
-  reach them (**O**).
+- **Binding (pxd) set:** glib and gmodule, as one target-independent
+  tree `pyqemu/glib-2.0`. The production tree is scoped to the headers
+  the Cython files actually use (the qemu-old precedent), not every
+  header the umbrellas reach; the survey's 80-pxd tree proves the
+  recipe. `gmodule.pxd` is always generated; only its **link** follows
+  `gmodule.found()`. pixman and libffi get no tree today: the manifest
+  headers do not reach them (**O**).
 - **Flags:** from the `compile_commands.json` entry of an existing
   class anchor (`common`: `qom/object.c` in `libqom`), the same source
   the U9 rule uses. No pkg-config call, no new configure state.
@@ -29,10 +30,11 @@ code). Nothing in `meson.build`, `scripts/` or the fork was changed.
   cimport and 80/80 C under both `-include glib.h` and the QEMU
   consumer context, 0 declaration-set differences (**O**). The 2025
   directory-mode command is rejected: it silently degrades types (**O**).
-- **glib API floor (open, U12):** the tree declares the host 2.88 API,
-  including two names QEMU poisons; QEMU's consumer context rejects
-  those and post-2.66 calls at the C boundary (**O**). The policy is an
-  open decision; see [glib API floor](#glib-api-floor-open-decision-for-u12).
+- **glib API floor (D16: option a):** the tree declares the host API
+  for the used headers, including two names QEMU poisons; QEMU's
+  consumer context rejects those and post-2.66 calls at the C boundary
+  (**O**). D16 signed 2026-12-09: host-API tree with consumer-side
+  enforcement; see [glib API floor](#glib-api-floor-d16-option-a).
 - **Layout:** the tree is a Cython include-path root, never a package
   component. `cimport` spells root-relative names (`glib.glist`); the
   hyphen in `glib-2.0` is legal only because of that (**O**).
@@ -334,7 +336,7 @@ pyqemu/glib-2.0/
   section 2) does that, since `osdep.h` → `glib-compat.h` → `glib.h`.
   A glib-only module uses `-include glib.h`.
 
-## glib API floor (open decision for U12)
+## glib API floor (D16: option a)
 
 QEMU compiles against a glib API floor that the tree does not encode.
 **O**, `run.sh floor` → `out-floor.txt`:
@@ -396,10 +398,11 @@ Options:
   a separately filtered view that the wrapper layer cimports. This is
   more machinery, and only worth it if both views have consumers.
 
-Recommendation: **(a)** for the first binding. The failure is loud and
-at compile time, `osdep.h` is already mandatory, and no generator
-change is needed. Revisit (b) if wrapper authors keep hitting the
-floor. This is **open for U12**, not a contract rule. The probe does
+Chosen: **(a)** (D16, 2026-12-09). The failure is loud and at compile
+time, `osdep.h` is already mandatory, and no generator change is
+needed; revisit (b) if wrapper authors keep hitting the floor. The
+external-library tree is scoped to the headers the Cython files
+actually use, so the floor only covers the used subset. The probe does
 not change the generator or the recipe.
 
 ## Extension compile and link
@@ -452,7 +455,8 @@ for this configuration, not ours to trim.
   `#if`-selected signatures are not compared. Clang errors fail the
   run; the cleaner fix is a generator option (follow-up 5a).
 - **glib API floor:** the host-API tree declares poisoned and post-2.66
-  names; see [the open decision](#glib-api-floor-open-decision-for-u12).
+  names; D16 (option a) keeps that tree and enforces the floor in the
+  consumer context; see [the signed rule](#glib-api-floor-d16-option-a).
 - **Silent wrong types** in A1-style standalone parses (`int**` for
   `GError**`), exit 0. Any route without a clang-error gate is unsafe.
 - **Umbrella-only headers:** generated pxds name `glib/<member>.h`; a
@@ -473,32 +477,35 @@ for this configuration, not ours to trim.
 - **Placement mismatch:** U9 writes per-target trees to
   `<build>/pxd/<target>`, not under `pyqemu/`. Cimport names are
   root-relative, so this is a path change only.
-- **Cost:** 88 parses, ~9-11 s at `-j 8` per `ninja pxdgen`
-  (`build_always_stale`).
+- **Cost:** the survey parsed 88 headers (~9-11 s at `-j 8`); the
+  consumer-scoped production tree parses fewer (`build_always_stale`).
 - **Not proven in QEMU:** the Meson proof is a standalone project; the
   QEMU wiring and the full extension link (U12) are untested.
 
 ## Follow-up implementation (proposed, not in the store)
 
 1. **Library mode in `scripts/pxdgen-gen.py`:** `--umbrella`,
+   `--header` (the consumer-used member headers; the output filter),
    `--define`, `--exclude`, the anchor class, root derivation from the
    anchor's external include dirs, allowed empty outputs, same lock and
-   stamp. Fixture: the P3 file list, 0 clang errors, a repeat-identical
-   stamp, a case pinning the `glib-autocleanups.h` exclusion, and
-   `declcheck.py` as a gate (0 missing, 0 unexpected); consider a
-   type-level comparison too.
+   stamp. Fixture: the consumer subset's file list, 0 clang errors, a
+   repeat-identical stamp, a case pinning the `glib-autocleanups.h`
+   exclusion and the header filter, and `declcheck.py` as a gate
+   (0 missing, 0 unexpected); consider a type-level comparison too.
 2. **`meson.build`:** a library spec dict beside `pxdgen_classes`; one
    `custom_target('pxdgen-glib-2.0')` writing
-   `<build>/pyqemu/glib-2.0` with all five umbrellas (gmodule always;
-   only its link follows `gmodule.found()`), joined to the `pxdgen`
-   alias; gated like U9.
+   `<build>/pyqemu/glib-2.0` with the consumer-used header list (the
+   survey's five umbrellas prove the context; gmodule always, only its
+   link follows `gmodule.found()`), joined to the `pxdgen` alias;
+   gated like U9.
 3. **U12 extension:** per system target,
    `dependencies: arch_deps + [target_stubs, python.dependency(),
    declare_dependency(sources: [glib stamp, target stamp])]`, the U51
    archives whole-archive, `c_args: ['-include', 'qemu/osdep.h']`,
    `cython_args: ['-I', <glib root>, '-I', <target root>]`. Keep
-   `arch_deps` per target (a dict) to reach it outside the loop. Settle
-   the glib API floor first (open decision below).
+   `arch_deps` per target (a dict) to reach it outside the loop. D16
+   (option a) is signed: compile with `qemu/osdep.h` and keep the
+   wrapper off poisoned/post-2.66 names.
 4. **Placement:** move the U9 per-target output under `pyqemu/`
    (choice f) so both roots sit in one package directory.
 5. **Generator (optional, fork):** (a) a scope-header option, so one

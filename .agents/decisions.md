@@ -5,9 +5,8 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: `qemu:D16` (glib API floor for the pyx extension) is
-open; the other 15 dossiers are signed as of 2026-12-08. The signed
-record follows.
+Open decisions: none. All 16 dossiers are signed as of 2026-12-09; the
+signed record follows.
 
 ---
 
@@ -257,6 +256,22 @@ xfails flip, and every other U7/file-mode golden stays byte-identical.
 Heavy roster. Reviewer probe: `/tmp/opencode/u85-review/` (one-line
 clone of 32a963b; two-header output matches file mode; U7 changes only
 q_boards_rw and s03; cxml gains the missing root typedef).
+
+## D16 — glib API floor for the pyx extension
+Store: qemu:D16
+Signed: 2026-12-09, user
+Resolution: Option (a), host-API tree with consumer-side enforcement:
+the generated tree keeps the host API for the headers actually used;
+every generated C compile includes `qemu/osdep.h` first, and the
+hand-written wrapper layer must not call or re-export poisoned or
+post-2.66 names. The C compiler enforces the floor at the call site.
+The external-library tree is scoped to the headers the Cython files
+actually use (qemu-old precedent), not the whole library; the same
+applies to other external headers.
+On sign-off: U97 implements the consumer-driven library mode and its
+header filter (the survey's 80-pxd tree is proof of the recipe, not the
+required output); U12 consumes it; the U63 survey note and contract
+section 11 record the signed rule.
 
 Format for a signed decision:
 

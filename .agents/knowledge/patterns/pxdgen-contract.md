@@ -348,15 +348,16 @@ not a QEMU-header-only tree:
 Surveyed in `qemu:U63` (probe 2026-12-09; details, commands and
 outputs in [`pxdgen-external-libraries.md`](pxdgen-external-libraries.md)):
 
-- **Set.** glib and gmodule are mandatory: the manifest headers reach
-  88 glib headers (including `gmodule.h`) and `glibconfig.h`, and no
-  pixman or libffi headers. They get one target-independent tree,
-  `pyqemu/glib-2.0`, with the umbrellas `glib.h`, `glib/gstdio.h`,
-  `glib/gprintf.h`, `glib-unix.h` and `gmodule.h`. `gmodule.pxd` is
-  always generated, because the header ships in the glib include
-  directory. Only the gmodule **link** follows `gmodule.found()`. pixman
-  gets a tree (class `system`) once a manifest header reaches
-  `pixman.h`. libffi gets one only if TCI becomes a binding target.
+- **Set.** glib and gmodule are the supported libraries: the manifest
+  headers reach 88 glib headers (including `gmodule.h`) and
+  `glibconfig.h`, and no pixman or libffi headers. They get one
+  target-independent tree, `pyqemu/glib-2.0`, scoped to the headers the
+  Cython files actually use (qemu-old precedent), not all reached
+  headers; the survey's 80-pxd tree proves the recipe. `gmodule.pxd` is
+  always generated; only the gmodule **link** follows
+  `gmodule.found()`. pixman gets a tree (class `system`) once a
+  manifest header reaches `pixman.h`. libffi gets one only if TCI
+  becomes a binding target.
 - **Flags.** From the `compile_commands.json` entry of the `common`
   class anchor, which carries glib through `add_project_dependencies`.
   `meson introspect --dependencies` misreports same-name dependencies,
@@ -365,9 +366,10 @@ outputs in [`pxdgen-external-libraries.md`](pxdgen-external-libraries.md)):
   emits clang errors and silently degrades types (`GError**` →
   `int**`). The working recipe is pxdgen file mode per header, with the
   umbrella context rebuilt by forced includes, excluding
-  `glib-autocleanups.h`. It gives 80 pxds, 0 clang errors,
-  repeat-identical output, 80/80 cimport and C, and 0 differences
-  against a per-umbrella declaration-set check.
+  `glib-autocleanups.h`. The survey's full run gives 80 pxds, 0 clang
+  errors, repeat-identical output, 80/80 cimport and C, and 0
+  differences against a per-umbrella declaration-set check; the
+  production tree is filtered to the consumer-used headers.
 - **Layout.** Each tree is a Cython include-path root, never a package
   component (`cimport glib.glist`, `-I <build>/pyqemu/glib-2.0`). The C
   compile must include `glib.h` first, which `-include qemu/osdep.h`
@@ -376,15 +378,14 @@ outputs in [`pxdgen-external-libraries.md`](pxdgen-external-libraries.md)):
   objects `qemu-system-<target>` links, so `glib`/`gmodule`, `pixman`
   and TCI's `libffi` follow QEMU's configuration without a hand list.
 
-Open and limits:
+Signed and limits:
 
-- **glib API floor (open, U12).** The tree declares the host glib
-  API. QEMU's `glib-compat.h` pins 2.66 and poisons
-  `g_list_sort`/`g_slist_sort`, so under `-include qemu/osdep.h` those
-  calls fail at C compile. Whether to accept that (consumer-side
-  enforcement) or filter the tree is an open decision; see
-  [the note](pxdgen-external-libraries.md#glib-api-floor-open-decision-for-u12).
-  This section states no rule for it.
+- **glib API floor (D16: option a).** The tree declares the host API
+  for the used headers. QEMU's `glib-compat.h` pins 2.66 and poisons
+  `g_list_sort`/`g_slist_sort`; every C compile includes
+  `qemu/osdep.h` first and the wrapper must not call or re-export
+  those or post-2.66 names. The C compiler enforces the floor; see
+  [the note](pxdgen-external-libraries.md#glib-api-floor-d16-option-a).
 - **Forced-include rebuild.** It can silently lose ancestor text that
   comes before an `#include`. For glib 2.88 the declaration-set check
   found no name differences; types are not compared.
