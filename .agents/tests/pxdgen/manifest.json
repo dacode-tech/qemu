@@ -148,6 +148,10 @@
                 {"type": "absent", "pattern": " = ", "why": "D14: no initializer"},
                 {"type": "absent", "pattern": "MT_FN", "why": "D14: function-like macro dropped"},
                 {"type": "absent", "pattern": "MT_EMPTY", "why": "D14: empty macro dropped"},
-                {"type": "absent", "pattern": "S14_MACRO_TYPES_H", "why": "D14: empty include guard dropped"}]}
+                {"type": "absent", "pattern": "S14_MACRO_TYPES_H", "why": "D14: empty include guard dropped"}]},
+    {"id": "s15_parsed_header_deps", "synthetic": "s15_parsed_header_deps/main.h", "args": ["-r", "-w", "@CASE@/**"],
+     "why": "reproduces the U85 parsed-header gap: under -r -w the sibling header is parsed, so the U54 closure does not fire and SibCallback is forwarded without gboolean/SibHandle/gpointer/SibIrq/IRQState; also carries the U87 regression shape (a main-header parameter to a sibling undefined record)",
+     "xfail": {"cimport": "U85", "stub": "U85", "cc": "U85"},
+     "checks": [{"type": "contains", "pattern": "ctypedef struct SibExternal", "why": "U87: a main-header parameter to a sibling undefined record keeps an opaque forward under the restricted scope"}]}
   ]
 }

@@ -1,0 +1,6 @@
+ROOT FUNCTION_DECL main_set_callback @FIXTURES@/s15_parsed_header_deps/main.h:12:6
+FWD Forward_Decl_1.5 new TYPEDEF_DECL SibCallback @FIXTURES@/s15_parsed_header_deps/sibling.h:15:20
+ROOT FUNCTION_DECL main_take_external @FIXTURES@/s15_parsed_header_deps/main.h:13:6
+FWD Imported_3 new STRUCT_DECL SibExternal @FIXTURES@/s15_parsed_header_deps/sibling.h:19:8
+ROOT FUNCTION_DECL main_use_record @FIXTURES@/s15_parsed_header_deps/main.h:14:6
+FWD Imported_2 new STRUCT_DECL SibRecord @FIXTURES@/s15_parsed_header_deps/sibling.h:16:16

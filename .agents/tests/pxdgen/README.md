@@ -223,6 +223,7 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `s12_clang_arg` | `--clang-arg=-DPXD_SYN_FLAG=1` | `cc` H1 (the C stub needs `-DPXD_SYN_FLAG=1` and `run_cc` only passes `-I`); R1's passthrough now passes `cimport`/`stub`/`c0_rc`/`c1_contains` |
 | `s13_fwd_typedef_deps` | forwarded pointer/function typedef (`GSourceFunc`, `qemu_irq`) | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`) |
 | `s14_macro_types` | `-f defines` (D14): `U`/`L`/`ULL` literals, `(1U << 5)`, `(~0ULL)`, `(1 \| 2)`, a C cast, an alias, `sizeof(int)`, a float expression, a narrow string; function-like and empty negatives | none (`c0_stub` uses every constant and C-compiles; `c1`-`c12_contains` the typed declarations; `c13_absent` no ` = `; `c14`-`c16_absent` the function-like, empty and guard macros) |
+| `s15_parsed_header_deps` | `-r -w`: a function typedef (`SibCallback`) in a parsed sibling header naming a scalar/pointer typedef chain and an undefined record; main-header parameters to a sibling undefined record and a sibling defined record | `cimport`/`stub` U85 (`'gboolean' is not a type identifier`); `cc` SKIP. `c0_contains` `ctypedef struct SibExternal` passes: the U87 shape, which must keep passing through U87/U88 |
 
 `N1` is a U7 finding: "typedef of a pointer or function type forwarded
 without the types it names" (`qemu_irq`, `ObjectPropertyAccessor`, glib
@@ -230,7 +231,19 @@ without the types it names" (`qemu_irq`, `ObjectPropertyAccessor`, glib
 forwarded from outside the parsed headers is preceded by the
 declarations its declarator names, and an undefined record named there
 is forwarded as `Forward_Decl_0.7`. A typedef in another parsed header
-(directory mode) is not closed; that is qemu:U85.
+(directory mode) is not closed; `s15_parsed_header_deps` reproduces it,
+and that is qemu:U85.
+
+`s15` and `s03_scalar_whitelist` (F3) are the same gap: under `-r -w`
+the collector treats every whitelisted header as parsed, so the
+declarations a main-header type needs from a non-main parsed header are
+not supplied (`s03` loses `ram_addr_t`/`hwaddr`; `s15` loses the
+types `SibCallback` names). D15 (option 8) restricts the collector's scope
+to the main header; U88 makes that change and closes both. After U88,
+the `q_boards_rw` pxd must be byte-identical to `q_boards`. U87 first
+fixes the shape `s15` `c0_contains` pins: a main-header parameter to an
+undefined record declared only in a sibling header keeps its opaque
+forward under the restricted scope.
 
 The 2025 `hw/boards.pxd` hand edits correspond to these fixtures:
 
@@ -245,6 +258,30 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-08, U86)
+
+Fork `32a963b`, unchanged. New fixture `s15_parsed_header_deps` (D15
+work order: U86 fixture, then U87, U88, U89). With
+`QEMU_SRC=/media/2TB/mouse/qemu/qemu`:
+
+```
+$ python3 .agents/tests/pxdgen/run.py regen -k s15_parsed_header_deps   # exit 0
+summary: PASS=22 SKIP=1 XFAIL=2
+$ python3 .agents/tests/pxdgen/run.py --no-xfail -k s15_parsed_header_deps   # exit 1
+s15_parsed_header_deps  cimport  FAIL  [U85]  main.pxd:3: 'gboolean' is not a type identifier
+s15_parsed_header_deps  stub     FAIL  [U85]  main.pxd:3: 'gboolean' is not a type identifier
+summary: FAIL=2 PASS=22 SKIP=1
+$ python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=256 SKIP=10 XFAIL=35
+```
+
+The `s15` pxd has `ctypedef gboolean (*SibCallback)(SibHandle, SibIrq)`
+(`Forward_Decl 1.5`) with no `gboolean`, `gpointer`, `SibHandle`,
+`SibIrq` or `IRQState` declaration; `SibExternal` (`Imported 3`) and
+`SibRecord` (`Imported 2`) are opaque `ctypedef struct ...: pass`
+blocks. `regen` adds `golden/s15_parsed_header_deps` and changes only
+`synthetic_sha256` in `golden/PINS.json`. No other golden changed.
 
 ## Recorded runs (2026-12-08, U54)
 

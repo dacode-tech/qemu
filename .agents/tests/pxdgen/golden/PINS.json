@@ -13,6 +13,6 @@
  "qemu_revision": "59519ef1d8",
  "qemu_target_arm_sha256": "29f984c3512fb185cfb6574738e19fb0b9635c1cfbd53762ba01c44219553a71",
  "qemu_trace_control_sha256": "b52223cac22b5545d995a5aa3adbde93c84614d0ff27602a6bbd86693e2b9556",
- "synthetic_sha256": "d89a8eaea29866f275841c505bafc5930dda1b71e0f00f7aca1a10dac68b35f6",
+ "synthetic_sha256": "2a5f815bd6d04e7a4d2a80901a726a7e27e971ba6a7d74942107e4ca888dd33c",
  "target": "arm-softmmu"
 }
