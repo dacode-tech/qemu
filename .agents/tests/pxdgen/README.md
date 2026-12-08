@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `33846ba590227d6ad1fa107d64a28770292f11a816ca7253a4815aeb5f89bfee` |
+| Fork | `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `735eccf4fd0dc3c9fa04dc1c333ebd487a67a924afe10b322036c149a6bf1136` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -193,7 +193,7 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `q_typedefs` | `qemu/typedefs.h` | none |
 | `q_qapi_error` | `qapi/error.h` | none |
 | `q_register` | `hw/core/register.h` | none |
-| `q_registerfields` | `hw/core/registerfields.h`, `-f defines` | none (`cc` passes since U70; every macro is dropped and reported, the extern block is `pass`; `c0`/`c1_absent` `REG32`/`FIELD`) |
+| `q_registerfields` | `hw/core/registerfields.h`, `-f defines` | none (`cc` passes since U70; every macro is function-like or empty, so it is dropped and reported, no D14 probe runs, and the extern block is `pass`; `c0`/`c1_absent` `REG32`/`FIELD`) |
 | `q_qdev` | `hw/core/qdev.h` | `cimport`/`stub` N1 (`IRQState`) |
 | `q_qdev_properties` | `hw/core/qdev-properties.h` | `cimport`/`stub` N1 (`Visitor`) |
 | `q_boards` | `hw/core/boards.h` | `cimport`/`stub`/`c0_absent` F4 (2025 hunk 2); `stdout_empty` passes since F8a |
@@ -217,11 +217,12 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `s06_bitfields` | bitfields | `c0_regex` F9 (width lost silently) |
 | `s07_anon_member` | C11 anonymous union/struct member | `c0_stub` F5 (members dropped) |
 | `s08_variadic_attr` | variadic with `G_GNUC_PRINTF(1, 2)`-style attribute | `c0_regex`/`c1_stub` F9 (`...` lost) |
-| `s09_macros` | `-f defines`: int, hex, float, string, function-like, expression | none (since U70: `c0_stub` uses the numeric constants, `c1`-`c3_absent` `MAC_FN`/`MAC_STR`/`MAC_EXPR`, `c4`-`c6_contains` the typed values) |
+| `s09_macros` | `-f defines`: int, hex, float, string, function-like, expression | none (since U83/D14: `c0_stub` uses the int, hex, float, string and expression constants; `c1`/`c2_absent` `MAC_FN` and the include guard, `c3_absent` no ` = ` initializer; `c4`-`c8_contains` the typed declarations, `MAC_STR` as `const char*`) |
 | `s10_fatal_diag` | missing `#include` | `hard_error` F8 (pxd written, rc=0) |
 | `s11_no_resource_dir` | no clang resource dir | `hard_error` F8 (fatal `stddef.h`, pxd written, rc=0) |
 | `s12_clang_arg` | `--clang-arg=-DPXD_SYN_FLAG=1` | `cc` H1 (the C stub needs `-DPXD_SYN_FLAG=1` and `run_cc` only passes `-I`); R1's passthrough now passes `cimport`/`stub`/`c0_rc`/`c1_contains` |
 | `s13_fwd_typedef_deps` | forwarded pointer/function typedef (`GSourceFunc`, `qemu_irq`) | `cimport`/`stub` N1 |
+| `s14_macro_types` | `-f defines` (D14): `U`/`L`/`ULL` literals, `(1U << 5)`, `(~0ULL)`, `(1 \| 2)`, a C cast, an alias, `sizeof(int)`, a float expression, a narrow string; function-like and empty negatives | none (`c0_stub` uses every constant and C-compiles; `c1`-`c12_contains` the typed declarations; `c13_absent` no ` = `; `c14`-`c16_absent` the function-like, empty and guard macros) |
 
 `N1` is a U7 finding with no U52 id yet: "typedef of a pointer or
 function type forwarded without the types it names". In the trace,
@@ -243,6 +244,63 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-08, U83 review round)
+
+Fork `8d6a784` on `79e0363`. The probe is `static constexpr` under
+`__cplusplus`, and a C++ scoped enum is `unsupported-type`. `-w` is
+replaced by `-Wno-error -Werror=integer-overflow
+-Werror=shift-count-overflow -Werror=shift-overflow`. Each name the
+shared parse rejects is parsed once alone. `redeclared` and
+`probe-failed` are new drop reasons. The `RE_CPP_*` regexes are
+removed. Run after `run.py regen -k s14_macro_types`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 106 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=233 SKIP=15 XFAIL=45
+```
+
+`regen` changes only `golden/PINS.json` (`pxdgen_head`,
+`pxdgen_cursors_sha256`). Every `.pxd`, `trace.txt` and `result.json`
+is byte-identical to `79e0363`, including `s09`, `s14` and
+`q_registerfields`. The 15-header `-f defines` scan gives the same 491
+emitted lines and 186 drops as `79e0363`.
+
+## Recorded runs (2026-12-08, U83)
+
+Fork `79e0363` (U83, D14). With `-f defines`, every object-like macro
+of the main header that is a valid constant expression is emitted as
+`const <canonical C type> NAME` with no initializer. The type comes
+from a `static const __typeof__(NAME) __pxdgen_probe_N = NAME;` probe
+parsed with the main parse's arguments plus `-w`. Function-like and
+empty macros are dropped as before. `non-constant`, `unsupported-type`,
+`string` (wide only) and `redefined` replace `non-numeric`. Default
+inputs, with `QEMU_SRC` set to the U83 worktree, after
+`run.py regen -k s09_macros` and `-k s14_macro_types`:
+
+```
+$ tests/run_tests.py   # in the fork
+Ran 102 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0
+summary: PASS=233 SKIP=15 XFAIL=45
+```
+
+`regen` changes `golden/PINS.json` (`pxdgen_head`,
+`pxdgen_cursors_sha256`, and `synthetic_sha256` for the new `s14`
+inputs and the `s09` stub), the `s09_macros` `consts.pxd` and the pxd
+hash in its `result.json`, and adds `golden/s14_macro_types`.
+`consts.pxd` now declares `const int MAC_INT`, `const int MAC_HEX`,
+`const double MAC_FLOAT`, `const char* MAC_STR` and
+`const int MAC_EXPR`. The b2 lines with values are gone, and the probe
+gives `int` where the literal rule gave `long`/`unsigned long`. No
+trace, profile or other golden changed. `q_registerfields` has no
+object-like candidate, so no probe runs. Its pxd is still the empty
+extern block, byte-identical to the base golden, and its 39 drops are
+38 `function-like` and 1 `empty`. The 15-header `-f defines` scan
+(`/tmp/opencode/u83/u83-scan.py`) and the remaining drops are recorded
+in `pxdgen-contract.md` b.
 
 ## Recorded runs (2026-12-07, U74)
 

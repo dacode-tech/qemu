@@ -1,6 +1,6 @@
 # pxdgen output contract
 
-Store: `qemu:U6` · Epic: E2 · Status: agreed 2026-12-07 (a1, b2 best-effort by U74, f, g); D10/D11 signed · 2026-12-07
+Store: `qemu:U6` · Epic: E2 · Status: agreed 2026-12-07 (a1, b superseded by D14/U83, f, g); D10/D11/D14 signed · 2026-12-08
 
 ## When to Use
 
@@ -163,8 +163,10 @@ and with `gcc -fsyntax-only` (no link, no runtime).
   hex and floats. Strings and expressions become `const int` with no
   value; function-like macros become `const int F(...)`; the C compile
   fails when a string macro is used. Unknown `-f` values are ignored
-  silently. (Pre-b2 evidence; `qemu:U70`, fork `bcf8df1`, now emits
-  only the numeric forms and drops and reports the rest, see b below.)
+  silently. (Pre-b2 evidence. `qemu:U70`/`U74` emitted only numeric
+  literals; since D14, `qemu:U83`, forks `79e0363`/`8d6a784`, every
+  object-like constant macro is a typed declaration without a value,
+  see b below.)
 - **O:** two parallel runs into one `-o` crash with `FileExistsError`
   (TOCTOU at `_pxdgen.py:76-77` and `:300-301`).
 
@@ -261,10 +263,13 @@ acceptance criterion.
 
 ### 6. Macros
 
-- Off by default. When enabled, only forms that compile may be emitted:
-  integers, hex, floats; a typed form for strings; an allowlist or
-  signature for function-like macros; or a value-extraction pass
-  (`clang -E -dM`). **Violated** for strings and function-like macros.
+- Off by default. When enabled, only forms that compile may be emitted.
+  D14: an object-like macro that is a constant expression is declared
+  `const <canonical C type> NAME` without a value; function-like, empty
+  and non-constant macros are dropped and reported. **Met** since
+  `qemu:U83` (forks `79e0363`, `8d6a784`); function-like declaration
+  macros (`REG32`/`FIELD`) are not emitted, their instantiations are
+  `qemu:U64`.
 - An unknown `-f` value is an error. **Violated** (silently ignored).
 
 ### 7. Target and host-ABI content
@@ -387,55 +392,145 @@ by a hand layer, and what U7's goldens must prove.
 
 ### b. Macro emission (blocks U7/U8)
 
-**Resolved 2026-12-07: b2 (numeric `-f defines`, drop and report the
-rest).** This stops the invalid `const int REG32(...)` output and keeps
-the numeric constants. The function-like `REG32`/`FIELD` macros are
-omitted; the instantiated `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK`
-constants are a separate item (`qemu:U64`). b3/b4 cannot represent the
-declaration macros faithfully.
+**Resolved 2026-12-08: D14 (typed declarations without a value),
+superseding b2.** b2 (2026-12-07, `qemu:U70` fork `d4a5dcc`/`bcf8df1`,
+widened by `qemu:U74` fork `66bc744`) emitted only an object-like
+macro whose body was one numeric literal, optionally signed and
+parenthesised, with its value. It dropped every expression, so most
+useful constants were lost: the U81 audit of the 15 binding headers
+found 89 emitted and 580 dropped (369 non-numeric, mostly `(1U << n)`
+and `(1ULL << n)` bitmasks). Raw initializers cannot be the general
+route, because Cython rejects C cast syntax and unresolved alias names.
 
-Implemented by `qemu:U70` (fork `d4a5dcc`, review round `bcf8df1`)
-and widened by `qemu:U74` (fork `66bc744`): with `-f defines` an
-object-like macro whose whole body is one numeric literal, optionally
-negated and optionally wrapped in any number of balanced outer
-parentheses, is emitted with its value. The outer parentheses are
-stripped; `#define X (5)` is emitted as 5. COMMENT tokens inside the
-body are ignored, and the literal must be exactly one token, so
-`1 2` is not read as 12.
+D14 is implemented by `qemu:U83` (fork `79e0363`, review round
+`8d6a784`). With `-f defines`,
+each object-like macro of the main header that is a valid constant
+expression is emitted as `const <canonical C type> NAME`, with no
+initializer. The C compiler evaluates the macro body wherever the
+generated C code names it, so the value never passes through Cython.
+Cython 3.3.2 accepts the form for every type below, and so does gcc,
+both in the fixtures and with the anchor profiles.
 
-- decimal, octal or hex integers with an optional `u`/`U` and
-  `l`/`L`/`ll`/`LL` suffix in either order (`42`, `010`, `0x1F`,
-  `5L`, `1UL`, `3LL`, `1ULL`, `0xFFUL`): `const long long` with
-  `ll`/`LL`, else `const long`; `unsigned` with a `u`/`U` suffix or
-  for an unsuffixed hex literal, never when negated (`-0x1` is
-  `const long`);
-- decimal floats with a dot and/or an exponent and an optional
-  `f`/`F`/`l`/`L` suffix (`1.5`, `1.`, `.5`, `1e3`, `1E-3`, `1.5L`):
-  `const double`, suffix stripped.
+- **Type probe.** The namespace builds a probe source in memory, as a
+  libclang unsaved file named next to the header that is never
+  written to disk. The source includes the main header and declares
+  `static const __typeof__(NAME) __pxdgen_probe_N = NAME;` for each
+  candidate, one per line. Under `__cplusplus` the declaration is
+  `static constexpr`, because C++ `static const` also accepts a
+  dynamic initializer such as `f()`. The probe is parsed with the main
+  parse's arguments plus `-Wno-error -Werror=integer-overflow
+  -Werror=shift-count-overflow -Werror=shift-overflow`. A build
+  `-Werror` therefore cannot reject a constant that only warns, but
+  overflow and out-of-range shifts, which gcc `-Werror` rejects where
+  the macro is used, still fail. `-w` is not used, because it would
+  silence the targeted errors as well. A specific `-Werror=<x>` passed
+  through `--clang-arg` still applies to the probe.
+  The type is the canonical type of each VarDecl. A probe with an
+  error on its line, or with no VarDecl, is not a constant. When any
+  probe in the shared parse fails, the accepted names are parsed again
+  on their own, and each rejected name is parsed once alone. Only the
+  solo parse decides a rejection, so a broken body (even a `_Pragma`
+  that poisons the probe) cannot cost a valid macro after it. If
+  libclang cannot load a probe at all, that is reported once on stderr
+  and its candidates are dropped as `probe-failed`. The probe is a
+  separate translation unit and only queries types: the main parse,
+  the collector, the trace and every non-macro line stay the same
+  (fork `test_probe_is_a_type_query_only`; on the 15-header set with
+  `-f defines`, every non-macro line matches `66bc744`). A namespace
+  with no candidates runs no probe, which covers `registerfields.h`.
+- **Type spelling.** Only builtin spellings are emitted, never a
+  typedef name:
+  `char`/`signed char`/`unsigned char`, `short`/`unsigned short`,
+  `int`/`unsigned int`, `long`/`unsigned long`,
+  `long long`/`unsigned long long`, `float`, `double`, `long double`,
+  `_Bool` as `bint`, an unscoped enumeration as its underlying
+  integer type, and a narrow `char` array or pointer to `char` (a
+  string literal) as `const char*`. A C++ scoped enumeration does not
+  convert implicitly and is `unsupported-type`. `sizeof` and `size_t` casts are
+  `unsigned long` on the x86-64 host. The probe types the result of
+  the expression, so it can be narrower than the old literal rule:
+  `42` is `int`, not `long`, and `0x1F` is `int`, not
+  `unsigned long`.
+- **Still dropped and reported**, once per macro, in source order, on
+  stderr without `-v`, and only for a header that is written:
+  `[PxdGen] warning: dropped macro NAME (REASON) at FILE:LINE`.
+  - `function-like`: no change from b2.
+  - `empty`: no tokens, or only parentheses. This includes include
+    guards.
+  - `non-constant`: a type name, a storage class or `typedef`, a
+    declaration fragment, a variable, a function designator, a C++
+    non-constexpr call, an undeclared or `#undef`'d name, a
+    top-level comma (`1, 2` splits the probe declarator), integer
+    overflow or an out-of-range shift (`0x7fffffff + 1`, `1 << 32`,
+    `4 << 30`), a compound literal, or a body containing `;`, `{`,
+    `}` or unbalanced `()`/`[]`. Bodies in the last group are
+    rejected without a probe. A parenthesised comma expression,
+    `(1, 2)`, is a valid constant expression and is emitted. So is
+    `1 << 31`, which gcc does not reject at its default warning
+    level.
+  - `unsupported-type`: a constant whose type has no builtin
+    spelling, such as `void *`, other pointers, `__int128` or a
+    struct.
+  - `string`: wide and UTF-16/32 string literals. Narrow strings are
+    emitted.
+  - `redefined`: an earlier definition of a name that the header
+    `#undef`s and defines again. Only the last definition, the one
+    in force after the header, is declared.
+  - `redeclared`: a macro whose name the namespace already declares,
+    such as an enum member, a function or a type (`#define X X`).
+    These are not probed, so Cython never sees the name twice.
+  - `probe-failed`: the probe translation unit could not be loaded.
+- **Properties of emitting the C body.** These are known and are not
+  rewritten.
+  - The body keeps its C meaning, including precedence. The C
+    compiler substitutes the macro tokens where the Cython-generated
+    C names the constant. For `#define U 1 + 2`, the Cython
+    expression `U * 2` compiles to C `1 + 2 * 2`, which is 5, exactly
+    as in C. None of the 15 binding headers has an unparenthesised
+    operator body among its emitted macros. A wrapper that needs a
+    value should read the constant into a typed variable first.
+  - A null pointer constant of a char pointer type, `((char *)0)`, is
+    declared `const char*` like a string literal. The probe types
+    the expression but cannot see its value, and converting a NULL
+    `const char*` to a Python object dereferences NULL. None of the
+    15 headers has one.
+- **Measured** (U83, `/tmp/opencode/u83/u83-scan.py`, 15 headers,
+  `-f defines`, rc 0 on all): 491 emitted and 186 dropped, against 97
+  and 580 for the same corpus at `66bc744`. U81 reported 89 emitted
+  because its counter missed multi-word types. The drops are 163
+  `function-like`, 17 `empty`, 4 `non-constant` and 2 `redefined`.
+  The non-constant ones are the `memory_ldst` template parameters
+  `ARG1`/`ARG1_DECL` in `system/memory.h` (`#undef`'d), the
+  compound literal `MEMTXATTRS_UNSPECIFIED` in `exec/memattrs.h`,
+  and `SCTLR_TWEDEL` in `target/arm/cpu.h`, which uses the undefined
+  `MAKE_64_MASK`. There are no `unsupported-type`, `string`,
+  `redeclared` or `probe-failed` drops. The review round (`8d6a784`:
+  constexpr probe for C++, targeted overflow errors in place of `-w`,
+  solo re-probe, `redeclared`) changes none of these 15 outputs: the
+  same 491 lines and the same drops.
+  For each header, a stub that uses every emitted constant cythonizes
+  and compiles with the anchor's gcc profile. Every constant b2
+  emitted is still emitted.
+- **Not covered.** Python visibility is out of scope: the
+  declarations are `cdef`-level, and a generated `.pyx`/`.py`
+  constants layer needs its own decision. The function-like
+  `REG32`/`FIELD` declaration macros stay dropped. The instantiated
+  `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK` constants they expand to in
+  a device source come from `qemu:U64`, which instantiates them in a
+  generated or real translation unit. `registerfields.h` itself
+  yields a valid pxd with an extern block of `pass` (38
+  `function-like`, 1 `empty`), and its U9 coverage is `qemu:U55`.
 
-Function-like, empty, string/character, general expressions, invalid
-(`123f`) and other macros are dropped and each is reported once on
-stderr, in source order and without `-v`, only for a header that is
-written: `[PxdGen] warning: dropped macro NAME (REASON) at
-FILE:LINE`, REASON one of `function-like`, `empty`, `string`,
-`non-numeric`. stdout stays empty under `-o`. User decision 2026-12-07
-(`qemu:U74`): best effort. Any number of balanced outer parentheses
-around a supported numeric literal is accepted, with an optional leading
-unary `+`/`-`; identifiers, unary operators other than `+`/`-` and
-general constant expressions are not evaluated. Every dropped macro is
-reported at warning level, never silently. Implemented in the fork at
-`66bc744`; the `mixed.h` fixtures pin `(5)`, `(-5)`, `((5))`, the
-comment and one-token cases. `registerfields.h` now
-yields a valid pxd whose extern block is `pass` (every macro is
-function-like or the include guard); adding it to the U9 manifest is
-`qemu:U55`.
+The options considered for b:
 
 1. ~~No macros; a hand pxd for the constants actually needed.~~
    Excluded by D10; the constants must be generated or omitted.
 2. `-f defines` restricted to integer/hex/float, with the rest dropped
-   and reported.
+   and reported. (b2, 2026-12-07; superseded by D14.)
 3. Typed emission: strings as `const char*`, function-like macros from
-   an allowlist with a declared signature.
+   an allowlist with a declared signature. (D14 takes the typed,
+   value-free declaration for object-like macros and leaves
+   function-like ones dropped.)
 4. Extract values from `clang -E -dM` and emit only constants whose
    expressions evaluate.
 

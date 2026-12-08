@@ -5,7 +5,7 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 13 dossiers are signed as of 2026-12-07; the
+Open decisions: none. All 14 dossiers are signed as of 2026-12-08; the
 signed record follows.
 
 ---
@@ -210,6 +210,21 @@ without a stated source/licence and are not reused.
 On sign-off: U4 is closed (2026-12-07); U42/U43 implement the virtual
 and host sides; any qemu-esp code reuse needs a per-file record before
 it lands. The bindings for the qemu-esp models stay in that fork.
+
+## D14 — Macro emission for the generated .pxd
+Store: qemu:D14
+Signed: 2026-12-08, user
+Resolution: Emit object-like macros as typed declarations without
+initializers: `const <canonical C type> NAME`. The C compiler evaluates
+the body; the type comes from a `__typeof__(MACRO)` probe parsed by
+libclang, with narrow strings declared `const char*`. Function-like and
+empty macros stay dropped and reported. Python visibility is deferred;
+a generated `.pyx`/`.py` constants layer is a separate decision.
+On sign-off: U83 implements the generator change, updates the U7
+fixtures/goldens, the contract note and the `scripts/pxdgen-headers.txt`
+comment, and records the remaining drop counts by reason across the
+15-header binding set. U64 remains the source for the REG32/FIELD
+instantiations.
 
 Format for a signed decision:
 

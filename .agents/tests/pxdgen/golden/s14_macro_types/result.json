@@ -1,0 +1,31 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s14_macro_types",
+  "-P",
+  "@FIXTURES@/s14_macro_types",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-f",
+  "defines",
+  "-o",
+  "@SCRATCH@/work/s14_macro_types/out",
+  "@FIXTURES@/s14_macro_types/macro_types.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "macro_types.pxd": "fd22230c10a12f9a644c709a6b64e927d3d791dd70232592a8e9c7c33921bb43"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "18cb90f45fbf38803962562be9cf3416c9be5139d0d4ffd41fa865dda8f317de"
+}

@@ -323,8 +323,16 @@ U8 fixes after the stages:
   `-icpu.h` is not needed.
 - **F8** rc on fatal diagnostics, stderr-only prints, makedirs race.
 - **F9** remaining contract items (`G_GNUC_PRINTF` variadic, macros).
-  The macro part (b2) is done in `qemu:U70` (fork `d4a5dcc`, `bcf8df1`); the
-  variadic and bitfield items (`s06`, `s08`) stay open.
+  The macro part is done. b2 (`qemu:U70`, fork `d4a5dcc`/`bcf8df1`, and
+  `qemu:U74`, `66bc744`) emitted numeric literals only. It is superseded
+  by D14 (`qemu:U83`, forks `79e0363` and `8d6a784`): every object-like
+  constant macro is emitted as `const <canonical C type> NAME` without a
+  value, with the type taken from a `__typeof__` probe (`constexpr` in
+  C++). Function-like, empty, non-constant (including overflow),
+  unsupported-type, wide-string, redefined, redeclared and probe-failed
+  macros are dropped and reported. The fixtures are `s09`/`s14`, and the details
+  are in `pxdgen-contract.md` b. The variadic and bitfield items
+  (`s06`, `s08`) stay open.
 - **N1** (U7, 2026-12-06): a forwarded pointer or function typedef
   drops the types it names (`qemu_irq`, `ObjectPropertyAccessor`, glib
   `GSourceFunc`); qdev, qdev-properties and chardev fail. U8 must fix
