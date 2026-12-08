@@ -5,8 +5,9 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 14 dossiers are signed as of 2026-12-08; the
-signed record follows.
+Open decisions: `qemu:D16` (glib API floor for the pyx extension) is
+open; the other 15 dossiers are signed as of 2026-12-08. The signed
+record follows.
 
 ---
 
