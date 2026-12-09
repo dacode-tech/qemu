@@ -283,10 +283,11 @@ Cython include roots and the hand-written wrapper layer owning lifetime
 and error conversion (D11). Option C (a shared target-independent core
 plus per-target modules) is the E7/U33 target, to be designed after the
 U31 global-state inventory. Option B (a shared `libqemu-<target>.so`)
-is not the first step. The module name and the minimal low-level
-surface are settled in the U11 note; the recommendation is a `pyqemu`
-package with per-target `_qemu_<target>`, while the current U12 verify
-says `import qemu`.
+is not the first step. The module name is `qemu._qemu_<target>`
+(chosen 2026-12-09): a `qemu` package whose per-target extension is
+`_qemu_<target>`; the build-tree import path must not shadow QEMU's
+`python/qemu` package. The low-level surface is settled in the U11
+note.
 On sign-off: U11 writes `.agents/knowledge/patterns/binding-boundary.md`
 with A and the C trajectory; U12 implements A as the minimal raw
 module; U33 implements C after U31/U12; the U31 inventory supplies the

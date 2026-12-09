@@ -1,7 +1,7 @@
 # Binding module boundary and shared-library split
 
 Store: `qemu:U11` · Epic: E3 · Decision: D17 signed 2026-12-09 · Status:
-draft for user review.
+user-reviewed 2026-12-09.
 
 ## When to use
 
@@ -63,14 +63,13 @@ trees stay include roots, not Python packages.
 
 ### Module name and surface
 
-Recommendation: a `pyqemu` Python package whose per-target extension is
-`pyqemu._qemu_<target>` (for example `pyqemu._qemu_arm`). The package
-selects the target explicitly; the `qemu` name is not used because it
-shadows QEMU's own `python/qemu` package (the reason behind the U6
-choice-f `pyqemu` prefix). The current U12 verify says
-`python3 -c 'import qemu'`; if the user prefers that spelling, it is the
-alternative, and the U12 verify should be updated to match the final
-name.
+The chosen name (2026-12-09) is `qemu._qemu_<target>` (for example
+`qemu._qemu_arm`): a `qemu` package whose per-target extension is
+`_qemu_<target>`. It keeps the U12 `import qemu` spelling and
+target-qualifies the extension. It shadows QEMU's own `python/qemu`
+package, so the build tree is the test/import path; do not install it
+into an environment that also uses `python/qemu`, or use an isolated
+venv. The `pyqemu` prefix remains the fallback if the clash bites.
 
 The low-level surface is the raw generated declarations (cimport only)
 plus a thin C shim. It does **not** expose high-level Machine/Object
@@ -179,7 +178,7 @@ U12's acceptance:
 
 ```sh
 ninja -C <build>            # or the configured module target
-python3 -c 'import pyqemu._qemu_arm'   # or the final name
+python3 -c 'import qemu._qemu_arm'
 ```
 
 Also reuse the U97 harness's stub/poison shape (glib cimports, `GSList`
@@ -189,8 +188,6 @@ tested in a child process, not in the parent that may fork later.
 
 ## Open items
 
-- Confirm the package/module name (`pyqemu._qemu_<target>` vs `qemu`)
-  and update the U12 verify.
 - Decide U33's goal: code dedup (C1/C2) or a later in-process
   multi-machine track (U75/upstream).
 - The U5 plan's machine-construction and DTS decisions (Dα-Dε) are
