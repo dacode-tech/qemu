@@ -66,10 +66,13 @@ trees stay include roots, not Python packages.
 The chosen name (2026-12-09) is `qemu._qemu_<target>` (for example
 `qemu._qemu_arm`): a `qemu` package whose per-target extension is
 `_qemu_<target>`. It keeps the U12 `import qemu` spelling and
-target-qualifies the extension. It shadows QEMU's own `python/qemu`
-package, so the build tree is the test/import path; do not install it
-into an environment that also uses `python/qemu`, or use an isolated
-venv. The `pyqemu` prefix remains the fallback if the clash bites.
+target-qualifies the extension. It is a namespace package (no
+`__init__.py`): the build-tree `qemu` portion and the source
+`python/qemu` portion merge, so both import in one process. The build
+path must be first for `qemu._qemu_arm`; do not add an `__init__.py` to
+the build package (that shadows `python/qemu`, and the smoke test
+catches it). The `pyqemu` prefix remains the fallback if the clash
+bites.
 
 The low-level surface is the raw generated declarations (cimport only)
 plus a thin C shim. It does **not** expose high-level Machine/Object
@@ -177,14 +180,17 @@ tree, the glib floor and the `qemu_main`/symbol split.
 U12's acceptance:
 
 ```sh
-ninja -C <build>            # or the configured module target
-python3 -c 'import qemu._qemu_arm'
+ninja -C <build> pyqemu-arm-softmmu
+PYTHONPATH=<build>/pyqemu python3 -c 'import qemu._qemu_arm'
+./run meson test -C <build> --suite pyqemu
 ```
 
-Also reuse the U97 harness's stub/poison shape (glib cimports, `GSList`
-pass-through, poison/post-2.66 rejection) and the U51
-`cc -shared --no-undefined` link proof. The first module should be
-tested in a child process, not in the parent that may fork later.
+Cython comes from `CYTHON=<venv>/bin/cython`; a missing Cython warns
+and cross builds skip the module. Also reuse the U97 harness's
+stub/poison shape (glib cimports, `GSList` pass-through,
+poison/post-2.66 rejection) and the U51 `cc -shared --no-undefined`
+link proof. The first module should be tested in a child process, not
+in the parent that may fork later.
 
 ## Open items
 
