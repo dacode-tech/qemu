@@ -4204,6 +4204,9 @@ target_common_arch_libs = {}
 target_common_system_arch_libs = {}
 target_stubs_arch_libs = {}
 qemu_system_libs = []
+# Per system target: the qemu-<target> archive and the link dependencies
+# that the Python extension (pyqemu/qemu) needs outside the target loop.
+pyqemu_targets = {}
 qemu_libs = []
 if python_bindings
   qemu_libs += [
@@ -4543,6 +4546,11 @@ foreach target : target_dirs
 
   if python_bindings and target_type == 'system'
     qemu_system_libs += lib
+    pyqemu_targets += {target: {
+      'name': target_name,
+      'lib': lib,
+      'deps': arch_deps + [target_stubs],
+    }}
   endif
 
   if target.endswith('-softmmu')
@@ -4820,6 +4828,10 @@ pxdgen = find_program(pxdgen_program == '' ? 'pxdgen' : pxdgen_program,
                       required: get_option('pxdgen'))
 pxdgen_libclang = get_option('pxdgen_libclang')
 have_pxdgen = pxdgen.found()
+# The generated trees by target and by external library, for the
+# Python extension
+pxdgen_target_trees = {}
+pxdgen_library_trees = {}
 if have_pxdgen and not (fs.is_absolute(pxdgen_libclang) and
                         fs.is_dir(pxdgen_libclang))
   if get_option('pxdgen').enabled()
@@ -4881,7 +4893,7 @@ if have_pxdgen
     foreach name, spec : classes
       class_args += '--class=' + name + '=' + ','.join(spec)
     endforeach
-    pxdgen_trees += custom_target('pxdgen-' + target,
+    tree = custom_target('pxdgen-' + target,
       input: [pxdgen_manifest, genh],
       output: 'pxd-' + target + '.sha256',
       command: [pxdgen_gen, '--pxdgen', pxdgen,
@@ -4895,6 +4907,8 @@ if have_pxdgen
                 '--stamp', '@OUTPUT@'] + class_args,
       build_by_default: false,
       build_always_stale: true)
+    pxdgen_trees += tree
+    pxdgen_target_trees += {target: tree}
   endforeach
 
   # External library trees, once per build and independent of the
@@ -4910,7 +4924,7 @@ if have_pxdgen
     pxdgen_compdb = meson.project_build_root() / 'compile_commands.json'
     foreach library : pxdgen_libraries
       pxdgen_output = meson.current_build_dir() / 'pyqemu' / library
-      pxdgen_trees += custom_target('pxdgen-' + library,
+      tree = custom_target('pxdgen-' + library,
         input: files('scripts/pxdgen-' + library + '.txt'),
         output: 'pxd-' + library + '.sha256',
         command: [pxdgen_gen, '--pxdgen', pxdgen,
@@ -4924,11 +4938,42 @@ if have_pxdgen
                   '--stamp', '@OUTPUT@'] + class_args,
         build_by_default: false,
         build_always_stale: true)
+      pxdgen_trees += tree
+      pxdgen_library_trees += {library: tree}
     endforeach
   endif
   if pxdgen_trees.length() > 0
     alias_target('pxdgen', pxdgen_trees)
   endif
+endif
+
+##########################
+# Python extension       #
+##########################
+
+# The Cython extension qemu._qemu_<target> (pyqemu/qemu) needs the PIC
+# archives (python_bindings), the generated .pxd trees (pxdgen) and a
+# Cython compiler, found by Meson: set CYTHON=<venv>/bin/cython when
+# running configure, or add a "cython" entry to a machine file.  Cython
+# is only looked up when both options are on, and the extension is never
+# part of the default build.  It is a module for the build machine's
+# Python, so it is not built in a cross build.  See pyqemu/qemu/meson.build
+# for the build, import and test commands.
+have_pyqemu = false
+if python_bindings and pxdgen_target_trees.keys().length() > 0
+  if meson.is_cross_build()
+    warning('the Python extension is not built in a cross build')
+  else
+    have_pyqemu = add_languages('cython', native: false, required: false)
+    if not have_pyqemu
+      warning('Cython not found, the Python extension is not built; ' +
+              'configure with CYTHON=/path/to/cython')
+    endif
+  endif
+endif
+if have_pyqemu
+  subdir('pyqemu/qemu')
+  subdir('tests/pyqemu')
 endif
 
 #########################
@@ -5076,6 +5121,9 @@ endif
 summary_info += {'strip binaries':    get_option('strip')}
 summary_info += {'sparse':            sparse}
 summary_info += {'pxdgen':            have_pxdgen ? pxdgen : false}
+if python_bindings
+  summary_info += {'Cython extension': have_pyqemu}
+endif
 summary_info += {'mingw32 support':   host_os == 'windows'}
 summary(summary_info, bool_yn: true, section: 'Compilation')
 
