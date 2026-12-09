@@ -5,7 +5,7 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 16 dossiers are signed as of 2026-12-09; the
+Open decisions: none. All 17 dossiers are signed as of 2026-12-09; the
 signed record follows.
 
 ---
@@ -272,6 +272,25 @@ On sign-off: U97 implements the consumer-driven library mode and its
 header filter (the survey's 80-pxd tree is proof of the recipe, not the
 required output); U12 consumes it; the U63 survey note and contract
 section 11 record the signed rule.
+
+## D17 — Binding module boundary and shared-library split
+Store: qemu:D17
+Signed: 2026-12-09, user
+Resolution: Option A for the first binding and U12: one target-specific
+Cython extension per target, statically linking the U51 `qemu-libs`
+whole/no-whole set, with the per-target pxd tree and the glib tree as
+Cython include roots and the hand-written wrapper layer owning lifetime
+and error conversion (D11). Option C (a shared target-independent core
+plus per-target modules) is the E7/U33 target, to be designed after the
+U31 global-state inventory. Option B (a shared `libqemu-<target>.so`)
+is not the first step. The module name and the minimal low-level
+surface are settled in the U11 note; the recommendation is a `pyqemu`
+package with per-target `_qemu_<target>`, while the current U12 verify
+says `import qemu`.
+On sign-off: U11 writes `.agents/knowledge/patterns/binding-boundary.md`
+with A and the C trajectory; U12 implements A as the minimal raw
+module; U33 implements C after U31/U12; the U31 inventory supplies the
+shareable-vs-per-target set.
 
 Format for a signed decision:
 
