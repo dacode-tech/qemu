@@ -46,6 +46,8 @@
 | Doc | Covers |
 |---|---|
 | [`pyqemu-prototype`](patterns/pyqemu-prototype.md) | qemu-old prototype build, generated trees, manual fixes |
+| [`binding-boundary`](patterns/binding-boundary.md) | U11 module boundary, U51 link set, process model, U33 shared split |
+| [`pyqemu-adoption-plan`](patterns/pyqemu-adoption-plan.md) | U5 DTS/SVD/Python IR layering, components, simulation setup, risk register |
 | [`pxdgen-analysis`](patterns/pxdgen-analysis.md) | fork pipeline, defects, output shape, toolchain install |
 | [`pxdgen-contract`](patterns/pxdgen-contract.md) | U6 output contract, open choices, U7 fixture implications |
 | [`pxdgen-refactor-plan`](patterns/pxdgen-refactor-plan.md) | U52 recovered invocation, hand edits, re-run matrix, recursion/refactor plan |
@@ -54,6 +56,7 @@
 | [`pxdgen-external-libraries`](patterns/pxdgen-external-libraries.md) | U63 external-library set, Meson flag delivery, glib tree recipe, layout, link set |
 | [`renode-model`](patterns/renode-model.md) | machine definitions, SVD and Python peripheral reference |
 | [`qemu-esp-wifi-bt`](patterns/qemu-esp-wifi-bt.md) | Espressif Wi-Fi/Bluetooth and host bridging reference |
+| [`qemu-global-state`](patterns/qemu-global-state.md) | U31 mutable globals on the machine path, TI/PT split, isolation |
 
 ## Workflows
 

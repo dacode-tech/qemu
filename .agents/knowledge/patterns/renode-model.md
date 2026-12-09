@@ -294,6 +294,176 @@ What Renode does:
   - `ObjectCreator.Instance`
 - **Time sync between machines** goes through the `MasterTimeSource` quantum (`Core/Emulation.cs:203-212`). That belongs to the later synchronization epic.
 
+## Components and simulation setup (2026-12-09 re-read)
+
+This section extends the machine-definition, SVD and peripheral
+sections for `qemu:U3`/`qemu:U5`. It records Renode's component,
+machine and simulation-setup model as a design reference. The user
+direction is a high-level Python machine definition; Renode's scripting
+language is explicitly out of scope. No Renode code was run.
+
+Paths: `$R=/media/2TB/mouse/qemu/renode` (`v1.17.1-118-g9832d72f`),
+`$I=$R/src/Infrastructure/src/Emulator` (`59288fb28`). **O** means the
+file was read or a command was run; **I** means inferred.
+
+### Component model (the interfaces)
+
+| Concept | Renode shape | Evidence |
+|---|---|---|
+| Root marker | `IEmulationElement` is an empty marker interface | O `$I/Main/Peripherals/IEmulationElement.cs:10-12` |
+| Peripheral | `IPeripheral : IEmulationElement, IAnalyzable { void Reset(); }`. GPIO outputs are found by reflection over `GPIO` fields/properties or through `INumberedGPIOOutput` | O `IPeripheral.cs:24-75`; `Core/INumberedGPIOOutput.cs:14-17` |
+| GPIO sink | `IGPIOReceiver.OnGPIO(int number, bool value)`; the input count comes from `[GPIO]` | O `Core/IGPIOReceiver.cs:14-25` |
+| Registration (containment) | `IRegisterablePeripheral<TPeripheral,TRegistrationPoint>.Register/Unregister`; `IPeripheralContainer` adds `Children`/`GetRegistrationPoints`. Registration points are typed (bus range, number, USB, null) | O `Core/Structure/IRegisterablePeripheral.cs:17-23`, `IPeripheralContainer.cs:17-24`, `Core/Structure/*RegistrationPoint.cs` |
+| Machine | `IMachine`: peripheral tree, `AttachGPIO`, `HandleTimeDomainEvent`, `ScheduleAction`, `Reset`, GDB, record/replay. `Machine()` creates `SystemBus` as the root of a `MultiTree<IPeripheral,IRegistrationPoint>` | O `Peripherals/IMachine.cs:23-135`; `Core/Machine.cs:39-52`, `:810`, `:829` |
+| External (outside any machine) | `IExternal` marker; held by `ExternalsManager` (named; start/pause for `IHasOwnLife`) | O `Core/IExternal.cs:11-13`; `Core/ExternalsManager.cs:22-153`; `Peripherals/IHasOwnLife.cs:11-20` |
+| Connector | `IConnectable<T> { AttachTo(T); DetachFrom(T); }`. `Emulation.Connector.Connect(element, connectable)` dispatches through `dynamic` and records the pair in a weak multi-table | O `Core/IConnectable.cs:10-19`; `Core/Connector.cs:21-37` |
+| Host-side element | `IHostMachineElement`, grouped under the `host` external (TAP, USB/IP server, camera, co-simulation connection) | O `Core/IHostMachineElement.cs:10-12`; `Core/HostMachine.cs:19-120` |
+| Container | `Emulation` holds `MasterTimeSource`, `HostMachine`, `ExternalsManager`, `Connector`, `BackendManager` and N machines; `TryAddMachine` registers each machine as a time sink | O `Core/Emulation.cs:28-66`, `:225-246`, `:733-739` |
+
+Medium and hub components (all `IExternal` plus
+`IConnectable<port type>`):
+
+| Component | Evidence |
+|---|---|
+| Ethernet `Switch` | `Extensions/Tools/Network/Switch.cs:32` |
+| `CANHub` | `CANHub.cs:31` |
+| `UARTHub` | `Main/Peripherals/UART/UARTHub.cs:45` |
+| `WirelessMedium` (BLE, 802.15.4; position plus medium function) | `Main/Peripherals/Wireless/WirelessMedium.cs:20-79` |
+| `USBConnector` | `Main/Peripherals/USB/USBConnector.cs:20` |
+| `GPIOConnector` | `$R/src/Renode/Connectors/GPIOConnector.cs:27` |
+| `BackendTerminal` (UART ↔ socket or file) | `Main/Backends/Terminals/BackendTerminal.cs:19` |
+| Testers (LED, PWM, frame buffer) | `Main/Testing/*.cs` |
+
+All rows are O; the class list came from
+`rg 'class …:.*IExternal'`.
+
+**Ports are typed by C# interface.** A UART port is `IUART<T>` (a
+`CharReceived` event plus `WriteChar`, `IUART.cs:14-27`). Ethernet is
+`IMACInterface`, radio is `IRadio`, USB is `IUSBDevice`. **I:** this is
+the idea worth keeping: a port is a typed interface, and a link is a
+medium object that accepts one port type.
+
+**Timing across a medium.** The switch delivers each frame as
+`HandleTimeDomainEvent(ReceiveFrame, frame, vts)`, stamped with the
+sender's effective virtual time (O `Switch.cs:122-150`). The wireless
+medium does the same (O `WirelessMedium.cs:142`). The global quantum is
+`SetGlobalQuantum` (O
+`Extensions/UserInterface/MonitorTimeExtensions.cs:43`;
+`Main/Time/TimeSourceBase.cs:291`). A BLE script lowers it to `0.00001`
+for the stack (O
+`scripts/multi-node/nrf52840-ble-hci-uart-zephyr.resc:36-38`).
+
+### Machine and platform definition (additions)
+
+- **SoC/board split.**
+  - `platforms/cpus/*.repl` has 126 files; `platforms/boards/*.repl`
+    has 66.
+  - A board starts with `using "platforms/cpus/nrf52840.repl"`, then
+    adds LEDs and buttons `@ gpio0 N` and IRQ wiring `13 -> led0@0`
+    (O `platforms/boards/nrf52840dk_nrf52840.repl:1-40`).
+  - **I:** this mirrors DTS `.dtsi` (SoC) plus `.dts` (board).
+- **The grammar, merge semantics and 11-step `CreationDriver`
+  pipeline** are recorded in the machine-definition section above.
+
+### Simulation setup
+
+- **`.resc` is Monitor script.**
+  - `mach create`, `machine LoadPlatformDescription`, `emulation
+    CreateSwitch|CreateCANHub|CreateUARTHub|CreateBLEMedium`, then
+    `connector Connect sysbus.ethernet switch` per machine (`mach set
+    N`): O
+    `scripts/multi-node/stm32h7_renode_reference_platform.resc:5-18`,
+    `nrf52840-ble-hci-uart-zephyr.resc:4-38`.
+  - Host TAP: `emulation CreateTap "tap0" "tap"`, then
+    `connector Connect host.tap switch` (O
+    `tests/platforms/zynqmp.robot:456-460`;
+    `HostNetworkInterfaceExtensions.cs:49`).
+- **The Monitor exposes every public method by reflection** (O
+  `Extensions/UserInterface/MonitorContext.cs:230-237`,
+  `MonitorCommands.cs:74`). So the "command language" is really the C#
+  object model.
+- **External control and other simulators:**
+  - **ExternalControl server:** a binary socket protocol with
+    `run_for`, `get_time`, GPIO, ADC, sysbus and CAN commands (O
+    `$R/src/Renode/Network/ExternalControl/*.cs`). It has a C client
+    library `renode_api.h` (O
+    `tools/external_control_client/README.md:1-40`).
+    Renode-to-Renode coupling is done with
+    `ExternalControlBusPeripheral` (O
+    `tests/external-control/renode-to-renode.robot:13-25`).
+  - **CoSimulationPlugin** (Verilator/HDL): a socket or in-process
+    library, with message types `TickClock`, `Interrupt`,
+    `ReadFromBus*`/`WriteToBus*`, `Push*`/`Get*` and `Step` (O
+    `src/Plugins/CoSimulationPlugin/Connection/Protocols/ActionType.cs:11-46`).
+    It also ships a SystemVerilog/DPI integration library (O
+    `IntegrationLibrary/hdl`, `src/renode_dpi.*`).
+  - **SystemCPlugin** exists (O directory listing; not read).
+  - **pyrenode3** is an external Python control library (O
+    `$R/README.md:192-195`). It is not in this tree.
+- **dts2repl** (`tools/dts2repl`, Apache-2.0, `ae1575a`):
+  - It takes a **preprocessed** DTS: `gcc -E -x assembler-with-cpp` (O
+    `README.md:26`).
+  - It parses with Zephyr's `dtlib.py`, which is BSD-3, © Nordic (O
+    `dtlib.py:1-2`).
+  - It picks overlays by the root and `/soc` compatible strings (O
+    `dts2repl.py:1212-1230`).
+  - It maps `compatible` → Renode type through `models.json`. That file
+    has 580 keys, constructor attributes, `irq_mappings`, per-board
+    variants keyed by board compatible, and even inline Python stub
+    peripherals (O `models.json:8-27,130`).
+  - An unmapped node becomes a `Tag` stub (O `dts2repl.py:1507-1513`,
+    `:806-820`). Disabled nodes are skipped (O `:296-297`). Many
+    compatibles need special-case code (O `:1525-1560`).
+  - **I:** this is the closest prior art to the user's DTS idea. It
+    measures the cost (data plus code plus overlays). It also shows the
+    unknown-node → stub precedence.
+
+### Do not copy
+
+- **The Monitor/`.resc` scripting language and the `.repl` grammar.**
+  The user excludes them. Renode's "language" is reflection over C#
+  objects, so it does not transfer to Python anyway (I).
+- **IronPython-hosted peripherals.** Recorded in the peripheral
+  section above.
+- **Code.** Renode's core is MIT, but under D9 it is a behavioural
+  reference only. `dts2repl`, PeakRDL-renode and PeakRDL-repl are
+  Apache-2.0 (O `tools/dts2repl/LICENSE:1-3`). `models.json` is a data
+  table of Renode type names and has no value for QEMU.
+- **Concepts worth keeping:**
+  - typed ports plus medium objects;
+  - the externals registry separate from machines;
+  - the host-element namespace;
+  - virtual-time-stamped delivery across media;
+  - the SoC/board layering;
+  - unknown node → stub.
+
+### Commands run (this re-read)
+
+All read-only. Renode:
+
+- `git describe --tags` → `v1.17.1-118-g9832d72f`;
+  `git -C src/Infrastructure rev-parse --short HEAD` → `59288fb28`.
+- `ls` of `$I/Main/Core`, `Core/Structure`, `Peripherals`,
+  `Peripherals/Bus`, `Peripherals/USB|UART|Sensor|Wireless`,
+  `Extensions/HostInterfaces/*`, `src/Plugins/*`, `tools`, `platforms`;
+  `ls platforms/boards | wc -l` → 66; `ls platforms/cpus | wc -l` →
+  126.
+- `grep -nv` dumps of the component interfaces; `wc -l` and `grep -n
+  public` on `Emulation.cs`, `Connector.cs`, `ExternalsManager.cs`,
+  `HostMachine.cs`, `Machine.cs`; `sed -n` on `Connector.cs:18-45` and
+  `Switch.cs:120-160`.
+- `rg 'class …:.*(IExternal|IHostMachineElement)'`;
+  `rg 'class …:.*IConnectable<'`.
+- `cat -n` of the two multi-node `.resc` files; `head` of
+  `platforms/boards/nrf52840dk_nrf52840.repl`.
+- `rg 'SetGlobalQuantum|CreateTap|host.tap|CreateExternalControlServer|…'`;
+  `head` of `tools/external_control_client/README.md`; `ActionType.cs`
+  dump; `renode-to-renode.robot:1-60`.
+- dts2repl: `git log -1`; file list; `wc -l`; `grep def`; `sed` of
+  `dts2repl.py:336-366,806-820,1212-1232,1495-1560`; `models.json`
+  head; key count via `json.load` → 580; `ls overlay | wc -l` → 390;
+  overlay sample; LICENSE head; `dtlib.py` head.
+
 ## Commands run
 
 All are read-only.
