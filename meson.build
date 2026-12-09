@@ -4971,8 +4971,13 @@ if python_bindings and pxdgen_target_trees.keys().length() > 0
     endif
   endif
 endif
+pyqemu_extensions = {}
 if have_pyqemu
   subdir('pyqemu/qemu')
+endif
+# The pyqemu tests: the extension smoke test needs have_pyqemu; the
+# pure-Python subprocess coordinator test needs only an emulator.
+if get_option('tests').allowed() and host_os != 'emscripten'
   subdir('tests/pyqemu')
 endif
 
