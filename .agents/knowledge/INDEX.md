@@ -60,6 +60,7 @@
 | Doc | Covers |
 |---|---|
 | [`qemu-build-and-test`](workflows/qemu-build-and-test.md) | Find the build tree, checkpatch, scoped tests, sanitizers |
+| [`pxdgen`](workflows/pxdgen.md) | Configure and run `ninja pxdgen`, generated trees, manifests, deviation policy, verification |
 | [`parallel-worktrees`](workflows/parallel-worktrees.md) | Up to four implementer worktrees per wave, integration, cleanup |
 | [`task-tracking`](workflows/task-tracking.md) | Store nodes, verify/evidence, sweep, handover, local commit |
 
