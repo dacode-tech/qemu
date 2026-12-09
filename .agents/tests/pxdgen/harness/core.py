@@ -498,6 +498,12 @@ def validate(cfg, fx, result, texts, trace, work):
             ok = c['pattern'] in joined
             res[name] = (('pass', '') if ok else
                          ('fail', f"missing {c['pattern']!r}"))
+        elif t == 'stderr_contains':
+            # The normalised stderr generate() wrote; not part of the golden.
+            with open(os.path.join(work, 'stderr.txt')) as fh:
+                ok = c['pattern'] in fh.read()
+            res[name] = (('pass', '') if ok else
+                         ('fail', f"stderr missing {c['pattern']!r}"))
         elif t == 'regex':
             ok = re.search(c['pattern'], joined) is not None
             res[name] = (('pass', '') if ok else

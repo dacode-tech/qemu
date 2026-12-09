@@ -290,7 +290,11 @@ acceptance criterion.
   runs are silent; the collector debug output is opt-in through the
   existing `-v/--verbose`, default off, so the generator trace stays
   available for debugging. F8a (`qemu:U65`) implements this; F8b covers
-  the hard-error/exit behavior.
+  the hard-error/exit behavior. The residual unconditional prints
+  outside the collector are closed by `qemu:U66` (fork `003c1be`): the
+  `find_namespaces` dump is `-v`-only and the import-resolution and
+  `_child_filter` diagnostics go to stderr; the hard-error/rc=0
+  behavior above stays open for F8b.
 - Same generator state, toolchain, QEMU revision, flags, header batch
   and absolute path produce byte-identical output. Different batches
   must not change a file. **Partially violated** (batch-dependent).

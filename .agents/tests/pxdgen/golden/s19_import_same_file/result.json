@@ -1,0 +1,32 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s19_import_same_file",
+  "-P",
+  "@FIXTURES@/s19_import_same_file",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-r",
+  "-w",
+  "@FIXTURES@/s19_import_same_file/**",
+  "-o",
+  "@SCRATCH@/work/s19_import_same_file/out",
+  "@FIXTURES@/s19_import_same_file/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "cd920fc086a0c1c0852b2166c10b34b2f4f9c3db05147e78bfeb3c124c323a7f"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 3,
+ "trace_sha256": "5be482075c37cccd765c9605e445c17eba0611105b94a9e74d6169aecbe4e195"
+}

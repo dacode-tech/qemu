@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "0adfa56",
+    "pxdgen_head": "003c1be",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "bcf2dd760f356bb63353399c288f2af851a0a0485981a82981bca72c8fc215c4",
+    "pxdgen_cursors_sha256": "bc71b4d0d227621182fe6c9d64862e405d0a64a00c90a36593bb4417855294c9",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -186,6 +186,20 @@
     {"id": "s18_child_typedef", "synthetic": "s18_child_typedef/main.h",
      "why": "U60: a main-header top-level typedef Foo renamed by an external typedef (other.h, file mode: typedef Foo Bar); Bar takes Forward_Decl 2, and the trace golden records that no Forward_Decl 2.2 for Foo is inserted, its definition being a namespace child",
      "checks": [{"type": "regex", "pattern": "cdef extern from \"main.h\":\n    ctypedef Foo Bar\n", "why": "U60: Bar is forwarded (Forward_Decl 2) with no Foo alias forward ahead of it (no Forward_Decl 2.2, before U60 a '# ctypedef Foo Foo' line)"},
-                {"type": "contains", "pattern": "ctypedef struct Foo:\n        int x", "why": "U60: Foo is declared by the namespace itself, as its main-header definition"}]}
+                {"type": "contains", "pattern": "ctypedef struct Foo:\n        int x", "why": "U60: Foo is declared by the namespace itself, as its main-header definition"}]},
+    {"id": "s19_import_same_file", "synthetic": "s19_import_same_file/main.h",
+     "args": ["-r", "-w", "@CASE@/**"],
+     "why": "U66: ext.h is a parsed sibling; the forward typedef closure of counter_t reaches the standard-library import sig_atomic_t from the same file, and get_import_string's same-file warning must go to stderr: stdout_empty pins that nothing reaches stdout under -o (c1_stderr_contains pins the warning text on stderr)",
+     "checks": [{"type": "contains", "pattern": "ctypedef int sig_atomic_t\n    ctypedef sig_atomic_t counter_t", "why": "U66: the warning path still declares counter_t and its underlying alias"},
+                {"type": "stderr_contains", "pattern": "Warning: sig_atomic_t <SourceLocation file '@FIXTURES@/s19_import_same_file/ext.h', line 7, column 22> == <SourceLocation file '@FIXTURES@/s19_import_same_file/ext.h', line 6, column 13>", "why": "U66: get_import_string's same-file warning is on stderr (user decision 2026-12-07)"}]},
+    {"id": "s20_import_no_module", "synthetic": "s20_import_no_module/mod/main.h",
+     "args": ["-r", "-w", "@CASE@/../ext.h"],
+     "why": "U66: ext.h is parsed but outside every search path (the case dir is mod/); the forward typedef closure of counter_t (ext2.h, not parsed) reaches the standard-library import sig_atomic_t from ext.h, and get_import_string's module-path warning must go to stderr: stdout_empty pins that nothing reaches stdout under -o (c1_stderr_contains pins the warning text on stderr)",
+     "checks": [{"type": "contains", "pattern": "ctypedef int sig_atomic_t\n    ctypedef sig_atomic_t counter_t", "why": "U66: the warning path still declares counter_t and its underlying alias"},
+                {"type": "stderr_contains", "pattern": "WARN: Could not find module path for @FIXTURES@/s20_import_no_module/mod/../ext.h", "why": "U66: get_import_string's module-path warning is on stderr (user decision 2026-12-07)"}]},
+    {"id": "s21_cxx_namespace_dump", "synthetic": "s21_cxx_namespace_dump/main.h",
+     "args": ["-x", "c++"],
+     "why": "U66: -x c++ (overrides the harness's -x c); find_namespaces scans two namespaces, whose 'Namespace: NAME' dump is printed only under -v: stdout_empty pins that a normal -o run prints none of it (the -v dump is pinned by the fork's test_utils_loops/test_diagnostics; the harness always passes -o and has no stdout-content check)",
+     "checks": [{"type": "contains", "pattern": "int s21_fn(int)", "why": "U66: the C++ parse still emits the C declaration"}]}
   ]
 }

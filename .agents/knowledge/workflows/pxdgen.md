@@ -38,7 +38,7 @@ The reference run (2026-12-09) used:
 
 | Input | Value |
 |---|---|
-| pxdgen fork | `/media/2TB/mouse/qemu/pxdgen`, branch `fixes` @ `0adfa566fd57` (includes D15/U88 `0086fc7`) |
+| pxdgen fork | `/media/2TB/mouse/qemu/pxdgen`, branch `fixes` @ `003c1be8b223` (U66; includes D15/U88 `0086fc7`) |
 | LLVM / libclang | `/media/2TB/mouse/qemu/toolchains/llvm-23.1.7`; `libclang` at `<toolchain>/lib`, `clang` at `<toolchain>/bin/clang` |
 | Python bindings | `<toolchain>/python/clang` (the matching tree) |
 | Runner | `/media/2TB/mouse/qemu/toolchains/pxdgen-venv`: Python 3.14.4, Cython 3.3.2, pxdgen 1.1.1 (editable to the fork) |
@@ -196,8 +196,8 @@ needed, an umbrella when the bindings start using more of glib. See
 
    About 100 s; the runner is pin-checked and uses the venv
    interpreter. The current baseline and recorded runs are in
-   [`tests/pxdgen/README.md`](../../tests/pxdgen/README.md) (U60:
-   PASS=339 SKIP=6 XFAIL=23). Concurrent runs need distinct
+   [`tests/pxdgen/README.md`](../../tests/pxdgen/README.md) (U66:
+   PASS=365 SKIP=6 XFAIL=23). Concurrent runs need distinct
    `PXDGEN_SCRATCH` roots.
 3. **External-library harness.**
 
@@ -237,7 +237,7 @@ needed, an umbrella when the bindings start using more of glib. See
 
 - Open generator defects: F4/F5/F6 and the s10/s11/s06/s08 F8/F9
   shapes (carried by `qemu:U8`), F10/C++ templates (`qemu:U67`), the
-  residual stdout prints (`qemu:U66`), the `const` drop (`qemu:U98`),
+  `const` drop (`qemu:U98`),
   the type-level recipe check (`qemu:U99`), the library-mode cimport
   closure and `bin/clang` derivation (`qemu:U100`), the depfile
   (`qemu:U69`) and the manifest grammar test (`qemu:U80`).

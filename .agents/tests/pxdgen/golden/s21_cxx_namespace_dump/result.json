@@ -1,0 +1,31 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s21_cxx_namespace_dump",
+  "-P",
+  "@FIXTURES@/s21_cxx_namespace_dump",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-x",
+  "c++",
+  "-o",
+  "@SCRATCH@/work/s21_cxx_namespace_dump/out",
+  "@FIXTURES@/s21_cxx_namespace_dump/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "471ee1532627388a3734d271c4a045e4e3f34521671aaba75f4e31bcdda2e214"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "a5cd225fed786a876161e01d7ceb14c01ac9f507f176c204a3dcebc44f8264f8"
+}

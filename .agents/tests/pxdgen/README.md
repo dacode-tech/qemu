@@ -71,7 +71,7 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `0adfa56` (U60: the post-order Finish path skips the `Forward_Decl 2.2` underlying alias when the underlying typedef's definition is a main-header top-level child, the cycle rule the Visit path already applied; `Forward_Decl 2`, the standard import, the same-spec and external-underlying cases unchanged; new `s18_child_typedef`; no existing golden changed) on `69f2537` (U89: the classifier rules only a parsed non-main header reached are removed, `Import 1.5`/`Imported 2`/`Imported 3` for a project declaration; those labels name standard-library imports only, `Skip 2` kept for a main-header record; no golden changed) on `0086fc7` (U88, D15: the collector's scope is the main header only, so a `-r`/`-w` run collects exactly as file mode; `q_boards_rw`, `s03_scalar_whitelist` and `s15_parsed_header_deps` became byte-identical to their file-mode controls, F3 and U85 closed) on `28540a1` (U84: the F2 opaque forward also for an undefined record declared only outside the parsed headers behind any main-header typedef: a renaming, a pointer or a function pointer's result, `Forward_Decl 0.5`; no existing golden changed) on `6c872db` (U90 review: the same forward for a main-header variable, VAR_DECL) on `cba53a6` (U90: the U87 opaque forward also for an undefined external record named by a main-header function result or struct field, `Forward_Decl 0.7`; no existing golden changed) on `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `bcf2dd760f356bb63353399c288f2af851a0a0485981a82981bca72c8fc215c4` |
+| Fork | `003c1be` (U66: the residual diagnostics outside the collector leave stdout: `find_namespaces`' `Namespace: NAME` dump is printed only under `-v`, the three `get_import_string` import-resolution warnings and the `_child_filter` `SKIP attr error` go to stderr, the latter no longer re-reading the attribute that raised; new `s19_import_same_file`, `s20_import_no_module`, `s21_cxx_namespace_dump` and the `stderr_contains` check; no existing golden changed) on `0adfa56` (U60: the post-order Finish path skips the `Forward_Decl 2.2` underlying alias when the underlying typedef's definition is a main-header top-level child, the cycle rule the Visit path already applied; `Forward_Decl 2`, the standard import, the same-spec and external-underlying cases unchanged; new `s18_child_typedef`; no existing golden changed) on `69f2537` (U89: the classifier rules only a parsed non-main header reached are removed, `Import 1.5`/`Imported 2`/`Imported 3` for a project declaration; those labels name standard-library imports only, `Skip 2` kept for a main-header record; no golden changed) on `0086fc7` (U88, D15: the collector's scope is the main header only, so a `-r`/`-w` run collects exactly as file mode; `q_boards_rw`, `s03_scalar_whitelist` and `s15_parsed_header_deps` became byte-identical to their file-mode controls, F3 and U85 closed) on `28540a1` (U84: the F2 opaque forward also for an undefined record declared only outside the parsed headers behind any main-header typedef: a renaming, a pointer or a function pointer's result, `Forward_Decl 0.5`; no existing golden changed) on `6c872db` (U90 review: the same forward for a main-header variable, VAR_DECL) on `cba53a6` (U90: the U87 opaque forward also for an undefined external record named by a main-header function result or struct field, `Forward_Decl 0.7`; no existing golden changed) on `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `bc71b4d0d227621182fe6c9d64862e405d0a64a00c90a36593bb4417855294c9` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
 | QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
@@ -117,7 +117,7 @@ header that names the scratch script it came from.
 | `cimport` | 2 | `cython -3` of `cimport <module>` |
 | `stub` | 2 | `cython -3` of a stub that names every defined struct (`sizeof`) and every function (`&f`) |
 | `cc` | 3 | `gcc -fsyntax-only` of the stub's C output with the anchor TU's kept and preprocessing flags plus `-include qemu/osdep.h`. Synthetic fixtures use only `-I <case dir>`, without osdep |
-| `cN_<type>` | contract | Per-fixture checks: `absent`, `contains`, `regex`, `stub` (a hand-written `.pyx` that must cythonize and compile), `rc`, `same_as` |
+| `cN_<type>` | contract | Per-fixture checks: `absent`, `contains`, `regex`, `stub` (a hand-written `.pyx` that must cythonize and compile), `rc`, `same_as`, `stderr_contains` (a substring of the run's normalised stderr, `$PXDGEN_SCRATCH/work/<id>/stderr.txt`; stderr is not part of the golden) |
 
 Outcomes are PASS, FAIL, XFAIL (an expected failure, tagged with its
 defect id), XPASS and SKIP. XPASS fails the run on purpose: when U8
@@ -230,6 +230,9 @@ Synthetic headers use `-x c -p/-P <case dir> -I <clang resource dir>`.
 | `s16_result_field_records_sibling` | same input, `-r -w @CASE@/**`: `ext.h` is a parsed sibling | none (passes at `a8c12f0` and since; the three records were `Imported_3` and are `Forward_Decl_0.7` since U88, fork `0086fc7`; pxd and trace byte-identical to `s16_result_field_records`) |
 | `s17_renaming_typedef` | main-header typedefs naming, under another name, records declared, undefined, only in `other.h`: a renaming (`typedef struct Foo Bar;`), a pointer (`typedef struct PT *PTp;`) and a function pointer's result (`typedef struct FR *(*FnRet)(struct FP *p);`) | none (pass since U84, fork `28540a1`; `c0`-`c2_contains` `ctypedef struct Foo`/`PT`/`FR`, `Forward_Decl_0.5`; `FP` is `Forward_Decl_0.7` as since U54/U87) |
 | `s17_renaming_typedef_sibling` | same input, `-r -w @CASE@/**`: `other.h` is a parsed sibling | none (passes at `6c872db` and since; the four records were `Imported_3`; since U88, fork `0086fc7`, Foo/PT/FR are `Forward_Decl_0.5` and FP `Forward_Decl_0.7`; pxd and trace byte-identical to `s17_renaming_typedef`) |
+| `s19_import_same_file` | `-r -w @CASE@/**`: a parsed sibling `ext.h` declares the standard-library name `sig_atomic_t` and `counter_t` naming it; the forward typedef closure of `counter_t` reaches the import from the same file (`get_import_string` same-file warning) | none (since U66, fork `003c1be`: `stdout_empty`, the warning is not on stdout, and `c1_stderr_contains`, its exact text is on stderr; `c0_contains` the forwarded `sig_atomic_t`/`counter_t`) |
+| `s20_import_no_module` | `-r -w @CASE@/../ext.h` with the case dir `mod/`: the parsed `ext.h` has no module path under any search path; the closure of `counter_t` (`ext2.h`, not parsed) reaches its `sig_atomic_t` (`get_import_string` module-path warning) | none (`stdout_empty` and `c1_stderr_contains` `WARN: Could not find module path for @FIXTURES@/s20_import_no_module/mod/../ext.h` since U66; `c0_contains` as `s19`) |
+| `s21_cxx_namespace_dump` | `-x c++` (overrides the harness's `-x c`): two empty namespaces under `__cplusplus`, scanned by `find_namespaces`; one C function | none (`stdout_empty`: no `Namespace: NAME` dump without `-v` since U66; `c0_contains` `int s21_fn(int)`; it emits no warning, so no `stderr_contains`) |
 
 `N1` is a U7 finding: "typedef of a pointer or function type forwarded
 without the types it names" (`qemu_irq`, `ObjectPropertyAccessor`, glib
@@ -265,6 +268,65 @@ goldens are byte-identical to the U53 outputs in
 `/tmp/opencode/u53-probe/out_map_b`. `target/arm/cpu` is identical
 after path normalisation, even though U53 generated all of them with
 the `system_arm` flags.
+
+## Recorded runs (2026-12-09, U66)
+
+Fork `003c1be` on `0adfa56` (U66, the F8 follow-up; user decision
+2026-12-07). Outside the collector, four diagnostics still printed
+unconditionally on stdout. `find_namespaces` reads `verbose` from its
+kwargs (default off) and `_pxdgen.py` passes `opts.verbose`, so its
+`Namespace: NAME` dump stays on stdout only under `-v`, with the same
+lines. The three `get_import_string` warnings (no file, same file,
+module path not found) and `Namespace._child_filter`'s
+`SKIP attr error` go to stderr with `print(..., file=sys.stderr)`; the
+latter's message re-read `child.location.file`, the attribute that had
+raised, and now prints the exception and reads `spelling`/`kind`
+through `_safe_attr`, which never raises.
+
+New fixtures: `s19_import_same_file` (same-file warning),
+`s20_import_no_module` (module-path warning) and
+`s21_cxx_namespace_dump` (`-x c++`, the namespace dump). Each passes
+`stdout_empty` at `003c1be` and failed it at `0adfa56` (stdout
+`Warning: sig_atomic_t ... == ...`, `WARN: Could not find module path
+for @FIXTURES@/s20_import_no_module/mod/../ext.h` and
+`Namespace: s21_outer`). The new `stderr_contains` check type
+(`harness/core.py`, `validate`) reads the normalised `stderr.txt` that
+`generate` already wrote; stderr stays out of `result.json`, so no
+golden changes. `s19`/`s20` `c1_stderr_contains` pin each warning's
+exact text on stderr and failed at `0adfa56` (the text was on stdout).
+The fork's `test_diagnostics` asserts the same text on the same
+shapes. The `-v` dump (the harness always passes `-o`, has no
+stdout-content check, and `stdout_empty` would fail by design) is
+asserted by `test_utils_loops` and `test_diagnostics`. The no-file warning has no
+header that reaches it (an imported declaration's file must be a
+parsed header, and the importer is a walked cursor with a file) and the
+`_child_filter` `AttributeError` needs a cursor whose location raises;
+both are fork unit tests with fake cursors.
+
+```
+$ tests/run_tests.py   # in the fork, at 003c1be
+Ran 135 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=/media/2TB/mouse/qemu/pxdgen python3 .agents/tests/pxdgen/run.py -k s19   # 0adfa56, likewise s20/s21
+s19_import_same_file  stdout_empty  FAIL  Warning: sig_atomic_t <SourceLocation file '@FIXTURES@/s19_import_same_file/ext.h', ...
+s19_import_same_file  c1_stderr_contains  FAIL  stderr missing "Warning: sig_atomic_t <SourceLocation file '@FIXTURES@/s19_import_same_file/ext.h', line 7, ...
+(plus pins:toolchain drift; s21 has no stderr check)
+summary: FAIL=4 PASS=22
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py regen   # exit 0, with the stderr checks
+summary: PASS=365 SKIP=6 XFAIL=23
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py   # exit 0, with the stderr checks
+summary: PASS=365 SKIP=6 XFAIL=23
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py --no-xfail -k s19   # exit 0, likewise s20
+summary: PASS=26
+$ PXDGEN_FORK=<fork> python3 .agents/tests/pxdgen/run.py --no-xfail -k s21   # exit 0
+summary: PASS=25
+```
+
+The regen adds the three goldens and changes only `golden/PINS.json`
+(`pxdgen_head`, `pxdgen_cursors_sha256`, `synthetic_sha256`). Every
+other `.pxd`, `trace.txt`, `result.json` and profile is byte-identical
+to `0adfa56`. Against the U60 counts (PASS=339 SKIP=6 XFAIL=23), the
+three fixtures add 26 PASS (eight checks each, plus `c1_stderr_contains`
+on `s19` and `s20`): 339 + 26 = 365.
 
 ## Recorded runs (2026-12-08, U60)
 

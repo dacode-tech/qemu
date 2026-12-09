@@ -238,7 +238,7 @@ Read from the code; no output was generated on this host.
 - **Header path heuristic** (`utils.py:430-444`): a string-prefix match plus fewest path components.
   - A sibling search path can produce a shorter `../x.h` candidate that wins and is then rejected by `:443`, so the header is skipped.
   - Two headers with the same relative path under different `-P` roots write the same output file, and parallel workers race on it (*inferred*).
-- **stdout pollution**: the `DeclCollector` debug trace (including `Skip in_imports`) is gated behind `-v` since F8a (fork `5879c1d`). Residual unconditional `print()` calls remain at `utils.py:59`, `:488`, `:491`, `:498` and `cursors.py:1025` (`qemu:U66`); without `-o` they end up inside the generated pxd text, with `-o` they are terminal noise.
+- **stdout pollution**: the `DeclCollector` debug trace (including `Skip in_imports`) is gated behind `-v` since F8a (fork `5879c1d`). The residual unconditional `print()` calls outside the collector are fixed by `qemu:U66` (fork `003c1be`): `find_namespaces` prints its `Namespace: NAME` dump only under `-v`, the three `get_import_string` import-resolution warnings and the `_child_filter` `SKIP attr error` go to stderr, and the `_child_filter` diagnostic no longer re-raises the `AttributeError` it reports.
 
 ## Tests and fixtures
 
@@ -278,7 +278,7 @@ Found by searching for `TODO|FIXME|HACK|WORKAROUND|XXX`, which gives only `curso
 | med | `cursors.py:713`, `:772` | `cdef enum/union Name` for typedef'd anonymous types: C has no tag `Name` (*inferred* C compile error in generated code) |
 | med | `cursors.py:1112` | the cycle guard keys on `clang_hashCursor` alone. The hash is pointer-based and varies run to run, so a collision drops a node non-deterministically |
 | med | `cursors.py:1107` | Python recursion over the whole AST except compound statements: deep initialisers can raise `RecursionError`, caught per file |
-| med | `utils.py:59`, `:488-498`, `cursors.py:1025` | residual unconditional stdout prints corrupt stdout-mode output; the collector trace is `-v`-gated since F8a (`qemu:U66`) |
+| med | `utils.py:59`, `:488-498`, `cursors.py:1025` | fixed by `qemu:U66` (fork `003c1be`): the `find_namespaces` dump only under `-v`; the import-resolution warnings and the `_child_filter` `SKIP attr error` on stderr, the latter no longer re-raising; the collector trace is `-v`-gated since F8a |
 | med | `cursors.py:1193` | `cursor.referenced` may be `None` |
 | med | `utils.py:164-165` | `is_cppclass` forced to `False` for structs (`FIXME`) |
 | low | `cursors.py:25-26` | `__hash__` monkeypatch redundant on ≥21; drops the null-guard |

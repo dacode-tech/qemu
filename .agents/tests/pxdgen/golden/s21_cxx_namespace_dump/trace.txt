@@ -1,0 +1,1 @@
+ROOT FUNCTION_DECL s21_fn @FIXTURES@/s21_cxx_namespace_dump/main.h:17:5

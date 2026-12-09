@@ -1,0 +1,4 @@
+ROOT FUNCTION_DECL bump @FIXTURES@/s19_import_same_file/main.h:13:6
+IMP Imported_3 new TYPEDEF_DECL sig_atomic_t @FIXTURES@/s19_import_same_file/ext.h:6:13
+FWD Forward_Decl_2.2 new TYPEDEF_DECL sig_atomic_t @FIXTURES@/s19_import_same_file/ext.h:6:13
+FWD Forward_Decl_2 new TYPEDEF_DECL counter_t @FIXTURES@/s19_import_same_file/ext.h:7:22
