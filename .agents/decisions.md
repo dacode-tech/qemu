@@ -5,7 +5,7 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 17 dossiers are signed as of 2026-12-09; the
+Open decisions: none. All 22 dossiers are signed as of 2026-12-09; the
 signed record follows.
 
 ---
@@ -276,22 +276,75 @@ section 11 record the signed rule.
 ## D17 — Binding module boundary and shared-library split
 Store: qemu:D17
 Signed: 2026-12-09, user
-Resolution: Option A for the first binding and U12: one target-specific
-Cython extension per target, statically linking the U51 `qemu-libs`
-whole/no-whole set, with the per-target pxd tree and the glib tree as
-Cython include roots and the hand-written wrapper layer owning lifetime
-and error conversion (D11). Option C (a shared target-independent core
-plus per-target modules) is the E7/U33 target, to be designed after the
-U31 global-state inventory. Option B (a shared `libqemu-<target>.so`)
-is not the first step. The module name is `qemu._qemu_<target>`
-(chosen 2026-12-09): a `qemu` package whose per-target extension is
-`_qemu_<target>`; the build-tree import path must not shadow QEMU's
-`python/qemu` package. The low-level surface is settled in the U11
-note.
-On sign-off: U11 writes `.agents/knowledge/patterns/binding-boundary.md`
-with A and the C trajectory; U12 implements A as the minimal raw
-module; U33 implements C after U31/U12; the U31 inventory supplies the
-shareable-vs-per-target set.
+Resolution: Option A was the bootstrap for the first binding and U12
+(landed `3e2892b8fb`): one target-specific static Cython extension per
+target, linking the U51 `qemu-libs` whole/no-whole set, with the
+per-target pxd tree and the glib tree as include roots and the
+hand-written wrapper layer owning lifetime and error conversion (D11).
+The intended module architecture is option C: a shared target-independent
+core plus per-target modules, for code dedup; U33 implements C after
+U31/U34. In-process multi-machine stays U75/upstream. Option B (a
+shared `libqemu-<target>.so`) is not taken. The module name is
+`qemu._qemu_<target>` (chosen 2026-12-09); the U11 note records the
+namespace-package import contract and the low-level surface.
+On sign-off: U11 is closed with `binding-boundary.md`; U12 implements A
+and is landed; U33 implements C after U31/U34; the U31 inventory
+supplies the shareable-vs-per-target set.
+
+## D18 — DTS role in the machine model
+Store: qemu:D18
+Signed: 2026-12-09, user
+Resolution: A2. The normalized Python machine IR is the contract; DTS
+and SVD are importers into it. The IR/DTS/SVD layers are construction-
+time only: they establish the low-level QEMU objects; runtime execution
+is C. Runtime Python cost is limited to Python peripherals (E6) and
+cross-entity connector communication. This amends D3's
+declarative-schema wording.
+On sign-off: U21 writes the IR/alias/precedence schema; the 1P track
+builds the DTS/SVD importers; U24 proves the IR-built machine equals
+the C-built one.
+
+## D19 — DTS toolchain
+Store: qemu:D19
+Signed: 2026-12-09, user
+Resolution: P1. Preprocess with `cpp` and compile with `dtc -@` to a
+DTB, read it with a small Python FDT reader. dtc is provisioned by a
+gated build-time dtc under the relevant option (the `pc-bios/dtb`
+precedent) or a system dtc; no new unconditional dependency. P2 remains
+a diagnostics option; P3/P4 are not the construction path.
+On sign-off: U21/U22 implement the DTS importer and the catalog; the
+build gains the gated dtc provisioning.
+
+## D20 — Machine construction mechanism
+Store: qemu:D20
+Signed: 2026-12-09, user
+Resolution: M1 first. One generic C machine type in the fork whose
+`mc->init` calls one registered construction hook; C callbacks stay in
+C and the Python exception boundary is one hook. M2 (Python
+`MachineClass` registration) may be revisited later; M3/M4 are not
+taken now.
+On sign-off: U13/U16 add the hook and the high-level object model; U24
+constructs the IR-built machine through it.
+
+## D21 — External port model and GPIO/analog bridge
+Store: qemu:D21
+Signed: 2026-12-09, user
+Resolution: G3 first. In-process Python peripherals provide the first
+external ports. G1 (the GPIO-link device with virtual timestamps) is
+deferred until cross-process GPIO/analog is needed; G2 remains a test
+mechanism; G4 remains for analog/sensor QOM properties.
+On sign-off: U26/U27 implement the Python peripheral and MemoryRegion
+bridge; E8 adds the cross-process bridge when needed.
+
+## D22 — DTS/SVD input provenance
+Store: qemu:D22
+Signed: 2026-12-09, user
+Resolution: L-b. Pin the upstream DTS/SVD URLs and keep a local catalog
+with hashes. Do not vendor the inputs into QEMU and do not copy them
+into the tree; record per-file licence and provenance (D9) before any
+exception.
+On sign-off: U21/U22 create the catalog and hashes; the importer reads
+only the pinned inputs.
 
 Format for a signed decision:
 

@@ -1,7 +1,7 @@
 # pyqemu adoption plan and risk register
 
-Store: `qemu:U5` · Epic: E1 · Status: draft for user review, 2026-12-09 ·
-No decision is signed here.
+Store: `qemu:U5` · Epic: E1 · Status: user-reviewed 2026-12-09 ·
+Decisions D18-D22 signed.
 
 ## Answer first
 
@@ -32,22 +32,27 @@ converter `dts2repl` is 2821 lines of Python, with 580 compatible-string
 mappings, 390 board overlays and per-binding special cases
 (`tools/dts2repl/dts2repl/dts2repl.py:1495-1560`).
 
-**Recommendation (not signed).**
+**Signed 2026-12-09 (D18-D22).**
 
-- Make a normalized Python machine IR the contract, which keeps D3's
-  "declarative schema".
-- DTS and SVD are importers into that IR.
-- A QOM alias table plus a construction hook turns the IR into a
-  machine.
-- A top-level Python composition layer connects components, each one a
-  process (D1), through typed ports.
+- D18/A2: make a normalized Python machine IR the contract, which keeps
+  D3's "declarative schema"; DTS and SVD are importers into it.
+- The IR/DTS/SVD layers are construction-time only. They establish the
+  low-level QEMU objects; once built, the runtime path is C. Runtime
+  Python cost is limited to Python peripherals (E6) and cross-entity
+  connector communication.
+- D19/P1: the DTS pipeline is `cpp` + `dtc -@` → DTB + a small Python
+  FDT reader; dtc is gated or system-provided, not an unconditional
+  dependency.
+- D20/M1: one generic C machine with one registered construction hook
+  turns the IR into a machine; M2 may be revisited later.
+- D21/G3: in-process Python peripherals provide the first external
+  ports; the G1 GPIO-link device is deferred until cross-process
+  GPIO/analog is needed.
+- D22/L-b: pin upstream DTS/SVD URLs and keep a local catalog with
+  hashes; no vendoring.
 - Start the composition layer and the DTS/SVD importers as pure Python,
   in parallel with E2/E3. Use existing QEMU SoC C files as the test
   oracle.
-
-**Decisions the user needs to add.** D3 does not name DTS, and no
-dossier covers the port model or how a machine gets built. Four new
-dossiers are proposed in "Decision dossiers to propose".
 
 The Renode component/machine/simulation detail is in
 [`renode-model.md`](renode-model.md), "Components and simulation setup
@@ -211,6 +216,12 @@ Each layer has an owner, an output and an API surface.
 | **L3 Python machine/components** | alias table (compatible → QOM type plus property/reg/IRQ/clock mappers); overrides (another QOM type, a Python peripheral, an SVD-backed stub, `unimp`); firmware loading | IR plus alias table plus user overrides | a constructed machine inside one QEMU process | bindings: `qdev_new`, `qdev_prop_set_*`, `object_property_set_link`, `qdev_realize`, `sysbus_mmio_map`, `sysbus_connect_irq`, `qdev_get_gpio_in[_named]`, `qdev_connect_clock_in`, `create_unimplemented_device` (E3/E4) |
 | **L4 Python composition** | components (an IR machine, an existing `-M` machine, an external simulator, a behavioural part, a medium), typed ports, links, process placement, run control | component specs | a running multi-process simulation | coordinator process: subprocess management, QMP, link protocol (D6), chardev/netdev/usb-redir/CAN backends, a new GPIO/analog bridge |
 
+The IR/DTS/SVD layers are construction-time only: they establish the
+low-level QEMU objects. Once the objects are built, the runtime MMIO
+and execution path is C; the only Python on the runtime path is a
+Python peripheral (E6) and connector/medium communication (E8). This
+is the D18 performance boundary.
+
 Ownership rules (I):
 
 - L1/L2 data is never edited by hand inside QEMU. Overrides live in L3
@@ -314,25 +325,27 @@ sim.run(mode="performance")                                 # sync modes: E10/D5
 | L-b | fetch and pin per user | reproducibility needs hashes |
 | L-c | only the pyqemu package ships them, outside QEMU | — |
 
-## Recommendation (confidence medium; for user review, not signed)
+## Signed decisions (D18-D22, 2026-12-09)
 
-1. **Overall shape: A2.** The IR is the contract. DTS and SVD are
-   importers. Bring in A4 early as the first L4 consumer (existing `-M`
-   machines as components). Keep A3/A5 as later performance or upstream
-   options.
-2. **DTS pipeline: P1 as the canonical path** (`cpp` + `dtc -@`).
-   Provision dtc either by enabling `tools` in the dtc subproject under
-   `python_bindings` (it is GPL-2.0-or-later, the same licence as QEMU)
-   or by requiring a system dtc, following the
-   `pc-bios/dtb/meson.build` precedent. Use a small in-package FDT
-   reader in the coordinator. P2 is acceptable as a diagnostics-only
-   extra; P3 is not needed.
-3. **Machine construction: M1**, because it keeps D11's "no Python
-   exception crosses C" boundary to one hook.
-4. **Ports: G1 for cross-process ports and G3 for in-process parts.**
-   G2 only for tests.
-5. **Provenance: L-b/L-c.** Do not vendor DTS/SVD into QEMU until each
-   file has a D9-style record.
+1. **D18: A2.** The IR is the contract. DTS and SVD are importers. The
+   IR/DTS/SVD layers are construction-time; runtime is C, with Python
+   only in peripherals (E6) and connectors (E8). Bring in A4 early as
+   the first L4 consumer (existing `-M` machines as components). Keep
+   A3/A5 as later performance or upstream options.
+2. **D19: P1.** `cpp` + `dtc -@` to a DTB, read by a small Python FDT
+   reader. Provision dtc by a gated build-time dtc under the relevant
+   option (the `pc-bios/dtb` precedent) or a system dtc; no
+   unconditional dependency. P2 is a diagnostics-only extra; P3/P4 are
+   not the construction path.
+3. **D20: M1.** One generic C machine type with one registered
+   construction hook, keeping D11's "no Python exception crosses C"
+   boundary to one hook. M2 may be revisited later.
+4. **D21: G3 first.** In-process Python peripherals provide the first
+   ports; G1 is deferred until cross-process GPIO/analog is needed; G2
+   is tests only; G4 covers analog/sensor QOM properties.
+5. **D22: L-b.** Pin upstream DTS/SVD URLs and keep a local catalog with
+   hashes. Do not vendor inputs into QEMU until each file has a
+   D9-style record.
 
 ## Proposed sequence (adjusted pyqemu agenda)
 
@@ -351,15 +364,15 @@ sim.run(mode="performance")                                 # sync modes: E10/D5
 | 8 | Wi-Fi/BT as L4 media (U41-U44, D7) | E9 | framed as media components |
 | 9 | Synchronization (U45-U49, D5): the coordinator as time master; quantum grants (esp-emu TimeClaim/TimeGrant and Renode quantum as behavioural references) | E10 | unchanged |
 
-## Decision dossiers to propose (not created)
+## Signed decisions (D18-D22, 2026-12-09)
 
-| Dossier | Question |
+| Decision | Resolution |
 |---|---|
-| **Dα** | Role of DTS: A1 / A2 / A3 / A4 / A5. This amends D3's "declarative schema" wording. |
-| **Dβ** | DTS toolchain: P1 / P2 / P3, plus how dtc is provisioned. |
-| **Dγ** | Machine construction mechanism: M1 / M2 / M3 / M4. |
-| **Dδ** | External port model and the GPIO/analog bridge: G1 / G2 / G3 / G4. Overlaps D6; may be a D6 note instead. |
-| **Dε** | DTS/SVD input provenance and licence (L-a / L-b / L-c). May be a D9 note. |
+| **D18** | DTS role: A2; IR canonical, DTS/SVD importers; construction-time only. Amends D3's wording. |
+| **D19** | DTS toolchain: P1 (`cpp` + `dtc -@` + Python FDT reader); gated or system dtc. |
+| **D20** | Construction: M1 (one generic C machine + one registered hook); M2 later. |
+| **D21** | Ports: G3 first (in-process Python peripherals); G1 later; G2 tests; G4 analog. |
+| **D22** | Provenance: L-b (pinned upstream URLs + local hash catalog); no vendoring. |
 
 ## Risk register
 
@@ -385,7 +398,7 @@ an O citation is given.
 | R15 | SVD quality and dialect (`dim`, `derivedFrom`, clusters; vendor bugs) | H | M | E5 fixtures (U25); typed errors | U22 |
 | R16 | E2/E3 slip blocks L3 | M | H | 1P/1Q run without bindings | E2 progress |
 | R17 | Confusing the hardware DTB with the guest DTB (Linux-class targets) | M | L | IR emits the guest DTB separately (virt pattern, O `virt.c:404-420`) | — |
-| R18 | Python on the MMIO hot path (E6 performance) | M | M | D4 measure-first; SVD-backed blocks stay in C tables | U30 |
+| R18 | Python peripherals/connectors on the runtime path (E6/E8); the IR/DTS/SVD construction layers are not hot (D18) | M | M | D4 measure-first; SVD-backed blocks stay in C tables | U30 |
 | R19 | Input DTS/SVD files are prototype-quality like the generated `.pxd` trees (hand-patched) | M | M | overrides only in L3 files; inputs pinned by hash | — |
 
 ## Unverified

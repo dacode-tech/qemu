@@ -12,15 +12,17 @@ It records the module boundary chosen by D17 and the evidence from
 
 ## Decision (D17)
 
-- **A for U12.** One target-specific Cython extension per target,
-  statically linking the U51 `qemu-libs` whole/no-whole set. The
-  per-target pxd tree and the glib tree are Cython include roots. The
-  hand-written wrapper layer owns lifetime and error conversion (D11).
-- **C as the E7/U33 target.** A shared target-independent core plus
-  per-target modules, to be designed after the U31 inventory. C shares
-  code and read-mostly data; it does not by itself give two machines in
-  one process.
-- **B is not first.** A shared `libqemu-<target>.so` adds symbol
+- **A was the bootstrap for U12.** One target-specific Cython extension
+  per target, statically linking the U51 `qemu-libs` whole/no-whole set.
+  The per-target pxd tree and the glib tree are Cython include roots.
+  The hand-written wrapper layer owns lifetime and error conversion
+  (D11). U12 is landed (`3e2892b8fb`).
+- **C is the intended architecture.** A shared target-independent core
+  plus per-target modules, for code dedup; U33 implements it after
+  U31/U34. C shares code and read-mostly data; it does not by itself
+  give two machines in one process. In-process multi-machine stays
+  U75/upstream.
+- **B is not taken.** A shared `libqemu-<target>.so` adds symbol
   visibility/ABI work without helping the first binding or D1's
   subprocess isolation.
 - The module name and the minimal low-level surface are settled in this
@@ -194,10 +196,11 @@ in the parent that may fork later.
 
 ## Open items
 
-- Decide U33's goal: code dedup (C1/C2) or a later in-process
-  multi-machine track (U75/upstream).
-- The U5 plan's machine-construction and DTS decisions (Dα-Dε) are
-  separate; U12 does not depend on them.
+- U33's goal is code dedup (C1/C2); in-process multi-machine stays
+  U75/upstream. The U31 inventory supplies the shareable-vs-per-target
+  set.
+- The U5 machine-construction and DTS decisions are D18-D22 (signed
+  2026-12-09); U12 does not depend on them.
 
 ## References
 

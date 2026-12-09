@@ -31,6 +31,13 @@ extension module cannot host two independent machines by construction.
   split) become the incremental path. `qemu:U75` records the staged
   sharing/factoring roadmap.
 
+## Update (2026-12-09)
+
+User direction: start with subprocess isolation + IPC (`qemu:U34`)
+before the C shared-core split. U33's option-C core is code dedup, not
+an in-process multi-machine path; in-process multi-machine remains
+U75/upstream.
+
 ## Open
 
 - IPC transport and wire protocol: D6 signed; concrete design in
