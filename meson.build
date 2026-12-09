@@ -4896,6 +4896,36 @@ if have_pxdgen
       build_by_default: false,
       build_always_stale: true)
   endforeach
+
+  # External library trees, once per build and independent of the
+  # target: <build>/pyqemu/<library>, specified by
+  # scripts/pxdgen-<library>.txt.  gmodule.pxd is always part of the
+  # glib tree; only linking libgmodule depends on gmodule.found().
+  pxdgen_libraries = ['glib-2.0']
+  if pxdgen_trees.length() > 0
+    class_args = []
+    foreach name, spec : pxdgen_classes
+      class_args += '--class=' + name + '=' + ','.join(spec)
+    endforeach
+    pxdgen_compdb = meson.project_build_root() / 'compile_commands.json'
+    foreach library : pxdgen_libraries
+      pxdgen_output = meson.current_build_dir() / 'pyqemu' / library
+      pxdgen_trees += custom_target('pxdgen-' + library,
+        input: files('scripts/pxdgen-' + library + '.txt'),
+        output: 'pxd-' + library + '.sha256',
+        command: [pxdgen_gen, '--pxdgen', pxdgen,
+                  '--libclang', pxdgen_libclang,
+                  '--compdb', pxdgen_compdb,
+                  '--library', library,
+                  '--spec', '@INPUT0@',
+                  '--source-root', meson.project_source_root(),
+                  '--build-root', meson.project_build_root(),
+                  '--output-dir', pxdgen_output,
+                  '--stamp', '@OUTPUT@'] + class_args,
+        build_by_default: false,
+        build_always_stale: true)
+    endforeach
+  endif
   if pxdgen_trees.length() > 0
     alias_target('pxdgen', pxdgen_trees)
   endif

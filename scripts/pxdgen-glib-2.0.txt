@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The glib-2.0 tree written by "ninja pxdgen" to <build>/pyqemu/glib-2.0
+# (scripts/pxdgen-gen.py --library).  One "key=value" per line:
+#
+#   class     compile class (pxdgen_classes in meson.build) whose anchor
+#             provides the flags and the include directories
+#   umbrella  header giving the member headers their include context,
+#             relative to a glib include directory
+#   header    member header to generate; only these become .pxd files,
+#             plus any header a generated file cimports
+#   define    extra define for the member parses
+#   exclude   header never generated
+#
+# The tree holds the host glib API.  QEMU's API floor (GLIB_VERSION_2_66
+# and the poisoned names in include/glib-compat.h) is enforced where
+# the generated C is compiled, with "-include qemu/osdep.h" first.
+#
+# The member list is limited to the glib headers the qemu Cython files
+# and the generated QEMU pxds they consume use: glib/gslist.h and the
+# gtypes.h scalar and callback types (gpointer, gconstpointer, gint,
+# guint, gboolean, GCompareFunc, GCompareDataFunc, GDestroyNotify) that
+# the GSList wrapper needs, the glib types that the generated QEMU .pxd
+# files pass around (GList, GQueue, GHashTable, GHashTableIter, GArray,
+# GPtrArray, GByteArray, GMainContext, GSource, GSourceFunc,
+# GIOCondition), and gmodule.h.  Add a header here when the bindings
+# start using another part of glib.
+
+class=common
+
+umbrella=glib.h
+umbrella=gmodule.h
+define=__GLIB_H_INSIDE__
+# No include guard; valid only inside glib.h
+exclude=glib/glib-autocleanups.h
+
+header=glib/gtypes.h
+header=glib/gslist.h
+header=glib/glist.h
+header=glib/gqueue.h
+header=glib/ghash.h
+header=glib/garray.h
+header=glib/gmain.h
+header=gmodule.h

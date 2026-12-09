@@ -11,6 +11,9 @@ evidence are in
 - `declcheck.py` checks the tree against a single libclang parse of
   each umbrella in its real context. Every named declaration must be in
   its file's pxd, and the pxd must declare no unexpected function.
+  `--header` (added by U97, repeatable) limits the expected files to
+  those members, for the library mode's filtered tree. Without it the
+  check is unchanged.
 
 Neither script writes to the pxdgen fork, the QEMU sources or the build
 tree. Outputs go only to the directories you pass in.

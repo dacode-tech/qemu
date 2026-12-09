@@ -34,6 +34,9 @@ ap.add_argument('--class', dest='cls',
 ap.add_argument('--umbrella', action='append', required=True)
 ap.add_argument('--define', action='append', default=[])
 ap.add_argument('--exclude', action='append', default=[])
+# qemu:U97: with --header, only these headers are expected in the tree
+# (the library-mode output filter); without it the check is unchanged.
+ap.add_argument('--header', action='append', default=[])
 args = ap.parse_args()
 
 # Do not leave a __pycache__ in the QEMU scripts directory
@@ -85,7 +88,7 @@ for u in args.umbrella:
         if root is None:
             continue
         rel = os.path.relpath(f, root)
-        if rel in args.exclude:
+        if rel in args.exclude or (args.header and rel not in args.header):
             continue
         if kind in ('record', 'enum') and 'unnamed' in c.spelling:
             continue

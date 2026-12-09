@@ -11,6 +11,9 @@
 # directories as the code that uses it.  The optional flag "defines"
 # also makes pxdgen write the header's macros (pxdgen -f defines).
 #
+# With --library, a tree for an external library (glib) is generated
+# instead; see main_library().
+#
 # pxdgen is run as a separate program; nothing from it is imported here.
 
 import argparse
@@ -233,7 +236,10 @@ def run_pxdgen(args, header, flag, flags, resdir, outdir):
     for a in clang_args:
         cmd.append('--clang-arg=' + a)
     cmd += ['-o', outdir, os.path.join(args.source_root, header)]
+    run_cmd(cmd, header, outdir)
 
+
+def run_cmd(cmd, header, outdir):
     env = dict(os.environ, PYTHONHASHSEED='0', PYTHONDONTWRITEBYTECODE='1')
     p = subprocess.run(cmd, cwd=outdir, env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, universal_newlines=True,
@@ -250,6 +256,186 @@ def run_pxdgen(args, header, flag, flags, resdir, outdir):
         sys.stderr.write(p.stderr)
 
 
+# Keys of a --library spec file; all but class can be repeated
+SPEC_KEYS = ('umbrella', 'header', 'define', 'exclude', 'class')
+CIMPORT = re.compile(r'^\s*(?:from\s+([\w.]+)\s+cimport\b|cimport\s+([\w.]+))')
+
+
+def parse_spec(path):
+    spec = {k: [] for k in SPEC_KEYS}
+    with open(path, encoding='utf-8') as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            key, _, value = (s.strip() for s in line.partition('='))
+            if key not in spec or not value:
+                error(f'{path}:{n}: expected KEY=VALUE, KEY one of '
+                      f'{", ".join(SPEC_KEYS)}')
+            if value not in spec[key]:
+                spec[key].append(value)
+    for key in ('umbrella', 'header'):
+        if not spec[key]:
+            error(f'{path}: no {key}')
+    if len(spec['class']) != 1:
+        error(f'{path}: expected one class')
+    for header in spec['header']:
+        if header in spec['exclude']:
+            error(f'{path}: {header} is both a header and excluded')
+    return spec
+
+
+def under(path, root):
+    return path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def include_walk(clang, base, umbrellas):
+    """Files reached by the umbrellas and their forced includes.
+
+    For each umbrella U, clang -H lists every file U reaches, in first-
+    inclusion order.  A file H is later parsed as the main file with
+    the earlier siblings of H and of each of its ancestors force-
+    included, in the same order: the context U gives H, minus any text
+    of H's ancestors before their #include line.  An ancestor is never
+    forced, so a "#pragma once" main file is not re-entered, and a
+    forced file brings its own subtree, so a header without an include
+    guard is not included twice.  A file reached by several umbrellas
+    gets the context of the first.
+
+    Return the files in first-inclusion order and, for each, the files
+    to force-include."""
+    order, forced_by = [], {}
+    for umbrella in umbrellas:
+        p = subprocess.run([clang, '-x', 'c', '-fsyntax-only', '-H'] +
+                           base + [umbrella], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True,
+                           check=False)
+        if p.returncode != 0:
+            error(f'clang -H failed on {umbrella}:\n{p.stderr}')
+        if umbrella not in forced_by:
+            forced_by[umbrella] = []
+            order.append(umbrella)
+        seen, stack, within = [umbrella], [], {}
+        for line in p.stderr.splitlines():
+            m = re.match(r'^(\.+) (.*)$', line)
+            if not m:
+                continue
+            depth, path = len(m.group(1)), os.path.normpath(m.group(2))
+            del stack[depth - 1:]
+            if path not in seen:
+                if path not in forced_by:
+                    forced_by[path] = [s for s in seen[1:]
+                                       if s not in stack and
+                                       within[s] <= set(stack)]
+                    order.append(path)
+                within[path] = set(stack)
+                seen.append(path)
+            stack.append(path)
+    return order, forced_by
+
+
+def main_library(args, classes, compdb, resdir):
+    """Generate the pxd tree of an external library.
+
+    The spec names the anchor class whose compile_commands.json entry
+    provides the flags, the umbrella headers that give the library
+    headers their include context, the member headers to generate (the
+    output filter), extra defines and headers never to generate.
+
+    The roots are the anchor's include directories outside the source
+    and build trees that the umbrellas reach.  Each member header is
+    parsed in pxdgen file mode in the context its first umbrella gives
+    it (see include_walk()).  A header that is cimported by a generated
+    pxd and maps to a file of the tree is generated too.  A member that
+    only has macros produces no file; any clang error fails the run."""
+    spec = parse_spec(args.spec)
+    cls = spec['class'][0]
+    if cls not in classes:
+        error(f'{args.spec}: unknown class {cls}')
+    includes, defines, clang_args = compdb.flags(cls, classes[cls],
+                                                 args.source_root)
+    ext = [p for o in INCLUDE_ORDER for p in includes[o]
+           if not under(p, args.source_root) and
+           not under(p, args.build_root)]
+    clang = os.path.join(os.path.dirname(os.path.normpath(args.libclang)),
+                         'bin', 'clang')
+    if not os.access(clang, os.X_OK):
+        error(f'{clang} not found; it is used to list the umbrella includes')
+
+    umbrellas = []
+    for name in spec['umbrella']:
+        path = next((os.path.join(r, name) for r in ext
+                     if os.path.isfile(os.path.join(r, name))), None)
+        if path is None:
+            error(f'{args.spec}: umbrella {name} not found in {ext}')
+        umbrellas.append(path)
+    base = []
+    for opt in INCLUDE_ORDER:
+        for path in includes[opt]:
+            base += [opt, path]
+    base += ['-D' + d for d in defines] + clang_args
+    order, forced_by = include_walk(clang, base, umbrellas)
+    roots = [r for r in ext if any(under(p, r) for p in order)]
+
+    def rel(path):
+        root = max((r for r in roots if under(path, r)), key=len,
+                   default=None)
+        return os.path.relpath(path, root) if root else None
+
+    reached = {rel(p): p for p in order if rel(p) is not None}
+    modules = {os.path.splitext(r)[0].replace('-', '_').replace('/', '.'): r
+               for r in reached}
+    tops = {m.split('.')[0] for m in modules}
+    for header in spec['header']:
+        if header not in reached:
+            error(f'{args.spec}: {header} is not reached by the umbrellas')
+
+    def cmd_for(header, out):
+        path = reached[header]
+        cmd = [args.pxdgen, '-L', args.libclang, '-x', 'c', '-j', '1',
+               '-p', roots[0]]
+        for r in roots:
+            cmd += ['-P', r]
+        for opt in INCLUDE_ORDER:
+            for p in includes[opt]:
+                cmd += ['-I', p]
+        cmd += ['-I', resdir]
+        for d in defines + spec['define']:
+            cmd += ['-D', d]
+        for prev in forced_by[path]:
+            if rel(prev) is not None:
+                cmd += ['-i', rel(prev)]
+        for a in clang_args:
+            cmd.append('--clang-arg=' + a)
+        return cmd + ['-o', out, path]
+
+    with staging(args.output_dir) as (stage, tree):
+        todo, done = list(spec['header']), []
+        while todo:
+            header = todo.pop(0)
+            if header in done:
+                continue
+            done.append(header)
+            out = os.path.join(stage, str(len(done)))
+            os.makedirs(out)
+            run_cmd(cmd_for(header, out), header, out)
+            for f in collect(header, out, tree, allow_empty=True):
+                with open(os.path.join(tree, f), encoding='utf-8') as fh:
+                    # A tree file a generated pxd cimports is generated
+                    # too; D15's local re-declarations do not today.
+                    for line in fh:
+                        m = CIMPORT.match(line)
+                        module = m and (m.group(1) or m.group(2))
+                        if not module or module.split('.')[0] not in tops:
+                            continue
+                        need = modules.get(module)
+                        if need is None or need in spec['exclude']:
+                            error(f'{f} cimports {module}, which is not '
+                                  'a generated file of the tree')
+                        todo.append(need)
+        install(tree, stage, args.output_dir, args.stamp)
+
+
 def main():
     ap = argparse.ArgumentParser(
         description='Generate Cython .pxd files with pxdgen')
@@ -258,11 +444,15 @@ def main():
                     help='directory containing libclang')
     ap.add_argument('--compdb', required=True,
                     help='compile_commands.json')
-    ap.add_argument('--manifest', required=True,
-                    help='header=class[,flag] manifest')
+    ap.add_argument('--manifest',
+                    help='header=class[,flag] manifest (QEMU headers)')
+    ap.add_argument('--library',
+                    help='name of an external library tree (needs --spec)')
+    ap.add_argument('--spec',
+                    help='key=value specification of the --library tree')
     ap.add_argument('--source-root', required=True)
     ap.add_argument('--build-root', required=True)
-    ap.add_argument('--arch', required=True,
+    ap.add_argument('--arch',
                     help='target base architecture (target/ARCH/ headers)')
     ap.add_argument('--class', dest='classes', action='append', default=[],
                     metavar='NAME=ANCHOR[,+DEF][,!DEF]')
@@ -275,9 +465,17 @@ def main():
     args.build_root = os.path.abspath(args.build_root)
     if not os.path.isabs(args.libclang):
         error(f'--libclang must be an absolute path: {args.libclang}')
+    if args.library:
+        if not args.spec or args.manifest or args.arch:
+            error('--library needs --spec and takes no --manifest or --arch')
+    elif not args.manifest or not args.arch or args.spec:
+        error('--manifest and --arch are required without --library')
     classes = dict(parse_class(c) for c in args.classes)
     compdb = CompDB(args.compdb)
     resdir = resource_dir(args.libclang)
+    if args.library:
+        main_library(args, classes, compdb, resdir)
+        return
 
     target_dir = 'target/' + args.arch + '/'
     headers = []
@@ -291,15 +489,7 @@ def main():
             error(f'{header}: unknown flag {flag}')
         headers.append((header, cls, flag))
 
-    parent = os.path.dirname(os.path.abspath(args.output_dir)) or '.'
-    os.makedirs(parent, exist_ok=True)
-    # Remove the staging directory when ninja is interrupted
-    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
-    stage = tempfile.mkdtemp(
-        prefix='.' + os.path.basename(args.output_dir) + '-', dir=parent)
-    try:
-        tree = os.path.join(stage, 'tree')
-        os.makedirs(tree)
+    with staging(args.output_dir) as (stage, tree):
         for n, (header, cls, flag) in enumerate(headers):
             flags = compdb.flags(cls, classes[cls], args.source_root)
             out = os.path.join(stage, str(n))
@@ -307,13 +497,28 @@ def main():
             run_pxdgen(args, header, flag, flags, resdir, out)
             collect(header, out, tree)
         install(tree, stage, args.output_dir, args.stamp)
+
+
+@contextlib.contextmanager
+def staging(output_dir):
+    """A staging directory beside output_dir, holding an empty tree."""
+    parent = os.path.dirname(os.path.abspath(output_dir)) or '.'
+    os.makedirs(parent, exist_ok=True)
+    # Remove the staging directory when ninja is interrupted
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
+    stage = tempfile.mkdtemp(
+        prefix='.' + os.path.basename(output_dir) + '-', dir=parent)
+    try:
+        tree = os.path.join(stage, 'tree')
+        os.makedirs(tree)
+        yield stage, tree
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def collect(header, out, tree):
-    """Move one header's output into the tree."""
-    produced = 0
+def collect(header, out, tree, allow_empty=False):
+    """Move one header's output into the tree; return the files moved."""
+    produced = []
     for d, _, files in os.walk(out):
         for f in files:
             rel = os.path.relpath(os.path.join(d, f), out)
@@ -322,9 +527,10 @@ def collect(header, out, tree):
                 error(f'{header}: {rel} already generated')
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.rename(os.path.join(d, f), dst)
-            produced += 1
-    if not produced:
+            produced.append(rel)
+    if not produced and not allow_empty:
         error(f'pxdgen wrote nothing for {header}')
+    return produced
 
 
 @contextlib.contextmanager
