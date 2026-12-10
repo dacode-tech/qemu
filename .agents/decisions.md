@@ -325,6 +325,8 @@ C and the Python exception boundary is one hook. M2 (Python
 taken now.
 On sign-off: U13/U16 add the hook and the high-level object model; U24
 constructs the IR-built machine through it.
+Work order note (D25, signed 2026-12-10): the M1 hook is U16; U13
+stays low-level-only.
 
 ## D21 — External port model and GPIO/analog bridge
 Store: qemu:D21
@@ -379,6 +381,19 @@ the 64-bit mask are part of the proof; the fork change gets a new pin.
 On sign-off: U64 lands the typed-const fork change, the s22 fixture and
 the contract text; E5/U22 records the SVD cross-check (U105). Follow-ups:
 U106 (real headers), U107 (F8b), U108 (named anon enum).
+
+## D25 — D20 work order: M1 hook ownership
+Store: qemu:D25
+Signed: 2026-12-10, user
+Resolution: U16. The D20/M1 generic machine type and its registered
+construction hook are implemented with the high-level object model in
+U16 (the adoption plan's stage 3), not in the U13 low-level surface.
+U13 stays hook-free: its object/qdev wrappers are usable without the
+BQL until the hook supplies one, and the L3 wrappers stay guard-checked
+until then.
+On sign-off: U16 adds the generic machine type, the registered hook and
+the BQL/phase context; U112 exercises every L3 wrapper under that hook.
+D20's "U13/U16" work-order wording is read as U16.
 
 Format for a signed decision:
 
