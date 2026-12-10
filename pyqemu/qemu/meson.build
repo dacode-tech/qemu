@@ -17,10 +17,176 @@
 
 pyqemu_glib = 'glib-2.0'
 pyqemu_extensions = {}
+
+pyqemu_ext_targets = {}
 foreach target, info : pyqemu_targets
-  if target not in pxdgen_target_trees
-    continue
+  if target in pxdgen_target_trees
+    pyqemu_ext_targets += {target: info}
   endif
+endforeach
+
+# The shared core (D23): libpyqemu-core.so holds one copy of the
+# target-independent QEMU code that every extension links.  The objects
+# of common_all and libsystem are selected per target by its Kconfig, so
+# the core takes the ones every built target uses and each extension
+# keeps the rest of its own selection; the process then registers the
+# same QOM types as the target's qemu-system binary.
+pyqemu_shared = {'common': [], 'system': []}
+pyqemu_rest = {}
+foreach kind : ['common', 'system']
+  first = true
+  foreach target, info : pyqemu_ext_targets
+    if first
+      pyqemu_shared += {kind: info[kind + '_sources']}
+      first = false
+    else
+      shared = []
+      foreach src : info[kind + '_sources']
+        if src in pyqemu_shared[kind]
+          shared += src
+        endif
+      endforeach
+      pyqemu_shared += {kind: shared}
+    endif
+  endforeach
+endforeach
+foreach target, info : pyqemu_ext_targets
+  rest = {'common': [], 'system': []}
+  foreach kind : ['common', 'system']
+    foreach src : info[kind + '_sources']
+      if src not in pyqemu_shared[kind]
+        rest += {kind: rest[kind] + [src]}
+      endif
+    endforeach
+  endforeach
+  pyqemu_rest += {target: rest}
+endforeach
+
+# libqemuutil without stub_ss: the stubs define fallbacks for code that
+# a system emulator links for real (stubs/cpus-queue.c, iothread-lock.c,
+# ...).  Static links take them only for symbols nothing else defines;
+# in a shared core they would be a second definition of live state.
+# They go into this archive instead, linked without --whole-archive by
+# each extension, after the core.
+pyqemu_stubs = static_library('pyqemu-stubs',
+  objects: libqemuutil.extract_objects(stub_ss.sources()),
+  pic: true,
+  build_by_default: false)
+
+# The core's objects, collected in one archive so that the symbol policy
+# script and the core link see the same set.
+# The libraries are taken as objects, not with link_whole, because
+# libio links libqemuutil, stubs included, and link_whole would carry
+# libqemuutil.a into the core's link line.
+pyqemu_core_objects = [libqemuutil.extract_objects(util_ss.sources()),
+                       common_all.extract_objects(pyqemu_shared['common']),
+                       libsystem.extract_objects(pyqemu_shared['system'])]
+foreach lib : [libqom, libevent_loop_base, libauthz, libcrypto, libio,
+               libmigration, libblock, libblockdev, libqmp, libchardev,
+               libhwcore, libaudio, libui]
+  pyqemu_core_objects += lib.extract_all_objects(recursive: false)
+endforeach
+pyqemu_core_objs = static_library('pyqemu-core-objs',
+  objects: pyqemu_core_objects,
+  pic: true,
+  build_by_default: false)
+
+pyqemu_core_deps = []
+foreach dep : util_ss.dependencies() + [libm, threads, glib, socket, malloc,
+                                         rt, pixman, opengl]
+  pyqemu_core_deps += dep
+endforeach
+foreach target, info : pyqemu_ext_targets
+  foreach dep : info['deps']
+    pyqemu_core_deps += dep.partial_dependency(compile_args: true,
+                                               includes: true,
+                                               link_args: true)
+  endforeach
+endforeach
+
+# The export policy (D23).  The QEMU objects are compiled with default
+# visibility, and they are shared with the qemu-system-* binaries, so
+# the policy is applied at link time: a generated version script makes
+# every symbol local except the ones the extensions reference
+# (pyqemu-symbols.py), and -Bsymbolic binds the core's own references
+# inside the core, so nothing loaded earlier in the process (libpython,
+# another library) can interpose a QEMU function.  libfdt, libvduse and
+# libvhost-user are linked whole and are part of the defined set, so an
+# extension that references them finds them exported by the core.  The
+# top-level meson.build builds this directory only on ELF hosts with a
+# GNU-compatible linker and nm (pyqemu_nm).
+pyqemu_symbols = find_program('pyqemu-symbols.py')
+pyqemu_core_users = [pyqemu_stubs]
+foreach target, info : pyqemu_ext_targets
+  pyqemu_core_users += info['stubs']
+endforeach
+
+# The Cython glue of each extension, compiled before any link so that
+# the core's symbol policy sees what the bindings call.
+pyqemu_glue = {}
+pyqemu_target_objs = {}
+foreach target, info : pyqemu_ext_targets
+  module = '_qemu_' + info['name']
+  link_deps = []
+  foreach dep : info['deps']
+    link_deps += dep.partial_dependency(compile_args: true, includes: true)
+  endforeach
+  glue = static_library('pyqemu-' + target + '-glue',
+    files('_qemu.pyx', 'target-select.c'),
+    # the generated trees are cimported, so they are built first
+    pxdgen_target_trees[target], pxdgen_library_trees[pyqemu_glib], genh,
+    cython_args: ['--module-name', 'qemu.' + module,
+                  '-I', meson.project_build_root() / 'pxd' / target,
+                  '-I', meson.project_build_root() / 'pyqemu' / pyqemu_glib],
+    # qemu/osdep.h comes first in every C file, including Cython's output
+    c_args: ['-include', 'qemu/osdep.h',
+             '-DPYQEMU_TARGET_NAME="' + info['name'] + '"'],
+    dependencies: link_deps + [python.dependency()],
+    pic: true,
+    build_by_default: false)
+
+  # The per-target state: the target's own qemu-<target> objects
+  # (target-info-def.c, translators), common_<arch>/system_<arch> and the
+  # common_all/libsystem objects that are not in the core.
+  objs = static_library('pyqemu-' + target + '-objs',
+    objects: [info['lib'].extract_all_objects(recursive: false),
+              common_all.extract_objects(pyqemu_rest[target]['common']),
+              libsystem.extract_objects(pyqemu_rest[target]['system'])] +
+             info['arch_objects'],
+    pic: true,
+    build_by_default: false)
+  pyqemu_glue += {target: glue}
+  pyqemu_target_objs += {target: objs}
+  pyqemu_core_users += [glue, objs]
+endforeach
+
+pyqemu_core_whole = libfdt_libs + libvduse_libs + vhost_user_libs
+pyqemu_core_map = custom_target('pyqemu-core.map',
+  output: 'pyqemu-core.map',
+  command: [pyqemu_symbols, '--nm', pyqemu_nm, '--output', '@OUTPUT@',
+            '--defined', pyqemu_core_objs] + pyqemu_core_whole +
+           ['--users'] + pyqemu_core_users,
+  build_by_default: false)
+
+pyqemu_core = shared_library('pyqemu-core',
+  files('main-shim.c'),
+  link_whole: [pyqemu_core_objs] + pyqemu_core_whole,
+  dependencies: pyqemu_core_deps,
+  # The core leaves two kinds of symbols to the extension: the per-arch
+  # functions that common code calls (arm_set_cpu_on, gicv3_cpuif_update,
+  # qmp_query_gic_capabilities, ...) and the ones that only a stub
+  # defines when the target lacks the real code (kvm_allowed, ...).  It
+  # is linked with undefined symbols, and the extension's link binds
+  # them, one target per process (tests/pyqemu/check_symbols.py).
+  override_options: ['b_lundef=false'],
+  link_args: ['-Wl,--version-script=' + pyqemu_core_map.full_path(),
+              '-Wl,-Bsymbolic'],
+  link_depends: pyqemu_core_map,
+  build_by_default: false,
+  install: false)
+alias_target('pyqemu-core', pyqemu_core)
+
+foreach target, info : pyqemu_ext_targets
   module = '_qemu_' + info['name']
 
   # The QEMU objects are linked from the archives below; keep only the
@@ -28,26 +194,41 @@ foreach target, info : pyqemu_targets
   link_deps = []
   foreach dep : info['deps']
     link_deps += dep.partial_dependency(compile_args: true, includes: true,
-                                        link_args: true, links: true)
+                                        link_args: true)
   endforeach
 
+  stubs = info['stubs'] + [pyqemu_stubs]
+  # The extension exports PyInit_<module> and what the core calls back;
+  # the .syms file makes the link resolve the core's undefined symbols
+  # from the stubs when the target does not define them.
+  ext_map = custom_target('pyqemu-' + target + '.map',
+    output: ['pyqemu-' + target + '.map', 'pyqemu-' + target + '.syms'],
+    command: [pyqemu_symbols, '--nm', pyqemu_nm, '--output', '@OUTPUT0@',
+              '--name', 'PyInit_' + module,
+              '--defined', pyqemu_glue[target], pyqemu_target_objs[target]] +
+             stubs + ['--users', pyqemu_core_objs,
+                      '--force-output', '@OUTPUT1@', '--force-from'] + stubs,
+    build_by_default: false)
+
   ext = python.extension_module(module,
-    files('_qemu.pyx', 'main-shim.c'),
-    # the generated trees are cimported, so they are built first
-    pxdgen_target_trees[target], pxdgen_library_trees[pyqemu_glib], genh,
-    cython_args: ['--module-name', 'qemu.' + module,
-                  '-I', meson.project_build_root() / 'pxd' / target,
-                  '-I', meson.project_build_root() / 'pyqemu' / pyqemu_glib],
-    # qemu/osdep.h comes first in every C file, including Cython's output
-    c_args: ['-include', 'qemu/osdep.h'],
-    link_whole: [libqom, libauthz, libblock, libblockdev, libcrypto, libio,
-                 libmigration, info['lib'], libhwcore, libchardev,
-                 libevent_loop_base, libqmp, libui, libaudio],
-    link_with: [common_all, libqemuutil] + libfdt_libs + libvduse_libs +
-               vhost_user_libs,
+    link_whole: [pyqemu_glue[target], pyqemu_target_objs[target]],
+    # the stubs last, after the core: only for what nothing defines
+    link_with: [pyqemu_core] + stubs,
     dependencies: link_deps + [python.dependency()],
+    # -Bsymbolic as in the core: the extension's references to its own
+    # exports (the back-references of the core) bind inside it.
+    link_args: ['-Wl,--version-script=' + ext_map[0].full_path(),
+                '-Wl,-Bsymbolic', '@' + ext_map[1].full_path()],
+    link_depends: [ext_map[0], ext_map[1]],
     build_by_default: false,
     install: false)
-  pyqemu_extensions += {target: {'module': 'qemu.' + module, 'ext': ext}}
+  pyqemu_extensions += {target: {
+    'module': 'qemu.' + module,
+    'name': info['name'],
+    'ext': ext,
+    # for the symbol check (tests/pyqemu/check_symbols.py)
+    'objs': [pyqemu_glue[target], pyqemu_target_objs[target]],
+    'stubs': stubs,
+  }}
   alias_target('pyqemu-' + target, ext)
 endforeach

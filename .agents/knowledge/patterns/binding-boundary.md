@@ -1,7 +1,8 @@
 # Binding module boundary and shared-library split
 
-Store: `qemu:U11` · Epic: E3 · Decision: D17 signed 2026-12-09 · Status:
-user-reviewed 2026-12-09.
+Store: `qemu:U11` · Epic: E3 · Decision: D17 signed 2026-12-09, D23
+(C1) signed 2026-12-09 and amended with the process-model guard ·
+Status: user-reviewed 2026-12-09; U33 sections updated 2026-12-10.
 
 ## When to use
 
@@ -31,7 +32,8 @@ It records the module boundary chosen by D17 and the evidence from
 ## Inputs
 
 - `e23d22d143` (U51): `python_bindings`, PIC archives, `qemu-libs`, the
-  whole/no-whole link proof, `qemu_main` supplied by the extension.
+  whole/no-whole link proof, `qemu_main` supplied by the extension
+  (historical: since U33 the shared core defines it).
 - `d228c19a70` (U97) and the U63 survey: the consumer-scoped glib tree
   at `<build>/pyqemu/glib-2.0`, the `arch_deps` link set, the
   stub/poison proof, D16.
@@ -85,17 +87,20 @@ close (the contract's first-binding reach). The L3 construction surface
 (qdev/sysbus/irq/clock/chardev/`unimp`) is added by U13 and U5's M1
 hook, not by U12.
 
-The extension must supply the C `qemu_main` symbol that the linked QEMU
-code expects (U51's link proof stubs it). Do not reuse the qemu-old
-prototype's `cpdef public int qemu_main()` shape: it collides by name
-with QEMU's `extern int (*qemu_main)(void)` declaration (U1 note). Keep
-the Python-visible init entry point under a distinct name (for example
-`pyqemu_init`) and define `qemu_main` only with QEMU's exact signature
-where the linked object needs it.
+The C `qemu_main` symbol that the linked QEMU code (GTK/SDL displays)
+expects is defined in the shared core since U33
+(`pyqemu/qemu/main-shim.c`, linked into `libpyqemu-core.so` next to its
+users); historically (U51/U12) the extension supplied it. Do not reuse
+the qemu-old prototype's `cpdef public int qemu_main()` shape: it
+collides by name with QEMU's `extern int (*qemu_main)(void)` declaration
+(U1 note). Keep the Python-visible init entry point under a distinct
+name (for example `pyqemu_init`) and define `qemu_main` only with
+QEMU's exact signature.
 
 ### Link set
 
-Use the U51 split:
+Historical U12 split (option A, one static extension per target; U33
+replaced it with the shared core below):
 
 - **Whole-archive:** qom, authz, block, blockdev, crypto, io, migration,
   qemu-`<target>`, hwcore, chardev, event-loop-base, qmp, qemuui,
@@ -133,6 +138,17 @@ loop per child, signals owned by the child, its own virtual clock and
 icount state. In-process single-machine use is acceptable only if it
 owns the process-level resources above.
 
+**Process-model guard (D23 amended, U33).** One target per process. The
+first imported `qemu._qemu_<target>` selects its target
+(`pyqemu/qemu/target-select.c`, `target_info_qom_set_target_info`).
+Importing a second target's extension raises `ImportError` naming the
+selected target, but that is a diagnostic, not a recovery: the second
+extension's constructors have already registered into the shared core,
+so the process is poisoned. Neither extension may be used afterwards;
+the caller reports the error and exits, and a machine child that hits
+it exits. `tests/pyqemu/one_target.py` reads the first target before
+the second import and touches no QEMU state after it.
+
 ### Shared-library split (D17 option C, U33)
 
 U31's classification:
@@ -149,19 +165,52 @@ U31's classification:
 Option C is therefore code dedup, not in-process multi-machine.
 Viable U33 shapes:
 
-- **C1:** a shared core `.so` plus per-target `.so`, one target selected
-  per process. Needs stub separation (`stub_ss` duplicates `cpus_queue`
-  and the BQL stubs), hidden visibility, guarded registration and an
-  explicit target-info selection.
+- **C1 (selected, D23):** a shared core `.so` plus per-target `.so`,
+  one target selected per process. Needs stub separation (`stub_ss`
+  duplicates `cpus_queue` and the BQL stubs), an export policy, guarded
+  registration and an explicit target-info selection. (The U31 wording
+  "hidden visibility" is historical; U33 applies the policy at link
+  time, see below.)
 - **C2:** one multi-target extension modelled on upstream
   `multi_target_*`; still one target per process.
 - **C3:** stay on A and accept duplicated code.
 
-U33's goal (code dedup vs a later in-process multi-machine track) is the
-open question for the user; in-process multi-machine remains U75 /
-upstream-led. The current hazards: duplicate constructors/types on one
-QOM table, two target-info types, the one-shot `tcg_target_initialized`,
-and ~25k exported symbols without hidden visibility (U31).
+D23 settled U33's goal as code dedup; in-process multi-machine remains
+U75 / upstream-led.
+
+#### As implemented (U33)
+
+- `pyqemu/qemu/meson.build` builds `libpyqemu-core.so` from libqemuutil
+  without `stub_ss`, the TI libraries (qom, event-loop-base, authz,
+  crypto, io, migration, block, blockdev, qmp, chardev, hwcore, audio,
+  ui), the `common_all`/`libsystem` objects that every built target
+  selects, and libfdt/libvduse/libvhost-user linked whole. Each
+  extension links its glue (Cython + `target-select.c`), its own
+  `qemu-<target>` objects, `common_<arch>`/`system_<arch>` objects and
+  the `common_all`/`libsystem` objects only it selects, then the core,
+  then `stubs_<arch>` and a separate `pyqemu-stubs` archive (`stub_ss`).
+- Export policy: the PIC objects are shared with `qemu-system-*`, so
+  instead of `-fvisibility=hidden` the core and each extension get a
+  generated GNU ld version script (`pyqemu/qemu/pyqemu-symbols.py`)
+  plus `-Bsymbolic`. The core exports only what extensions reference
+  (~1.4k of ~27k globals); an extension exports `PyInit_<module>` and
+  the ~120 symbols the core leaves to it (14 per-arch functions such as
+  `arm_set_cpu_on`/`gicv3_cpuif_update`, the rest stubs such as
+  `kvm_allowed`). The core is linked with undefined symbols
+  (`b_lundef=false`); a generated `-Wl,-u` @file makes the extension
+  link pull those stubs, real definitions first.
+- ELF + GNU-compatible linker (ld.bfd/gold/lld/mold) and `nm` are hard
+  requirements; elsewhere the top-level `meson.build` warns and does not
+  build the extension.
+- Registration: each process registers the same QOM types as its
+  `qemu-system-<target>`; `tests/pyqemu/qom_init.py` checks no
+  duplicate and the machine class count (arm 96, aarch64 110 = the
+  `-machine help` list without alias lines).
+- `tcg_target_initialized` is untouched: one target per process.
+- Tests (`--suite pyqemu`): `pyqemu-smoke-<t>`, `pyqemu-symbols-<t>`
+  (`tests/pyqemu/check_symbols.py`: exports, cross duplicates, no stub
+  member in the core objects, back-references), `pyqemu-qom-init-<t>`,
+  `pyqemu-one-target-<a>-<b>`.
 
 ### Ownership and errors
 
@@ -174,8 +223,8 @@ layer (D11) must:
 - not expose `error_fatal`/`error_abort`/`exit()` to Python;
 - keep a process-level guard against a second machine/init.
 
-The wrapper is U13/U16-U19 work, not U12. U12 proves the link, the pxd
-tree, the glib floor and the `qemu_main`/symbol split.
+The wrapper is U13/U16-U19 work, not U12. U12 proved the link, the pxd
+tree and the glib floor; U33 the shared core and symbol split.
 
 ## Verification
 
@@ -196,9 +245,12 @@ in the parent that may fork later.
 
 ## Open items
 
-- U33's goal is code dedup (C1/C2); in-process multi-machine stays
-  U75/upstream. The U31 inventory supplies the shareable-vs-per-target
-  set.
+- U33 (C1) follow-ups: MAINTAINERS entries for `pyqemu/` stay a
+  fork-only follow-up; the arm-only `libsystem` objects in the core
+  (arm_gicv3*, imx6_src, iotkit-sysctl) could move to the extensions to
+  drop the 14 per-arch back-references; non-ELF hosts are unsupported;
+  the machine-class counts in `tests/pyqemu/meson.build` follow the
+  Kconfig defaults. In-process multi-machine stays U75/upstream.
 - The U5 machine-construction and DTS decisions are D18-D22 (signed
   2026-12-09); U12 does not depend on them.
 
@@ -208,6 +260,7 @@ in the parent that may fork later.
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — U5 draft
 - [`pxdgen-contract.md`](pxdgen-contract.md) — first-binding reach and D11
 - [`pxdgen-external-libraries.md`](pxdgen-external-libraries.md) — glib tree and link set
-- `.agents/decisions.md` — D1, D2, D11, D13, D16, D17
+- `.agents/decisions.md` — D1, D2, D11, D13, D16, D17, D23
 - `.agents/handover/E3.md` — U51/U12 context
-- `meson.build` — `python_bindings`, `qemu-libs`
+- `meson.build` — `python_bindings`, `qemu-libs`, `pyqemu_targets`
+- `pyqemu/qemu/meson.build` — shared core, extensions, symbol policy

@@ -4546,10 +4546,32 @@ foreach target : target_dirs
 
   if python_bindings and target_type == 'system'
     qemu_system_libs += lib
+    # The shared core of the extensions (D23, pyqemu/qemu/meson.build)
+    # takes the target-independent common_all and libsystem objects that
+    # every target uses; the extension takes the rest of this target.
+    pyqemu_arch_objects = []
+    if target_base_arch in target_common_arch_libs
+      pyqemu_src = target_common_arch[target_base_arch].apply(
+        config_target, strict: false)
+      pyqemu_arch_objects += \
+        target_common_arch_libs[target_base_arch].extract_objects(
+          pyqemu_src.sources())
+    endif
+    if target_base_arch in target_common_system_arch_libs
+      pyqemu_src = target_common_system_arch[target_base_arch].apply(
+        config_target, strict: false)
+      pyqemu_arch_objects += \
+        target_common_system_arch_libs[target_base_arch].extract_objects(
+          pyqemu_src.sources())
+    endif
     pyqemu_targets += {target: {
       'name': target_name,
       'lib': lib,
       'deps': arch_deps + [target_stubs],
+      'stubs': lib_target_stubs,
+      'common_sources': common_ss.apply(config_target, strict: false).sources(),
+      'system_sources': system_ss.apply(config_target, strict: false).sources(),
+      'arch_objects': pyqemu_arch_objects,
     }}
   endif
 
@@ -4959,10 +4981,27 @@ endif
 # part of the default build.  It is a module for the build machine's
 # Python, so it is not built in a cross build.  See pyqemu/qemu/meson.build
 # for the build, import and test commands.
+#
+# The extensions share libpyqemu-core.so (D23), whose symbol policy uses
+# GNU ld options on ELF: a version script, -Bsymbolic, undefined symbols
+# in the core and -Wl,-u lists generated with nm.  Other hosts and
+# linkers are reported as unsupported rather than built without the
+# policy.
 have_pyqemu = false
+pyqemu_nm = disabler()
 if python_bindings and pxdgen_target_trees.keys().length() > 0
+  pyqemu_nm = find_program('nm', required: false)
+  pyqemu_linker = meson.get_compiler('c').get_linker_id()
   if meson.is_cross_build()
     warning('the Python extension is not built in a cross build')
+  elif host_os in ['darwin', 'windows', 'emscripten'] or \
+       pyqemu_linker not in ['ld.bfd', 'ld.gold', 'ld.lld', 'ld.mold']
+    warning('the Python extension needs an ELF host and a GNU-compatible ' +
+            'linker (ld.bfd, ld.gold, ld.lld or ld.mold), not ' + host_os +
+            ' with ' + pyqemu_linker + '; it is not built')
+  elif not pyqemu_nm.found()
+    warning('nm not found, the Python extension is not built; it ' +
+            'generates the symbol policy of libpyqemu-core.so')
   else
     have_pyqemu = add_languages('cython', native: false, required: false)
     if not have_pyqemu

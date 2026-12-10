@@ -13,10 +13,12 @@
 # - qemu._qemu_<target> is the built extension;
 # - qemu.machine is the source tree's python/qemu/machine.
 #
-# It then runs smoke().
+# It then runs smoke(), which also reports the target that the import
+# selected in the process.
 #
 # Usage: smoke.py --pkgdir <build>/pyqemu --srcdir <src>/python
-#                 --module qemu._qemu_<target> --expect <extension .so>
+#                 --module qemu._qemu_<target> --target <TARGET_NAME>
+#                 --expect <extension .so>
 
 import argparse
 import json
@@ -36,14 +38,19 @@ print(json.dumps({'namespace': getattr(qemu, '__file__', None) is None,
                   'smoke': m.smoke()}))
 '''
 
-EXPECTED = {
-    'error': 'pyqemu smoke',
-    'sorted': [1, 2, 3],
-    # No QOM module init runs in the extension yet: only the types that
-    # qom/object.c registers from its constructor exist.
-    'qom_types': ['interface', 'object'],
-    'machine_classes': 0,
-}
+
+def expected(target):
+    return {
+        'target': target,
+        'error': 'pyqemu smoke',
+        'sorted': [1, 2, 3],
+        # No QOM module init runs in the extension yet: only the types
+        # that qom/object.c registers from its constructor and the
+        # target-info types that the import registers exist.
+        'qom_types': ['interface', 'object', 'target-info',
+                      'target-info-' + target],
+        'machine_classes': 0,
+    }
 
 
 def main():
@@ -51,6 +58,7 @@ def main():
     parser.add_argument('--pkgdir', required=True)
     parser.add_argument('--srcdir', required=True)
     parser.add_argument('--module', required=True)
+    parser.add_argument('--target', required=True)
     parser.add_argument('--expect', required=True)
     args = parser.parse_args()
 
@@ -67,6 +75,7 @@ def main():
     result = json.loads(proc.stdout.splitlines()[-1])
     print(json.dumps(result, indent=2, sort_keys=True))
 
+    want = expected(args.target)
     pkgdir = os.path.realpath(os.path.join(args.pkgdir, 'qemu'))
     srcdir = os.path.realpath(os.path.join(args.srcdir, 'qemu'))
     machine = os.path.join(srcdir, 'machine', '__init__.py')
@@ -78,8 +87,8 @@ def main():
          f'{args.module} loaded from {result["file"]}'),
         (result['machine'] == machine,
          f'qemu.machine loaded from {result["machine"]}'),
-        (result['smoke'] == EXPECTED,
-         f'smoke() returned {result["smoke"]}, expected {EXPECTED}'),
+        (result['smoke'] == want,
+         f'smoke() returned {result["smoke"]}, expected {want}'),
     ]
     failed = [msg for ok, msg in checks if not ok]
     for msg in failed:
