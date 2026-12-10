@@ -31,6 +31,8 @@ import sys
 
 import pytest
 
+import highlevel_build as hb
+
 PKGDIR = os.environ.get('PYQEMU_PKGDIR')
 MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
 TARGET = MODULE.split('_qemu_', 1)[-1]
@@ -634,3 +636,519 @@ def test_spawn_report_errors():
         finally:
             os.close(r)
             os.close(w)
+
+
+def test_devices():
+    # U18: Device, Bus, Clock and the device properties.  The stored
+    # verify: device properties, an unknown property typed.  A CMSDK
+    # APB timer clocked by a machine clock (Q2=A) drives an or-irq, a
+    # PL011 sits next to it, both mapped; then the wiring is read back
+    # through the bus, QOM, the memory and the clocks.
+    out = run_child(r'''
+from pyqemu.board import Device, Bus, Clock
+ext = None
+keep = {}
+
+
+def build(m):
+    global ext
+    ext = sys.modules['qemu._qemu_' + target]
+    hook = {}
+    hook['no_machine_type'] = outcome(Device, 'no-such-device')
+    hook['not_a_device'] = outcome(Device, 'container')
+    hook['abstract'] = outcome(Device, 'sys-bus-device')
+    hook['unknown_prop'] = outcome(Device, 'pl011', nope=1)
+    clk, timer, intc, uart = hb.devices(m)
+    keep.update(clk=clk, timer=timer, intc=intc, uart=uart)
+    hook['timer'] = [timer.type, timer.path, timer.realized,
+                     len(timer.mmio), len(timer.irq_out)]
+    hook['uart'] = [uart.path, uart.props['migrate-clk'],
+                    len(uart.mmio), len(uart.irq_out)]
+    hook['intc'] = [intc.path, intc.props['num-lines']]
+    # properties: typed errors, before C; set before realize only
+    probe = Device('or-irq')
+    props = probe.props
+    try:
+        props['nope'] = 1
+    except KeyError as e:
+        hook['prop_unknown'] = [type(e).__name__,
+                                isinstance(e, ext.QEMUError), e.typename,
+                                e.name]
+    hook['prop_get_unknown'] = outcome(lambda: props['nope'])
+    hook['prop_type'] = outcome(props.__setitem__, 'num-lines', '2')
+    hook['prop_bool_for_int'] = outcome(props.__setitem__, 'num-lines', True)
+    hook['prop_range'] = outcome(props.__setitem__, 'num-lines', 1 << 16)
+    hook['prop_negative'] = outcome(props.__setitem__, 'num-lines', -1)
+    props['num-lines'] = 3
+    hook['prop_set'] = [props['num-lines'], 'num-lines' in props,
+                        'nope' in props]
+    hook['prop_after_realize'] = outcome(uart.props.__setitem__,
+                                         'migrate-clk', True)
+    hook['prop_str_for_bool'] = outcome(Device, 'pl011',
+                                        **{'migrate-clk': 'no'})
+    probe.close()
+    # attach errors
+    hook['attach_again'] = outcome(m.attach, uart)
+    other = Device('pl011')
+    hook['attach_taken_name'] = outcome(m.attach, other, name='uart0')
+    hook['attach_bad_name'] = outcome(m.attach, other, name='a/b')
+    hook['attach_not_device'] = outcome(m.attach, 'pl011')
+    i2c = Device('versatile_i2c')
+    m.attach(i2c)
+    hook['i2c'] = [i2c.path.startswith('/machine/unattached/device['),
+                   i2c.realized]
+    bus = i2c.bus('i2c')
+    hook['child_bus'] = [type(bus).__name__, bus.name, bus.type, bus.path]
+    hook['no_child_bus'] = outcome(i2c.bus, 'nope')
+    sensor = Device('tmp105', address=0x48)
+    hook['sensor_on_sysbus'] = outcome(m.attach, sensor, m.sysbus)
+    hook['sensor_no_bus'] = outcome(m.attach, sensor)
+    hook['sensor_address_range'] = outcome(sensor.props.__setitem__,
+                                           'address', 0x100)
+    m.attach(sensor, bus, name='sensor')
+    hook['bus_devices'] = [d.path for d in bus.devices]
+    hook['sysbus_on_i2c'] = outcome(m.attach, other, bus)
+    other.close()
+    # ports
+    hook['mmio_index'] = outcome(lambda: timer.mmio[1])
+    hook['irq_index'] = outcome(lambda: timer.irq_out[1])
+    hook['mmio_not_sysbus'] = outcome(lambda: intc.mmio)
+    hook['map_again'] = outcome(timer.mmio[0].map, 0x5000_0000)
+    hook['map_overlap'] = outcome(i2c.mmio[0].map, hb.TIMER_BASE + 0x800)
+    # below the timer and the PL011 where they overlap
+    i2c.mmio[0].map(hb.TIMER_BASE + 0x800, priority=-1)
+    hook['mmio'] = [timer.mmio[0].addr, timer.mmio[0].size,
+                    i2c.mmio[0].mapped, i2c.mmio[0].addr]
+    unmapped = Device('pl011')
+    hook['map_unrealized'] = outcome(unmapped.mmio[0].map, 0x5000_0000)
+    unmapped.close()
+    hook['gpio_index'] = outcome(intc.gpio_in, 2)
+    hook['gpio_named'] = outcome(intc.gpio_in, 0, 'nope')
+    hook['irq_bad_line'] = outcome(timer.irq_out[0].connect, intc)
+    # clocks
+    hook['clock_unknown'] = outcome(timer.clock_in, 'nope')
+    hook['clock_out_unknown'] = outcome(timer.clock_out, 'pclk')
+    hook['clock_taken'] = outcome(m.clock, 'sysclk', 1)
+    hook['clock_hz_range'] = outcome(m.clock, 'big', 1 << 32)
+    pclk = timer.clock_in('pclk')
+    hook['clock_connected'] = outcome(pclk.connect, m.clock('c2', 1))
+    hook['clock_driven_write'] = outcome(setattr, pclk, 'hz', 1)
+    hook['clock_not_input'] = outcome(m.clock('c3', 1).connect,
+                                      m.clock('c4', 1))
+    fresh = Device('pl011')
+    fresh.clock_in('clk').connect(m.clock('c5', 1000))
+    hook['clock_connected_twice'] = outcome(fresh.clock_in('clk').connect,
+                                            m.clock('c6', 1))
+    m.attach(fresh)
+    hook['clock_after_realize'] = outcome(fresh.clock_in('clk').connect,
+                                          m.clock('c7', 1))
+    out['hook'] = hook
+
+
+m = Machine.local(target, build)
+timer, intc, uart = keep['timer'], keep['intc'], keep['uart']
+sb = m.sysbus
+out['sysbus'] = [type(sb).__name__, sb.name, sb.path]
+out['sysbus_devices'] = [d.path for d in sb.devices
+                         if not d.path.startswith('/machine/unattached')]
+out['irq'] = ext.object_property_get_str(timer.handle, 'sysbus-irq[0]')
+# CMSDK timer PID0 at 0xfe0 reads 0x22
+out['timer_pid0'] = m.memory.read(hb.TIMER_BASE + 0xfe0, 4).hex()
+# the PL011's IBRD (0x24) is cleared by its reset
+m.memory.write(hb.UART_BASE + 0x24, b'\x05\x00\x00\x00')
+out['ibrd'] = m.memory.read(hb.UART_BASE + 0x24, 4).hex()
+uart.reset()
+out['ibrd_after_reset'] = m.memory.read(hb.UART_BASE + 0x24, 4).hex()
+m.memory.write(hb.UART_BASE + 0x24, b'\x07\x00\x00\x00')
+sb.reset()
+out['ibrd_after_bus_reset'] = m.memory.read(hb.UART_BASE + 0x24, 4).hex()
+pclk = timer.clock_in('pclk')
+uclk = uart.clock_in('clk')
+out['clocks'] = [pclk.hz, pclk.has_source, uclk.hz]
+src = keep['clk']
+out['src'] = [src.path, src.has_source, src.hz]
+src.hz = 50_000_000
+out['propagated'] = [pclk.hz, uclk.hz]
+out['attach_after'] = outcome(m.attach, uart)
+out['device_after'] = outcome(Device, 'pl011')
+out['clock_after'] = outcome(m.clock, 'late', 1)
+out['destroy_after'] = outcome(uart.destroy)
+out['uart_alive'] = uart.realized
+handles = [timer.handle, sb.handle, pclk.handle]
+m.close()
+out['closed'] = [timer.closed, sb.closed, pclk.closed,
+                 [h.released for h in handles]]
+print(json.dumps(out))
+''')
+    assert out == {
+        'hook': {
+            'no_machine_type': 'KeyError',
+            'not_a_device': 'TypeError',
+            'abstract': 'TypeError',
+            'unknown_prop': 'UnknownPropertyError',
+            'timer': ['cmsdk-apb-timer', '/machine/timer0', True, 1, 1],
+            'uart': ['/machine/uart0', False, 1, 6],
+            'intc': ['/machine/intc', 2],
+            'prop_unknown': ['UnknownPropertyError', True, 'or-irq', 'nope'],
+            'prop_get_unknown': 'UnknownPropertyError',
+            'prop_type': 'TypeError',
+            'prop_bool_for_int': 'TypeError',
+            'prop_range': 'ValueError',
+            'prop_negative': 'ValueError',
+            'prop_set': [3, True, False],
+            'prop_after_realize': 'ValueError',
+            'prop_str_for_bool': 'TypeError',
+            'attach_again': 'ValueError',
+            'attach_taken_name': 'ValueError',
+            'attach_bad_name': 'ValueError',
+            'attach_not_device': 'TypeError',
+            'i2c': [True, True],
+            'child_bus': ['Bus', 'i2c', 'i2c-bus',
+                          '/machine/unattached/device[0]/i2c'],
+            'no_child_bus': 'KeyError',
+            'sensor_on_sysbus': 'TypeError',
+            'sensor_no_bus': 'ValueError',
+            'sensor_address_range': 'ValueError',
+            'bus_devices': ['/machine/sensor'],
+            'sysbus_on_i2c': 'TypeError',
+            'mmio_index': 'IndexError',
+            'irq_index': 'IndexError',
+            'mmio_not_sysbus': 'TypeError',
+            'map_again': 'ValueError',
+            'map_overlap': 'ValueError',
+            'mmio': [hb.TIMER_BASE, 0x1000, True, hb.TIMER_BASE + 0x800],
+            'map_unrealized': 'ValueError',
+            'gpio_index': 'IndexError',
+            'gpio_named': 'IndexError',
+            'irq_bad_line': 'TypeError',
+            'clock_unknown': 'KeyError',
+            'clock_out_unknown': 'KeyError',
+            'clock_taken': 'ValueError',
+            'clock_hz_range': 'ValueError',
+            'clock_connected': 'ValueError',
+            'clock_driven_write': 'ValueError',
+            'clock_not_input': 'TypeError',
+            'clock_connected_twice': 'ValueError',
+            'clock_after_realize': 'ValueError',
+        },
+        'sysbus': ['Bus', 'main-system-bus', '/machine/unattached/sysbus'],
+        'sysbus_devices': ['/machine/timer0', '/machine/uart0'],
+        'irq': '/machine/intc/unnamed-gpio-in[0]',
+        'timer_pid0': '22000000',
+        'ibrd': '05000000',
+        'ibrd_after_reset': '00000000',
+        'ibrd_after_bus_reset': '00000000',
+        'clocks': [hb.SYSCLK_HZ, True, hb.SYSCLK_HZ],
+        'src': ['/machine/sysclk', False, hb.SYSCLK_HZ],
+        'propagated': [50_000_000, 50_000_000],
+        'attach_after': 'RuntimeError',
+        'device_after': 'RuntimeError',
+        'clock_after': 'RuntimeError',
+        'destroy_after': 'RuntimeError',
+        'uart_alive': True,
+        'closed': [True, True, True, [True, True, True]],
+    }
+
+
+def test_device_realize_failure():
+    # U18 with U127: a device whose realize fails (a CMSDK timer without
+    # its pclk).  qdev_realize() plugs it into the bus first, and the
+    # bus's reference (bus_add_child()) is dropped only through
+    # call_rcu() when the device leaves the bus: while the hook keeps
+    # the BQL, the RCU thread cannot run, so the count stays one higher
+    # (1 -> 2 for the low-level call, the U127 observation), and is back
+    # to the handle's own reference once the RCU callbacks ran.  Not a
+    # leak: attach neither drops that reference itself nor leaks it.
+    # Machine.attach unparents (and so unplugs) the device before it
+    # raises RealizeError, and D26 makes the failure fatal even though
+    # build catches it.
+    out = run_child(r'''
+from pyqemu.board import Device
+ext = None
+
+
+def state(dev):
+    return [dev.path, dev.realized,
+            ext.qdev_get_parent_bus(dev.handle) is None,
+            ext._refcount(dev.handle)]
+
+
+def build(m):
+    global ext
+    ext = sys.modules['qemu._qemu_' + target]
+    hook = {}
+    hb.devices(m)
+    # the low-level call of U127: QEMU parents it under /unattached
+    # and unparents it again
+    raw = Device('cmsdk-apb-timer')
+    hook['raw_before'] = ext._refcount(raw.handle)
+    sysbus = ext.sysbus_get_default()
+    hook['raw'] = outcome(ext.qdev_realize, raw.handle, sysbus)
+    ext.object_unref(sysbus)
+    hook['raw_after'] = state(raw)
+    ext._drain_call_rcu()
+    hook['raw_drained'] = ext._refcount(raw.handle)
+    hook['raw_poisoned'] = m._construction.poisoned
+    raw.close()
+    # Machine.attach, named: parented by the construction first
+    for name in ('timer1', None):
+        dev = Device('cmsdk-apb-timer')
+        try:
+            m.attach(dev, name=name)
+            hook[str(name)] = 'ok'
+        except ext.QEMUError as e:
+            hook[str(name)] = [type(e).__name__, e.typename, e.path, str(e)]
+        hook[f'{name}_after'] = state(dev)
+        ext._drain_call_rcu()
+        hook[f'{name}_drained'] = ext._refcount(dev.handle)
+        # no retry into a device whose realize failed, even once fixed
+        dev.clock_in('pclk').connect(m.clock(f'retry{name}', 1000))
+        hook[f'{name}_retry'] = [outcome(m.attach, dev, name='timer2'),
+                                 dev.path, dev.realized]
+        dev.close()
+    hook['name_free'] = 'timer1' in m.props
+    hook['sysbus'] = [d.path for d in m.sysbus.devices]
+    hook['poisoned'] = m._construction.poisoned
+    out['hook'] = hook
+
+
+try:
+    Machine.local(target, build)
+    out['result'] = 'ok'
+except Exception as e:
+    out['result'] = [type(e).__name__, isinstance(e, ext.ConstructionError),
+                     type(e.__cause__).__name__, e.__cause__.path]
+out['second_machine'] = outcome(Machine.local, target, hb.cpu_and_ram)
+print(json.dumps(out))
+''')
+    pclk = 'CMSDK APB timer: pclk clock must be connected'
+    assert out == {
+        'hook': {
+            'raw_before': 1,
+            'raw': 'RealizeError',
+            'raw_after': [None, False, True, 2],
+            'raw_drained': 1,
+            'raw_poisoned': False,
+            'timer1': ['RealizeError', 'cmsdk-apb-timer', '/machine/timer1',
+                       pclk],
+            'timer1_after': [None, False, True, 2],
+            'timer1_drained': 1,
+            'timer1_retry': ['ValueError', None, False],
+            'None': ['RealizeError', 'cmsdk-apb-timer', None, pclk],
+            'None_after': [None, False, True, 2],
+            'None_drained': 1,
+            'None_retry': ['ValueError', None, False],
+            'name_free': False,
+            'sysbus': ['/machine/timer0', '/machine/uart0'],
+            'poisoned': True,
+        },
+        'result': ['ConstructionError', True, 'RealizeError',
+                   '/machine/timer1'],
+        'second_machine': 'RuntimeError',
+    }
+
+
+def test_spawn_device_realize_failure():
+    # D26 for a device in a spawned child: reported, exit 1
+    ConstructionError = board().ConstructionError
+    with pytest.raises(ConstructionError) as info:
+        spawn('highlevel_build:failed_attach')
+    err = info.value
+    assert (err.error_type, err.cause, err.exitcode) == (
+        'ConstructionError', 'RealizeError', 1)
+    assert 'pclk clock must be connected' in str(err)
+    assert not any(r in (err.output or '') for r in SANITIZER_REPORTS)
+    with spawn('highlevel_build:devices') as p:
+        names = {x['name'] for x in p.qmp('qom-list', path='/machine')}
+        assert {'timer0', 'intc', 'uart0', 'sysclk'} <= names
+    assert p.exitcode == 0
+    assert not any(r in p.output for r in SANITIZER_REPORTS), p.output
+
+
+def test_device_destroy():
+    # U18: Device.destroy() inside the hook unmaps what its wrapper
+    # mapped, unrealizes, unparents and releases; it refuses, before it
+    # changes anything, while a connected IRQ or another wrapper's MMIO
+    # mapping points at the device.  The machine then reaches
+    # machine-ready (no unrealized device in the tree) and runs a reset.
+    out = run_child(r'''
+from pyqemu.board import Device
+ext = None
+
+
+def build(m):
+    global ext
+    ext = sys.modules['qemu._qemu_' + target]
+    hook = {}
+    clk, timer, intc, uart = hb.devices(m)
+    uart.destroy()
+    hook['uart'] = [uart.closed, outcome(lambda: uart.path),
+                    ext.memory_region_overlap(hb.UART_BASE, 0x1000),
+                    'uart0' in m.props]
+    uart = Device('pl011')
+    m.attach(uart, name='uart0')
+    uart.mmio[0].map(hb.UART_BASE)
+    # the timer's IRQ holds an input line of the or-irq
+    hook['intc_connected'] = outcome(intc.destroy)
+    hook['intc_still'] = [intc.path, intc.realized]
+    timer.irq_out[0].connect(None)
+    intc.destroy()
+    hook['intc'] = [intc.closed, 'intc' in m.props]
+    # a line the wrapper handed out is closed with it; a refused destroy
+    # changes nothing, not even the wrapper's own lines
+    intc2 = Device('or-irq', **{'num-lines': 2})
+    m.attach(intc2)
+    line = intc2.gpio_in(0)
+    held = intc2.gpio_in(1)
+    raw = ext.object_ref(held.handle)
+    hook['line_refused'] = [outcome(intc2.destroy), line.closed,
+                            held.closed, intc2.realized]
+    ext.object_unref(raw)
+    intc2.destroy()
+    hook['line'] = [line.closed, held.closed]
+    # a Bus.devices wrapper is a view: never destroyed or attached
+    other = [d for d in m.sysbus.devices if d.path == '/machine/timer0'][0]
+    hook['view_destroy'] = outcome(other.destroy)
+    hook['view_attach'] = outcome(m.attach, other)
+    # a mapping made through another wrapper is not undone (the second
+    # guard, reached by lifting the view mark)
+    other._view = False
+    hook['other_mapping'] = outcome(other.destroy)
+    other._view = True
+    hook['timer_still'] = [timer.path, timer.mmio[0].mapped]
+    timer.destroy()
+    # the view stays a view once the device is gone (a stale wrapper)
+    hook['stale_attach'] = outcome(m.attach, other)
+    hook['stale_destroy'] = outcome(other.destroy)
+    # the bus's and the old flat views' references go through call_rcu()
+    hook['timer'] = [timer.closed, other.path, other.realized,
+                     ext._refcount(other.handle) > 1]
+    # the destroyed timer's input clock is quiet: a frequency change of
+    # its source does not call into it
+    clk.hz = 1_000_000
+    ext._drain_call_rcu()
+    hook['timer_drained'] = ext._refcount(other.handle)
+    other.close()
+    # a device that was never attached
+    Device('pl011').destroy()
+    out['hook'] = hook
+
+
+m = Machine.local(target, build)
+out['phase'] = m.phase
+out['sysbus'] = [d.path for d in m.sysbus.devices]
+# PL011 PID0 at 0xfe0 reads 0x11; nothing at the timer's address now
+out['uart_pid0'] = m.memory.read(hb.UART_BASE + 0xfe0, 4).hex()
+out['timer_gone'] = outcome(m.memory.read, hb.TIMER_BASE + 0xfe0, 4)
+m.reset()
+m.close()
+print(json.dumps(out))
+''')
+    assert out == {
+        'hook': {
+            'uart': [True, 'ValueError', None, False],
+            'intc_connected': 'RuntimeError',
+            'intc_still': ['/machine/intc', True],
+            'intc': [True, False],
+            'line_refused': ['RuntimeError', False, False, True],
+            'line': [True, True],
+            'view_destroy': 'ValueError',
+            'view_attach': 'ValueError',
+            'other_mapping': 'RuntimeError',
+            'timer_still': ['/machine/timer0', True],
+            'stale_attach': 'ValueError',
+            'stale_destroy': 'ValueError',
+            'timer': [True, None, False, True],
+            'timer_drained': 1,
+        },
+        'phase': 'ready',
+        'sysbus': ['/machine/uart0'],
+        'uart_pid0': '11000000',
+        'timer_gone': 'MemoryAccessError',
+    }
+
+
+def test_device_guards():
+    # U18 review: Device() refuses a CPU type (attach/destroy of one
+    # would abort in QOM, and add_cpu owns the D26 rule); destroy()
+    # refuses an embedded child and a device that provides a bus; only
+    # a source clock of Machine.clock() takes hz=; a refused nested
+    # Machine.local() inside build leaves Device() working.
+    out = run_child(r"""
+from pyqemu.board import Device
+ext = None
+
+
+def build(m):
+    global ext
+    ext = sys.modules['qemu._qemu_' + target]
+    hook = {}
+    hb.cpu_and_ram(m)
+    hook['nested'] = outcome(Machine.local, target, hb.cpu_and_ram)
+    intc = Device('or-irq')
+    m.attach(intc, name='intc')
+    hook['after_nested'] = [intc.path, intc.realized]
+    try:
+        Device(hb.CPU_TYPE)
+        hook['cpu'] = 'ok'
+    except TypeError as e:
+        hook['cpu'] = ['TypeError', str(e)]
+    hook['cpus'] = len(m.cpus)
+    # nor is a CPU wrapped as a Device (attach/destroy never reach it)
+    hook['wrap_cpu'] = outcome(Device._wrap, m, ext.qemu_get_cpu(0))
+    # an SoC part: the GIC is an embedded child of the a15mpcore_priv
+    mpcore = Device('a15mpcore_priv', **{'num-irq': 64})
+    m.attach(mpcore, name='mpcore')
+    gic = [d for d in m.sysbus.devices if d.path == '/machine/mpcore/gic'][0]
+    hook['gic_view'] = [outcome(gic.destroy), outcome(m.attach, gic)]
+    gic._view = False
+    hook['gic_embedded'] = outcome(gic.destroy)
+    gic._view = True
+    hook['gic_alive'] = [gic.path, gic.realized]
+    # a device that provides a bus
+    i2c = Device('versatile_i2c')
+    m.attach(i2c, name='i2c0')
+    hook['bus_provider'] = [outcome(i2c.destroy), i2c.path, i2c.realized]
+    # hz= only on a Machine.clock() source
+    uart = Device('pl011')
+    clk_in = uart.clock_in('clk')
+    hook['input_hz'] = [outcome(setattr, clk_in, 'hz', 1000), clk_in.hz]
+    sysctl = Device('stellaris-sys')
+    clk_out = sysctl.clock_out('SYSCLK')
+    hook['output_hz'] = [outcome(setattr, clk_out, 'hz', 1000), clk_out.hz]
+    src = m.clock('src', 10)
+    src.hz = 20
+    hook['source_hz'] = src.hz
+    clk_in.close()
+    clk_out.close()
+    uart.destroy()
+    sysctl.destroy()
+    out['hook'] = hook
+
+
+m = Machine.local(target, build)
+out['phase'] = m.phase
+out['cpus'] = [c.path for c in m.cpus]
+m.reset()
+m.close()
+print(json.dumps(out))
+""")
+    assert out == {
+        'hook': {
+            'nested': 'RuntimeError',
+            'after_nested': ['/machine/intc', True],
+            'cpu': ['TypeError', "'cortex-a15-arm-cpu' is a CPU type; use "
+                                 "Machine.add_cpu()"],
+            'cpus': 1,
+            'wrap_cpu': 'TypeError',
+            'gic_view': ['ValueError', 'ValueError'],
+            'gic_embedded': 'RuntimeError',
+            'gic_alive': ['/machine/mpcore/gic', True],
+            'bus_provider': ['RuntimeError', '/machine/i2c0', True],
+            'input_hz': ['ValueError', 0],
+            'output_hz': ['ValueError', 0],
+            'source_hz': 20,
+        },
+        'phase': 'ready',
+        'cpus': ['/machine/cpu[0]'],
+    }

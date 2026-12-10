@@ -34,7 +34,8 @@ functions of the same name; there is no high-level object model here.
   in exactly two ways: it adopts the reference that a creating call
   returns (object_new, qdev_new), or it takes a new reference with
   object_ref() on a pointer that QEMU only lends (object_ref,
-  qdev_get_gpio_in[_named], qdev_get_clock_out, sysbus_get_default).
+  qdev_get_gpio_in[_named], qdev_get_clock_out, sysbus_get_default,
+  and the U18 bus, child-device and clock calls).
   A borrowed pointer is never wrapped without its own reference, so
   no handle ever drops a reference it did not take.
 - object_unref(handle) drops the handle's reference and invalidates
@@ -105,6 +106,16 @@ named by its canonical QOM path and resolved in each call, never held
 as a pointer; memory_region_ref() returns a handle on its owner, which
 keeps it alive.  _run_main_loop() runs the main loop with the GIL
 released (P7).
+
+Buses, device wiring and clocks (U18), for pyqemu.board: the bus_*,
+clock_*, qdev_get_child_bus/parent_bus/clock_in and sysbus MMIO/IRQ
+helpers need the BQL; the resets and the MMIO map/unmap also need a
+created machine.  Every bus, clock or line they return is a new
+reference.  A device that leaves a bus (unparented, or a failed
+qdev_realize() that unparents it) loses the bus's reference through
+call_rcu(), so its reference count drops by one only once the RCU
+thread ran, which needs the BQL: while the caller keeps the BQL, the
+count stays one higher (_drain_call_rcu() waits for it, for tests).
 """
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
@@ -175,6 +186,8 @@ cdef extern from "system/memory.h":
         hwaddr addr
     uint64_t memory_region_size(MemoryRegion *mr)
     const char *memory_region_name(const MemoryRegion *mr)
+    void memory_region_del_subregion(MemoryRegion *mr,
+                                     MemoryRegion *subregion)
     MemTxResult address_space_read_c "address_space_read"(
         AddressSpace *as_, hwaddr addr, MemTxAttrs attrs, void *buf,
         hwaddr len)
@@ -229,6 +242,10 @@ cdef extern from "qapi/qapi-commands-misc.h":
 cdef extern from "glib.h":
     char *g_strdup(const char *s)
 
+# Hand-declared: qemu/rcu.h is not in the generated trees.
+cdef extern from "qemu/rcu.h":
+    void drain_call_rcu()
+
 # Hand-declared: qemu/module.h is not in the generated trees yet.
 cdef extern from "qemu/module.h":
     ctypedef enum module_init_type:
@@ -240,6 +257,7 @@ cdef const char *TYPE_DEVICE = b'device'            # hw/core/qdev.h
 cdef const char *TYPE_SYS_BUS_DEVICE = b'sys-bus-device'  # hw/core/sysbus.h
 cdef const char *TYPE_IRQ = b'irq'                  # hw/core/irq.h
 cdef const char *TYPE_CLOCK = b'clock'              # hw/core/clock.h
+cdef const char *TYPE_BUS = b'bus'                  # hw/core/qdev.h
 cdef const char *TYPE_USER_CREATABLE = b'user-creatable'
 # (qom/object_interfaces.h)
 
@@ -1014,15 +1032,41 @@ def sysbus_connect_irq(ObjectHandle dev not None, int n, ObjectHandle irq):
     sysbus.sysbus_connect_irq(s, n, <sysbus.qemu_irq>i)
 
 
-def sysbus_mmio_map(ObjectHandle dev not None, int n, uint64_t addr):
-    """Map dev's MMIO region n at addr in the system memory."""
-    _check_machine('sysbus_mmio_map()')
+cdef sysbus.SysBusDevice *_get_mmio(ObjectHandle dev, int n,
+                                    str what) except NULL:
+    """
+    dev's sysbus device if it has MMIO region n and the region may be
+    mapped by sysbus_mmio_map*(), which asserts the index and adds the
+    region to the system memory, asserting that it has no container
+    unless sysbus mapped it there itself.
+    """
+    _check_machine(what)
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
+    cdef MemoryRegion *mr
     if n < 0 or not sysbus.sysbus_has_mmio(s, n):
         raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
     if address_spaces.get_system_memory() == NULL:
-        raise RuntimeError('sysbus_mmio_map() needs the system memory')
-    sysbus.sysbus_mmio_map(s, n, addr)
+        raise RuntimeError(f'{what} needs the system memory')
+    mr = <MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    if mr.container != NULL and s.mmio[n].addr == <sysbus.hwaddr>-1:
+        raise ValueError(f'MMIO region {n} of {object_get_typename(dev)} '
+                         f'is mapped in another container')
+    return s
+
+
+def sysbus_mmio_map(ObjectHandle dev not None, int n, uint64_t addr):
+    """Map dev's MMIO region n at addr in the system memory."""
+    sysbus.sysbus_mmio_map(_get_mmio(dev, n, 'sysbus_mmio_map()'), n, addr)
+
+
+def sysbus_mmio_map_overlap(ObjectHandle dev not None, int n, uint64_t addr,
+                            int priority):
+    """
+    Map dev's MMIO region n at addr in the system memory with priority,
+    which may overlap other regions.
+    """
+    sysbus.sysbus_mmio_map_overlap(
+        _get_mmio(dev, n, 'sysbus_mmio_map_overlap()'), n, addr, priority)
 
 
 def qdev_get_clock_out(ObjectHandle dev not None, str name):
@@ -1077,6 +1121,262 @@ def create_unimplemented_device(str name, uint64_t base, uint64_t size):
         _raise_realize_error(err, NULL,
                              unimp.TYPE_UNIMPLEMENTED_DEVICE.decode())
     sysbus.sysbus_mmio_map_overlap(<sysbus.SysBusDevice *>d, 0, base, -1000)
+
+
+# --- Buses, device wiring and clocks (U18) --------------------------------
+#
+# The calls the Device, Bus and Clock wrappers of pyqemu.board use.  A
+# bus, a clock and an IRQ line are QOM objects, held by ObjectHandle like
+# any other; every call needs the BQL.
+
+cdef qdev.BusState *_get_bus(ObjectHandle bus) except NULL:
+    return <qdev.BusState *>_get_typed(bus, TYPE_BUS, 'bus')
+
+
+cdef clock.Clock *_get_clock(ObjectHandle clk) except NULL:
+    return <clock.Clock *>_get_typed(clk, TYPE_CLOCK, 'clock')
+
+
+def qdev_get_child_bus(ObjectHandle dev not None, str name):
+    """A new reference to dev's child bus name; KeyError if it has none."""
+    _check_bql('qdev_get_child_bus()')
+    cdef qdev.BusState *b = qdev.qdev_get_child_bus(_get_device(dev),
+                                                    name.encode())
+    if b == NULL:
+        raise KeyError(f'{object_get_typename(dev)} has no child bus '
+                       f'{name!r}')
+    return _acquire(b)
+
+
+def qdev_get_parent_bus(ObjectHandle dev not None):
+    """A new reference to the bus dev is plugged into, or None."""
+    _check_bql('qdev_get_parent_bus()')
+    cdef qdev.BusState *b = qdev.qdev_get_parent_bus(_get_device(dev))
+    return None if b == NULL else _acquire(b)
+
+
+def bus_get_name(ObjectHandle bus not None):
+    """The bus's name (BusState.name)."""
+    _check_bql('bus_get_name()')
+    cdef qdev.BusState *b = _get_bus(bus)
+    return None if b.name == NULL else b.name.decode()
+
+
+def bus_children(ObjectHandle bus not None):
+    """
+    New references to the devices plugged into bus, in plug order (the
+    BusState.children list, newest first, reversed).  The list is
+    changed only with the BQL held, which the caller holds.
+    """
+    _check_bql('bus_children()')
+    cdef qdev.BusState *b = _get_bus(bus)
+    cdef qdev.BusChild *kid = b.children.tqh_first
+    devices = []
+    while kid != NULL:
+        devices.append(_acquire(kid.child))
+        kid = kid.sibling.tqe_next
+    devices.reverse()
+    return devices
+
+
+def bus_cold_reset(ObjectHandle bus not None):
+    """
+    Cold reset of bus and the devices on it (the system bus, which is
+    never realized, is reset this way by the machine reset).
+    """
+    _check_machine('bus_cold_reset()')
+    qdev.bus_cold_reset(_get_bus(bus))
+
+
+def device_cold_reset(ObjectHandle dev not None):
+    """Cold reset of a realized device and its child buses."""
+    _check_machine('device_cold_reset()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    if not d.realized:
+        raise ValueError(f'{object_get_typename(dev)} is not realized')
+    qdev.device_cold_reset(d)
+
+
+def sysbus_mmio_count(ObjectHandle dev not None):
+    """The number of MMIO regions of the sysbus device dev."""
+    _check_bql('sysbus_mmio_count()')
+    return _get_sysbus(dev).num_mmio
+
+
+def sysbus_irq_count(ObjectHandle dev not None):
+    """The number of sysbus IRQ outputs of dev."""
+    _check_bql('sysbus_irq_count()')
+    cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
+    cdef int n = 0
+    while sysbus.sysbus_has_irq(s, n):
+        n += 1
+    return n
+
+
+def sysbus_mmio_info(ObjectHandle dev not None, int n):
+    """
+    dev's MMIO region n: its size, whether sysbus mapped it in the
+    system memory ("mapped") and at which address ("addr", None if it
+    is not), and whether it is in any container ("contained").
+    """
+    _check_bql('sysbus_mmio_info()')
+    cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
+    cdef MemoryRegion *mr
+    cdef MemoryRegion *sysmem
+    if n < 0 or not sysbus.sysbus_has_mmio(s, n):
+        raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
+    mr = <MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    sysmem = <MemoryRegion *>address_spaces.get_system_memory()
+    mapped = (mr.container != NULL and mr.container == sysmem and
+              s.mmio[n].addr != <sysbus.hwaddr>-1)
+    return {
+        'size': memory_region_size(mr),
+        'mapped': mapped,
+        'addr': mr.addr if mapped else None,
+        'contained': mr.container != NULL,
+    }
+
+
+def _sysbus_mmio_unmap(ObjectHandle dev not None, int n):
+    """
+    Remove dev's MMIO region n from the system memory, if sysbus mapped
+    it there; whether it did.  There is no sysbus_mmio_unmap() in QEMU:
+    this is memory_region_del_subregion(), and the sysbus address is
+    reset to the unmapped value of sysbus_init_mmio().
+    """
+    _check_machine('_sysbus_mmio_unmap()')
+    cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
+    cdef MemoryRegion *mr
+    cdef MemoryRegion *sysmem
+    if n < 0 or not sysbus.sysbus_has_mmio(s, n):
+        raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
+    mr = <MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    sysmem = <MemoryRegion *>address_spaces.get_system_memory()
+    if (sysmem == NULL or mr.container != sysmem or
+            s.mmio[n].addr == <sysbus.hwaddr>-1):
+        return False
+    memory_region_del_subregion(sysmem, mr)
+    s.mmio[n].addr = <sysbus.hwaddr>-1
+    return True
+
+
+def _gpio_in_refs(ObjectHandle dev not None):
+    """
+    {name: count} of dev's input GPIO lines ("(unnamed)[0]", "reset[0]")
+    that something besides dev references, with the number of those
+    references: an input line has two references of dev's own (the
+    input array that device_finalize() frees and its child property),
+    and a connected output's link, or a handle, adds one.  Such a line
+    would call into dev after dev is gone.
+    """
+    _check_bql('_gpio_in_refs()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef qdev.NamedGPIOList *ngl = d.gpios.lh_first
+    cdef qom.Object *line
+    cdef int i
+    refs = {}
+    while ngl != NULL:
+        for i in range(ngl.num_in):
+            line = <qom.Object *>ngl._in[i]
+            if line != NULL and line.ref > 2:
+                label = '(unnamed)' if ngl.name == NULL else \
+                    ngl.name.decode()
+                refs[f'{label}[{i}]'] = line.ref - 2
+        ngl = ngl.node.le_next
+    return refs
+
+
+def device_child_bus_count(ObjectHandle dev not None):
+    """The number of buses dev provides (DeviceState.num_child_bus)."""
+    _check_bql('device_child_bus_count()')
+    return _get_device(dev).num_child_bus
+
+
+def _device_quiesce_clocks(ObjectHandle dev not None):
+    """
+    Clear the callbacks of dev's own input clocks (not aliases), as
+    clock_unparent() does when dev is finalized: a destroyed device
+    stays in its source clocks' lists until then, and must not be
+    called on a frequency change.
+    """
+    _check_bql('_device_quiesce_clocks()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef qdev.NamedClockList *ncl = d.clocks.lh_first
+    cdef clock.Clock *c
+    while ncl != NULL:
+        c = <clock.Clock *>ncl.clock
+        if (not ncl.output and not ncl.alias and
+                (<qom.Object *>c).parent != NULL):
+            clock.clock_set_callback(c, NULL, NULL, 0)
+        ncl = ncl.node.le_next
+
+
+def qdev_get_clock_in(ObjectHandle dev not None, str name):
+    """A new reference to dev's input clock name."""
+    _check_bql('qdev_get_clock_in()')
+    cdef qdev.NamedClockList *ncl = _find_clock(_get_device(dev),
+                                                name.encode())
+    if ncl == NULL or ncl.output:
+        raise KeyError(f'{object_get_typename(dev)} has no input clock '
+                       f'{name!r}')
+    return _acquire(ncl.clock)
+
+
+def clock_new(ObjectHandle parent not None, str name):
+    """
+    A new clock, added as the child name of parent, which owns it
+    (clock_new()); the handle is a new reference.  ValueError if parent
+    has a property of that name (QEMU would abort) or the name is not a
+    plain path component.
+    """
+    _check_bql('clock_new()')
+    cdef qom.Object *p = _use(parent)
+    cdef bytes bname = name.encode()
+    if not name or '/' in name or name.endswith('[*]'):
+        raise ValueError(f'invalid clock name {name!r}')
+    if qom.object_property_find(p, bname) != NULL:
+        raise ValueError(f'{object_get_typename(parent)} already has a '
+                         f'property {name!r}')
+    return _acquire(clock.clock_new(<clock.Object *>p, bname))
+
+
+def clock_get_hz(ObjectHandle clk not None):
+    """The clock's frequency in Hz (0: disabled)."""
+    _check_bql('clock_get_hz()')
+    return clock.clock_get_hz(_get_clock(clk))
+
+
+def clock_has_source(ObjectHandle clk not None):
+    _check_bql('clock_has_source()')
+    return clock.clock_has_source(_get_clock(clk))
+
+
+def clock_set_hz(ObjectHandle clk not None, unsigned int hz):
+    """
+    Set the frequency of a clock without source and propagate it to the
+    clocks it drives; ValueError for a clock that has a source.
+    """
+    _check_bql('clock_set_hz()')
+    cdef clock.Clock *c = _get_clock(clk)
+    if clock.clock_has_source(c):
+        raise ValueError('the clock has a source, which drives it')
+    if clock.clock_set_hz(c, hz):
+        clock.clock_propagate(c)
+
+
+def _drain_call_rcu():
+    """
+    Wait until the pending RCU callbacks ran (drain_call_rcu(), as
+    qmp_device_add() does after a failure): for example the reference a
+    bus drops, through call_rcu(), on a device that left it.  The call
+    releases and retakes the BQL, so the GIL is released around it (lock
+    order BQL, GIL).  For tests.
+    """
+    cdef PyThreadState *ts
+    _check_bql('_drain_call_rcu()')
+    ts = PyEval_SaveThread()
+    drain_call_rcu()
+    PyEval_RestoreThread(ts)
 
 
 # --- CPUs, memory and the run state (U17) ---------------------------------
@@ -1472,7 +1772,9 @@ cdef class _Construction:
     build is called with this object.  Inside the hook, .machine gives
     a handle on the machine, and _add_child() parents a device under it
     so that a failure unparents it again (the device wrappers of U18
-    use this path).  The arguments are set once: a second __init__()
+    use this path); _forget_child() drops the construction's reference
+    on a device the caller unparented again (a failed attach, a
+    destroyed device).  The arguments are set once: a second __init__()
     raises RuntimeError.
 
     Known limit: qmp_x_exit_preconfig() still exits the process on
@@ -1666,6 +1968,28 @@ cdef class _Construction:
             self._parented.remove(entry)
             object_unref(h)
             _raise_error(err)
+
+    def _forget_child(self, ObjectHandle dev not None):
+        """
+        Drop the construction's reference on dev, which _add_child()
+        parented and the caller has unparented again (a failed attach,
+        a destroyed device), inside the hook only; whether dev was
+        tracked.  ValueError if dev still has a parent.
+        """
+        cdef qom.Object *o = _get(dev)
+        cdef ObjectHandle h
+        if self._state != _HOOK:
+            raise RuntimeError('_forget_child() runs inside the construction '
+                               'hook only')
+        if o.parent != NULL:
+            raise ValueError(f'{object_get_typename(dev)} still has a parent')
+        for entry in list(self._parented):
+            h = entry[1]
+            if h._obj == o:
+                self._parented.remove(entry)
+                object_unref(h)
+                return True
+        return False
 
     def _poison(self, exc):
         """

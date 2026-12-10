@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-pyqemu.board: machines built in Python (U17).
+pyqemu.board: machines built in Python (U17, U18).
 
 The public high level over the low-level extension ``qemu._qemu_<target>``
-(D8, D11; .agents/knowledge/patterns/high-level-api.md): `Machine`, `CPU`
-and `Memory`/`Region`.  A machine is a ``pyqemu-board`` (D20, M1) whose
+(D8, D11; .agents/knowledge/patterns/high-level-api.md): `Machine`, `CPU`,
+`Memory`/`Region`, and `Device`, `Bus`, `Clock` with their wiring
+(`MMIO`, `IRQOut`, `IRQ`).  A machine is a ``pyqemu-board`` (D20, M1) whose
 construction hook calls a Python ``build(m)`` once; the extension's
 private construction driver runs the hook, this module owns the public
 surface and the phases after it.
@@ -64,6 +65,15 @@ imported, no firmware directory, an option QEMU refuses) is a
 
 Machine properties are read freely; only the `WRITABLE_PROPS`
 allowlist is written, through ``props=`` before the hook (D27).
+
+Devices (U18), inside ``build``: ``Device(typename, **props)`` creates
+an unrealized device of this process's machine, `Machine.attach`
+parents and realizes it (a failed realize is fatal, D26),
+``dev.mmio[n].map``, ``dev.irq_out[n].connect(dev2.gpio_in(i))`` and
+``dev.clock_in(name).connect(m.clock(name, hz))`` wire it, and
+`Device.destroy` removes it again before machine-ready.  `Machine.sysbus`
+and `Device.bus` are the buses.  Device properties are written before
+realize only, checked before QEMU is called.
 """
 
 import importlib
@@ -91,7 +101,8 @@ from .process import (
     loaded_extensions,
 )
 
-__all__ = ('CPU', 'ConstructionError', 'Machine', 'Memory', 'Region',
+__all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
+           'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
            'SpawnedMachine')
 
 _TARGET = re.compile(r'[a-z0-9_]+$')
@@ -103,7 +114,8 @@ _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
 # object_property_add_str() says "string", the qdev string property "str"
 _STR_TYPES = ('str', 'string')
 _INT_TYPES = ('int', 'int8', 'int16', 'int32', 'int64')
-_UINT_TYPES = ('uint8', 'uint16', 'uint32', 'uint64', 'size')
+# qdev's "usize" is a host size_t (hw/core/qdev-properties.c)
+_UINT_TYPES = ('uint8', 'uint16', 'uint32', 'uint64', 'size', 'usize')
 # RAM granularity: -m rounds up to 8 KiB (hw/core/machine.c); RAM
 # regions are mapped at host-page granularity
 _RAM_SIZE_ALIGN = 8192
@@ -215,6 +227,10 @@ def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> None:
 
 
 def _get_prop(ext: Any, handle: Any, name: str) -> Any:
+    """
+    A bool, str or integer property's value; TypeError for other types
+    (links, enumerations, array "list" properties: not read in v0).
+    """
     ptype = ext.object_property_get_type(handle, name)
     if ptype == 'bool':
         return ext.object_property_get_bool(handle, name)
@@ -416,6 +432,565 @@ def _check_range(base: Any, size: Any) -> None:
                          f'or wraps')
 
 
+# Integer ranges of the qdev/QOM integer property types; "int"/"uint64"
+# and "size" are 64-bit
+_INT_RANGES: Dict[str, Any] = {
+    'int8': (-(1 << 7), (1 << 7) - 1),
+    'int16': (-(1 << 15), (1 << 15) - 1),
+    'int32': (-(1 << 31), (1 << 31) - 1),
+    'int': (-(1 << 63), (1 << 63) - 1),
+    'int64': (-(1 << 63), (1 << 63) - 1),
+    'uint8': (0, (1 << 8) - 1),
+    'uint16': (0, (1 << 16) - 1),
+    'uint32': (0, (1 << 32) - 1),
+    'uint64': (0, _UINT64),
+    'size': (0, _UINT64),
+    'usize': (0, 2 * sys.maxsize + 1),
+}
+_CLOCK_HZ_MAX = (1 << 32) - 1
+
+
+def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
+    """
+    UnknownPropertyError for a property handle does not have, TypeError
+    for a value of the wrong Python type, ValueError for an integer out
+    of the property type's range, before QEMU is called.  Properties of
+    other types (enumerations, links, ...) take a string; QEMU checks
+    its value.  Array ("list") properties are not supported in v0: a
+    str is passed and QEMU refuses it.
+    """
+    ptype = ext.object_property_get_type(handle, name)
+    if ptype == 'bool':
+        if not isinstance(value, bool):
+            raise TypeError(f'property {name} ({ptype}): value must be a '
+                            f'bool')
+    elif ptype in _INT_RANGES:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f'property {name} ({ptype}): value must be an '
+                            f'int')
+        low, high = _INT_RANGES[ptype]
+        if not low <= value <= high:
+            raise ValueError(f'property {name} ({ptype}): {value} is out of '
+                             f'range [{low}, {high}]')
+    elif not isinstance(value, str):
+        raise TypeError(f'property {name} ({ptype}): value must be a str')
+
+
+class _DeviceProps:
+    """
+    A device's QOM properties: read anytime, written before the device
+    is realized only (Device.props).
+    """
+
+    def __init__(self, device: 'Device'):
+        self._device = device
+
+    def __getitem__(self, name: str) -> Any:
+        dev = self._device
+        return _get_prop(dev._machine._ext, dev.handle, name)
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        dev = self._device
+        handle = dev.handle
+        if not isinstance(name, str):
+            raise TypeError('property names must be strings')
+        _check_prop_value(dev._machine._ext, handle, name, value)
+        if dev.realized:
+            raise ValueError(f'{dev.type}: property {name} is set before '
+                             f'the device is realized only')
+        _set_prop(dev._machine._ext, handle, name, value)
+
+    def __contains__(self, name: str) -> bool:
+        dev = self._device
+        try:
+            dev._machine._ext.object_property_get_type(dev.handle, name)
+        except KeyError:
+            return False
+        return True
+
+
+class Clock(_Wrapper):
+    """
+    A clock of qdev's clock tree (a TYPE_CLOCK object; not simulated
+    time).  Made by `Machine.clock` (a source clock the machine owns),
+    `Device.clock_in` and `Device.clock_out`; the clock's parent owns
+    it, the wrapper holds one reference.
+    """
+
+    def __init__(self, machine: 'Machine', handle: Any,
+                 device: Optional['Device'] = None,
+                 input_name: Optional[str] = None, source: bool = False):
+        # for an input clock: the device and the name to connect it by
+        self._device = device
+        self._input_name = input_name
+        # a source clock of Machine.clock(), the only one hz= writes
+        self._source = source
+        super().__init__(machine, handle)
+
+    @property
+    def path(self) -> Optional[str]:
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    @property
+    def hz(self) -> int:
+        """The frequency in Hz; 0 if the clock is disabled."""
+        return self._machine._ext.clock_get_hz(self.handle)
+
+    @hz.setter
+    def hz(self, value: int) -> None:
+        """
+        Set the frequency of a source clock of `Machine.clock` and
+        propagate it to the clocks it drives.  ValueError for any other
+        clock (a device's input or output clock: QEMU's propagation does
+        not call the clock's own callback, so the device would keep a
+        stale model) or an out-of-range value.
+        """
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError('hz must be an int')
+        if not 0 <= value <= _CLOCK_HZ_MAX:
+            raise ValueError(f'hz {value} is out of range')
+        self.handle  # pylint: disable=pointless-statement
+        if not self._source:
+            raise ValueError('only a source clock of Machine.clock() is '
+                             'written; this clock belongs to a device')
+        self._machine._check_thread('Clock.hz')
+        self._machine._ext.clock_set_hz(self.handle, value)
+
+    @property
+    def has_source(self) -> bool:
+        return self._machine._ext.clock_has_source(self.handle)
+
+    def connect(self, source: 'Clock') -> None:
+        """
+        Connect this input clock of a device to source, before the
+        device is realized.  TypeError for a clock that is not a device
+        input; ValueError if it is connected already or the device is
+        realized.
+        """
+        if not isinstance(source, Clock):
+            raise TypeError('source must be a Clock')
+        if self._device is None or self._input_name is None:
+            raise TypeError('only a device input clock (Device.clock_in) '
+                            'is connected')
+        self.handle  # pylint: disable=pointless-statement
+        self._machine._check_thread('Clock.connect()')
+        self._machine._ext.qdev_connect_clock_in(
+            self._device.handle, self._input_name, source.handle)
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<Clock closed>'
+        return f'<Clock {self.path} {self.hz} Hz>'
+
+
+class IRQ(_Wrapper):
+    """
+    An input GPIO line of a device (Device.gpio_in), the target of an
+    `IRQOut.connect`.  The device owns the line; the wrapper holds one
+    reference.  `Device.destroy` closes the lines it handed out.
+    """
+
+    @property
+    def path(self) -> Optional[str]:
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<IRQ closed>'
+        return f'<IRQ {self.path}>'
+
+
+class MMIO:
+    """A sysbus device's MMIO region n (Device.mmio[n])."""
+
+    def __init__(self, device: 'Device', n: int):
+        self._device = device
+        self.index = n
+
+    def _info(self) -> Dict[str, Any]:
+        dev = self._device
+        return dev._machine._ext.sysbus_mmio_info(dev.handle, self.index)
+
+    @property
+    def size(self) -> int:
+        return self._info()['size']
+
+    @property
+    def mapped(self) -> bool:
+        """Whether sysbus mapped the region in the system memory."""
+        return self._info()['mapped']
+
+    @property
+    def addr(self) -> Optional[int]:
+        """The address in the system memory, None if not mapped."""
+        return self._info()['addr']
+
+    def map(self, addr: int, priority: Optional[int] = None) -> None:
+        """
+        Map the region at addr in the system memory, once the device is
+        realized (attached).  Without priority, ValueError for an overlap
+        with a mapped region (QEMU accepts one silently); with priority,
+        the region may overlap (sysbus_mmio_map_overlap()).  ValueError
+        if the region is mapped already.
+        """
+        dev = self._device
+        m = dev._machine
+        ext = m._ext
+        handle = dev.handle
+        m._check_thread('MMIO.map()')
+        if m._phase not in ('hook', 'ready'):
+            raise RuntimeError(f'MMIO.map() needs a machine in its '
+                               f'construction hook or ready; it is '
+                               f'{m._phase}')
+        if priority is not None and (isinstance(priority, bool) or
+                                     not isinstance(priority, int)):
+            raise TypeError('priority must be an int or None')
+        if priority is not None and not -(1 << 31) <= priority < (1 << 31):
+            raise ValueError(f'priority {priority} is out of range')
+        if not dev.realized:
+            raise ValueError(f'{dev.type}: map the MMIO regions once the '
+                             f'device is realized (Machine.attach)')
+        info = self._info()
+        if info['mapped']:
+            raise ValueError(f'{dev.type}: MMIO region {self.index} is '
+                             f'mapped at {info["addr"]:#x} already')
+        _check_range(addr, info['size'])
+        if priority is None:
+            other = ext.memory_region_overlap(addr, info['size'])
+            if other is not None:
+                raise ValueError(f'{dev.type}: MMIO region {self.index} at '
+                                 f'{addr:#x}+{info["size"]:#x} overlaps the '
+                                 f'region {other or "(unnamed)"}; pass a '
+                                 f'priority to overlap it')
+            ext.sysbus_mmio_map(handle, self.index, addr)
+        else:
+            ext.sysbus_mmio_map_overlap(handle, self.index, addr, priority)
+        dev._mapped.add(self.index)
+
+    def __repr__(self) -> str:
+        return f'<MMIO {self.index} of {self._device!r}>'
+
+
+class IRQOut:
+    """A sysbus device's IRQ output n (Device.irq_out[n])."""
+
+    def __init__(self, device: 'Device', n: int):
+        self._device = device
+        self.index = n
+
+    def connect(self, line: Optional[IRQ]) -> None:
+        """Connect the output to line (an IRQ); None disconnects it."""
+        dev = self._device
+        if line is not None and not isinstance(line, IRQ):
+            raise TypeError('line must be an IRQ (Device.gpio_in()) or None')
+        dev._machine._check_thread('IRQOut.connect()')
+        dev._machine._ext.sysbus_connect_irq(
+            dev.handle, self.index, None if line is None else line.handle)
+
+    def __repr__(self) -> str:
+        return f'<IRQOut {self.index} of {self._device!r}>'
+
+
+class _Ports:
+    """Device.mmio and Device.irq_out: an indexable, sized view."""
+
+    def __init__(self, device: 'Device', count: Callable[[], int],
+                 make: Callable[['Device', int], Any], what: str):
+        self._device = device
+        self._count = count
+        self._make = make
+        self._what = what
+
+    def __len__(self) -> int:
+        return self._count()
+
+    def __getitem__(self, n: int) -> Any:
+        if isinstance(n, bool) or not isinstance(n, int):
+            raise TypeError(f'{self._what} index must be an int')
+        if not 0 <= n < len(self):
+            raise IndexError(f'{self._device.type} has no {self._what} {n}')
+        return self._make(self._device, n)
+
+    def __iter__(self) -> Any:
+        for n in range(len(self)):
+            yield self._make(self._device, n)
+
+
+class Device(_Wrapper):
+    """
+    A qdev device.  ``Device(typename, **props)`` creates an unrealized
+    device (qdev_new; the wrapper owns the creation reference) inside
+    the construction hook of this process's machine, and sets props
+    (see `props`).  `Machine.attach` parents and realizes it; then its
+    MMIO regions are mapped (``mmio[n].map``), its IRQ outputs connected
+    (``irq_out[n].connect``).  `Bus.devices` wraps existing devices as
+    views: they are inspected and wired, never attached or destroyed.
+
+    KeyError for an unknown type, TypeError for one that is not an
+    instantiable device type or is a CPU (use `Machine.add_cpu`),
+    RuntimeError outside the hook or without a machine; the property
+    errors of `props`.
+    """
+
+    def __init__(self, typename: str, **props: Any):
+        machine = _live_machine()
+        machine._check_thread('Device()')
+        machine._check_hook('Device()')
+        if not isinstance(typename, str):
+            raise TypeError('typename must be a str')
+        ext = machine._ext
+        cls = ext.object_class_by_name(typename)
+        if cls is not None and \
+                ext.object_class_dynamic_cast(cls, 'cpu') is not None:
+            raise TypeError(f'{typename!r} is a CPU type; use '
+                            f'Machine.add_cpu()')
+        handle = ext.qdev_new(typename)
+        try:
+            for name, value in props.items():
+                _check_prop_value(ext, handle, name, value)
+                _set_prop(ext, handle, name, value)
+        except BaseException:
+            ext.object_unref(handle)
+            raise
+        self._init(machine, handle)
+
+    @classmethod
+    def _wrap(cls, machine: 'Machine', handle: Any) -> 'Device':
+        """A view of an existing device (Bus.devices); not a CPU."""
+        ext = machine._ext
+        if ext.object_class_dynamic_cast(ext.object_get_class(handle),
+                                         'cpu') is not None:
+            typename = ext.object_get_typename(handle)
+            ext.object_unref(handle)
+            raise TypeError(f'{typename!r} is a CPU; use Machine.cpus')
+        dev = cls.__new__(cls)
+        dev._init(machine, handle, view=True)
+        return dev
+
+    def _init(self, machine: 'Machine', handle: Any,
+              view: bool = False) -> None:
+        # the MMIO regions this wrapper mapped; destroy() unmaps them
+        self._mapped: set = set()
+        # (line label, IRQ) of the input lines this wrapper handed out;
+        # destroy() closes them
+        self._lines: List[Any] = []
+        # a view of a device this wrapper did not create: never attached
+        # or destroyed through it
+        self._view = view
+        # attach() failed on a realize error: never attached again
+        self._realize_failed = False
+        super().__init__(machine, handle)
+
+    def _check_owned(self, what: str) -> None:
+        if self._view:
+            raise ValueError(f'{what}: this wrapper is a view (Bus.devices) '
+                             f'of a device it did not create')
+
+    @property
+    def path(self) -> Optional[str]:
+        """The canonical QOM path, None if the device is not parented."""
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    @property
+    def type(self) -> str:
+        return self._machine._ext.object_get_typename(self.handle)
+
+    @property
+    def realized(self) -> bool:
+        return self._machine._ext.object_property_get_bool(self.handle,
+                                                           'realized')
+
+    @property
+    def props(self) -> _DeviceProps:
+        """
+        The QOM properties: read anytime, written before realize only.
+        UnknownPropertyError (a KeyError) for an unknown name, TypeError
+        for a value of the wrong type, ValueError for an integer out of
+        the property's range or a write once realized.
+        """
+        return _DeviceProps(self)
+
+    @property
+    def mmio(self) -> _Ports:
+        """The sysbus MMIO regions; TypeError for a non-sysbus device."""
+        ext = self._machine._ext
+        handle = self.handle
+        ext.sysbus_mmio_count(handle)
+        return _Ports(self, lambda: ext.sysbus_mmio_count(self.handle),
+                      MMIO, 'MMIO region')
+
+    @property
+    def irq_out(self) -> _Ports:
+        """The sysbus IRQ outputs; TypeError for a non-sysbus device."""
+        ext = self._machine._ext
+        handle = self.handle
+        ext.sysbus_irq_count(handle)
+        return _Ports(self, lambda: ext.sysbus_irq_count(self.handle),
+                      IRQOut, 'IRQ output')
+
+    def gpio_in(self, n: int, name: Optional[str] = None) -> IRQ:
+        """The input GPIO line n (of the named list name); IndexError."""
+        ext = self._machine._ext
+        if name is None:
+            handle = ext.qdev_get_gpio_in(self.handle, n)
+        else:
+            handle = ext.qdev_get_gpio_in_named(self.handle, name, n)
+        line = IRQ(self._machine, handle)
+        label = f'{"(unnamed)" if name is None else name}[{n}]'
+        self._lines.append((label, weakref.ref(line)))
+        return line
+
+    def clock_in(self, name: str) -> Clock:
+        """The input clock name, to connect; KeyError if none."""
+        handle = self._machine._ext.qdev_get_clock_in(self.handle, name)
+        return Clock(self._machine, handle, self, name)
+
+    def clock_out(self, name: str) -> Clock:
+        """The output clock name; KeyError if none."""
+        handle = self._machine._ext.qdev_get_clock_out(self.handle, name)
+        return Clock(self._machine, handle)
+
+    def bus(self, name: str) -> 'Bus':
+        """The child bus name; KeyError if the device has none."""
+        handle = self._machine._ext.qdev_get_child_bus(self.handle, name)
+        return Bus(self._machine, handle)
+
+    def reset(self) -> None:
+        """Cold reset of the realized device and its child buses."""
+        self._machine._check_thread('Device.reset()')
+        self._machine._ext.device_cold_reset(self.handle)
+
+    def destroy(self) -> None:
+        """
+        Remove the device from the machine and release the wrapper,
+        inside the construction hook (before machine-ready) only: unmap
+        the MMIO regions this wrapper mapped, unrealize, unparent, close
+        the input lines this wrapper handed out.  RuntimeError after
+        machine-ready (hot-unplug is not supported).  Refused before
+        anything is changed: ValueError for a view (Bus.devices);
+        RuntimeError for a device that is not a top-level device of the
+        machine (/machine/<name> or /machine/unattached: an embedded
+        child belongs to its parent), that provides a bus (its devices
+        would be unrealized with it), whose MMIO region is mapped by
+        another wrapper or in another container, or whose input line
+        another device's output, or a handle other than this wrapper's
+        lines, still references.
+        """
+        m = self._machine
+        ext = m._ext
+        handle = self.handle
+        m._check_thread('Device.destroy()')
+        self._check_owned('Device.destroy()')
+        if m._phase != 'hook':
+            raise RuntimeError('Device.destroy() runs inside the construction '
+                               'hook only (before machine-ready); hot-unplug '
+                               'is not supported')
+        path = self.path
+        if path is not None and \
+                path.rsplit('/', 1)[0] not in ('/machine',
+                                               '/machine/unattached'):
+            raise RuntimeError(f'{self.type} at {path} is not a top-level '
+                               f'device of the machine; it is not destroyed')
+        if ext.device_child_bus_count(handle):
+            raise RuntimeError(f'{self.type} provides a bus; destroying it '
+                               f'would unrealize the devices on it')
+        own: Dict[str, int] = {}
+        for label, ref in self._lines:
+            line = ref()
+            if line is not None and not line.closed:
+                own[label] = own.get(label, 0) + 1
+        held = [label for label, count in ext._gpio_in_refs(handle).items()
+                if count > own.get(label, 0)]
+        if held:
+            raise RuntimeError(f'{self.type}: input lines '
+                               f'{", ".join(held)} are still connected or '
+                               f'held; disconnect them first')
+        sysbus = ext.object_class_dynamic_cast(
+            ext.object_get_class(handle), 'sys-bus-device') is not None
+        if sysbus:
+            for n in range(ext.sysbus_mmio_count(handle)):
+                info = ext.sysbus_mmio_info(handle, n)
+                if info['mapped'] and n not in self._mapped:
+                    raise RuntimeError(f'{self.type}: MMIO region {n} was '
+                                       f'mapped by another wrapper')
+                if info['contained'] and not info['mapped']:
+                    raise RuntimeError(f'{self.type}: MMIO region {n} is in '
+                                       f'a container this wrapper cannot '
+                                       f'unmap')
+        # the checks passed: from here on, the device goes
+        for _, ref in self._lines:
+            line = ref()
+            if line is not None:
+                line.close()
+        self._lines = []
+        if sysbus:
+            for n in sorted(self._mapped):
+                ext._sysbus_mmio_unmap(handle, n)
+        self._mapped = set()
+        ext._device_quiesce_clocks(handle)
+        if self.realized:
+            ext.qdev_unrealize(handle)
+        ext.object_unparent(handle)
+        m._construction._forget_child(handle)
+        self.close()
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<Device closed>'
+        return f'<Device {self.type} {self.path}>'
+
+
+class Bus(_Wrapper):
+    """
+    A qbus (BusState): `Machine.sysbus` or `Device.bus`.  Its parent
+    device owns it; the wrapper holds one reference.
+    """
+
+    @property
+    def path(self) -> Optional[str]:
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    @property
+    def name(self) -> str:
+        return self._machine._ext.bus_get_name(self.handle)
+
+    @property
+    def type(self) -> str:
+        return self._machine._ext.object_get_typename(self.handle)
+
+    @property
+    def devices(self) -> List[Device]:
+        """The devices on the bus, in plug order; each a new wrapper."""
+        m = self._machine
+        return [Device._wrap(m, h) for h in m._ext.bus_children(self.handle)]
+
+    def reset(self) -> None:
+        """Cold reset of the bus and its devices."""
+        self._machine._check_thread('Bus.reset()')
+        self._machine._ext.bus_cold_reset(self.handle)
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<Bus closed>'
+        return f'<Bus {self.name} {self.type}>'
+
+
+# The process's one live in-process Machine (D1: QEMU allows one machine
+# per process, and Machine.local refuses a second), so that Device() can
+# find it.  A weak reference, set by Machine._hook once the one-machine
+# guard passed and cleared when the machine closes; it cannot couple two
+# machines because there are never two.
+_live: Optional['weakref.ref[Machine]'] = None
+
+
+def _live_machine() -> 'Machine':
+    m = None if _live is None else _live()
+    if m is None or m._phase == 'closed':
+        raise RuntimeError('no machine is under construction in this '
+                           'process (Device() runs inside build)')
+    return m
+
+
 class _Props:
     """
     The machine's QOM properties: any is read anytime; only the
@@ -526,7 +1101,11 @@ class Machine:
         self._phase = 'initializing'
 
     def _hook(self, construction: Any) -> None:
-        # P4, inside the hook: build(m)
+        # P4, inside the hook: build(m).  Device() finds the machine here;
+        # set only now, past the one-machine guard of construct(), so a
+        # refused nested Machine.local() cannot replace it.
+        global _live  # pylint: disable=global-statement
+        _live = weakref.ref(self)
         self._phase = 'hook'
         try:
             self._build(self)
@@ -614,6 +1193,91 @@ class Machine:
         path = self._ext._board_add_ram(self.handle, name, base, size)
         return Region(self, path)
 
+    def clock(self, name: str, hz: int) -> Clock:
+        """
+        A source clock of hz Hz, owned by the machine as /machine/<name>
+        (clock_new()); devices' input clocks connect to it.  ValueError
+        for a bad or taken name or an out-of-range hz.
+        """
+        self._check_hook('clock()')
+        if not isinstance(name, str) or not _NAME.match(name):
+            raise ValueError(f'invalid clock name {name!r}')
+        if isinstance(hz, bool) or not isinstance(hz, int):
+            raise TypeError('hz must be an int')
+        if not 0 <= hz <= _CLOCK_HZ_MAX:
+            raise ValueError(f'hz {hz} is out of range')
+        clk = Clock(self, self._ext.clock_new(self.handle, name),
+                    source=True)
+        clk.hz = hz
+        return clk
+
+    def attach(self, dev: Device, bus: Optional[Bus] = None,
+               name: Optional[str] = None) -> None:
+        """
+        Parent dev as /machine/<name> (QEMU's /machine/unattached when
+        name is None) and realize it, plugged into bus (default: the
+        system bus for a sysbus device, none for a bus-less device).
+        ValueError if dev is realized or parented, or for a bad or taken
+        name; TypeError for a bus of the wrong type.
+
+        A failed realize is a construction failure (D26): RealizeError
+        is raised here and the construction is poisoned, so
+        Machine.local raises ConstructionError.  Before it is raised,
+        dev is unparented and unplugged (an unrealized device in the QOM
+        tree aborts at machine-ready); the wrapper keeps its reference.
+        The bus's reference on dev is dropped by QEMU itself, through
+        call_rcu(), once the RCU thread can take the BQL (U127).
+        """
+        self._check_hook('attach()')
+        if not isinstance(dev, Device):
+            raise TypeError('dev must be a Device')
+        if dev._machine is not self:
+            raise ValueError('dev belongs to another machine')
+        dev._check_owned('attach()')
+        if dev._realize_failed:
+            raise ValueError(f'{dev.type}: its realize failed; it is not '
+                             f'attached again')
+        if bus is not None and not isinstance(bus, Bus):
+            raise TypeError('bus must be a Bus or None')
+        if name is not None and (not isinstance(name, str) or
+                                 not _NAME.match(name)):
+            raise ValueError(f'invalid device name {name!r}')
+        ext = self._ext
+        handle = dev.handle
+        if dev.realized:
+            raise ValueError(f'{dev.type} is realized already')
+        if dev.path is not None:
+            raise ValueError(f'{dev.type} has a parent already: {dev.path}')
+        bus_handle = None
+        sysbus = None
+        if bus is not None:
+            bus_handle = bus.handle
+        elif ext.object_class_dynamic_cast(ext.object_get_class(handle),
+                                           'sys-bus-device') is not None:
+            sysbus = ext.sysbus_get_default()
+            bus_handle = sysbus
+        try:
+            if name is not None:
+                if name in self.props:
+                    raise ValueError(f'the machine has a property {name!r} '
+                                     f'already')
+                self._construction._add_child(name, handle)
+            try:
+                ext.qdev_realize(handle, bus_handle)
+            except BaseException as exc:
+                if isinstance(exc, ext.QEMUError):
+                    # D26: poison first, so that nothing below can skip it
+                    self._construction._poison(exc)
+                    dev._realize_failed = True
+                # unparent (which unplugs from the bus) whatever failed
+                ext.object_unparent(handle)
+                if name is not None:
+                    self._construction._forget_child(handle)
+                raise
+        finally:
+            if sysbus is not None:
+                ext.object_unref(sysbus)
+
     # Inspection
 
     @property
@@ -652,6 +1316,12 @@ class Machine:
         """The system memory container and address space."""
         self.handle  # pylint: disable=pointless-statement
         return Memory(self, self._ext.system_memory_path())
+
+    @property
+    def sysbus(self) -> Bus:
+        """The main system bus (sysbus_get_default())."""
+        self.handle  # pylint: disable=pointless-statement
+        return Bus(self, self._ext.sysbus_get_default())
 
     @property
     def ram(self) -> Optional[Region]:
@@ -710,6 +1380,9 @@ class Machine:
                                f'machine (it holds the BQL)')
 
     def _teardown(self) -> None:
+        global _live  # pylint: disable=global-statement
+        if _live is not None and _live() is self:
+            _live = None
         for ref in reversed(self._wrappers):
             wrapper = ref()
             if wrapper is not None:
