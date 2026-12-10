@@ -1,0 +1,390 @@
+# High-level object model over the low-level bindings
+
+Store: `qemu:U16` · Epic: E4 · Decisions: D8 (shape), D11 (layer
+boundary), D1 (isolation), D4 (callbacks), D20/D25 (M1 hook), D17/D23
+(module boundary) · Status: approved 2026-12-10 (Q1-Q8 as recommended);
+no code before the U16 hook lands.
+
+## When to use
+
+Before U17-U20 and U112 write any code, and before any change to the
+D20/M1 generic machine or its construction hook. It fixes the object
+model, the ownership/error/lifetime rules and the hook's phase and lock
+context. Q1-Q8 were resolved 2026-12-10 (section 8); nothing here
+re-opens a signed decision.
+
+## 1. Scope, layering, non-goals
+
+| Layer | Owner | Holds | Rule |
+|---|---|---|---|
+| Generated `.pxd` (`<build>/pxd/<target>`, glib tree) | E2 | raw declarations | never edited, no policy (D10, D11) |
+| `qemu._qemu_<target>` low level | U12/U13 (landed) | `ObjectHandle`/`ClassHandle`, thin C-named functions, BQL/phase guards, `QEMUError` | one ref per handle, checks before C (`pyqemu/qemu/_qemu.pyx:30-84`) |
+| High level (this note) | U16-U19 | `Machine`, `CPU`, `Memory`, `Bus`, `Device`, `Clock`, the M1 hook | QOM visible plus Pythonic helpers (D8); lifetime and errors owned here (D11) |
+| Coordinator `pyqemu` | U34 (landed) | `MachineProcess`, QMP | never imports the extension (`pyqemu/__init__.py:5-9`, `pyqemu/process.py:291-299`) |
+
+The high level composes U13; it does not add a second ownership scheme.
+Every QOM pointer a wrapper holds is an `ObjectHandle` (`_qemu.pyx:323-338`),
+made by `_adopt` or `_acquire` (`:352-368`) and dropped by `object_unref`
+(`:473-480`). D8: each wrapper exposes `.handle` (the `ObjectHandle`)
+and `.path` (canonical QOM path), so ownership stays visible.
+
+Non-goals: Python peripherals and Python MMIO callbacks (E6, D4/D21),
+the link protocol (D6/U36), synchronization and simulated time (D5,
+E10; `Clock` below is qdev's clock tree, not D5 time), the IR and
+DTS/SVD importers (E5, D18), in-process multi-machine (U75), M2
+(Python `MachineClass` registration, deferred by D20).
+
+## 2. Object model
+
+All wrapper calls hold the GIL and need the BQL on the calling thread
+(the U13 guards raise `RuntimeError` otherwise, `_qemu.pyx:261-291`).
+
+### Machine
+
+- **Wraps** the `pyqemu-board` `MachineState` (section 5); in
+  subprocess mode, a process (D1).
+- **Surface:** `Machine.local(target, build, **opts)` (in-process, test
+  path) and `Machine.spawn(target, build, **opts)` (child process, the
+  multi-machine path). Both return a context manager with `close()`.
+  Local: `.handle`, `.props`, `.cpus`, `.memory`, `.ram`, `.sysbus`,
+  `.reset()`, `.run()`. Spawned: `.qmp`, `.endpoint`, `.pid`.
+- **Construction:** `build(m)` runs only inside the hook (section 5);
+  `Machine.local` validates `opts` in Python before `qemu_init` (R8).
+- **Properties:** `m.props[name]` reads/writes machine QOM properties;
+  writes only before the hook (`-preconfig` phase), else `RuntimeError`.
+- **Reset:** `m.reset()` calls `qemu_system_reset()` when the VM is
+  stopped, `qemu_system_reset_request()` when it runs
+  (`docs/devel/reset.rst:330-366`). Needs `PHASE_MACHINE_READY`.
+- **Teardown:** QEMU cannot destroy a machine. `close()` releases every
+  live wrapper (reverse creation order, BQL held), then
+  `qemu_cleanup()` once; the process cannot host another machine (D1,
+  D23). Spawned: `close()` is `MachineProcess.stop()` semantics.
+- **Owned:** one ref on the machine object; a weak registry of the
+  wrappers it created. **Borrowed:** `current_machine`.
+- **Errors:** second machine in a process -> `RuntimeError` (guard
+  `phase_check(PHASE_MACHINE_CREATED)`, no new global); invalid option
+  -> `ValueError` before C; hook failure -> `ConstructionError`.
+
+### CPU
+
+- **Wraps** `CPUState` (a bus-less device).
+- **Construction (hook only):** `m.add_cpu(type, **props)`:
+  `object_new` -> properties -> `object_property_add_child(machine,
+  "cpu[n]")` -> `qdev_realize(cpu, NULL, &err)` ->
+  `qemu_register_resettable(cpu)`. Not `cpu_create()`, which exits on
+  error (`hw/core/cpu-common.c:60-69`); the resettable registration is
+  needed because CPUs are not on the qbus tree (`reset.rst:360-366`).
+- **Surface:** `m.cpus` (`qemu_get_cpu(i)`, `_acquire`d), `.index`,
+  `.pc` (`cc->get_pc`, `include/hw/core/cpu.h:173`), `.pc = v`
+  (`set_pc`, VM stopped only), `.reset()` (`cpu_reset`). Other
+  registers are not v0 (target headers, F5).
+- **Teardown:** machine lifetime; no unrealize (vCPU threads). `close()`
+  drops the handle ref only. **Owned:** handle ref; the QOM tree owns
+  the creation ref after parenting.
+- **Errors:** unknown type `KeyError`, not a CPU `TypeError`, realize
+  `RealizeError` (the CPU is unparented first), PC write while running
+  `RuntimeError`.
+
+### Memory
+
+- **Wraps** `MemoryRegion` and `address_space_memory`.
+- **Surface:** `m.memory` (root container, `get_system_memory()`),
+  `m.ram` (`machine->ram` from `-m`, `default_ram_id`),
+  `m.add_ram(name, base, size)`, `m.memory.read(addr, n)` /
+  `.write(addr, data)` (`address_space_read/write`,
+  `MEMTXATTRS_UNSPECIFIED`).
+- **Construction:** a fork C helper allocates the region, calls
+  `memory_region_init_ram(mr, OBJECT(machine), name, size, &err)` and
+  maps it; Python validates overlap first (QEMU does not reject an
+  unprioritized overlap).
+- **Lifetime:** a region lives as long as its owner
+  (`docs/devel/memory.rst:138-197`); a `Region` wrapper holds a ref on
+  the owner (`memory_region_ref`), never on a free-standing region.
+  RAM is never unparented or deleted (`memory.rst:161-170`); only
+  alias/container regions may be unmapped at runtime.
+- **Reset:** QEMU does not clear RAM on reset; ROM blobs reload through
+  the ROM reset. The wrapper mirrors no guest state.
+- **Errors:** overlap/alignment `ValueError` before C; `MemTxResult !=
+  MEMTX_OK` -> `MemoryAccessError(addr, result)`.
+
+### Bus
+
+- **Wraps** `BusState`.
+- **Surface:** `m.sysbus` (`sysbus_get_default`, U13), `dev.bus(name)`
+  (`qdev_get_child_bus`, `_acquire`d), `bus.devices` (walk under the
+  BQL, new handle per item), `bus.reset()` (`bus_cold_reset`).
+- **Construction:** none in v0; a bus comes from its controller's
+  realize. **Teardown:** owned by its parent device; handle ref only.
+- **Errors:** unknown child bus `KeyError`; wrong bus type at attach
+  `TypeError` (U13 `_get_typed`, `_qemu.pyx:385-391`).
+
+### Device
+
+- **Wraps** `DeviceState` / `SysBusDevice`.
+- **Construction:** `Device(type, **props)` = `qdev_new` (unrealized,
+  handle owns the creation ref; BQL needed). `m.attach(dev, bus=None,
+  name=None)` parents it (`/machine/<name>` or `/machine/unattached`)
+  and realizes it in one step; on failure it unparents before raising,
+  because an unrealized device left in the tree aborts at machine-ready
+  (`hw/core/qdev.c:320-337`, `hw/core/machine.c:1755`).
+- **Properties:** `dev.props[name]` get/set; set before realize only;
+  name and type checked with `object_property_find` before C.
+- **Wiring:** `dev.mmio[n].map(addr, priority=None)`,
+  `dev.irq_out[n].connect(line)`, `dev.gpio_in(n, name=None)`,
+  `dev.clock_in(name).connect(clk)`, `dev.clock_out(name)`; each is a
+  U13 call (`_qemu.pyx:667-757`).
+- **Reset:** `dev.reset()` = `device_cold_reset` (device and child
+  buses).
+- **Teardown:** `dev.destroy()` before machine-ready, or for a
+  hotpluggable device on a hotplug bus (`docs/devel/qom.rst:448-454`):
+  unmap the regions *this wrapper* mapped (`memory_region_del_subregion`;
+  there is no `sysbus_mmio_unmap`), `qdev_unrealize`, `object_unparent`,
+  release the handle. Otherwise `RuntimeError`. `close()` alone drops
+  only the Python ref; a mapped region keeps the owner alive (leak, not
+  use-after-free).
+- **Errors:** `UnknownPropertyError`, `RealizeError`, `KeyError`/
+  `IndexError` for ports (U13), `ValueError` for double realize.
+
+### Clock (owner U18, Q2=A)
+
+- **Wraps** a `TYPE_CLOCK` object (qdev clock tree).
+- **Surface:** `m.clock(name, hz)` (fork helper: `clock_new(machine,
+  name)` + `clock_set_hz`; the machine owns it), `dev.clock_out(name)`,
+  `dev.clock_in(name).connect(src)` (before realize, U13 checks),
+  `clk.hz` (`clock_get_hz`), `clk.hz = v` only on a source clock (no
+  source), then `clock_propagate`.
+- **Teardown:** owned by its parent; handle ref only. **Errors:**
+  unknown name `KeyError`; already connected/realized `ValueError`;
+  setting a driven clock `ValueError`.
+
+## 3. Ownership and lifetime rules
+
+1. One wrapper holds exactly one `ObjectHandle`; creating calls adopt,
+   lending calls `_acquire` (`_qemu.pyx:33-39`). No raw pointer is
+   stored in Python except inside the handle.
+2. Borrowed C pointers (a `MemoryRegion *`, `CPUState *` from the CPU
+   list) live only inside one call, or behind a handle ref on their
+   owner. A region handle refs its owner.
+3. `close()` is explicit and idempotent; a closed wrapper raises
+   `ValueError` (U13 `_get`, `_qemu.pyx:371-375`). Context managers call
+   `close()`.
+4. `__dealloc__` remains U13's safety net: it drops only when the BQL
+   rules allow, otherwise it leaks (`_qemu.pyx:334-338`). The high level
+   adds no `__del__` that touches QEMU.
+5. Teardown order: unmap -> unrealize -> unparent -> unref. Never unref
+   a realized device's last tree ref without unrealizing it.
+6. `Machine.close()` releases its registry before `qemu_cleanup()`;
+   after it every wrapper of that machine is released. Low-level calls
+   made directly after cleanup are not guarded today (pitfall; U19).
+7. BQL: held by the in-process main thread from `qemu_init` (it is
+   taken in `qemu_init_subsystems`, `system/runstate.c:1114`). Stock
+   `main()` releases it right after `qemu_init` to hand it to the
+   main-loop thread (`system/main.c:74`); the extension deliberately
+   keeps it until `run()` makes the same handoff, so the hook and the
+   P3-P6 calls run with the BQL held. The wrapper never takes the BQL.
+   Lock order is BQL then GIL; `run()` releases the GIL (`with nogil`)
+   around `qemu_main_loop()` so vCPU and callback threads that hold the
+   BQL can take the GIL (D4).
+8. Reset never frees: it restores device state; handles stay valid.
+9. Per-process objects only; nothing crosses a process (D1).
+
+## 4. Error model
+
+| Source | Python |
+|---|---|
+| QEMU `Error **` | `QEMUError` (`_qemu.pyx:247-258`), the base |
+| unknown property (pre-checked) | `UnknownPropertyError(QEMUError, KeyError)` |
+| realize failure | `RealizeError(QEMUError)`, with type and path |
+| `MemTxResult` | `MemoryAccessError(QEMUError)` |
+| exception in `build(m)` | `ConstructionError(QEMUError)`, `__cause__` = original |
+| missing BQL, wrong phase, closed machine | `RuntimeError` (U13 behaviour kept) |
+| bad argument | `TypeError`/`ValueError`/`KeyError`/`IndexError` (U13) |
+| spawned machine | `pyqemu.MachineError` family (`pyqemu/process.py:87-116`) plus a coordinator `ConstructionError` |
+
+The subclasses are backward compatible with U13 tests
+(`tests/pyqemu/qom_object.py:136-160`). No wrapper passes
+`error_fatal`/`error_abort`; known exits are avoided by validation or a
+fork helper with `Error **`: `cpu_create`, `qdev_prop_set_*`
+(`error_abort`), `qdev_get_clocklist` (abort), `qemu_init` option
+errors, `machine_run_board_init(..., &error_fatal)` pre-checks
+(`system/vl.c:2741`), `rom_check_and_register_reset` (`machine.c:1776`).
+The only C-to-Python call in E4 is the hook; its trampoline catches
+`BaseException` (section 5).
+
+## 5. Machine construction and the M1 hook (D20, D25)
+
+**Generic type (fork-only):** `pyqemu/qemu/pyqemu-board.c` registers
+`pyqemu-board` (`TYPE_MACHINE` subclass, `null-machine` defaults:
+`no_serial` etc., `default_ram_id = "ram"`, explicit `max_cpus`).
+Placement: core shared objects (Q6=A); its state adds `hook`, `opaque`,
+`hook_err`, `hook_ran`.
+
+**Proposed C API** (names illustrative):
+
+```c
+typedef bool (*PyqemuBoardHook)(MachineState *ms, void *opaque,
+                                Error **errp);
+bool pyqemu_board_set_hook(MachineState *ms, PyqemuBoardHook hook,
+                           void *opaque, Error **errp); /* once, pre-init */
+bool pyqemu_board_take_error(MachineState *ms, Error **errp);
+void pyqemu_board_error(Error **errp, const char *msg); /* "%s" setg */
+```
+
+`mc->init` asserts `bql_locked()`, calls the hook once, clears
+`hook`/`opaque`, stores a failure in `hook_err` and returns (Q4=F2). The
+non-variadic `pyqemu_board_error` exists because pxdgen drops `...`
+(`_qemu.pyx:157-160`). The hook is stored on the machine instance, not
+in a global (Q3=H2).
+
+**Phases (in-process; the child runs the same):**
+
+| # | Step | Phase | BQL / GIL |
+|---|---|---|---|
+| P0 | import extension; optional `qom_init()` | none | no / held |
+| P1 | validate opts, build argv (`-M pyqemu-board -preconfig -S -nodefaults -display none -L <data>` ...) | none | no / held |
+| P2 | `qemu_init(argv)` (`system/vl.c:2868`) returns at `-preconfig` (`:3888-3890`) | `LATE_BACKENDS_CREATED` (`:3826-3863`) | taken, kept / held |
+| P3 | `pyqemu_board_set_hook(ms, trampoline, <PyObject*> build)`; Machine keeps the strong ref | same | held / held |
+| P4 | `qmp_x_exit_preconfig(&err)` (the C function, `vl.c:2828-2840`): `machine_run_board_init` -> `mc->init` -> trampoline -> `build(m)` | inside hook: `LATE_BACKENDS_CREATED`; then `MACHINE_INITIALIZED` (`machine.c:1705-1706`), `MACHINE_READY`, assert-realized, sysbus reset registration, initial reset (`machine.c:1741-1786`) | held / held |
+| P5 | `pyqemu_board_take_error`; on error re-raise the saved exception as `ConstructionError`; machine is poisoned | `MACHINE_READY` | held / held |
+| P6 | inspect, `reset()`, memory access (VM stopped by `-S`) | ready | held / held |
+| P7 | `run()`: `vm_start`, `with nogil: qemu_main_loop()` (`runstate.c:1077-1083`); returns on shutdown | running | loop-managed / released |
+| P8 | `close()`: release registry, `qemu_cleanup()` once | — | held / held |
+
+The trampoline is `cdef bool _hook(...) noexcept with gil`: the GIL is
+already held, so `with gil` is re-entrant; it calls `build(Machine)`,
+catches `BaseException`, saves it on the Machine, unparents any
+unrealized device the session parented, and sets `*errp`. No exception
+crosses C (D4, D11). The L3 wrappers pass the U13 guards inside the
+hook (BQL held, `PHASE_MACHINE_CREATED` reached), which is what U112
+exercises.
+
+**In-process vs subprocess (D1):** `Machine.spawn` starts a Python
+child that runs P0-P7 with the extension, receives `build` as an
+importable `module:function` plus JSON arguments (no pickled closures),
+exposes QMP on a socketpair like `MachineProcess`, and reports a
+construction failure before exiting. `.endpoint` exists from v0 (QMP
+now, D6 link later). `Machine.local` is the single-machine/test path;
+it inherits D23's conditions: QEMU installs signal handlers
+(`vl.c:2720`) and an `atexit` (`runstate.c:1116`), `exec_dir` is the
+Python binary (`binding-boundary.md:125-130`), and the process cannot
+fork afterwards.
+
+**R8:** `qemu_init` still `exit()`s on bad options; mitigation is a
+fixed, Python-validated argv and the subprocess default. **R7:** one
+hook, one trampoline. **R9:** the hook wires sysbus MMIO/IRQ, which
+CLI/QMP cannot. **R11:** the board and hook stay in the fork.
+**Multi-instance:** no new global; one machine per process stays the
+QEMU limit (`current_machine`), enforced by the phase guard.
+
+## 6. API shape (sketches, not run)
+
+```python
+def build(m):                              # runs inside the M1 hook
+    cpu = m.add_cpu("cortex-m4-arm-cpu")
+    m.add_ram("sram", 0x2000_0000, 128 * 1024)
+    clk = m.clock("sysclk", 168_000_000)
+    tmr = Device("some-timer")             # handle owns the creation ref
+    tmr.props["freq-hz"] = 1000            # before realize only
+    tmr.clock_in("clk").connect(clk)
+    m.attach(tmr, name="timer0")           # parent + realize, or raise
+    tmr.mmio[0].map(0x4000_1000)
+    tmr.irq_out[0].connect(intc.gpio_in(37))   # intc: another Device
+
+with Machine.local("arm", build) as m:             # test path
+    m.reset(); print(hex(m.cpus[0].pc))
+
+with Machine.spawn("arm", "boards.mine:build") as p:  # D1 path
+    p.qmp("query-status"); p.endpoint
+```
+
+The high level lives in `pyqemu/board.py` (Q5=L-B). Its extension import
+is lazy inside the in-process path, so `import pyqemu` and the
+coordinator stay extension-free; the spawned child imports
+`pyqemu.board` explicitly. The public names stay `Machine.local` and
+`Machine.spawn`.
+
+## 7. Mapping to E4 units
+
+| Unit | Implements | Verified by |
+|---|---|---|
+| U16 | this note; the C `pyqemu-board` type, hook API, trampoline and private construction driver (P1-P4/P8) | user review (2026-12-10); a meson `pyqemu` test boots `pyqemu-board` in an ASan child with a no-op and a raising hook |
+| U17 | public `Machine` (local + spawn), `CPU`, `Memory`, wrapping U16's driver and owning P5-P8 | stored verify: create, read PC, reset, close under ASan/UBSan |
+| U18 | `Device`, `Bus`, props, attach/destroy (and `Clock`, Q2) | stored verify: device props, unknown property typed |
+| U19 | error classes, registry/close, post-cleanup guard | invalid property, failed realize, teardown under ASan/UBSan |
+| U20 | doc + runnable example, index link | example output recorded |
+| U112 | positive path of every U13 L3 call inside the hook | one ASan/UBSan test per stored verify |
+
+U17 needs `include/hw/core/cpu.h`, `include/system/system.h`,
+`include/system/runstate.h` and `include/system/reset.h` in
+`scripts/pxdgen-headers.txt` (not there today), or hand `extern` blocks
+as `_qemu.pyx:116-120` does; `qmp_x_exit_preconfig` is declared in the
+generated `qapi/qapi-commands-misc.h` and is a `T` symbol in
+`libqemu-<target>.a` (`system_vl.c.o`), so it is linkable.
+
+## 8. Decisions (resolved 2026-12-10)
+
+All eight were taken as recommended; the options stay as the rationale.
+
+1. **Who implements the hook — Q1=A1.** U16 stays open after the note
+   and lands the C `pyqemu-board` type, the hook API/trampoline and the
+   private construction driver (P1-P4/P8); U17 wraps the driver and
+   owns the public `Machine`/`CPU`/`Memory` surface and P5-P8 (S1=A).
+   U16's stored verify is amended and U112 adds U16 as a blocker. A2
+   (a new unit) and A3 (fold into U17) were not taken.
+2. **Clock owner — Q2=A.** U18 owns Device, Bus and Clock, including
+   `m.clock()`.
+3. **Hook registration — Q3=H2.** Per-instance via `-preconfig` +
+   `qmp_x_exit_preconfig`; no new global. `qmp_x_exit_preconfig` is a
+   `T` symbol in `libqemu-arm-softmmu.a` (checked on arm only). H1 (a
+   process-global slot) was not taken.
+4. **Hook failure — Q4=F2.** Record the failure on the machine, finish
+   creation on the partial machine, raise `ConstructionError` in Python
+   and poison the process; the child exits. F1 (`error_report` +
+   `exit(1)`) was not taken.
+5. **Where the high level lives — Q5=L-B.** `pyqemu/board.py` is pure
+   Python over U13; its extension import is lazy in the in-process
+   path and the trampoline/C helpers stay in the extension. `import
+   pyqemu` and the coordinator stay extension-free (S3=A). L-A
+   (Cython in the per-target extension) was not taken.
+6. **Generic type placement — Q6=core.** The type and hook live in the
+   shared core objects linked into every per-target extension; every
+   target's machine-class count moves by one and the test counts are
+   updated with the hook.
+7. **In-process run control — Q7=run-to-shutdown.** `run()` returns on
+   shutdown; interactive control goes through QMP on a spawned machine.
+8. **Error names/bases — Q8=as tabled.** Section 4 becomes public API.
+
+## Pitfalls
+
+- Never call `cpu_create`, `qdev_prop_set_*` or a `sysbus_*_and_unref`
+  with `error_fatal` from a helper.
+- An unrealized device left parented aborts at machine-ready.
+- `-preconfig` rejects `loadvm` and non-`defer` `-incoming`
+  (`vl.c:2554-2561`).
+- ASan runs use `detect_leaks=0` (`tests/pyqemu/test_lowlevel.py:23`);
+  machine-lifetime RAM is a deliberate leak.
+
+## Unverified
+
+Nothing here was built or run. The F3-F6 pxdgen state for the headers
+U17 needs, `-preconfig` with `-display none` in the extension, and the
+GIL/BQL order under running vCPUs are read, not tested.
+`qmp_x_exit_preconfig` was checked as a `T` symbol and header on arm
+only; other targets are not checked. The hook itself is U16's next
+step.
+
+## References
+
+- `.agents/decisions.md` — D1, D4, D8, D11, D17, D20, D23, D25
+- [`binding-boundary.md`](binding-boundary.md) — layers, L3 surface
+  (`:81-88`), process model, wrapper rules (`:215-227`)
+- [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — stage 3,
+  M1-M4 (`:302-309`), D20 (`:340-342`), R7-R11
+- [`multi-instance-isolation.md`](multi-instance-isolation.md) — D1
+  consequences
+- `pyqemu/qemu/_qemu.pyx`, `pyqemu/qemu/main-shim.c`,
+  `pyqemu/qemu/meson.build`, `pyqemu/process.py`
+- `tests/pyqemu/qom_object.py`, `test_lowlevel.py`, `prototype.py`
+- `docs/devel/qom.rst`, `qdev-api.rst`, `reset.rst`, `memory.rst`
+- `system/vl.c`, `system/runstate.c`, `hw/core/machine.c`,
+  `hw/core/null-machine.c`
