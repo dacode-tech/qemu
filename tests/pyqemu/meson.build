@@ -4,7 +4,37 @@
 # module from the build tree, next to the source tree's python/qemu, in
 # a child process and runs its smoke().  Run: meson test --suite pyqemu
 # pyqemu_extensions is empty unless have_pyqemu.
-foreach target, info : pyqemu_extensions
+
+# The environment of the tests that import an extension.  Under
+# --enable-asan the extension is instrumented and the Python interpreter
+# is not, so the ASan runtime must come first in the child's library
+# list: GCC's shared libasan is preloaded.  Python and the QOM type
+# table are never freed, so there is no leak check.  Without a
+# preloadable runtime these tests are not defined.
+pyqemu_test_env = environment()
+pyqemu_import_tests = pyqemu_extensions
+if get_option('asan') and pyqemu_extensions.keys().length() > 0
+  # not "cc": tests/tcg reuses that name
+  pyqemu_cc = meson.get_compiler('c')
+  pyqemu_libasan = run_command(pyqemu_cc.cmd_array(),
+                               '-print-file-name=libasan.so',
+                               check: false).stdout().strip()
+  if pyqemu_cc.get_id() == 'gcc' and fs.is_absolute(pyqemu_libasan) and \
+     fs.exists(pyqemu_libasan)
+    pyqemu_test_env.set('LD_PRELOAD', pyqemu_libasan)
+    pyqemu_test_env.set('ASAN_OPTIONS', 'detect_leaks=0:abort_on_error=1')
+  else
+    warning('pyqemu: no preloadable ASan runtime for ' +
+            pyqemu_cc.get_id() +
+            '; the tests that import the extension are not defined')
+    pyqemu_import_tests = {}
+  endif
+endif
+if get_option('ubsan')
+  pyqemu_test_env.set('UBSAN_OPTIONS', 'halt_on_error=1:print_stacktrace=1')
+endif
+
+foreach target, info : pyqemu_import_tests
   test('pyqemu-smoke-' + target, python,
        args: [files('smoke.py'),
               '--pkgdir', meson.project_build_root() / 'pyqemu',
@@ -13,6 +43,7 @@ foreach target, info : pyqemu_extensions
               '--target', info['name'],
               '--expect', info['ext'].full_path()],
        depends: info['ext'],
+       env: pyqemu_test_env,
        suite: 'pyqemu')
 endforeach
 
@@ -46,7 +77,7 @@ pyqemu_machine_classes = {
   'arm-softmmu': 96,
   'aarch64-softmmu': 110,
 }
-foreach target, info : pyqemu_extensions
+foreach target, info : pyqemu_import_tests
   if target in pyqemu_machine_classes
     test('pyqemu-qom-init-' + target, python,
          args: [files('qom_init.py'),
@@ -55,12 +86,34 @@ foreach target, info : pyqemu_extensions
                 '--target', info['name'],
                 '--machines', pyqemu_machine_classes[target].to_string()],
          depends: info['ext'],
+         env: pyqemu_test_env,
          suite: 'pyqemu')
   endif
 endforeach
-if pyqemu_extensions.keys().length() > 1
-  foreach first, info : pyqemu_extensions
-    foreach second, other : pyqemu_extensions
+# QOM object lifecycle (U13): a machine QOM object of the newest
+# versioned class of the named family, created, read and released in a
+# fresh process, plus the ownership/error rules.  Run it under
+# --enable-asan --enable-ubsan.  A target without an entry has no test.
+pyqemu_qom_object_machines = {
+  'arm-softmmu': 'virt',
+  'aarch64-softmmu': 'virt',
+}
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_qom_object_machines
+    test('pyqemu-qom-object-' + target, python,
+         args: [files('qom_object.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module'],
+                '--target', info['name'],
+                '--machine', pyqemu_qom_object_machines[target]],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu')
+  endif
+endforeach
+if pyqemu_import_tests.keys().length() > 1
+  foreach first, info : pyqemu_import_tests
+    foreach second, other : pyqemu_import_tests
       if first != second
         test('pyqemu-one-target-' + first + '-' + second, python,
              args: [files('one_target.py'),
@@ -69,6 +122,7 @@ if pyqemu_extensions.keys().length() > 1
                     '--first-target', info['name'],
                     '--second', other['module']],
              depends: [info['ext'], other['ext']],
+             env: pyqemu_test_env,
              suite: 'pyqemu')
       endif
     endforeach

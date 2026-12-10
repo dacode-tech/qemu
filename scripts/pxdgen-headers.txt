@@ -31,12 +31,17 @@ include/monitor/monitor.h=common
 include/chardev/char.h=common
 include/hw/core/qdev.h=common
 include/hw/core/qdev-properties.h=common
+include/hw/core/clock.h=common
+include/hw/core/qdev-clock.h=common
 trace/control.h=common
 
 include/hw/core/register.h=system
 include/hw/core/registerfields.h=system,defines
 include/hw/core/boards.h=system
+include/hw/core/sysbus.h=system
+include/hw/misc/unimp.h=system,defines
 include/system/memory.h=system
+include/system/address-spaces.h=system
 include/exec/memattrs.h=system
 
 target/arm/cpu.h=system_target

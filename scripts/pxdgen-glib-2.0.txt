@@ -23,8 +23,9 @@
 # the GSList wrapper needs, the glib types that the generated QEMU .pxd
 # files pass around (GList, GQueue, GHashTable, GHashTableIter, GArray,
 # GPtrArray, GByteArray, GMainContext, GSource, GSourceFunc,
-# GIOCondition), and gmodule.h.  Add a header here when the bindings
-# start using another part of glib.
+# GIOCondition), glib/gmem.h for g_free() of the strings QEMU returns
+# and gmodule.h.  Add a header here when the bindings start using
+# another part of glib.
 
 class=common
 
@@ -35,6 +36,7 @@ define=__GLIB_H_INSIDE__
 exclude=glib/glib-autocleanups.h
 
 header=glib/gtypes.h
+header=glib/gmem.h
 header=glib/gslist.h
 header=glib/glist.h
 header=glib/gqueue.h
