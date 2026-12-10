@@ -5,7 +5,7 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 22 dossiers are signed as of 2026-12-09; the
+Open decisions: none. All 24 dossiers are signed as of 2026-12-10; the
 signed record follows.
 
 ---
@@ -345,6 +345,40 @@ into the tree; record per-file licence and provenance (D9) before any
 exception.
 On sign-off: U21/U22 create the catalog and hashes; the importer reads
 only the pinned inputs.
+
+## D23 — U33 shared-library shape: C1 (shared TI core plus per-target modules)
+Store: qemu:D23
+Signed: 2026-12-09, user; amended 2026-12-09
+Resolution: C1. One shared target-independent core `.so` plus
+per-target extension modules, one target per process; the goal is code
+dedup under D17 C. `stub_ss` stays out of the core, per-target state
+stays in the extension, and two modules must link the core without
+duplicate symbols. Single machine is child-process by default;
+in-process single-machine only if the extension owns the signals, the
+glib log handler and the main thread. The amendment picks option A for
+guarded registration: one target per machine child; a second-target
+ImportError is a diagnostic and the process must not use QEMU
+afterward; a per-target QOM-init smoke proves one target; no QEMU core
+API. A core registration API/rollback remains a U75/upstream option.
+On sign-off: U33 implements C1 with the process-model guard and the
+symbol check; U34's coordinator starts one target per child. Follow-ups:
+U109 (MAINTAINERS), U110 (arm-only core objects), U111 (derived counts).
+
+## D24 — U64 register-constant source: hybrid by layer
+Store: qemu:D24
+Signed: 2026-12-09, user; amended 2026-12-10
+Resolution: Hybrid by layer. The bindings tree (U64/E2) generates the
+`A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK` constants from a synthetic
+register-map header that instantiates `REG32`/`FIELD`, plus opt-in real
+device headers; E5/U22 uses SVD for machine register metadata; values
+are cross-checked for devices both cover. Production scope is synthetic
+plus opt-in real headers, not every device. The amendment picks option A
+for the rendering: typed `const` declarations (D14 style) with the
+correct width, not anonymous `cdef enum` wrappers; a def-return stub and
+the 64-bit mask are part of the proof; the fork change gets a new pin.
+On sign-off: U64 lands the typed-const fork change, the s22 fixture and
+the contract text; E5/U22 records the SVD cross-check (U105). Follow-ups:
+U106 (real headers), U107 (F8b), U108 (named anon enum).
 
 Format for a signed decision:
 
