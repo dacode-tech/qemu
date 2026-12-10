@@ -6,7 +6,8 @@ boundary), D1 (isolation), D4 (callbacks), D20/D25 (M1 hook), D17/D23
 · Status: landed 2026-12-10 (design, hook and test; U16 closed); U17
 implementation notes added 2026-12-10 (section 9); U19 error classes,
 child fault mapping and post-cleanup guard added 2026-12-10 (sections 4
-and 9).
+and 9); U18 Device/Bus/Clock and the U127 reference resolution added
+2026-12-11 (sections 2, 4 and 9).
 
 ## When to use
 
@@ -49,10 +50,9 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 - **Surface:** `Machine.local(target, build, **opts)` (in-process, test
   path) and `Machine.spawn(target, build, **opts)` (child process, the
   multi-machine path). Both return a context manager with `close()`.
-  Local: `.handle`, `.props`, `.cpus`, `.memory`, `.ram`, `.reset()`,
-  `.run()`; `.sysbus` is deferred to U18 with the Bus wrapper (U17 does
-  not expose it). Spawned (`SpawnedMachine`): `.qmp()`, `.endpoint`,
-  `.pid`.
+  Local: `.handle`, `.props`, `.cpus`, `.memory`, `.ram`, `.sysbus`,
+  `.clock()`, `.attach()`, `.reset()`, `.run()`. Spawned
+  (`SpawnedMachine`): `.qmp()`, `.endpoint`, `.pid`.
 - **Construction:** `build(m)` runs only inside the hook (section 5);
   `Machine.local` validates `opts` in Python before `qemu_init` (R8).
 - **Properties:** `m.props[name]` reads any machine QOM property.
@@ -130,7 +130,8 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 - **Wraps** `BusState`.
 - **Surface:** `m.sysbus` (`sysbus_get_default`, U13), `dev.bus(name)`
   (`qdev_get_child_bus`, `_acquire`d), `bus.devices` (walk under the
-  BQL, new handle per item), `bus.reset()` (`bus_cold_reset`).
+  BQL, new handle per item; the Device wrappers are views, never
+  attached or destroyed through them), `bus.reset()` (`bus_cold_reset`).
 - **Construction:** none in v0; a bus comes from its controller's
   realize. **Teardown:** owned by its parent device; handle ref only.
 - **Errors:** unknown child bus `KeyError`; wrong bus type at attach
@@ -139,41 +140,57 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 ### Device
 
 - **Wraps** `DeviceState` / `SysBusDevice`.
-- **Construction:** `Device(type, **props)` = `qdev_new` (unrealized,
-  handle owns the creation ref; BQL needed). `m.attach(dev, bus=None,
-  name=None)` parents it (`/machine/<name>` or `/machine/unattached`)
-  and realizes it in one step; on failure it unparents before raising,
-  because an unrealized device left in the tree aborts at machine-ready
-  (`hw/core/qdev.c:320-337`, `hw/core/machine.c:1755`).
+- **Construction (hook only):** `Device(type, **props)` = `qdev_new`
+  (unrealized, handle owns the creation ref; BQL needed); a CPU subtype
+  is refused with `TypeError` (`m.add_cpu` owns the D26 CPU rule).
+  `m.attach(dev, bus=None, name=None)` parents it (`/machine/<name>` or
+  `/machine/unattached`) and realizes it in one step; on failure it
+  unparents before raising, because an unrealized device left in the
+  tree aborts at machine-ready (`hw/core/qdev.c:320-337`,
+  `hw/core/machine.c:1755`). A view from `Bus.devices`, a wrapper whose
+  realize already failed, and a device that already has a parent are not
+  attached. A `QEMUError` realize failure is D26: poison the
+  construction, unparent, re-raise `RealizeError`.
 - **Properties:** `dev.props[name]` get/set; set before realize only;
-  name and type checked with `object_property_find` before C.
+  name and type checked before C. `usize` is supported; array ("list")
+  properties are not in v0.
 - **Wiring:** `dev.mmio[n].map(addr, priority=None)`,
   `dev.irq_out[n].connect(line)`, `dev.gpio_in(n, name=None)`,
   `dev.clock_in(name).connect(clk)`, `dev.clock_out(name)`; each is a
-  U13 call (`_qemu.pyx:667-757`).
+  U18/U13 call. Mapping is allowed inside the hook or on a ready
+  machine; without a priority an overlap is `ValueError`.
 - **Reset:** `dev.reset()` = `device_cold_reset` (device and child
-  buses).
-- **Teardown:** `dev.destroy()` before machine-ready, or for a
-  hotpluggable device on a hotplug bus (`docs/devel/qom.rst:448-454`):
+  buses), realized devices only.
+- **Teardown (hook only, v0):** `dev.destroy()` before machine-ready:
   unmap the regions *this wrapper* mapped (`memory_region_del_subregion`;
-  there is no `sysbus_mmio_unmap`), `qdev_unrealize`, `object_unparent`,
-  release the handle. Otherwise `RuntimeError`. `close()` alone drops
-  only the Python ref; a mapped region keeps the owner alive (leak, not
-  use-after-free).
-- **Errors:** `UnknownPropertyError`, `RealizeError`, `KeyError`/
-  `IndexError` for ports (U13), `ValueError` for double realize.
+  there is no `sysbus_mmio_unmap`), quiesce its input clocks,
+  `qdev_unrealize`, `object_unparent`, release the handle. It refuses,
+  before changing anything, a view, a device that is not a top-level
+  machine child, a bus provider, a region mapped by another wrapper or
+  in a container this wrapper cannot unmap, and an input line another
+  output or handle still holds. Hot-unplug on a hotplug bus is not
+  implemented in v0 (debt); after machine-ready `destroy()` is
+  `RuntimeError`. `close()` alone drops only the Python ref; a mapped
+  region keeps the owner alive (leak, not use-after-free).
+- **Errors:** `UnknownPropertyError`, `RealizeError` (D26 makes it
+  fatal), `KeyError`/`IndexError` for ports (U13), `ValueError` for a
+  double realize, a view, or a retry after a failed realize,
+  `RuntimeError` for a refused destroy.
 
 ### Clock (owner U18, Q2=A)
 
 - **Wraps** a `TYPE_CLOCK` object (qdev clock tree).
-- **Surface:** `m.clock(name, hz)` (fork helper: `clock_new(machine,
-  name)` + `clock_set_hz`; the machine owns it), `dev.clock_out(name)`,
+- **Surface:** `m.clock(name, hz)` (`clock_new(machine, name)` +
+  `clock_set_hz`; the machine owns it), `dev.clock_out(name)`,
   `dev.clock_in(name).connect(src)` (before realize, U13 checks),
-  `clk.hz` (`clock_get_hz`), `clk.hz = v` only on a source clock (no
-  source), then `clock_propagate`.
+  `clk.hz` (`clock_get_hz`), `clk.hz = v` only on a source clock
+  created by `Machine.clock`, then `clock_propagate`. A device input or
+  output clock refuses `hz =` even when it has no source: propagation
+  does not call the clock's own callback, so the device would keep a
+  stale model.
 - **Teardown:** owned by its parent; handle ref only. **Errors:**
   unknown name `KeyError`; already connected/realized `ValueError`;
-  setting a driven clock `ValueError`.
+  setting a driven or device clock `ValueError`.
 
 ## 3. Ownership and lifetime rules
 
@@ -218,6 +235,10 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 | exception in `build(m)` | `ConstructionError(QEMUError)`, `__cause__` = original |
 | component instantiation failure in the hook (D26) | `RealizeError` at the call; `ConstructionError` from `Machine.local`, `__cause__` that `RealizeError`, even if build caught it |
 | machine property not in the allowlist (D27) | `ValueError` before C (`TypeError` for a wrong value type) |
+| `Device()` of a CPU subtype | `TypeError` before C; `Machine.add_cpu` owns the CPU rules |
+| `attach`/`destroy` through a `Bus.devices` view, or `attach` after a failed realize | `ValueError` |
+| `Device.destroy()` refused (not top-level, bus provider, foreign mapping/container, held input line) | `RuntimeError` before anything is changed |
+| `Clock.hz` set on a device input/output clock | `ValueError` |
 | missing BQL, wrong phase, closed machine | `RuntimeError` (U13 behaviour kept) |
 | QOM call through a handle, or a BQL call, after `qemu_cleanup()` | `RuntimeError` (post-cleanup guard); a released handle stays `ValueError` |
 | bad argument | `TypeError`/`ValueError`/`KeyError`/`IndexError` (U13) |
@@ -369,7 +390,7 @@ coordinator stay extension-free; the spawned child imports
 |---|---|---|
 | U16 | this note; the C `pyqemu-board` type, hook API, trampoline and private construction driver (P1-P4/P8), landed at `7aee42e9b4` | user review (2026-12-10); the meson `pyqemu` test boots `pyqemu-board` in four ASan child scenarios (no-op, raising, raise-parented, unrealized) |
 | U17 | public `Machine` (local + spawn), `CPU`, `Memory`, wrapping U16's driver and owning P5-P8; D26/D27 | stored verify: create, read PC, reset, close under ASan/UBSan (`pyqemu-highlevel-<target>` in the meson suite; `tests/pyqemu/test_highlevel.py`) |
-| U18 | `Device`, `Bus`, props, attach/destroy (and `Clock`, Q2) | stored verify: device props, unknown property typed |
+| U18 | `Device`, `Bus`, props, attach/destroy (and `Clock`, Q2); landed at `12e445a5bf` | device props, typed unknown property, device/clock lifecycle under ASan/UBSan; U127 refcount 1->2->1 |
 | U19 | error classes, registry/close, post-cleanup guard | invalid property, failed realize, teardown under ASan/UBSan |
 | U20 | doc + runnable example, index link | example output recorded |
 | U112 | positive path of every U13 L3 call inside the hook | one ASan/UBSan test per stored verify |
@@ -514,12 +535,34 @@ process (D1, D23), it is never reset, and it cannot couple two machines.
 Class lookups (`object_class_by_name` and friends, `ClassHandle`) stay
 usable: QOM classes live as long as the process.
 
+**U18, Device/Bus/Clock and U127.** The public surface is section 2.
+`Device(type, **props)` finds the process's one live machine through a
+module weakref (`board._live`) set in `Machine._hook` once the
+one-machine guard passed, so the signed `Device(type)` shape needs no
+machine argument; it is cleared when the machine closes. A
+`Bus.devices` wrapper is a view: `attach`/`destroy` refuse it, and a
+wrapper whose `qdev_realize` failed is not attached again, so a stale
+or partially realized device cannot be re-realized or destroy an
+embedded child. `attach` parents a named device with
+`_Construction._add_child`; a nameless one is parented by
+`qdev_realize` under `/machine/unattached`. On a realize `QEMUError` it
+poisons (D26), unparents and re-raises; `object_unparent` runs
+`device_unparent`, which unplugs the device from its bus. The bus
+reference is dropped through `call_rcu`, so while the hook holds the
+BQL the count stays 1->2 and only the RCU thread brings it back to 1;
+`_drain_call_rcu()` is the test-only way to wait. U127 is therefore
+pending, not leaked. `destroy` checks everything before it changes
+anything and refuses a non-top-level device, a bus provider, a
+foreign/contained mapping and a held input line. `Clock.hz` is
+writable only on a `Machine.clock` source; `usize` properties are
+supported, array (`list`) ones are not.
+
 **Debts.** `Machine.reset()` on a running VM (the
 `qemu_system_reset_request()` branch) is not reachable in-process while
 `run()` blocks and has no test; the spawned path is covered through QMP
 `system_reset`, which is QEMU's own request path. A guest that shuts
 down before the coordinator's QMP connect makes `Machine.spawn` raise
-`LaunchError`. `m.sysbus` is U18's. The unnamed-overlap branch is fixed in C but has no
+`LaunchError`. The unnamed-overlap branch is fixed in C but has no
 test (no existing device or low-level call maps an unnamed region into
 system memory). The meson gate covers the local verify and D26/D27;
 `Machine.spawn` is manual-pytest only. The highlevel child's PYTHONPATH
@@ -527,14 +570,24 @@ omits `<srcdir>/python` and relies on the build venv's `.pth`. The
 report-EOF branch is untested (the None case leaves the pipe writer open
 and hits the timeout). A datadir removed between the coordinator's
 check and the child's is not tested (no deterministic hook); it takes
-the same `setup` path as the missing default datadir. A failed
-low-level `qdev_realize(dev, bus)` of an unparented sysbus device leaves
-the device with one more reference than before the call (observed with
-`unimplemented-device`, U19); it is a leak, not a use-after-free, and
-U18's `attach` must account for it.
+the same `setup` path as the missing default datadir.
 `add_cpu` calls `_poison`/`object_unparent` before `_object_leak`; a
 raise in either would let the outer unref free a listed CPU (no
 reachable path today).
+
+U18 debts: `Device.destroy()` is hook-only; the hotplug-bus branch of
+`docs/devel/qom.rst:448-454` is not implemented in v0. It refuses a
+device whose region is in a container the device owns, a device with
+incoming `link<>` references, and does not walk non-bus QOM children; a
+`Bus.devices` view can still map MMIO or connect an IRQ output (the
+owner's `destroy` then refuses the mapping). `_live` is a module
+weakref; revisit it with U75 (in-process multi-machine). `usize` has no
+arm-softmmu device that exercises it; array (`list`) properties are
+unsupported. Run `ninja` before the standalone pytest: pxdgen
+regenerates and relinks the extension, and a concurrent pytest sees a
+short `.so`. `add_cpu` twice aborts in `tcg_register_thread()`
+(`tcg/tcg.c:1291`), and `_NAME` accepts a trailing newline (`$` rather
+than `\Z`); both are U17/U18 follow-ups, not fixed here.
 
 ## Pitfalls
 
@@ -562,6 +615,11 @@ with `-display none` and the GIL/BQL order under running vCPUs are
 read, not tested. The F3-F6 pxdgen state for the headers U17 needs is
 not checked. `qmp_x_exit_preconfig` linkability was checked on arm
 only, and its `error_fatal`/ROM-overlap exits remain (`qemu:U117`).
+U18 is arm-softmmu only: the `destroy()` own-container/incoming-link/
+non-bus-child limits and the `usize` property type are read, not
+exercised, and hot-unplug is not implemented. The U18 pytest cases run
+under the standalone ASan/UBSan pytest; the meson suite does not
+include them.
 
 ## References
 
