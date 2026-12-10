@@ -2,8 +2,8 @@
 
 Store: `qemu:U16` · Epic: E4 · Decisions: D8 (shape), D11 (layer
 boundary), D1 (isolation), D4 (callbacks), D20/D25 (M1 hook), D17/D23
-(module boundary) · Status: approved 2026-12-10 (Q1-Q8 as recommended);
-no code before the U16 hook lands.
+(module boundary) · Status: landed 2026-12-10 (design, hook and test;
+U16 closed).
 
 ## When to use
 
@@ -214,10 +214,11 @@ The only C-to-Python call in E4 is the hook; its trampoline catches
 ## 5. Machine construction and the M1 hook (D20, D25)
 
 **Generic type (fork-only):** `pyqemu/qemu/pyqemu-board.c` registers
-`pyqemu-board` (`TYPE_MACHINE` subclass, `null-machine` defaults:
-`no_serial` etc., `default_ram_id = "ram"`, explicit `max_cpus`).
-Placement: core shared objects (Q6=A); its state adds `hook`, `opaque`,
-`hook_err`, `hook_ran`.
+`pyqemu-board-machine` (`MACHINE_TYPE_NAME("pyqemu-board")`;
+`-M pyqemu-board` resolves; `TYPE_MACHINE` subclass, `null-machine`
+defaults: `no_serial` etc., `default_ram_id = "ram"`, `max_cpus = 1`).
+Placement: core shared objects (Q6=A), linked into every target's
+extension; its state adds `hook`, `opaque`, `hook_err`, `hook_ran`.
 
 **Proposed C API** (names illustrative):
 
@@ -235,6 +236,13 @@ void pyqemu_board_error(Error **errp, const char *msg); /* "%s" setg */
 non-variadic `pyqemu_board_error` exists because pxdgen drops `...`
 (`_qemu.pyx:157-160`). The hook is stored on the machine instance, not
 in a global (Q3=H2).
+
+Implemented additions: `pyqemu_board_current()` returns this process's
+uninitialized `pyqemu-board` after the type/phase check; the private
+driver uses it after `qemu_init`. The hook's opaque is the private
+`_Construction` object (it holds `build` and the parented-device set),
+not `build` itself. The driver is `_Construction(build, datadir)` with
+`construct()` (P2-P5) and `close()` (P8).
 
 **Phases (in-process; the child runs the same):**
 
@@ -307,7 +315,7 @@ coordinator stay extension-free; the spawned child imports
 
 | Unit | Implements | Verified by |
 |---|---|---|
-| U16 | this note; the C `pyqemu-board` type, hook API, trampoline and private construction driver (P1-P4/P8) | user review (2026-12-10); a meson `pyqemu` test boots `pyqemu-board` in an ASan child with a no-op and a raising hook |
+| U16 | this note; the C `pyqemu-board` type, hook API, trampoline and private construction driver (P1-P4/P8), landed at `7aee42e9b4` | user review (2026-12-10); the meson `pyqemu` test boots `pyqemu-board` in four ASan child scenarios (no-op, raising, raise-parented, unrealized) |
 | U17 | public `Machine` (local + spawn), `CPU`, `Memory`, wrapping U16's driver and owning P5-P8 | stored verify: create, read PC, reset, close under ASan/UBSan |
 | U18 | `Device`, `Bus`, props, attach/destroy (and `Clock`, Q2) | stored verify: device props, unknown property typed |
 | U19 | error classes, registry/close, post-cleanup guard | invalid property, failed realize, teardown under ASan/UBSan |
@@ -325,9 +333,9 @@ generated `qapi/qapi-commands-misc.h` and is a `T` symbol in
 
 All eight were taken as recommended; the options stay as the rationale.
 
-1. **Who implements the hook — Q1=A1.** U16 stays open after the note
-   and lands the C `pyqemu-board` type, the hook API/trampoline and the
-   private construction driver (P1-P4/P8); U17 wraps the driver and
+1. **Who implements the hook — Q1=A1.** U16 landed the note and then
+   the C `pyqemu-board` type, the hook API/trampoline and the private
+   construction driver (P1-P4/P8); U17 wraps the driver and
    owns the public `Machine`/`CPU`/`Memory` surface and P5-P8 (S1=A).
    U16's stored verify is amended and U112 adds U16 as a blocker. A2
    (a new unit) and A3 (fold into U17) were not taken.
@@ -359,6 +367,11 @@ All eight were taken as recommended; the options stay as the rationale.
 - Never call `cpu_create`, `qdev_prop_set_*` or a `sysbus_*_and_unref`
   with `error_fatal` from a helper.
 - An unrealized device left parented aborts at machine-ready.
+- `qmp_x_exit_preconfig` can still exit: its machine pre-checks use
+  `error_fatal`, and `rom_check_and_register_reset` exits on an
+  overlapping ROM. The U16 fixed argv avoids the first; a U17/U18
+  build that adds ROMs must validate overlap before the hook returns
+  (`qemu:U117`).
 - `-preconfig` rejects `loadvm` and non-`defer` `-incoming`
   (`vl.c:2554-2561`).
 - ASan runs use `detect_leaks=0` (`tests/pyqemu/test_lowlevel.py:23`);
@@ -366,12 +379,12 @@ All eight were taken as recommended; the options stay as the rationale.
 
 ## Unverified
 
-Nothing here was built or run. The F3-F6 pxdgen state for the headers
-U17 needs, `-preconfig` with `-display none` in the extension, and the
-GIL/BQL order under running vCPUs are read, not tested.
-`qmp_x_exit_preconfig` was checked as a `T` symbol and header on arm
-only; other targets are not checked. The hook itself is U16's next
-step.
+The U16 hook is built and tested on arm-softmmu only: the aarch64
+machine-class count (111) is the shared +1, not built; `-preconfig`
+with `-display none` and the GIL/BQL order under running vCPUs are
+read, not tested. The F3-F6 pxdgen state for the headers U17 needs is
+not checked. `qmp_x_exit_preconfig` linkability was checked on arm
+only, and its `error_fatal`/ROM-overlap exits remain (`qemu:U117`).
 
 ## References
 
