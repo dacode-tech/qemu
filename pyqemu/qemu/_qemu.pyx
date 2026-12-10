@@ -84,11 +84,22 @@ hook of D20, M1).  The rules, checked by every call:
   sysbus_get_default, create_unimplemented_device and connecting an IRQ
   that has no QOM parent also need a created machine.
 - A call that breaks a rule raises RuntimeError.
+
+CPUs, memory and the run state (U17), for pyqemu.board: the cpu_*,
+memory_region_*, address_space_* and qemu_system_reset* functions need
+the BQL and a created machine; the CPU calls also need a realized CPU
+and a stopped VM, the reset calls a ready machine.  A memory region is
+named by its canonical QOM path and resolved in each call, never held
+as a pointer; memory_region_ref() returns a handle on its owner, which
+keeps it alive.  _run_main_loop() runs the main loop with the GIL
+released (P7).
 """
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
-                          uint32_t, uint64_t)
+                          uint32_t, uint64_t, uintptr_t)
 from libc.string cimport strcmp
+from cpython.mem cimport PyMem_Free, PyMem_Malloc
+from cpython.pystate cimport PyThreadState
 
 from glib.gmem cimport g_free, g_malloc0
 from glib.gslist cimport (GSList, gconstpointer, gint, gpointer,
@@ -111,9 +122,53 @@ cimport hw.core.qdev_clock as qdev_clock
 cimport hw.core.sysbus as sysbus
 cimport hw.misc.unimp as unimp
 cimport system.address_spaces as address_spaces
+cimport system.reset as reset
+cimport system.runstate as runstate
+from system.system cimport qemu_cleanup, qemu_init, qemu_main_loop
 
 cdef extern from "pyqemu-target.h":
     const char *pyqemu_select_target(Error **errp)
+
+# Hand-declared: hw/core/cpu.h is not in the generated trees, because
+# pxdgen renders its member "struct kvm_dirty_gfn *kvm_dirty_gfns" of
+# CPUState as "CPUState.kvm_dirty_gfn*", which Cython rejects.  Only
+# what the CPU wrappers use is declared; the C compiler checks it
+# against the header.
+cdef extern from "hw/core/cpu.h":
+    ctypedef uintptr_t vaddr
+    ctypedef struct CPUState:
+        int cpu_index
+    ctypedef struct CPUClass:
+        void (*set_pc)(CPUState *cpu, vaddr value)
+        vaddr (*get_pc)(CPUState *cpu)
+    CPUClass *CPU_GET_CLASS(const void *obj)
+    CPUState *qemu_get_cpu_c "qemu_get_cpu"(int index)
+    void cpu_reset_c "cpu_reset"(CPUState *cpu)
+
+# Hand-declared: system/memory.h is generated, but its pxd does not
+# compile (pxdgen renders Int128 as "__int128", not a Cython type), so
+# it is not cimported (the first-binding reach of binding-boundary.md).
+# Only what the memory wrappers use is declared.
+cdef extern from "system/memory.h":
+    ctypedef uint64_t hwaddr
+    ctypedef uint32_t MemTxResult
+    ctypedef struct MemTxAttrs:
+        pass
+    ctypedef struct AddressSpace:
+        pass
+    ctypedef struct MemoryRegion:
+        bint ram
+        qom.Object *owner
+        MemoryRegion *container
+        hwaddr addr
+    uint64_t memory_region_size(MemoryRegion *mr)
+    const char *memory_region_name(const MemoryRegion *mr)
+    MemTxResult address_space_read_c "address_space_read"(
+        AddressSpace *as_, hwaddr addr, MemTxAttrs attrs, void *buf,
+        hwaddr len)
+    MemTxResult address_space_write_c "address_space_write"(
+        AddressSpace *as_, hwaddr addr, MemTxAttrs attrs, const void *buf,
+        hwaddr len)
 
 # The pyqemu-board machine type and its construction hook (D20, M1),
 # from the shared core (pyqemu-board.c).
@@ -128,12 +183,33 @@ cdef extern from "pyqemu-board.h":
                                  void *opaque, Error **errp)
     c_bool pyqemu_board_take_error(MachineState *ms, Error **errp)
     void pyqemu_board_error(Error **errp, const char *msg)
+    c_bool pyqemu_board_overlap(uint64_t base, uint64_t size,
+                                const char **name)
+    MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
+                                       uint64_t base, uint64_t size,
+                                       Error **errp)
+    MemoryRegion *pyqemu_board_ram(MachineState *ms)
 
-# Hand-declared: system/system.h, the generated QAPI command headers and
-# glib's string functions are not in the generated trees.
-cdef extern from "system/system.h":
-    void qemu_init(int argc, char **argv)
-    void qemu_cleanup(int status)
+# Hand-declared: the generated QAPI headers and glib's string functions
+# are not in the generated trees.
+
+# Cython's cpython/ceval.pxd lacks these; run() releases the GIL by hand
+# around the generated (not "nogil") qemu_main_loop().
+cdef extern from "Python.h":
+    PyThreadState *PyEval_SaveThread()
+    void PyEval_RestoreThread(PyThreadState *tstate)
+# The values of the QAPI enums RunState and ShutdownCause, which the
+# generated tree declares opaque (qapi-types-run-state.h is generated).
+cdef extern from "qapi/qapi-types-run-state.h":
+    enum:
+        RUN_STATE_SHUTDOWN
+        SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET
+
+# Macros of exec/memattrs.h that the generated tree does not declare.
+cdef extern from "exec/memattrs.h":
+    MemTxAttrs MEMTXATTRS_UNSPECIFIED
+    enum:
+        MEMTX_OK
 
 cdef extern from "qapi/qapi-commands-misc.h":
     void qmp_x_exit_preconfig(Error **errp)
@@ -491,6 +567,17 @@ def object_get_typename(ObjectHandle obj not None):
     return qom.object_get_typename(_get(obj)).decode()
 
 
+def object_get_canonical_path(ObjectHandle obj not None):
+    """obj's canonical QOM path, or None if it is not in the QOM tree."""
+    cdef char *path = qom.object_get_canonical_path(_use(obj))
+    if path == NULL:
+        return None
+    try:
+        return path.decode()
+    finally:
+        g_free(path)
+
+
 def object_new(str typename):
     """
     Create an object of the non-abstract type typename.  The returned
@@ -572,6 +659,68 @@ def object_property_set_link(ObjectHandle obj not None, str name,
         _check_canonical_path(t, 'target')
     if not qom.object_property_set_link(o, name.encode(), t, &err):
         _raise_error(err)
+
+
+def object_property_get_type(ObjectHandle obj not None, str name):
+    """The type name of obj's property name; KeyError if it has none."""
+    cdef qom.ObjectProperty *prop = qom.object_property_find(_use(obj),
+                                                             name.encode())
+    if prop == NULL:
+        raise KeyError(f'{object_get_typename(obj)} has no property '
+                       f'{name!r}')
+    return prop._type.decode()
+
+
+def object_property_set_str(ObjectHandle obj not None, str name, str value):
+    cdef qom.Error *err = NULL
+    if not qom.object_property_set_str(_use(obj), name.encode(),
+                                       value.encode(), &err):
+        _raise_error(err)
+
+
+def object_property_set_bool(ObjectHandle obj not None, str name,
+                             bint value):
+    cdef qom.Error *err = NULL
+    if not qom.object_property_set_bool(_use(obj), name.encode(), value,
+                                        &err):
+        _raise_error(err)
+
+
+def object_property_set_int(ObjectHandle obj not None, str name,
+                            int64_t value):
+    cdef qom.Error *err = NULL
+    if not qom.object_property_set_int(_use(obj), name.encode(), value,
+                                       &err):
+        _raise_error(err)
+
+
+def object_property_set_uint(ObjectHandle obj not None, str name,
+                             uint64_t value):
+    cdef qom.Error *err = NULL
+    if not qom.object_property_set_uint(_use(obj), name.encode(), value,
+                                        &err):
+        _raise_error(err)
+
+
+def object_unparent(ObjectHandle obj not None):
+    """
+    Remove obj from its QOM parent (nothing if it has none); the handle
+    keeps its own reference.  For a device, unrealize it first: removing
+    a realized device's last tree reference is a teardown, which only a
+    machine that allows it may do.
+    """
+    qom.object_unparent(_use(obj))
+
+
+def _object_leak(ObjectHandle obj not None):
+    """
+    Invalidate obj without dropping its reference: a deliberate leak
+    for an object that QEMU still points at without a reference of its
+    own, such as a CPU whose realize failed after it joined the global
+    CPU list (D26).  The object lives until the process ends.
+    """
+    _get(obj)
+    obj._obj = NULL
 
 
 # --- qdev and sysbus construction (the L3 surface) ------------------------
@@ -815,6 +964,291 @@ def create_unimplemented_device(str name, uint64_t base, uint64_t size):
     sysbus.sysbus_mmio_map_overlap(<sysbus.SysBusDevice *>d, 0, base, -1000)
 
 
+# --- CPUs, memory and the run state (U17) ---------------------------------
+#
+# The calls the public Machine, CPU and Memory of pyqemu.board use.  A
+# CPUState is a device, so a CPU handle is an ObjectHandle like any
+# other.  A MemoryRegion is named by its canonical QOM path: a region
+# lives as long as its owner (docs/devel/memory.rst), so a caller that
+# keeps a region keeps a handle on the owner (memory_region_ref()) and
+# resolves the path in each call; no region pointer outlives a call.
+
+cdef const char *TYPE_CPU = b'cpu'                  # hw/core/cpu.h
+cdef const char *TYPE_MEMORY_REGION = b'memory-region'  # system/memory.h
+
+
+cdef CPUState *_get_cpu(ObjectHandle h) except NULL:
+    return <CPUState *>_get_typed(h, TYPE_CPU, 'cpu')
+
+
+cdef CPUState *_get_realized_cpu(ObjectHandle h, str what) except NULL:
+    """h's CPU if it is realized and the VM is stopped, or raise."""
+    _check_machine(what)
+    cdef CPUState *c = _get_cpu(h)
+    if not (<qdev.DeviceState *>c).realized:
+        raise ValueError(f'{what}: the CPU is not realized')
+    if runstate.runstate_is_running():
+        raise RuntimeError(f'{what} needs a stopped VM')
+    return c
+
+
+def qemu_get_cpu(int index):
+    """A new reference to the CPU of cpu_index index, or None."""
+    _check_bql('qemu_get_cpu()')
+    cdef CPUState *c = NULL
+    if index >= 0:
+        c = qemu_get_cpu_c(index)
+    return None if c == NULL else _acquire(c)
+
+
+def cpu_index(ObjectHandle obj not None):
+    """The CPU's cpu_index (-1 until it is realized)."""
+    _check_bql('cpu_index()')
+    cdef CPUState *c = _get_cpu(obj)
+    if not (<qdev.DeviceState *>c).realized:
+        return -1
+    return c.cpu_index
+
+
+def cpu_get_pc(ObjectHandle obj not None):
+    """The CPU's program counter (CPUClass get_pc); the VM is stopped."""
+    cdef CPUState *c = _get_realized_cpu(obj, 'cpu_get_pc()')
+    cdef CPUClass *cc = CPU_GET_CLASS(c)
+    if cc.get_pc == NULL:
+        raise TypeError(f'{object_get_typename(obj)} has no get_pc')
+    return cc.get_pc(c)
+
+
+def cpu_set_pc(ObjectHandle obj not None, uint64_t value):
+    """Set the CPU's program counter (CPUClass set_pc); VM stopped."""
+    cdef CPUState *c = _get_realized_cpu(obj, 'cpu_set_pc()')
+    cdef CPUClass *cc = CPU_GET_CLASS(c)
+    if cc.set_pc == NULL:
+        raise TypeError(f'{object_get_typename(obj)} has no set_pc')
+    cc.set_pc(c, value)
+
+
+def cpu_reset(ObjectHandle obj not None):
+    """Reset the CPU (cpu_reset()); the VM is stopped."""
+    cpu_reset_c(_get_realized_cpu(obj, 'cpu_reset()'))
+
+
+def qemu_register_resettable(ObjectHandle obj not None):
+    """
+    Register obj with the system reset (system/reset.h): a device that
+    is not on the qbus tree, such as a CPU, is not reset otherwise.
+    """
+    _check_bql('qemu_register_resettable()')
+    reset.qemu_register_resettable(<reset.Object *>_get_device(obj))
+
+
+def runstate_is_running():
+    return runstate.runstate_is_running()
+
+
+cdef int _check_ready(str what) except -1:
+    _check_machine(what)
+    if not qdev.phase_check(qdev.PHASE_MACHINE_READY):
+        raise RuntimeError(f'{what} needs a machine that is ready (its '
+                           f'construction finished)')
+    return 0
+
+
+def qemu_system_reset():
+    """
+    Reset the machine now (qemu_system_reset(), cause
+    host-qmp-system-reset), as the main loop does for a reset request.
+    The VM must be stopped; see qemu_system_reset_request().
+    """
+    _check_ready('qemu_system_reset()')
+    if runstate.runstate_is_running():
+        raise RuntimeError('qemu_system_reset() needs a stopped VM; use '
+                           'qemu_system_reset_request()')
+    runstate.qemu_system_reset(
+        <runstate.ShutdownCause>SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET)
+
+
+def qemu_system_reset_request():
+    """Ask the main loop for a machine reset (host-qmp-system-reset)."""
+    _check_ready('qemu_system_reset_request()')
+    runstate.qemu_system_reset_request(
+        <runstate.ShutdownCause>SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET)
+
+
+def _run_main_loop():
+    """
+    P7: start the VM and run the main loop until a shutdown request,
+    then stop the VM (run state "shutdown") and return the main loop's
+    exit status.  The caller holds the BQL (the main loop releases and
+    retakes it around its waits); the GIL is released for the loop, so
+    threads that hold the BQL may take the GIL (lock order BQL, GIL).
+    Once per machine: a VM in the shutdown state is not started again.
+    """
+    cdef int status
+    cdef PyThreadState *ts
+    _check_ready('run()')
+    if runstate.runstate_is_running():
+        raise RuntimeError('run(): the VM is running')
+    if runstate.runstate_check(<runstate.RunState>RUN_STATE_SHUTDOWN):
+        raise RuntimeError('run(): the VM was shut down')
+    runstate.vm_start()
+    # The GIL is released by hand: the generated declaration of
+    # qemu_main_loop() is not "nogil" (pxdgen does not emit it), and a
+    # second declaration of the same C function is what this avoids.
+    # Nothing between the two calls touches a Python object.
+    ts = PyEval_SaveThread()
+    status = qemu_main_loop()
+    PyEval_RestoreThread(ts)
+    runstate.vm_stop(<runstate.RunState>RUN_STATE_SHUTDOWN)
+    return status
+
+
+cdef MemoryRegion *_region(str path) except NULL:
+    """The region at the canonical QOM path path (borrowed), or raise."""
+    cdef qom.Object *o = qom.object_resolve_path_type(path.encode(),
+                                                      TYPE_MEMORY_REGION,
+                                                      NULL)
+    if o == NULL:
+        raise KeyError(f'no memory region at {path!r}')
+    return <MemoryRegion *>o
+
+
+cdef str _region_path(MemoryRegion *mr):
+    cdef char *path = qom.object_get_canonical_path(<qom.Object *>mr)
+    if path == NULL:
+        raise ValueError(f'the region {memory_region_name(mr)} is '
+                         f'not in the QOM tree')
+    try:
+        return path.decode()
+    finally:
+        g_free(path)
+
+
+def system_memory_path():
+    """The canonical QOM path of the system memory container."""
+    _check_machine('system_memory_path()')
+    return _region_path(<MemoryRegion *>
+                        address_spaces.get_system_memory())
+
+
+def memory_region_ref(str path):
+    """
+    A new reference to the owner of the region at path, which keeps the
+    region alive (memory_region_ref()); None for a region without owner,
+    which QEMU never frees (the system memory).
+    """
+    _check_bql('memory_region_ref()')
+    # mr->owner, as memory_region_ref() itself; memory_region_owner()
+    # returns the QOM parent, a container for an ownerless region
+    cdef qom.Object *owner = _region(path).owner
+    return None if owner == NULL else _acquire(owner)
+
+
+def memory_region_info(str path):
+    """
+    The region at path: name, size, whether it is RAM, its address in
+    its container and the container's path (None if it is not mapped).
+    """
+    _check_bql('memory_region_info()')
+    cdef MemoryRegion *mr = _region(path)
+    return {
+        'name': memory_region_name(mr).decode(),
+        'size': memory_region_size(mr),
+        'ram': mr.ram,
+        'addr': mr.addr,
+        'container': (None if mr.container == NULL
+                      else _region_path(mr.container)),
+    }
+
+
+def memory_region_overlap(uint64_t base, uint64_t size):
+    """
+    None if no region mapped in the system memory overlaps [base, base
+    + size), else the name of the first one that does ("" for a region
+    without a name).  QEMU itself accepts an overlap of two regions of
+    the same priority, so callers check first.
+    """
+    _check_machine('memory_region_overlap()')
+    if size == 0 or base + size - 1 < base:
+        raise ValueError(f'empty or wrapping range {base:#x}+{size:#x}')
+    cdef const char *name = NULL
+    if not pyqemu_board_overlap(base, size, &name):
+        return None
+    return '' if name == NULL else name.decode()
+
+
+cdef MachineState *_get_board(ObjectHandle machine) except NULL:
+    cdef qom.Object *o = _get(machine)
+    if qom.object_dynamic_cast(o, b'pyqemu-board-machine') == NULL:
+        raise TypeError(f'machine must be a pyqemu-board-machine, not '
+                        f'{qom.object_get_typename(o).decode()}')
+    return <MachineState *>o
+
+
+def _board_add_ram(ObjectHandle machine not None, str name, uint64_t base,
+                   uint64_t size):
+    """
+    Allocate RAM owned by the pyqemu-board machine and map it in the
+    system memory at base, inside the construction hook; the canonical
+    QOM path of the region.  The region lives as long as the machine.
+    """
+    _check_machine('_board_add_ram()')
+    cdef Error *err = NULL
+    cdef MemoryRegion *mr = pyqemu_board_add_ram(
+        _get_board(machine), name.encode(), base, size, &err)
+    if mr == NULL:
+        _raise_error(err)
+    return _region_path(mr)
+
+
+def _board_ram(ObjectHandle machine not None):
+    """The canonical QOM path of the machine's -m RAM, or None."""
+    _check_machine('_board_ram()')
+    cdef MemoryRegion *mr = pyqemu_board_ram(_get_board(machine))
+    return None if mr == NULL else _region_path(mr)
+
+
+def address_space_read(uint64_t addr, Py_ssize_t size):
+    """
+    Read size bytes at addr from the system address space
+    (address_space_memory, unspecified attributes): (MemTxResult,
+    bytes).  The bytes are valid only if the result is MEMTX_OK (0).
+    """
+    _check_machine('address_space_read()')
+    if size < 0:
+        raise ValueError('size must not be negative')
+    cdef char *buf = <char *>PyMem_Malloc(size if size else 1)
+    cdef MemTxResult res = MEMTX_OK
+    if buf == NULL:
+        raise MemoryError()
+    try:
+        if size:
+            res = address_space_read_c(
+                <AddressSpace *>&address_spaces.address_space_memory,
+                addr, MEMTXATTRS_UNSPECIFIED, buf, size)
+        return res, buf[:size]
+    finally:
+        PyMem_Free(buf)
+
+
+def address_space_write(uint64_t addr, data):
+    """
+    Write the bytes-like data at addr in the system address space
+    (unspecified attributes); the MemTxResult, MEMTX_OK (0) on success.
+    """
+    _check_machine('address_space_write()')
+    if isinstance(data, (int, str)):
+        raise TypeError('data must be bytes-like')
+    cdef bytes b = bytes(data)
+    cdef Py_ssize_t size = len(b)
+    cdef const char *p = b
+    if size == 0:
+        return MEMTX_OK
+    return address_space_write_c(
+        <AddressSpace *>&address_spaces.address_space_memory,
+        addr, MEMTXATTRS_UNSPECIFIED, p, size)
+
+
 # --- The pyqemu-board construction driver (U16, private) ------------------
 #
 # The machine construction of D20 (M1) and high-level-api.md section 5.
@@ -853,6 +1287,8 @@ _STATE_NAMES = ('new', 'initializing', 'building', 'hook', 'built',
 
 cdef bytes _HOOK_RAISED = b'the pyqemu-board construction hook raised'
 cdef bytes _HOOK_FAILED = b'the pyqemu-board construction hook failed:'
+cdef bytes _HOOK_POISONED = (b'the pyqemu-board construction failed '
+                             b'inside the hook:')
 
 
 cdef bytes _hook_message(bytes prefix, object e):
@@ -880,15 +1316,21 @@ cdef class _Construction:
     The construction of this process's pyqemu-board machine (private;
     U17 wraps it).  The phases of high-level-api.md section 5:
 
-    - P1, _Construction(build, datadir): validate the arguments and
-      build the fixed argv: -M pyqemu-board -preconfig -S -nodefaults
-      -display none -L <datadir>.
+    - P1, _Construction(build, datadir, args=(), preconfig=None):
+      validate the arguments and build the fixed argv: -M pyqemu-board
+      -preconfig -S -nodefaults -display none -L <datadir>, then args.
+      args are appended as given: qemu_init() exits the process on an
+      option error, so the caller (pyqemu.board) builds them from
+      validated values only.
     - P2, construct(): qemu_init() is called with the GIL held and
       takes the BQL; it returns at -preconfig with the BQL kept (stock
       main() releases it), so the hook and the calls after construct()
       run with both held.  The GIL is never released while the BQL is
       held here, so no thread waits for one while holding the other.
-    - P3: the hook is registered on the machine instance; the instance
+    - P3: preconfig(self), if given, runs first, in the -preconfig
+      phase with the BQL held (machine properties are set there); if it
+      raises, construct() re-raises and the construction has failed.
+      Then the hook is registered on the machine instance; the instance
       holds this object as a borrowed opaque pointer until its init.
     - P4: qmp_x_exit_preconfig() initializes the machine; its init calls
       build(self) once, with the BQL and the GIL held, in phase
@@ -934,6 +1376,8 @@ cdef class _Construction:
     cdef list _parented
     cdef object _exc
     cdef bint _configured
+    cdef object _preconfig
+    cdef object _poison_exc
 
     def __cinit__(self):
         self._build = None
@@ -944,20 +1388,32 @@ cdef class _Construction:
         self._parented = []
         self._exc = None
         self._configured = False
+        self._preconfig = None
+        self._poison_exc = None
 
-    def __init__(self, build, str datadir, *, str argv0=None):
+    def __init__(self, build, str datadir, *, str argv0=None, args=(),
+                 preconfig=None):
         if self._configured:
             raise RuntimeError('a _Construction is configured once')
         if not callable(build):
             raise TypeError('build must be callable')
+        if preconfig is not None and not callable(preconfig):
+            raise TypeError('preconfig must be callable')
         if not os.path.isdir(datadir):
             raise ValueError(f'datadir {datadir!r} is not a directory')
+        args = list(args)
+        for a in args:
+            # (no generator expression: Cython's coroutine code trips
+            # QEMU's -Wundef)
+            if not isinstance(a, str):
+                raise TypeError('args must be strings')
         if argv0 is None:
             argv0 = sys.executable or 'python3'
         self._build = build
+        self._preconfig = preconfig
         self._argv = [argv0, '-M', 'pyqemu-board', '-preconfig', '-S',
                       '-nodefaults', '-display', 'none',
-                      '-L', os.path.abspath(datadir)]
+                      '-L', os.path.abspath(datadir)] + args
         self._configured = True
 
     @property
@@ -1015,6 +1471,12 @@ cdef class _Construction:
             self._state = _FAILED
             _raise_error(err)
         self._machine = _acquire(self._ms)
+        if self._preconfig is not None:
+            try:
+                self._preconfig(self)
+            except BaseException:
+                self._state = _FAILED
+                raise
         if not pyqemu_board_set_hook(self._ms, _board_hook, <void *>self,
                                      &err):
             self._state = _FAILED
@@ -1086,20 +1548,48 @@ cdef class _Construction:
             object_unref(h)
             _raise_error(err)
 
+    def _poison(self, exc):
+        """
+        Inside the hook only: mark the construction failed by exc (a
+        component that could not be instantiated, D26), whatever build
+        does afterwards.  The first poison is kept; construct() raises
+        ConstructionError from it.
+        """
+        if self._state != _HOOK:
+            raise RuntimeError('_poison() runs inside the construction '
+                               'hook only')
+        if not isinstance(exc, BaseException):
+            raise TypeError('exc must be an exception')
+        if self._poison_exc is None:
+            self._poison_exc = exc
+
+    @property
+    def poisoned(self):
+        """Whether a component failed inside the hook (D26)."""
+        return self._poison_exc is not None
+
     cdef c_bool _hook(self, Error **errp) noexcept:
         """
         The hook's body: run build(self).  A failure of the build
-        callable (any BaseException), or a build that returns with a
-        device it parented still unrealized, is saved on the
-        construction, every unrealized device it parented is unparented
-        (an unrealized device left in the tree aborts at machine-ready,
-        hw/core/qdev.c), and *errp is set.
+        callable (any BaseException), a poison (_poison(), D26), or a
+        build that returns with a device it parented still unrealized,
+        is saved on the construction, every unrealized device it
+        parented is unparented (an unrealized device left in the tree
+        aborts at machine-ready, hw/core/qdev.c), and *errp is set.
         """
         cdef bytes msg = _HOOK_RAISED
         try:
             msg = self._hook_build()
         except BaseException:
             msg = _HOOK_RAISED
+        if self._poison_exc is not None:
+            # D26: the instantiation failure is the cause, even if build
+            # caught it, returned or raised something else later
+            self._exc = self._poison_exc
+            try:
+                msg = _hook_message(_HOOK_POISONED, self._exc)
+            except BaseException:
+                msg = _HOOK_POISONED
         if msg is None:
             try:
                 msg = self._hook_check()

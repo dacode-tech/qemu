@@ -43,5 +43,8 @@ include/hw/misc/unimp.h=system,defines
 include/system/memory.h=system
 include/system/address-spaces.h=system
 include/exec/memattrs.h=system
+include/system/system.h=system
+include/system/runstate.h=system
+include/system/reset.h=system
 
 target/arm/cpu.h=system_target

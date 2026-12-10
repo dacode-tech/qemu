@@ -49,4 +49,28 @@ bool pyqemu_board_take_error(MachineState *ms, Error **errp);
 /* error_setg(@errp, "%s", @msg): error_setg() is variadic. */
 void pyqemu_board_error(Error **errp, const char *msg);
 
+/*
+ * Whether an enabled subregion of the system memory overlaps [@base,
+ * @base + @size); if so, *@name is its name, borrowed from the region,
+ * or NULL for a region without a name.  @size is not 0 and the range
+ * does not wrap (the caller checks).  Needs the BQL.
+ */
+bool pyqemu_board_overlap(uint64_t base, uint64_t size, const char **name);
+
+/*
+ * Allocate a RAM region of @size bytes named @name, owned by @ms, and
+ * map it at @base in the system memory.  Only inside the machine's
+ * init (the construction hook), with the BQL held.  The region is
+ * QEMU's from then on and lives as long as the machine: RAM is never
+ * unmapped or freed.  NULL with @errp set if @size is 0, the range
+ * wraps or overlaps a mapped region, a RAM block @name exists, or the
+ * allocation fails.  The returned pointer is borrowed.
+ */
+MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
+                                   uint64_t base, uint64_t size,
+                                   Error **errp);
+
+/* The main RAM of @ms (from -m), or NULL; borrowed. */
+MemoryRegion *pyqemu_board_ram(MachineState *ms);
+
 #endif /* PYQEMU_BOARD_H */

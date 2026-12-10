@@ -146,6 +146,29 @@ foreach target, info : pyqemu_import_tests
          suite: 'pyqemu')
   endif
 endforeach
+# The high-level Machine, CPU and Memory of pyqemu.board (U17): the
+# stored verify (create, read the PC, reset, close), a CPU realize
+# failure (D26) and the machine property allowlist (D27), each in a
+# fresh process.  The CPU is a type of the target, and the property
+# makes its realize fail.  A target without an entry has no test.
+pyqemu_highlevel_cpus = {
+  'arm-softmmu': ['cortex-a15-arm-cpu', 'neon=false'],
+  'aarch64-softmmu': ['cortex-a15-arm-cpu', 'neon=false'],
+}
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-highlevel-' + target, python,
+         args: [files('highlevel.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--srcdir', meson.project_source_root(),
+                '--target', info['name'],
+                '--cpu', pyqemu_highlevel_cpus[target][0],
+                '--bad-cpu-prop', pyqemu_highlevel_cpus[target][1]],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu')
+  endif
+endforeach
 if pyqemu_import_tests.keys().length() > 1
   foreach first, info : pyqemu_import_tests
     foreach second, other : pyqemu_import_tests

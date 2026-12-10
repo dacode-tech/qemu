@@ -25,6 +25,11 @@
 #include "qom/object.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev.h"
+#include "migration/vmstate.h"
+#include "qemu/rcu.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
+#include "system/ramblock.h"
 #include "pyqemu-board.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(PyqemuBoardState, PYQEMU_BOARD)
@@ -133,6 +138,85 @@ bool pyqemu_board_take_error(MachineState *ms, Error **errp)
 void pyqemu_board_error(Error **errp, const char *msg)
 {
     error_setg(errp, "%s", msg);
+}
+
+bool pyqemu_board_overlap(uint64_t base, uint64_t size, const char **name)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *other;
+    Int128 start = int128_make64(base);
+    Int128 end = int128_add(start, int128_make64(size));
+
+    assert(bql_locked());
+    QTAILQ_FOREACH(other, &sysmem->subregions, subregions_link) {
+        Int128 ostart = int128_make64(other->addr);
+        Int128 oend = int128_add(ostart, other->size);
+
+        if (other->enabled && int128_lt(start, oend) &&
+            int128_lt(ostart, end)) {
+            *name = memory_region_name(other);
+            return true;
+        }
+    }
+    *name = NULL;
+    return false;
+}
+
+MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
+                                   uint64_t base, uint64_t size,
+                                   Error **errp)
+{
+    MemoryRegion *mr;
+    const char *other;
+    bool exists;
+
+    assert(bql_locked());
+    /* the init sets hook_ran before it calls the hook */
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran ||
+        phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "RAM is added inside the pyqemu-board "
+                   "construction hook only");
+        return NULL;
+    }
+    if (!size || base + size - 1 < base) {
+        error_setg(errp, "RAM %s: empty or wrapping range", name);
+        return NULL;
+    }
+    if (pyqemu_board_overlap(base, size, &other)) {
+        error_setg(errp, "RAM %s overlaps the region %s", name,
+                   other ? other : "(unnamed)");
+        return NULL;
+    }
+    /* qemu_ram_set_idstr() aborts on a duplicate RAM block name */
+    WITH_RCU_READ_LOCK_GUARD() {
+        exists = qemu_ram_block_by_name(name) != NULL;
+    }
+    if (exists) {
+        error_setg(errp, "a RAM block %s exists", name);
+        return NULL;
+    }
+    /*
+     * Owned by the machine's QOM tree from here on; never freed.
+     * memory_region_init_ram() takes a device owner only, so the
+     * region is registered for migration under its global name, as
+     * machine_consume_memdev() does for the main RAM.
+     */
+    mr = g_new0(MemoryRegion, 1);
+    if (!memory_region_init_ram_flags_nomigrate(mr, OBJECT(ms), name, size,
+                                                0, errp)) {
+        /* the failed init unparented and finalized the region */
+        g_free(mr);
+        return NULL;
+    }
+    vmstate_register_ram_global(mr);
+    memory_region_add_subregion(get_system_memory(), base, mr);
+    return mr;
+}
+
+MemoryRegion *pyqemu_board_ram(MachineState *ms)
+{
+    return ms->ram;
 }
 
 static void pyqemu_board_finalize(Object *obj)
