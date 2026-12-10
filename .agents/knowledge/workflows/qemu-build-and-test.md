@@ -101,8 +101,9 @@ The main checkout has no build tree. The E4 trees live outside it:
 
 | Tree | Source | State |
 |---|---|---|
-| `qemu-u12-build` | `/media/2TB/mouse/qemu/qemu-u12` | 4.0 GB ASan+UBSan arm-softmmu, `python_bindings` and `pxdgen`, Python 3.14.4, pytest 9.2.0 in `pyvenv`. U16 evidence ran here: `./run meson test --suite pyqemu` 7/7 OK (2026-12-10). Kept; removable now that the clean tree is proven. |
-| `qemu-u17-build` | `/media/2TB/mouse/qemu/qemu-u17` | E4 tree: branch `u17-high-level` at `1c1e976d62`, same options, ASan+UBSan arm-softmmu, pytest 9.2.0 in `pyvenv`. U17 gates: `ninja pyqemu-arm-softmmu` rc=0, meson `pyqemu` 8/8 OK, pytest `test_highlevel.py`+`test_lowlevel.py` 13 passed (2026-12-10). `-O0` (old tree was `-O2`). |
+| `qemu-wt-u19-build` | `/media/2TB/mouse/qemu/qemu-wt-u19` | The E4 tree: branch `u19-errors` at `c5822ec162` (merged), same ASan+UBSan arm-softmmu options, `python_bindings`+`pxdgen`, Python 3.14.4, pytest 9.2.0 in `pyvenv` (installed there; not a project dependency). U19 gates: `ninja pyqemu-arm-softmmu` rc=0, meson `pyqemu` 8/8 OK, pytest `test_highlevel.py`+`test_lowlevel.py` 19 passed under ASan/UBSan (2026-12-10). Kept for U18. |
+| `qemu-u17-build` | `/media/2TB/mouse/qemu/qemu-u17` | U17 state: branch `u17-high-level` at `1c1e976d62`, same options, pytest 9.2.0 in `pyvenv`. U17 gates: `ninja pyqemu-arm-softmmu` rc=0, meson `pyqemu` 8/8 OK, pytest `test_highlevel.py`+`test_lowlevel.py` 13 passed (2026-12-10). `-O0` (old tree was `-O2`). Superseded by `qemu-wt-u19-build`; removable after the user agrees. |
+| `qemu-u12-build` | `/media/2TB/mouse/qemu/qemu-u12` | 4.0 GB ASan+UBSan arm-softmmu, `python_bindings` and `pxdgen`, Python 3.14.4, pytest 9.2.0 in `pyvenv`. U16 evidence ran here: `./run meson test --suite pyqemu` 7/7 OK (2026-12-10). Older E3/E4 tree; removable after the user agrees. |
 
 The `qemu-u12` checkout is branch `u16-m1-hook` @ `b8e0360381`,
 fully merged into main. Its staged six-file U16 diff is byte-identical to
