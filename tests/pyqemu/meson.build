@@ -90,22 +90,33 @@ foreach target, info : pyqemu_import_tests
          suite: 'pyqemu')
   endif
 endforeach
-# QOM object lifecycle (U13): a machine QOM object of the newest
-# versioned class of the named family, created, read and released in a
-# fresh process, plus the ownership/error rules.  Run it under
-# --enable-asan --enable-ubsan.  A target without an entry has no test.
-pyqemu_qom_object_machines = {
+# QOM objects of a machine family.  qom_object (U13) checks the
+# lifecycle and the ownership/error rules; prototype (U14) is the
+# qemu-old scenario ported to the low-level module.  Both create a
+# machine object of the newest versioned class of the named family in a
+# fresh process.  Run them under --enable-asan --enable-ubsan.  A target
+# without an entry has no test.
+pyqemu_machine_prefixes = {
   'arm-softmmu': 'virt',
   'aarch64-softmmu': 'virt',
 }
 foreach target, info : pyqemu_import_tests
-  if target in pyqemu_qom_object_machines
+  if target in pyqemu_machine_prefixes
     test('pyqemu-qom-object-' + target, python,
          args: [files('qom_object.py'),
                 '--pkgdir', meson.project_build_root() / 'pyqemu',
                 '--module', info['module'],
                 '--target', info['name'],
-                '--machine', pyqemu_qom_object_machines[target]],
+                '--machine', pyqemu_machine_prefixes[target]],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu')
+    test('pyqemu-prototype-' + target, python,
+         args: [files('prototype.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module'],
+                '--target', info['name'],
+                '--machine', pyqemu_machine_prefixes[target]],
          depends: info['ext'],
          env: pyqemu_test_env,
          suite: 'pyqemu')
