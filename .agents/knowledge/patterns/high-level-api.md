@@ -4,7 +4,9 @@ Store: `qemu:U16` · Epic: E4 · Decisions: D8 (shape), D11 (layer
 boundary), D1 (isolation), D4 (callbacks), D20/D25 (M1 hook), D17/D23
 (module boundary), D26 (instantiation failure), D27 (props allowlist)
 · Status: landed 2026-12-10 (design, hook and test; U16 closed); U17
-implementation notes added 2026-12-10 (section 9).
+implementation notes added 2026-12-10 (section 9); U19 error classes,
+child fault mapping and post-cleanup guard added 2026-12-10 (sections 4
+and 9).
 
 ## When to use
 
@@ -90,8 +92,8 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   the creation ref after parenting.
 - **Errors:** unknown type `KeyError`, not a CPU `TypeError`, PC write
   while running `RuntimeError`. A realize failure is a hard construction
-  failure (D26, section 9): `QEMUError` at the call (`RealizeError` from
-  U19), the construction poisoned, `ConstructionError` from
+  failure (D26, section 9): `RealizeError` at the call, the
+  construction poisoned, `ConstructionError` from
   `Machine.local`; the CPU is unparented but not unreferenced.
 
 ### Memory
@@ -121,7 +123,7 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 - **Reset:** QEMU does not clear RAM on reset; ROM blobs reload through
   the ROM reset. The wrapper mirrors no guest state.
 - **Errors:** overlap/alignment `ValueError` before C; `MemTxResult !=
-  MEMTX_OK` -> `MemoryAccessError(addr, result)`.
+  MEMTX_OK` -> `MemoryAccessError` (`.addr`, `.size`, `.result`).
 
 ### Bus
 
@@ -190,8 +192,9 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 5. Teardown order: unmap -> unrealize -> unparent -> unref. Never unref
    a realized device's last tree ref without unrealizing it.
 6. `Machine.close()` releases its registry before `qemu_cleanup()`;
-   after it every wrapper of that machine is released. Low-level calls
-   made directly after cleanup are not guarded today (pitfall; U19).
+   after it every wrapper of that machine is released. A low-level
+   handle still held raises `RuntimeError` on use, and is leaked, not
+   unreferenced, when collected (U19 post-cleanup guard, section 9).
 7. BQL: held by the in-process main thread from `qemu_init` (it is
    taken in `qemu_init_subsystems`, `system/runstate.c:1114`). Stock
    `main()` releases it right after `qemu_init` to hand it to the
@@ -208,23 +211,39 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 
 | Source | Python |
 |---|---|
-| QEMU `Error **` | `QEMUError` (`_qemu.pyx:247-258`), the base |
-| unknown property (pre-checked) | `UnknownPropertyError(QEMUError, KeyError)` |
-| realize failure | `RealizeError(QEMUError)`, with type and path |
-| `MemTxResult` | `MemoryAccessError(QEMUError)` |
+| QEMU `Error **` | `QEMUError(RuntimeError)`, the base |
+| unknown property (pre-checked, `object_property_get_type`) | `UnknownPropertyError(QEMUError, KeyError)`: `.typename`, `.name`; `str()` unquoted |
+| realize failure (`qdev_realize`, `create_unimplemented_device`) | `RealizeError(QEMUError)`: `.typename`, `.path` (None when the device had no parent at the failure) |
+| `MemTxResult != MEMTX_OK` (`Memory.read`/`write`) | `MemoryAccessError(QEMUError)`: `.addr`, `.size`, `.result` |
 | exception in `build(m)` | `ConstructionError(QEMUError)`, `__cause__` = original |
-| component instantiation failure in the hook (D26) | `QEMUError` at the call; `ConstructionError` from `Machine.local` even if build caught it |
+| component instantiation failure in the hook (D26) | `RealizeError` at the call; `ConstructionError` from `Machine.local`, `__cause__` that `RealizeError`, even if build caught it |
 | machine property not in the allowlist (D27) | `ValueError` before C (`TypeError` for a wrong value type) |
 | missing BQL, wrong phase, closed machine | `RuntimeError` (U13 behaviour kept) |
+| QOM call through a handle, or a BQL call, after `qemu_cleanup()` | `RuntimeError` (post-cleanup guard); a released handle stays `ValueError` |
 | bad argument | `TypeError`/`ValueError`/`KeyError`/`IndexError` (U13) |
-| spawned machine | `pyqemu.MachineError` family (`pyqemu/process.py:87-116`) plus a coordinator `pyqemu.board.ConstructionError(MachineError)` |
+| spawned child fails before `build` is called | `pyqemu.LaunchError` (`MachineError`) |
+| spawned child fails once `build` was called | `pyqemu.board.ConstructionError(MachineError)`: `.error_type`, `.cause`, `.exitcode`, `.output` |
+| spawn timeout, malformed or missing report, QMP connect | `pyqemu.LaunchError` |
 
-Two `ConstructionError` classes exist until U19: the extension's
-(`qemu._qemu_<target>.ConstructionError`, a `QEMUError`), raised in the
-process that builds the machine, and `pyqemu.board.ConstructionError`
-(a `MachineError`), raised in the coordinator by `Machine.spawn` with
-the child's error type, cause type name and output. They share no
-base; U19 decides whether to unify them.
+The subclasses keep the pre-U19 catches working: `except KeyError` and
+`except QEMUError` both catch `UnknownPropertyError`, and every new
+class is a `QEMUError`. Constructor shape: `(message, *attrs)`, attrs
+defaulting to None, so `args == (message,)`.
+
+**Two `ConstructionError` classes, on purpose (U19).** The extension's
+`qemu._qemu_<target>.ConstructionError(QEMUError)` is raised in the
+process that builds the machine (`Machine.local`, and inside a spawned
+child), with the live exception as `__cause__`. The coordinator's
+`pyqemu.board.ConstructionError(MachineError)` is raised by
+`Machine.spawn` from the child's report, with type names (not
+exceptions) and the child's exit status and output. Neither derives
+from the other, and they share no base below `Exception`: a shared base
+needs a module both import, which makes either the coordinator import
+the extension or the extension import the `pyqemu` package (D23 keeps
+the coordinator extension-free, and the low-level tests import the
+extension without `pyqemu` on the path). Both public names stay;
+`tests/pyqemu/test_highlevel.py::test_construction_error_classes` pins
+the two MROs and that they are unrelated.
 
 The subclasses are backward compatible with U13 tests
 (`tests/pyqemu/qom_object.py:136-160`). No wrapper passes
@@ -465,20 +484,54 @@ missing report, or a timeout, is `LaunchError` with the child killed and
 reaped. The default datadir is resolved in the child, next to the
 extension it imports.
 
+**U19, errors and lifetime.** The classes of section 4 are defined in
+`_qemu.pyx` next to `QEMUError`; `pyqemu.board` raises
+`MemoryAccessError` itself (the low-level `address_space_read/write`
+return the `MemTxResult`). `add_cpu`'s D26 path is unchanged: the
+`RealizeError` (path `/machine/cpu[n]`, the CPU was parented first) is
+poisoned, the CPU unparented and leaked, and re-raised.
+
+*Spawn child faults.* The child's report gained `phase`: `setup` if
+`build` was never called (build module/function import, options, the
+default datadir, the extension import, `qemu_init()`, the `-preconfig`
+properties), `build` once it was (the hook, D26, the rest of the
+construction). The coordinator raises `LaunchError` for `setup` and
+`ConstructionError` for `build`; an error report without a known
+`phase` is malformed (`LaunchError`). The marker is a wrapper around
+`build` in `_child_main`, so it is exact whatever the exception type.
+Tested: an unimportable build function, and an absent target extension
+with and without `datadir=` (the arm-only build's `aarch64`).
+
+*Post-cleanup guard.* `_Construction.close()` sets the module flag
+`_cleaned_up` after releasing its own references and right before
+`qemu_cleanup()`. From then `_get()` (every handle access), `_check_bql()`
+(every BQL call) and `_check_class()` (object creation) raise
+`RuntimeError`, `construct()` refuses to start, `repr()` of a handle does
+not touch QEMU, and `ObjectHandle.__dealloc__` leaks instead of calling
+`object_unref()`. The flag is a process-lifetime cleanup guard, not
+machine state: QEMU allows one machine and one `qemu_cleanup()` per
+process (D1, D23), it is never reset, and it cannot couple two machines.
+Class lookups (`object_class_by_name` and friends, `ClassHandle`) stay
+usable: QOM classes live as long as the process.
+
 **Debts.** `Machine.reset()` on a running VM (the
 `qemu_system_reset_request()` branch) is not reachable in-process while
 `run()` blocks and has no test; the spawned path is covered through QMP
 `system_reset`, which is QEMU's own request path. A guest that shuts
 down before the coordinator's QMP connect makes `Machine.spawn` raise
-`LaunchError`. `m.sysbus` is U18's. The two `ConstructionError` classes
-are U19's to unify. The unnamed-overlap branch is fixed in C but has no
+`LaunchError`. `m.sysbus` is U18's. The unnamed-overlap branch is fixed in C but has no
 test (no existing device or low-level call maps an unnamed region into
 system memory). The meson gate covers the local verify and D26/D27;
 `Machine.spawn` is manual-pytest only. The highlevel child's PYTHONPATH
 omits `<srcdir>/python` and relies on the build venv's `.pth`. The
 report-EOF branch is untested (the None case leaves the pipe writer open
-and hits the timeout). A child environment fault (missing extension or
-datadir) is reported as `ConstructionError`, not an option error.
+and hits the timeout). A datadir removed between the coordinator's
+check and the child's is not tested (no deterministic hook); it takes
+the same `setup` path as the missing default datadir. A failed
+low-level `qdev_realize(dev, bus)` of an unparented sysbus device leaves
+the device with one more reference than before the call (observed with
+`unimplemented-device`, U19); it is a leak, not a use-after-free, and
+U18's `attach` must account for it.
 `add_cpu` calls `_poison`/`object_unparent` before `_object_leak`; a
 raise in either would let the outer unref free a listed CPU (no
 reachable path today).

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # pytest smoke suite for the low-level extension qemu._qemu_<target>
-# (U15).
+# (U15), with the U19 error classes and post-cleanup guard.
 #
 # The extension runs QEMU constructors when it is imported and selects
 # its target in the process, so every scenario runs in a fresh child
@@ -198,3 +198,95 @@ print(json.dumps(out))
     assert out['ref_before_del'] == 2
     assert out['ref_after_del'] == 1
     assert out['watch_released'] is True
+
+
+def test_unknown_property_error():
+    # U19: the property pre-check raises UnknownPropertyError, which is
+    # a KeyError (the U13 contract) and a QEMUError, with the object's
+    # type and the property name; its message is not quoted.
+    out = run_child('''
+m.qom_init()
+obj = m.object_new(typename())
+try:
+    m.object_property_get_type(obj, 'nope')
+except KeyError as e:
+    out['error'] = [type(e).__name__, isinstance(e, m.QEMUError),
+                    e.typename == m.object_get_typename(obj), e.name,
+                    str(e).endswith(" has no property 'nope'"),
+                    str(e).startswith("'")]
+out['type'] = m.object_property_get_type(obj, 'dumpdtb')
+m.object_unref(obj)
+print(json.dumps(out))
+''')
+    assert out == {
+        'error': ['UnknownPropertyError', True, True, 'nope', True, False],
+        'type': 'string',
+    }
+
+
+def test_realize_error_and_post_cleanup_guard():
+    # U19, through the private construction driver: a failed realize is
+    # RealizeError with the device type and no path (qdev_realize()
+    # unparents a device it parented itself; create_unimplemented_device
+    # drops its device on failure); after close() (qemu_cleanup()) a
+    # handle still held raises RuntimeError, is not unreferenced when it
+    # is collected, and no construction can start.
+    out = run_child('''
+import gc, os
+datadir = os.path.join(os.path.dirname(os.path.abspath(os.getcwd())),
+                       'pc-bios')
+
+
+def realize(fn, *args):
+    try:
+        fn(*args)
+    except m.QEMUError as e:
+        return [type(e).__name__, e.typename, e.path, str(e)]
+    return 'ok'
+
+
+def build(c):
+    bus = m.sysbus_get_default()
+    dev = m.qdev_new('unimplemented-device')
+    out['qdev_realize'] = realize(m.qdev_realize, dev, bus)
+    m.object_unref(dev)
+    m.object_unref(bus)
+    out['create_unimplemented_device'] = realize(
+        m.create_unimplemented_device, 'u', 0x1000, 0)
+
+
+c = m._Construction(build, datadir)
+c.construct()
+held = c.machine
+c.close()
+out['state'] = c.state
+out['held'] = [held.released, repr(held)]
+for name, fn in (('typename', m.object_get_typename),
+                 ('unref', m.object_unref), ('ref', m.object_ref)):
+    try:
+        fn(held)
+        out[name] = 'ok'
+    except RuntimeError as e:
+        out[name] = type(e).__name__
+c.close()
+del held
+gc.collect()
+try:
+    m._Construction(build, datadir).construct()
+except RuntimeError as e:
+    out['construct_after'] = str(e).startswith('QEMU was cleaned up')
+print(json.dumps(out))
+''')
+    assert out == {
+        'qdev_realize': ['RealizeError', 'unimplemented-device', None,
+                         "property 'size' not specified or zero"],
+        'create_unimplemented_device': [
+            'RealizeError', 'unimplemented-device', None,
+            "property 'size' not specified or zero"],
+        'state': 'closed',
+        'held': [False, '<ObjectHandle after qemu_cleanup()>'],
+        'typename': 'RuntimeError',
+        'unref': 'RuntimeError',
+        'ref': 'RuntimeError',
+        'construct_after': True,
+    }

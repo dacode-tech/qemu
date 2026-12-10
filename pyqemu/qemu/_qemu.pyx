@@ -59,6 +59,18 @@ functions of the same name; there is no high-level object model here.
   set_link, sysbus_connect_irq) must be in the QOM tree: C would clear
   the link silently for an object without a canonical path, so that is
   refused with ValueError.
+- The QEMUError subclasses (U19): UnknownPropertyError (also a
+  KeyError) from object_property_get_type(), the pre-check of the
+  high level; RealizeError (.typename, .path) from qdev_realize() and
+  create_unimplemented_device(); MemoryAccessError (.addr, .size,
+  .result), raised by pyqemu.board for a failed address_space_read()/
+  address_space_write(), which return the MemTxResult themselves;
+  ConstructionError from the construction driver (below).
+- After qemu_cleanup() (_Construction.close()), every call that would
+  touch a QOM object or need the BQL, including one through a handle
+  still held, raises RuntimeError, and a handle that is collected then
+  leaks its reference instead of dropping it: QEMU's state is torn
+  down.  A handle released before stays a ValueError.
 
 GIL and BQL.  Every call holds the GIL for its whole duration and none
 releases it: the calls are short, and the one Python callback that QEMU
@@ -357,17 +369,85 @@ class ConstructionError(QEMUError):
     The machine construction hook failed; __cause__ is the exception
     that the build callable raised.  The machine was created anyway,
     partial, and the process cannot host another one.
+
+    This is the class of the process that builds the machine.  The
+    coordinator of a spawned machine raises pyqemu.board's own
+    ConstructionError (a pyqemu.MachineError), which is not related to
+    this one: the coordinator never imports the extension.
     """
+
+
+class UnknownPropertyError(QEMUError, KeyError):
+    """
+    An object has no QOM property of that name (checked before QEMU is
+    called).  Both a QEMUError and a KeyError; .typename is the object's
+    QOM type, .name the property name.
+    """
+
+    def __init__(self, message, typename=None, name=None):
+        super().__init__(message)
+        self.typename = typename
+        self.name = name
+
+    # KeyError.__str__ would quote the message
+    __str__ = RuntimeError.__str__
+
+
+class RealizeError(QEMUError):
+    """
+    A device failed to realize.  The message is QEMU's; .typename is the
+    device's QOM type, .path its canonical QOM path when it had one at
+    the failure (None otherwise).
+    """
+
+    def __init__(self, message, typename=None, path=None):
+        super().__init__(message)
+        self.typename = typename
+        self.path = path
+
+
+class MemoryAccessError(QEMUError):
+    """
+    A memory transaction failed: .addr and .size of the access and
+    .result, its MemTxResult (a nonzero bit set of MEMTX_*).
+    """
+
+    def __init__(self, message, addr=None, size=None, result=None):
+        super().__init__(message)
+        self.addr = addr
+        self.size = size
+        self.result = result
+
+
+cdef str _take_error(void *errp):
+    """The message of the QEMU Error errp, which is freed."""
+    cdef Error *err = <Error *>errp
+    try:
+        return error_get_pretty(err).decode(errors='replace')
+    finally:
+        error_free(err)
 
 
 cdef int _raise_error(void *errp) except -1:
     """Raise the QEMU Error errp as QEMUError and free it."""
-    cdef Error *err = <Error *>errp
-    try:
-        msg = error_get_pretty(err).decode(errors='replace')
-    finally:
-        error_free(err)
-    raise QEMUError(msg)
+    raise QEMUError(_take_error(errp))
+
+
+# Set by _Construction.close() right before qemu_cleanup(): from then
+# on QEMU's state (the main loop, chardevs, monitors, user-creatable
+# objects) is torn down, and no call may touch a QOM object again.
+# This is a process-lifetime guard, not machine state: QEMU itself
+# allows one machine per process and one qemu_cleanup() (D1, D23), so
+# it never needs a reset and cannot couple two machines.
+cdef bint _cleaned_up = False
+
+
+cdef int _check_alive() except -1:
+    if _cleaned_up:
+        raise RuntimeError('QEMU was cleaned up (qemu_cleanup() ran when '
+                           'the machine closed); no QEMU object may be '
+                           'used in this process any more')
+    return 0
 
 
 cdef bint _class_ok(qom.ObjectClass *cls) noexcept:
@@ -380,6 +460,7 @@ cdef bint _class_ok(qom.ObjectClass *cls) noexcept:
 
 
 cdef int _check_class(qom.ObjectClass *cls) except -1:
+    _check_alive()
     if not _class_ok(cls):
         raise RuntimeError(
             f'{qom.object_class_get_name(cls).decode()}: a device, a '
@@ -389,6 +470,7 @@ cdef int _check_class(qom.ObjectClass *cls) except -1:
 
 
 cdef int _check_bql(str what) except -1:
+    _check_alive()
     if not main_loop.bql_locked():
         raise RuntimeError(f'{what} needs the BQL, held by the QEMU main '
                            f'loop thread')
@@ -445,7 +527,9 @@ cdef class ObjectHandle:
 
     def __dealloc__(self):
         # A safety net, not the contract: release with object_unref().
-        if self._obj != NULL and _class_ok(qom.object_get_class(self._obj)):
+        # After qemu_cleanup() the reference is leaked, never dropped.
+        if (self._obj != NULL and not _cleaned_up and
+                _class_ok(qom.object_get_class(self._obj))):
             qom.object_unref(self._obj)
         self._obj = NULL
 
@@ -457,6 +541,8 @@ cdef class ObjectHandle:
     def __repr__(self):
         if self._obj == NULL:
             return '<ObjectHandle released>'
+        if _cleaned_up:
+            return '<ObjectHandle after qemu_cleanup()>'
         return (f'<ObjectHandle '
                 f'{qom.object_get_typename(self._obj).decode()}>')
 
@@ -484,6 +570,7 @@ cdef qom.Object *_get(ObjectHandle h) except NULL:
     if h._obj == NULL:
         raise ValueError('the handle holds no object (released by '
                          'object_unref(), or never set)')
+    _check_alive()
     return h._obj
 
 
@@ -662,12 +749,17 @@ def object_property_set_link(ObjectHandle obj not None, str name,
 
 
 def object_property_get_type(ObjectHandle obj not None, str name):
-    """The type name of obj's property name; KeyError if it has none."""
+    """
+    The type name of obj's property name; UnknownPropertyError (a
+    KeyError and a QEMUError) if it has none.
+    """
     cdef qom.ObjectProperty *prop = qom.object_property_find(_use(obj),
                                                              name.encode())
+    cdef str typename
     if prop == NULL:
-        raise KeyError(f'{object_get_typename(obj)} has no property '
-                       f'{name!r}')
+        typename = object_get_typename(obj)
+        raise UnknownPropertyError(f'{typename} has no property {name!r}',
+                                   typename, name)
     return prop._type.decode()
 
 
@@ -836,7 +928,28 @@ def qdev_realize(ObjectHandle dev not None, ObjectHandle bus=None):
                              f'{dc.bus_type.decode()} bus')
         b = <qdev.BusState *>_get_typed(bus, dc.bus_type, 'bus')
     if not qdev.qdev_realize(d, b, <qdev.Error **>&err):
-        _raise_error(err)
+        _raise_realize_error(err, <qom.Object *>d)
+
+
+cdef int _raise_realize_error(void *errp, qom.Object *obj,
+                              str typename=None) except -1:
+    """
+    Raise the QEMU Error errp of obj's failed realize as RealizeError and
+    free it.  obj is NULL if it may be gone (its reference was dropped);
+    then typename names its type and the path is None.
+    """
+    cdef char *cpath
+    msg = _take_error(errp)
+    path = None
+    if obj != NULL:
+        typename = qom.object_get_typename(obj).decode()
+        cpath = qom.object_get_canonical_path(obj)
+        if cpath != NULL:
+            try:
+                path = cpath.decode()
+            finally:
+                g_free(cpath)
+    raise RealizeError(msg, typename, path)
 
 
 def qdev_unrealize(ObjectHandle dev not None):
@@ -957,10 +1070,12 @@ def create_unimplemented_device(str name, uint64_t base, uint64_t size):
                                             &err)):
         qom.object_unref(o)
         _raise_error(err)
-    # drops the creation reference on success and on failure
+    # drops the creation reference on success and on failure, so the
+    # device may be gone when it fails
     if not sysbus.sysbus_realize_and_unref(<sysbus.SysBusDevice *>d,
                                            <sysbus.Error **>&err):
-        _raise_error(err)
+        _raise_realize_error(err, NULL,
+                             unimp.TYPE_UNIMPLEMENTED_DEVICE.decode())
     sysbus.sysbus_mmio_map_overlap(<sysbus.SysBusDevice *>d, 0, base, -1000)
 
 
@@ -1452,6 +1567,7 @@ cdef class _Construction:
         if self._state != _NEW:
             raise RuntimeError(f'construct() runs once; the construction '
                                f'is {self.state}')
+        _check_alive()
         if (qdev.phase_check(qdev.PHASE_MACHINE_CREATED) or
                 main_loop.bql_locked()):
             raise RuntimeError('a machine already exists in this process; '
@@ -1508,6 +1624,7 @@ cdef class _Construction:
         if self._state == _NEW:
             self._state = _CLOSED
             return
+        global _cleaned_up
         _check_bql('close()')
         for _, h in reversed(self._parented):
             if not h.released:
@@ -1516,6 +1633,8 @@ cdef class _Construction:
         if self._machine is not None and not self._machine.released:
             object_unref(self._machine)
         self._state = _CLOSED
+        # the post-cleanup guard: every handle still held is leaked
+        _cleaned_up = True
         qemu_cleanup(0)
 
     def _add_child(self, str name, ObjectHandle dev not None):

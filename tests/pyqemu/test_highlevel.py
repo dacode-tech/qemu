@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # pytest suite for the high-level Machine, CPU and Memory of
-# pyqemu.board (U17).
+# pyqemu.board (U17) and its error classes and lifetime guards (U19).
 #
 # Machine.local() initializes QEMU in its process, once, so every
 # in-process scenario runs in a fresh child process that builds one
@@ -23,6 +23,7 @@
 #       <build>/pyvenv/bin/python3 -m pytest tests/pyqemu/test_highlevel.py
 # Without PYQEMU_PKGDIR the suite skips.
 
+import glob
 import json
 import os
 import subprocess
@@ -136,11 +137,11 @@ print(json.dumps(out))
         'mem': '01020304',
         # QEMU does not clear RAM on reset
         'mem_after_reset': '01020304',
-        'unmapped_read': 'QEMUError',
+        'unmapped_read': 'MemoryAccessError',
         'memory': ['system', '/machine/unattached/system[0]', True],
         'ram': None,
         'prop': True,
-        'prop_unknown': 'KeyError',
+        'prop_unknown': 'UnknownPropertyError',
         'in_props': [True, False],
         'add_cpu_after': 'RuntimeError',
         'add_ram_after': 'RuntimeError',
@@ -212,7 +213,7 @@ print(json.dumps(out))
             'phase': 'hook',
             'unknown_type': 'KeyError',
             'not_a_cpu': 'TypeError',
-            'unknown_prop': 'KeyError',
+            'unknown_prop': 'UnknownPropertyError',
             'cpu': [0, '/machine/cpu[0]', 0],
             'reset_in_hook': 'RuntimeError',
             'run_in_hook': 'RuntimeError',
@@ -337,9 +338,180 @@ out['second_machine'] = outcome(Machine.local, target, hb.cpu_and_ram)
 print(json.dumps(out))
 ''')
     assert out == {
-        'result': ['ConstructionError', True, 'QEMUError',
+        'result': ['ConstructionError', True, 'RealizeError',
                    'ARM CPUs must have both VFP-D32 and Neon or neither'],
         'second_machine': 'RuntimeError',
+    }
+
+
+def test_error_classes():
+    # U19: an unknown property is UnknownPropertyError (a KeyError and a
+    # QEMUError), a failed realize RealizeError with the CPU's type and
+    # path; the RealizeError is still fatal (D26) and is the cause of
+    # the ConstructionError of Machine.local.
+    out = run_child(r'''
+caught = {}
+
+
+def build(m):
+    ext = sys.modules['qemu._qemu_' + target]
+    hook = {}
+    try:
+        m.add_cpu(hb.CPU_TYPE, nope=1)
+    except KeyError as e:
+        hook['unknown_prop'] = [type(e).__name__,
+                                isinstance(e, ext.QEMUError),
+                                e.typename, e.name, str(e)]
+    try:
+        m.add_cpu(hb.CPU_TYPE, neon=False)
+    except ext.QEMUError as e:
+        caught['realize'] = e
+        hook['realize'] = [type(e).__name__, e.typename, e.path, str(e)]
+    hook['poisoned'] = m._construction.poisoned
+    hb.cpu_and_ram(m)
+    out['hook'] = hook
+
+
+try:
+    Machine.local(target, build)
+    out['result'] = 'ok'
+except Exception as e:
+    ext = sys.modules['qemu._qemu_' + target]
+    out['result'] = [type(e).__name__, isinstance(e, ext.ConstructionError),
+                     e.__cause__ is caught.get('realize')]
+print(json.dumps(out))
+''')
+    assert out == {
+        'hook': {
+            'unknown_prop': ['UnknownPropertyError', True,
+                             'cortex-a15-arm-cpu', 'nope',
+                             "cortex-a15-arm-cpu has no property 'nope'"],
+            'realize': ['RealizeError', 'cortex-a15-arm-cpu',
+                        '/machine/cpu[0]',
+                        'ARM CPUs must have both VFP-D32 and Neon or '
+                        'neither'],
+            'poisoned': True,
+        },
+        'result': ['ConstructionError', True, True],
+    }
+
+
+def test_memory_error_and_post_cleanup_guard():
+    # U19: a failed memory transaction is MemoryAccessError with its
+    # address, size and MemTxResult.  After close() (qemu_cleanup()),
+    # close() is idempotent, the wrappers are closed, and a low-level
+    # handle the machine does not track raises RuntimeError on any use
+    # instead of touching freed QEMU state; collecting it leaks its
+    # reference (no unref after cleanup) without a sanitizer report.
+    out = run_child(r'''
+import gc
+m = Machine.local(target, hb.cpu_and_ram)
+ext = sys.modules['qemu._qemu_' + target]
+mem = m.memory
+for op, fn in (('read', lambda: mem.read(0x4000_0000, 4)),
+               ('write', lambda: mem.write(0x4000_0000, b'\x01\x02'))):
+    try:
+        fn()
+        out[op] = 'ok'
+    except ext.QEMUError as e:
+        out[op] = [type(e).__name__, e.addr, e.size, e.result, str(e)]
+raw = ext.object_ref(m.handle)
+raw_cpu = ext.qemu_get_cpu(0)
+cpu = m.cpus[0]
+m.close()
+out['phase'] = m.phase
+out['close_again'] = outcome(m.close)
+out['wrappers'] = [cpu.closed, outcome(lambda: cpu.pc),
+                   outcome(lambda: m.handle), outcome(lambda: mem.read(0, 4))]
+out['raw'] = [raw.released, repr(raw)]
+calls = {
+    'typename': (ext.object_get_typename, raw),
+    'refcount': (ext._refcount, raw),
+    'get_type': (ext.object_property_get_type, raw, 'dumpdtb'),
+    'get_str': (ext.object_property_get_str, raw, 'dumpdtb'),
+    'unref': (ext.object_unref, raw),
+    'cpu_get_pc': (ext.cpu_get_pc, raw_cpu),
+    'qemu_get_cpu': (ext.qemu_get_cpu, 0),
+    'object_new': (ext.object_new, 'container'),
+    'address_space_read': (ext.address_space_read, 0, 4),
+}
+out['calls'] = {name: outcome(*call) for name, call in calls.items()}
+try:
+    ext.object_get_typename(raw)
+except RuntimeError as e:
+    out['message'] = str(e)
+out['raw_after'] = raw.released
+del raw, raw_cpu, calls
+gc.collect()
+out['second_machine'] = outcome(Machine.local, target, hb.cpu_and_ram)
+print(json.dumps(out))
+''')
+    assert out == {
+        # MEMTX_DECODE_ERROR: nothing is mapped there
+        'read': ['MemoryAccessError', 0x4000_0000, 4, 2,
+                 'memory read of 4 bytes at 0x40000000 failed: '
+                 'MemTxResult 0x2'],
+        'write': ['MemoryAccessError', 0x4000_0000, 2, 2,
+                  'memory write of 2 bytes at 0x40000000 failed: '
+                  'MemTxResult 0x2'],
+        'phase': 'closed',
+        'close_again': 'ok',
+        'wrappers': [True, 'ValueError', 'ValueError', 'ValueError'],
+        'raw': [False, '<ObjectHandle after qemu_cleanup()>'],
+        'calls': {name: 'RuntimeError' for name in (
+            'typename', 'refcount', 'get_type', 'get_str', 'unref',
+            'cpu_get_pc', 'qemu_get_cpu', 'object_new',
+            'address_space_read')},
+        'message': 'QEMU was cleaned up (qemu_cleanup() ran when the '
+                   'machine closed); no QEMU object may be used in this '
+                   'process any more',
+        'raw_after': False,
+        'second_machine': 'RuntimeError',
+    }
+
+
+def test_construction_error_classes():
+    # U19 keeps two ConstructionError classes on purpose, one per side
+    # of the process boundary: the extension's (a QEMUError) and the
+    # coordinator's (a pyqemu.MachineError); neither derives from the
+    # other, because a shared base would make the coordinator import
+    # the extension or the extension import pyqemu (D23).
+    out = run_child(r'''
+import importlib
+import pyqemu
+import pyqemu.board as pb
+ext = importlib.import_module('qemu._qemu_' + target)
+
+
+def names(cls):
+    return [k.__name__ for k in cls.__mro__]
+
+
+out['ext'] = names(ext.ConstructionError)
+out['coordinator'] = names(pb.ConstructionError)
+out['related'] = [issubclass(ext.ConstructionError, pb.ConstructionError),
+                  issubclass(pb.ConstructionError, ext.ConstructionError)]
+out['machine_error'] = pb.ConstructionError.__mro__[1] is pyqemu.MachineError
+out['subclasses'] = {n: names(getattr(ext, n)) for n in (
+    'UnknownPropertyError', 'RealizeError', 'MemoryAccessError')}
+print(json.dumps(out))
+''')
+    base = ['QEMUError', 'RuntimeError', 'Exception', 'BaseException',
+            'object']
+    assert out == {
+        'ext': ['ConstructionError'] + base,
+        'coordinator': ['ConstructionError', 'MachineError', 'Exception',
+                        'BaseException', 'object'],
+        'related': [False, False],
+        'machine_error': True,
+        'subclasses': {
+            'UnknownPropertyError': ['UnknownPropertyError', 'QEMUError',
+                                     'RuntimeError', 'KeyError',
+                                     'LookupError', 'Exception',
+                                     'BaseException', 'object'],
+            'RealizeError': ['RealizeError'] + base,
+            'MemoryAccessError': ['MemoryAccessError'] + base,
+        },
     }
 
 
@@ -395,7 +567,7 @@ def test_spawn():
         spawn('highlevel_build:caught_cpu_failure')
     err = info.value
     assert (err.error_type, err.cause, err.exitcode) == (
-        'ConstructionError', 'QEMUError', 1)
+        'ConstructionError', 'RealizeError', 1)
     assert not any(r in (err.output or '') for r in SANITIZER_REPORTS)
 
     with pytest.raises(ValueError):
@@ -414,13 +586,45 @@ def test_spawn():
     assert not [n for n in sys.modules if n.startswith('qemu._qemu_')]
 
 
+def test_spawn_setup_errors():
+    # U19: a child that fails before build is called is a LaunchError,
+    # not a ConstructionError: an unimportable build function, and a
+    # target whose extension this build does not have (without datadir=
+    # the child cannot find the default firmware directory; with it, the
+    # extension import fails).  A build failure stays ConstructionError
+    # (test_spawn).
+    b = board()
+    cases = [('highlevel_build:no_such_build', TARGET, {}, 'AttributeError')]
+    missing = 'aarch64' if TARGET != 'aarch64' else 'arm'
+    if not glob.glob(os.path.join(PKGDIR, 'qemu', f'_qemu_{missing}.*')):
+        datadir = os.path.join(os.path.dirname(os.path.abspath(PKGDIR)),
+                               'pc-bios')
+        cases += [('highlevel_build:spin', missing, {}, 'ValueError'),
+                  ('highlevel_build:spin', missing, {'datadir': datadir},
+                   'ModuleNotFoundError')]
+    for build, target, opts, error_type in cases:
+        with pytest.raises(b.LaunchError) as info:
+            b.Machine.spawn(target, build, pythonpath=[PKGDIR, TESTS],
+                            **opts)
+        err = info.value
+        assert not isinstance(err, b.ConstructionError)
+        assert err.exitcode == 1, (build, target, str(err))
+        assert f'before its construction: {error_type}:' in str(err), str(err)
+        assert not any(r in (err.output or '') for r in SANITIZER_REPORTS)
+    assert not [n for n in sys.modules if n.startswith('qemu._qemu_')]
+
+
 def test_spawn_report_errors():
     # A malformed or missing construction report is a LaunchError (the
     # caller then closes the QMP socket and kills and reaps the child).
     b = board()
     sm = object.__new__(b.SpawnedMachine)
     sm._launch_timeout = 0.2  # pylint: disable=protected-access
-    for data in (b'not json\n', b'{"status": "error"}\n', b'[]\n', None):
+    for data in (b'not json\n', b'{"status": "error"}\n', b'[]\n',
+                 # U19: an error report names its phase, setup or build
+                 b'{"status": "error", "type": "X", "message": "m"}\n',
+                 b'{"status": "error", "type": "X", "message": "m", '
+                 b'"phase": "run"}\n', None):
         r, w = os.pipe()
         try:
             if data is not None:

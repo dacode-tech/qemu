@@ -33,22 +33,34 @@ closed wrapper raises ValueError.  Nothing here touches QEMU from a
 which holds the BQL from ``qemu_init()`` on; `Machine.run` hands it to
 the main loop and returns on shutdown.
 
-Errors (section 4): a QEMU ``Error`` is the extension's ``QEMUError``;
-a failing ``build`` is its ``ConstructionError`` with the build's
-exception as ``__cause__``, and so is a component that fails to be
-instantiated inside the hook even if build catches it (D26); a call
-in the wrong phase or thread, on a closed machine or a second machine
-in the process is RuntimeError; a bad argument is TypeError,
-ValueError or KeyError, raised before QEMU is called.  A failed
-memory transaction is a ``QEMUError`` for now (the
-``MemoryAccessError`` subclass is U19's).
+Errors (section 4), in the process that builds the machine: a QEMU
+``Error`` is the extension's ``QEMUError`` or one of its subclasses,
+``UnknownPropertyError`` (also a KeyError) for a property an object
+does not have, ``RealizeError`` (``.typename``, ``.path``) for a failed
+realize and ``MemoryAccessError`` (``.addr``, ``.size``, ``.result``)
+for a failed memory transaction; a failing ``build`` is its
+``ConstructionError`` with the build's exception as ``__cause__``, and
+so is a component that fails to be instantiated inside the hook even
+if build catches it (D26); a call in the wrong phase or thread, on a
+closed machine or a second machine in the process is RuntimeError, and
+so is any QOM call through a low-level handle after `Machine.close`
+(``qemu_cleanup()``); a bad argument is TypeError, ValueError or
+KeyError, raised before QEMU is called.
 
-Two ConstructionError classes exist until U19 unifies them: the
-extension's ``qemu._qemu_<target>.ConstructionError`` (a QEMUError),
-raised in the process that built the machine (`Machine.local`, and in a
-spawned child), and this module's `ConstructionError` (a
-``pyqemu.MachineError``), raised in the coordinator by `Machine.spawn`.
-They are not related by inheritance.
+Two ConstructionError classes exist, deliberately, one on each side of
+the process boundary (U19): the extension's
+``qemu._qemu_<target>.ConstructionError`` (a QEMUError), raised in the
+process that built the machine (`Machine.local`, and in a spawned
+child) with the live exception as ``__cause__``; and this module's
+`ConstructionError` (a ``pyqemu.MachineError``), raised in the
+coordinator by `Machine.spawn` with the child's error and cause type
+names, exit code and output.  They are not related by inheritance: a
+common base would make the extension import ``pyqemu`` or the
+coordinator import the extension (D23).  `Machine.spawn` raises
+`ConstructionError` only for a failure once ``build`` was called; a
+child that fails before (the extension or the build module cannot be
+imported, no firmware directory, an option QEMU refuses) is a
+``pyqemu.LaunchError``.
 
 Machine properties are read freely; only the `WRITABLE_PROPS`
 allowlist is written, through ``props=`` before the hook (D27).
@@ -180,7 +192,10 @@ def _validate_local(module: str, opts: Dict[str, Any],
 
 
 def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> None:
-    """Set a QOM property by its type; KeyError if there is none."""
+    """
+    Set a QOM property by its type; UnknownPropertyError (a KeyError) if
+    there is none.
+    """
     ptype = ext.object_property_get_type(handle, name)
     if isinstance(value, bool):
         ext.object_property_set_bool(handle, name, value)
@@ -361,7 +376,7 @@ class Memory(Region):
     """
 
     def read(self, addr: int, size: int) -> bytes:
-        """Read size bytes at addr; QEMUError if the transaction fails."""
+        """Read size bytes at addr; MemoryAccessError if it fails."""
         ext = self._machine._ext
         self.path  # pylint: disable=pointless-statement
         if isinstance(size, bool) or not isinstance(size, int):
@@ -371,14 +386,13 @@ class Memory(Region):
         _check_range(addr, max(size, 1))
         result, data = ext.address_space_read(addr, size)
         if result:
-            # U19 makes this MemoryAccessError(QEMUError)
-            raise ext.QEMUError(f'memory read of {size} bytes at '
-                                f'{addr:#x} failed: MemTxResult '
-                                f'{result:#x}')
+            raise ext.MemoryAccessError(f'memory read of {size} bytes at '
+                                        f'{addr:#x} failed: MemTxResult '
+                                        f'{result:#x}', addr, size, result)
         return data
 
     def write(self, addr: int, data: bytes) -> None:
-        """Write data at addr; QEMUError if the transaction fails."""
+        """Write data at addr; MemoryAccessError if it fails."""
         ext = self._machine._ext
         self.path  # pylint: disable=pointless-statement
         if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -387,9 +401,10 @@ class Memory(Region):
         _check_range(addr, max(len(data), 1))
         result = ext.address_space_write(addr, data)
         if result:
-            raise ext.QEMUError(f'memory write of {len(data)} bytes at '
-                                f'{addr:#x} failed: MemTxResult '
-                                f'{result:#x}')
+            raise ext.MemoryAccessError(f'memory write of {len(data)} bytes '
+                                        f'at {addr:#x} failed: MemTxResult '
+                                        f'{result:#x}', addr, len(data),
+                                        result)
 
 
 def _check_range(base: Any, size: Any) -> None:
@@ -538,11 +553,12 @@ class Machine:
         """
         Create, configure and realize a CPU of the QOM type typename,
         parented as /machine/cpu[n] and registered with the system
-        reset.  KeyError for an unknown type or property, TypeError for
-        a type that is not a CPU.
+        reset.  KeyError for an unknown type, UnknownPropertyError (a
+        KeyError) for an unknown property, TypeError for a type that is
+        not a CPU.
 
-        A failed realize is a construction failure (D26): QEMUError is
-        raised here, and the construction is poisoned whatever build
+        A failed realize is a construction failure (D26): RealizeError
+        is raised here, and the construction is poisoned whatever build
         does next, so Machine.local raises ConstructionError and the
         machine never runs.  The CPU is unparented, so machine-ready
         does not find an unrealized device, but not freed: realize has
@@ -677,7 +693,9 @@ class Machine:
         """
         Release every wrapper of this machine (newest first) and the
         machine's reference, then qemu_cleanup() once.  Idempotent; the
-        process cannot host another machine afterwards.
+        process cannot host another machine afterwards, and a low-level
+        handle still held raises RuntimeError on use (its reference is
+        leaked, never dropped).
         """
         if self._phase == 'closed':
             return
@@ -729,8 +747,11 @@ class Machine:
         - launch_timeout: seconds to wait for the construction (30)
         - shutdown_timeout: seconds to wait for the exit on close (30)
 
-        A failed construction raises `ConstructionError` once the child
-        has exited.
+        A failed construction (build raised, or a component failed
+        inside it, D26) raises `ConstructionError` once the child has
+        exited; a child that fails before build is called (the extension
+        or the build module cannot be imported, no datadir, an option
+        QEMU refuses) raises ``pyqemu.LaunchError``.
         """
         return SpawnedMachine(target, build, opts)
 
@@ -740,10 +761,13 @@ _LOCAL_TOKEN = object()
 
 class ConstructionError(MachineError):
     """
-    A spawned machine's construction failed (the coordinator's side of
-    the extension's ConstructionError; a different class, see the
-    module docstring).  ``cause`` is the type name of
-    the exception that build raised, ``output`` the child's stderr.
+    A spawned machine's construction failed once build was called (the
+    coordinator's side of the extension's ConstructionError; a different
+    class, see the module docstring).  ``error_type`` is the type name of
+    the child's exception (the extension's ConstructionError), ``cause``
+    the type name of its cause (what build raised, or the RealizeError
+    of D26), ``exitcode`` the child's exit status and ``output`` its
+    stdout and stderr.
     """
 
     def __init__(self, message: str, error_type: str, cause: Optional[str],
@@ -853,6 +877,11 @@ class SpawnedMachine:
                                   f'{self._exitcode} before it was ready',
                                   self._exitcode, 'pyqemu.board child',
                                   self._output)
+            if report['phase'] == 'setup':
+                raise LaunchError(f'the machine child failed before its '
+                                  f'construction: {report["type"]}: '
+                                  f'{report["message"]}', self._exitcode,
+                                  'pyqemu.board child', self._output)
             msg = (f'the machine construction failed: {report["type"]}: '
                    f'{report["message"]}')
             raise ConstructionError(msg, report['type'], report.get('cause'),
@@ -863,7 +892,9 @@ class SpawnedMachine:
         """
         The child's one-line JSON report, or None if it exited without
         one.  LaunchError on a timeout or a malformed report; the caller
-        closes the QMP socket and kills and reaps the child.
+        closes the QMP socket and kills and reaps the child.  A report is
+        {"status": "ready"} or {"status": "error", "phase": "setup" or
+        "build", "type", "message", "cause"}; see _child_main.
         """
         deadline = time.monotonic() + self._launch_timeout
         data = b''
@@ -886,8 +917,9 @@ class SpawnedMachine:
             raise LaunchError(f'malformed construction report {data!r}',
                               None, 'pyqemu.board child', None) from exc
         if not isinstance(report, dict) or 'status' not in report or (
-                report['status'] != 'ready' and
-                not {'type', 'message'} <= set(report)):
+                report['status'] != 'ready' and (
+                    not {'type', 'message', 'phase'} <= set(report) or
+                    report['phase'] not in _CHILD_PHASES)):
             raise LaunchError(f'malformed construction report {data!r}',
                               None, 'pyqemu.board child', None)
         return report
@@ -1030,6 +1062,13 @@ def _close_qmp(qmp: Any) -> None:
         pass
 
 
+# The phases of a child's error report: "setup" before build is called
+# (the build module, the options, the extension import, qemu_init() and
+# the -preconfig properties), "build" once it was called (the hook, D26
+# and the rest of the construction).
+_CHILD_PHASES = ('setup', 'build')
+
+
 def _child_main(argv: List[str]) -> int:
     """
     The spawned child: import build, construct the machine with a QMP
@@ -1037,6 +1076,12 @@ def _child_main(argv: List[str]) -> int:
     """
     config = json.loads(argv[0])
     qmp_fd, report_fd = int(argv[1]), int(argv[2])
+    called = []
+
+    def build(m: Machine) -> None:
+        called.append(True)
+        func(m, **build_args)
+
     with os.fdopen(report_fd, 'w') as report:
         try:
             modname, funcname = config['build'].split(':')
@@ -1047,12 +1092,13 @@ def _child_main(argv: List[str]) -> int:
             if EXIT_WITH_PARENT:
                 args += ['-run-with', 'exit-with-parent=on']
             machine = Machine._local(  # pylint: disable=protected-access
-                config['target'], lambda m: func(m, **build_args),
-                config['opts'], args)
+                config['target'], build, config['opts'], args)
         except BaseException as exc:  # pylint: disable=broad-except
             cause = exc.__cause__
             report.write(json.dumps({
-                'status': 'error', 'type': type(exc).__name__,
+                'status': 'error',
+                'phase': 'build' if called else 'setup',
+                'type': type(exc).__name__,
                 'message': str(exc),
                 'cause': None if cause is None else type(cause).__name__,
             }) + '\n')

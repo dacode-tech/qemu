@@ -12,8 +12,8 @@
 # - verify: U17's stored verify.  Create a machine (one CPU, RAM),
 #   read the PC, set it, reset the machine and read it again, then
 #   close() (qemu_cleanup()) and end the process.
-# - cpu-failure: build catches the QEMUError of a CPU whose realize
-#   fails and carries on; the construction still fails with
+# - cpu-failure: build catches the RealizeError (a QEMUError, U19) of
+#   a CPU whose realize fails and carries on; the construction still fails with
 #   ConstructionError (D26), and the process exits normally.
 # - props: a machine property outside the allowlist (dumpdtb, which
 #   would exit the process at machine-done) is refused before QEMU is
@@ -90,8 +90,8 @@ print(json.dumps(out))
 
 EXPECTED = {
     'verify': {'pc': 0, 'pc_set': 0x1000, 'pc_reset': 0, 'phase': 'closed'},
-    'cpu-failure': {'caught': 'QEMUError',
-                    'result': ['ConstructionError', 'QEMUError']},
+    'cpu-failure': {'caught': 'RealizeError',
+                    'result': ['ConstructionError', 'RealizeError']},
     'props': {'dumpdtb': 'ValueError', 'mem-merge': False},
 }
 
