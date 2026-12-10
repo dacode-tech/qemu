@@ -395,6 +395,37 @@ On sign-off: U16 adds the generic machine type, the registered hook and
 the BQL/phase context; U112 exercises every L3 wrapper under that hook.
 D20's "U13/U16" work-order wording is read as U16.
 
+## D26 — U17 CPU realize-failure policy
+Store: qemu:D26
+Signed: 2026-12-10, user
+Resolution: A. A component instantiation failure inside the hook is a
+hard, non-recoverable construction failure: `ConstructionError` wraps
+the `QEMUError`, the machine is poisoned, `qemu_cleanup()` runs and the
+machine never runs. For a CPU, `qdev_realize()` has already put it on
+QEMU's global CPU list; unparent it so machine-ready does not find an
+unrealized device, but do not unref it. The partial CPU is a deliberate
+machine-lifetime leak in the poisoned process. This extends Q4=F2 and
+applies to U18 device realize failures too. A spawned machine reports
+the failure and the child exits; the coordinator stays usable.
+On sign-off: U17 implements it (`add_cpu`, `_Construction._poison`,
+`_object_leak`), records the rule in `high-level-api.md` §9 and adds the
+caught-failure regression test.
+
+## D27 — U17 machine-property write policy
+Store: qemu:D27
+Signed: 2026-12-10, user
+Resolution: A. `m.props` writes and the `props=` option accept only an
+explicit allowlist of safe machine QOM property names, with the
+existing value type checks; any other name raises a typed Python error.
+Read access is unchanged. The initial allowlist is `dump-guest-core`,
+`mem-merge`, `phandle-start` and `suppress-vmdesc`; widening it needs
+the same per-property proof that the setter cannot load a file or exit
+the process. `dumpdtb` and the file-loading string properties are
+excluded.
+On sign-off: U17 implements `WRITABLE_PROPS`/`_check_writable`, records
+the list in `high-level-api.md` §9 and tests that `dumpdtb` raises
+without exiting.
+
 Format for a signed decision:
 
 ```

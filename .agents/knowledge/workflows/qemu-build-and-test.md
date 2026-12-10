@@ -95,6 +95,35 @@ make check-qtest-<target>
 Report the exact sanitizer flag and result. A sanitizer build that did
 not run is `skipped`, not `pass`.
 
+## Local build trees
+
+The main checkout has no build tree. The E4 trees live outside it:
+
+| Tree | Source | State |
+|---|---|---|
+| `qemu-u12-build` | `/media/2TB/mouse/qemu/qemu-u12` | 4.0 GB ASan+UBSan arm-softmmu, `python_bindings` and `pxdgen`, Python 3.14.4, pytest 9.2.0 in `pyvenv`. U16 evidence ran here: `./run meson test --suite pyqemu` 7/7 OK (2026-12-10). Kept; removable now that the clean tree is proven. |
+| `qemu-u17-build` | `/media/2TB/mouse/qemu/qemu-u17` | E4 tree: branch `u17-high-level` at `1c1e976d62`, same options, ASan+UBSan arm-softmmu, pytest 9.2.0 in `pyvenv`. U17 gates: `ninja pyqemu-arm-softmmu` rc=0, meson `pyqemu` 8/8 OK, pytest `test_highlevel.py`+`test_lowlevel.py` 13 passed (2026-12-10). `-O0` (old tree was `-O2`). |
+
+The `qemu-u12` checkout is branch `u16-m1-hook` @ `b8e0360381`,
+fully merged into main. Its staged six-file U16 diff is byte-identical to
+`7aee42e9b4`, and its `stash@{0}` is byte-identical to `3e2892b8fb`;
+nothing there is unique. To inspect the old state: `git -C
+/media/2TB/mouse/qemu/qemu-u12 status`, `git stash list`, `git show
+7aee42e9b4`. The U16 code is in main; a return does not need that
+worktree.
+
+A build tree records its source path and is not portable between
+checkouts. Keep the path or rebuild. Configure a fresh E4 tree with:
+
+```bash
+CYTHON=/media/2TB/mouse/qemu/toolchains/pxdgen-venv/bin/cython \
+  ../configure --target-list=arm-softmmu --enable-debug \
+    --enable-asan --enable-ubsan --enable-python-bindings \
+    --enable-pxdgen --disable-docs \
+    --pxdgen-libclang=/media/2TB/mouse/qemu/toolchains/llvm-23.1.7/lib \
+    --pxdgen-program=/media/2TB/mouse/qemu/toolchains/pxdgen-venv/bin/pxdgen
+```
+
 ## Rust components
 
 If the change touches QEMU's Rust code:
