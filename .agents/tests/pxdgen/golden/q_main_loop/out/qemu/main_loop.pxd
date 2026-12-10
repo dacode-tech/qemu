@@ -2,10 +2,9 @@ from libc.stdint cimport uint8_t as uint8_t
 from libc.stdint cimport uint32_t as uint32_t
 
 cdef extern from "qemu/main-loop.h":
-    cdef enum pxdgen_anon_toplevel_0:
-        MAIN_LOOP_POLL_FILL = 0
-        MAIN_LOOP_POLL_ERR = 1
-        MAIN_LOOP_POLL_OK = 2
+    const int MAIN_LOOP_POLL_FILL
+    const int MAIN_LOOP_POLL_ERR
+    const int MAIN_LOOP_POLL_OK
     ctypedef struct MainLoopClass:
         pass
     ctypedef struct _GList:

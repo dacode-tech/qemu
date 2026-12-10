@@ -76,7 +76,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "qemu/main_loop.pxd": "f07d7071a8e7a3c42dd695de3cd1476f863352ed5082046768a965f14f05d2e4"
+  "qemu/main_loop.pxd": "23758590904e798dc477485eac90a50e9ff07113dad7f5dba15b86236f1e63d0"
  },
  "rc": 0,
  "stdout": "",

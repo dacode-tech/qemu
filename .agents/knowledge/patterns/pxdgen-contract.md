@@ -1,6 +1,6 @@
 # pxdgen output contract
 
-Store: `qemu:U6` · Epic: E2 · Status: agreed 2026-12-07 (a1, b superseded by D14/U83, f, g); D10/D11/D14 signed · 2026-12-08
+Store: `qemu:U6` · Epic: E2 · Status: agreed 2026-12-07 (a1, b superseded by D14/U83, f, g); D10/D11/D14/D24 signed · 2026-12-09
 
 ## When to Use
 
@@ -268,8 +268,11 @@ acceptance criterion.
   `const <canonical C type> NAME` without a value; function-like, empty
   and non-constant macros are dropped and reported. **Met** since
   `qemu:U83` (forks `79e0363`, `8d6a784`); function-like declaration
-  macros (`REG32`/`FIELD`) are not emitted, their instantiations are
-  `qemu:U64`.
+  macros (`REG32`/`FIELD`) are not emitted. Their instantiations are
+  declarations, not macros: each expands to anonymous enums, whose
+  constants the generator emits as typed `const` declarations without
+  `-f defines` (D24 as amended, `qemu:U64`; see b, "Register
+  constants"). **Met** since fork `afd2626` (U7 `s22_regmap`).
 - An unknown `-f` value is an error. **Violated** (silently ignored).
 
 ### 7. Target and host-ABI content
@@ -591,11 +594,75 @@ both in the fixtures and with the anchor profiles.
   declarations are `cdef`-level, and a generated `.pyx`/`.py`
   constants layer needs its own decision. The function-like
   `REG32`/`FIELD` declaration macros stay dropped. The instantiated
-  `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK` constants they expand to in
-  a device source come from `qemu:U64`, which instantiates them in a
-  generated or real translation unit. `registerfields.h` itself
-  yields a valid pxd with an extern block of `pass` (38
-  `function-like`, 1 `empty`), and its U9 coverage is `qemu:U55`.
+  `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK` constants they expand to
+  come from a header that instantiates them (D24, below).
+  `registerfields.h` itself yields a valid pxd with an extern block of
+  `pass` (38 `function-like`, 1 `empty`), and its U9 coverage is
+  `qemu:U55`.
+
+**Register constants (D24, signed 2026-12-09, amended 2026-12-10;
+`qemu:U64`).** Hybrid by layer:
+
+- **Bindings tree (E2).** The `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK`
+  constants are generated from a header that instantiates
+  `REG32`/`REG8`/`REG16`/`REG64`/`FIELD` from the real
+  `include/hw/core/registerfields.h`. Today that is the synthetic
+  register-map header of U7 `s22_regmap`. Real device headers are to
+  be opted in one by one; the production header set is a later
+  decision, and no real device header is opted in yet. Production
+  scope is that set, not every device in the tree.
+- **Machine metadata (E5, `qemu:U22`).** SVD stays the source of the
+  machine register map. Cross-checking the values for a device that
+  both an instantiated header and an SVD file cover is a follow-up for
+  E5/U22; no such check exists yet.
+- **Rendering (amendment, fork `afd2626`).** Each instantiation
+  expands to a namespace-level anonymous enum. When no declaration
+  names such an enum as its type, its constants are declared
+  `const <C type> NAME` with no value, as D14 macros are. The C
+  compiler supplies the value wherever the generated C names the
+  constant. The type is the enumerator's canonical type, mapped by the
+  D14 spelling rule (`Macro.cython_type`). In C an enumerator has type
+  `int`. When its value does not fit `int` (GNU C, C23), it takes the
+  enum's underlying type: `unsigned int` for `0x80000000`, `long` for
+  an enum mixing `-1` and `0x80000000`, and `unsigned long` for
+  `0xffffffff00000000` on the LP64 host. On a 32-bit `long` target the
+  type is `unsigned long long` (libclang, `-target i386-linux-gnu`).
+  An MSVC target gives `int`, because of MS compatibility, and is out
+  of scope. In C++ an enumerator has the enum type and is declared as
+  its underlying integer type.
+- **Why not the enum block.** At fork `003c1be` each enum became
+  `cdef enum pxdgen_anon_toplevel_N:` / `NAME = value`. Those names
+  are synthesised: C has no such type. Cython types any expression on
+  the constant as that enum, so the generated C does name it, for
+  example `__Pyx_PyLong_From_enum__pxdgen_anon_toplevel_0(A_CTRL)` for
+  a `def` that returns the constant. gcc rejects that code ("type of
+  formal parameter 1 is incomplete"). A stub that only adds constants
+  into typed C variables compiled, and hid the defect.
+- **Still the enum block.** The synthesised enum is kept when it is
+  needed or cannot be replaced: an anonymous enum that a declaration
+  names as its type (`enum { X } var;`), one at struct scope, or one
+  whose enumerator type has no builtin spelling. Named enums do not
+  change. A `def` that returns a member of the first two has the same
+  incomplete-type defect; none of the U7 corpus does this, and it is
+  a follow-up.
+- **Header-only run.** `registerfields.h` on its own still gives the
+  empty `extern` block (`q_registerfields`): no instantiation, no
+  constant.
+- **Evidence** (U7 `s22_regmap`, using the `hw/core/register.c`
+  profile through the fixture's `profile` key). 22 typed constants;
+  `cimport` passes. A stub with `def` functions that return `A_CTRL`
+  and the masks C-compiles, and its C `_Static_assert`s pin every
+  value, including `R_WIDE_HI_MASK == 0xffffffff00000000ULL`, 8 bytes
+  wide. At `003c1be` the same stub fails `cc` with the
+  incomplete-type error above. The same rendering changes
+  `q_arm_cpu` (571 anonymous enum blocks with 573 members become 573
+  typed constants: 545 `int`, 8 `unsigned int`, 20 `unsigned long`),
+  `q_main_loop` (`MAIN_LOOP_POLL_*`) and `q_qdev`
+  (`DEV_NVECTORS_UNSPECIFIED`). The user accepted this, since the
+  rendering is the general rule. Only those three pxds (and their
+  `result.json` hashes), the new `s22_regmap` and `golden/PINS.json`
+  changed. Every trace, profile and check outcome is unchanged, and
+  U7 still has PASS=385 SKIP=6 XFAIL=23.
 
 The options considered for b:
 
@@ -610,8 +677,9 @@ The options considered for b:
 4. Extract values from `clang -E -dM` and emit only constants whose
    expressions evaluate.
 
-`hw/core/registerfields.h` is the forcing case: the register API needs
-its constants, and it currently produces no file without `-f defines`.
+`hw/core/registerfields.h` was the forcing case: the register API needs
+its constants. The header yields only the empty extern block; the
+constants come from instantiating headers (D24 above).
 
 ### c. Ownership and lifetime (resolved: D11 — wrapper layer)
 

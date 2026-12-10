@@ -240,11 +240,29 @@ class Config:
 
 # ---------------------------------------------------------------------
 def fixture_paths(cfg, fx):
-    """(abs header, -p root, case dir or None, anchor TU or None)."""
+    """(abs header, -p root, case dir or None, anchor TU or None).
+
+    A synthetic fixture with 'profile' (a header of the class manifest)
+    also takes that header's anchor-TU flags, for pxdgen and gcc: its
+    input includes real QEMU headers, which are never copied here."""
+    if 'profile' in fx:
+        prof = fx['profile']
+        if 'synthetic' not in fx:
+            raise ValueError(f"{fx['id']}: 'profile' is only for synthetic "
+                             "fixtures (a QEMU header takes its own anchor)")
+        if fx.get('no_resource_dir'):
+            raise ValueError(f"{fx['id']}: 'profile' and 'no_resource_dir' "
+                             "exclude each other (the profile carries the "
+                             "resource dir)")
+        if prof.startswith('_') or prof not in cfg.manifest['headers']:
+            raise ValueError(f"{fx['id']}: unknown profile {prof!r}; it must "
+                             "name a header of the manifest 'headers' table")
     if 'synthetic' in fx:
         h = os.path.join(SYN, fx['synthetic'])
         case = os.path.dirname(h)
-        return h, case, case, None
+        anchor = (cfg.manifest['headers'][fx['profile']]['anchor']
+                  if 'profile' in fx else None)
+        return h, case, case, anchor
     h = os.path.join(cfg.src, fx['header'])
     anchor = cfg.manifest['headers'][fx['header']]['anchor']
     return h, os.path.join(cfg.src, 'include'), None, anchor
@@ -255,7 +273,9 @@ def pxdgen_argv(cfg, fx, out):
     argv = ['-L', os.path.join(cfg.llvm, 'lib'), '-x', 'c', '-j', '1']
     if case:
         argv += ['-p', case, '-P', case]
-        if not fx.get('no_resource_dir'):
+        if anchor:
+            argv += cfg.profile(anchor)['pxdgen_argv']
+        elif not fx.get('no_resource_dir'):
             argv += ['-I', cfg.resdir]
     else:
         argv += ['-p', rel, '-P', rel, '-P', cfg.src, '-P', cfg.build]
@@ -392,6 +412,8 @@ def run_cc(cfg, fx, c):
     _, _, case, anchor = fixture_paths(cfg, fx)
     if case:
         flags = ['-I', case]
+        if anchor:
+            flags += cfg.profile(anchor)['gcc_argv']
     else:
         flags = cfg.profile(anchor)['gcc_argv']
     cmd = [cfg.gcc, '-fsyntax-only'] + flags + ['-I', cfg.pyinc(), c]

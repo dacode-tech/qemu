@@ -3,8 +3,7 @@ from libc.stdint cimport int64_t as int64_t
 from libc.stddef cimport size_t as size_t
 
 cdef extern from "hw/core/qdev.h":
-    cdef enum pxdgen_anon_toplevel_0:
-        DEV_NVECTORS_UNSPECIFIED = -1
+    const int DEV_NVECTORS_UNSPECIFIED
     ctypedef struct _GList:
         pass
     ctypedef _GList GList

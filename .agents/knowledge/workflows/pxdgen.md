@@ -38,7 +38,7 @@ The reference run (2026-12-09) used:
 
 | Input | Value |
 |---|---|
-| pxdgen fork | `/media/2TB/mouse/qemu/pxdgen`, branch `fixes` @ `003c1be8b223` (U66; includes D15/U88 `0086fc7`) |
+| pxdgen fork | `/media/2TB/mouse/qemu/pxdgen`, branch `fixes` @ `afd262683b66` (U64 typed consts) on `003c1be` (U66; includes D15/U88 `0086fc7`) |
 | LLVM / libclang | `/media/2TB/mouse/qemu/toolchains/llvm-23.1.7`; `libclang` at `<toolchain>/lib`, `clang` at `<toolchain>/bin/clang` |
 | Python bindings | `<toolchain>/python/clang` (the matching tree) |
 | Runner | `/media/2TB/mouse/qemu/toolchains/pxdgen-venv`: Python 3.14.4, Cython 3.3.2, pxdgen 1.1.1 (editable to the fork) |
@@ -183,8 +183,9 @@ needed, an umbrella when the bindings start using more of glib. See
    ```
 
    The reference values are
-   `6c083a93976afe38bba37517056f334c705208dcbf0b0285ad7456d80887740e`
-   (arm) and
+   `888c09a5aaa9015e888f8e692f8432a194e154cb50f3fb2c6f41bb4208558bd4`
+   (arm, after the U64 typed-const rendering; U66's was
+   `6c083a93...`) and
    `e0ec7a763bba31e7ca56894e91d48b021059615caf1a677c47c6f547dc7feccb`
    (glib), with 15 and 8 pxds. A different source path changes the
    per-target stamp (F5).
@@ -196,8 +197,8 @@ needed, an umbrella when the bindings start using more of glib. See
 
    About 100 s; the runner is pin-checked and uses the venv
    interpreter. The current baseline and recorded runs are in
-   [`tests/pxdgen/README.md`](../../tests/pxdgen/README.md) (U66:
-   PASS=365 SKIP=6 XFAIL=23). Concurrent runs need distinct
+   [`tests/pxdgen/README.md`](../../tests/pxdgen/README.md) (U64:
+   PASS=385 SKIP=6 XFAIL=23). Concurrent runs need distinct
    `PXDGEN_SCRATCH` roots.
 3. **External-library harness.**
 
@@ -236,11 +237,12 @@ needed, an umbrella when the bindings start using more of glib. See
 ## Known limitations
 
 - Open generator defects: F4/F5/F6 and the s10/s11/s06/s08 F8/F9
-  shapes (carried by `qemu:U8`), F10/C++ templates (`qemu:U67`), the
-  `const` drop (`qemu:U98`),
+  shapes (carried by `qemu:U8`; the fatal-exit part is `qemu:U107`),
+  F10/C++ templates (`qemu:U67`), the `const` drop (`qemu:U98`),
   the type-level recipe check (`qemu:U99`), the library-mode cimport
   closure and `bin/clang` derivation (`qemu:U100`), the depfile
-  (`qemu:U69`) and the manifest grammar test (`qemu:U80`).
+  (`qemu:U69`), the manifest grammar test (`qemu:U80`) and the
+  referenced-anonymous-enum residual (`qemu:U108`).
 - The per-target stamp is source-path dependent (F5). The glib tree is
   host-glib-versioned; regenerate it on a different host, do not copy
   it between hosts.
