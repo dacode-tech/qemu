@@ -1,0 +1,173 @@
+/*
+ * The pyqemu-board machine type and its construction hook (D20, M1)
+ *
+ * A generic, empty machine whose init calls one construction hook,
+ * registered on the machine instance (not in a global) between
+ * qemu_init() with -preconfig and qmp_x_exit_preconfig().  The Python
+ * extension's hook builds the machine; C callbacks stay in C and the
+ * hook is the one place where C calls Python.
+ *
+ * A failing hook does not exit: its error is kept on the machine,
+ * machine creation finishes on the partial machine and the caller
+ * takes the error with pyqemu_board_take_error() (Q4=F2).
+ *
+ * The defaults are null-machine's (hw/core/null-machine.c), without
+ * its CPU, RAM mapping and -kernel handling: the hook creates and maps
+ * what the machine has.  One machine per process, as for every QEMU
+ * machine (current_machine).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/main-loop.h"
+#include "qom/object.h"
+#include "hw/core/boards.h"
+#include "hw/core/qdev.h"
+#include "pyqemu-board.h"
+
+OBJECT_DECLARE_SIMPLE_TYPE(PyqemuBoardState, PYQEMU_BOARD)
+
+struct PyqemuBoardState {
+    MachineState parent_obj;
+
+    /* set by pyqemu_board_set_hook(), cleared by the init */
+    PyqemuBoardHook hook;
+    void *opaque;
+    /* the hook's error, until pyqemu_board_take_error() */
+    Error *hook_err;
+    /* the init ran (with or without a hook) */
+    bool hook_ran;
+};
+
+static void pyqemu_board_init(MachineState *ms)
+{
+    PyqemuBoardState *s = PYQEMU_BOARD(ms);
+    PyqemuBoardHook hook = s->hook;
+    void *opaque = s->opaque;
+    Error *err = NULL;
+
+    assert(bql_locked());
+    assert(!s->hook_ran);
+    s->hook = NULL;
+    s->opaque = NULL;
+    s->hook_ran = true;
+    if (hook && !hook(ms, opaque, &err)) {
+        if (!err) {
+            error_setg(&err, "the pyqemu-board construction hook failed "
+                       "without an error");
+        }
+        s->hook_err = err;
+    } else if (err) {
+        /* success with an error set is a hook bug: keep the error */
+        s->hook_err = err;
+    }
+}
+
+MachineState *pyqemu_board_current(Error **errp)
+{
+    if (!current_machine ||
+        !object_dynamic_cast(OBJECT(current_machine), TYPE_PYQEMU_BOARD)) {
+        error_setg(errp, "the machine of this process is not a "
+                   "pyqemu-board");
+        return NULL;
+    }
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "the pyqemu-board is already initialized");
+        return NULL;
+    }
+    return current_machine;
+}
+
+bool pyqemu_board_set_hook(MachineState *ms, PyqemuBoardHook hook,
+                           void *opaque, Error **errp)
+{
+    PyqemuBoardState *s;
+
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD)) {
+        error_setg(errp, "%s is not a pyqemu-board",
+                   object_get_typename(OBJECT(ms)));
+        return false;
+    }
+    s = PYQEMU_BOARD(ms);
+    if (!hook) {
+        error_setg(errp, "no construction hook");
+        return false;
+    }
+    if (s->hook_ran || phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "the pyqemu-board is already initialized");
+        return false;
+    }
+    if (s->hook) {
+        error_setg(errp, "the pyqemu-board already has a construction hook");
+        return false;
+    }
+    s->hook = hook;
+    s->opaque = opaque;
+    return true;
+}
+
+bool pyqemu_board_take_error(MachineState *ms, Error **errp)
+{
+    PyqemuBoardState *s;
+
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD)) {
+        error_setg(errp, "%s is not a pyqemu-board",
+                   object_get_typename(OBJECT(ms)));
+        return false;
+    }
+    s = PYQEMU_BOARD(ms);
+    if (!s->hook_ran) {
+        error_setg(errp, "the pyqemu-board is not initialized");
+        return false;
+    }
+    if (s->hook_err) {
+        error_propagate(errp, s->hook_err);
+        s->hook_err = NULL;
+        return false;
+    }
+    return true;
+}
+
+void pyqemu_board_error(Error **errp, const char *msg)
+{
+    error_setg(errp, "%s", msg);
+}
+
+static void pyqemu_board_finalize(Object *obj)
+{
+    PyqemuBoardState *s = PYQEMU_BOARD(obj);
+
+    error_free(s->hook_err);
+}
+
+static void pyqemu_board_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "generic machine built by a Python construction hook";
+    mc->init = pyqemu_board_init;
+    mc->max_cpus = 1;
+    mc->default_ram_size = 0;
+    mc->default_ram_id = "ram";
+    mc->no_serial = 1;
+    mc->no_parallel = 1;
+    mc->no_floppy = 1;
+    mc->no_cdrom = 1;
+}
+
+static const TypeInfo pyqemu_board_info = {
+    .name = TYPE_PYQEMU_BOARD,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(PyqemuBoardState),
+    .instance_finalize = pyqemu_board_finalize,
+    .class_init = pyqemu_board_class_init,
+};
+
+static void pyqemu_board_register_types(void)
+{
+    type_register_static(&pyqemu_board_info);
+}
+
+type_init(pyqemu_board_register_types)

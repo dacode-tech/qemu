@@ -86,7 +86,12 @@ foreach lib : [libqom, libevent_loop_base, libauthz, libcrypto, libio,
                libhwcore, libaudio, libui]
   pyqemu_core_objects += lib.extract_all_objects(recursive: false)
 endforeach
+# pyqemu-board.c is the fork's generic machine type and its construction
+# hook (D20, M1).  It is core code (Q6): every extension registers the
+# pyqemu-board machine class, and the symbol policy exports the
+# pyqemu_board_* functions that the Cython glue calls.
 pyqemu_core_objs = static_library('pyqemu-core-objs',
+  files('pyqemu-board.c') + genh,
   objects: pyqemu_core_objects,
   pic: true,
   build_by_default: false)

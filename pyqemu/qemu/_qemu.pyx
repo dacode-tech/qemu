@@ -61,12 +61,14 @@ functions of the same name; there is no high-level object model here.
   refused with ValueError.
 
 GIL and BQL.  Every call holds the GIL for its whole duration and none
-releases it: no Python callback is registered with QEMU, and the calls
-are short.  QEMU runs QOM, qdev and the memory API with the BQL held by
-the main loop thread (qemu_init_subsystems() takes it before the QOM
-module init); this extension neither initializes nor takes the BQL, so
-a caller holds it only inside a QEMU that did (the machine construction
-hook of D20, M1, stage 3).  The rules, checked by every call:
+releases it: the calls are short, and the one Python callback that QEMU
+calls, the pyqemu-board construction hook (below), runs on the thread
+that holds both.  QEMU runs QOM, qdev and the memory API with the BQL
+held by the main loop thread (qemu_init_subsystems() takes it before
+the QOM module init); this extension never takes the BQL itself, so a
+caller holds it only inside a QEMU that did: after qemu_init() of the
+private construction driver, which keeps it (the machine construction
+hook of D20, M1).  The rules, checked by every call:
 
 - Without the BQL, and only before a machine exists (the state after
   import and qom_init()), the object_* and object_class_* functions
@@ -88,7 +90,7 @@ from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
                           uint32_t, uint64_t)
 from libc.string cimport strcmp
 
-from glib.gmem cimport g_free
+from glib.gmem cimport g_free, g_malloc0
 from glib.gslist cimport (GSList, gconstpointer, gint, gpointer,
                           g_slist_free, g_slist_length, g_slist_nth_data,
                           g_slist_prepend, g_slist_sort_with_data)
@@ -112,6 +114,32 @@ cimport system.address_spaces as address_spaces
 
 cdef extern from "pyqemu-target.h":
     const char *pyqemu_select_target(Error **errp)
+
+# The pyqemu-board machine type and its construction hook (D20, M1),
+# from the shared core (pyqemu-board.c).
+cdef extern from "pyqemu-board.h":
+    ctypedef bint c_bool "bool"
+    ctypedef struct MachineState:
+        pass
+    ctypedef c_bool (*PyqemuBoardHook)(MachineState *ms, void *opaque,
+                                       Error **errp) noexcept
+    MachineState *pyqemu_board_current(Error **errp)
+    c_bool pyqemu_board_set_hook(MachineState *ms, PyqemuBoardHook hook,
+                                 void *opaque, Error **errp)
+    c_bool pyqemu_board_take_error(MachineState *ms, Error **errp)
+    void pyqemu_board_error(Error **errp, const char *msg)
+
+# Hand-declared: system/system.h, the generated QAPI command headers and
+# glib's string functions are not in the generated trees.
+cdef extern from "system/system.h":
+    void qemu_init(int argc, char **argv)
+    void qemu_cleanup(int status)
+
+cdef extern from "qapi/qapi-commands-misc.h":
+    void qmp_x_exit_preconfig(Error **errp)
+
+cdef extern from "glib.h":
+    char *g_strdup(const char *s)
 
 # Hand-declared: qemu/module.h is not in the generated trees yet.
 cdef extern from "qemu/module.h":
@@ -246,6 +274,14 @@ def smoke():
 
 class QEMUError(RuntimeError):
     """A QEMU Error, converted to an exception; the Error is freed."""
+
+
+class ConstructionError(QEMUError):
+    """
+    The machine construction hook failed; __cause__ is the exception
+    that the build callable raised.  The machine was created anyway,
+    partial, and the process cannot host another one.
+    """
 
 
 cdef int _raise_error(void *errp) except -1:
@@ -777,3 +813,357 @@ def create_unimplemented_device(str name, uint64_t base, uint64_t size):
                                            <sysbus.Error **>&err):
         _raise_error(err)
     sysbus.sysbus_mmio_map_overlap(<sysbus.SysBusDevice *>d, 0, base, -1000)
+
+
+# --- The pyqemu-board construction driver (U16, private) ------------------
+#
+# The machine construction of D20 (M1) and high-level-api.md section 5.
+# It is private: the public Machine (U17) wraps it.
+
+import os
+import sys
+
+_PHASE_NAMES = ('no-machine', 'machine-created', 'accel-created',
+                'late-backends-created', 'machine-initialized',
+                'machine-ready')
+
+
+def _machine_phase():
+    """The name of the process's machine init phase (hw/core/qdev.h)."""
+    cdef int i
+    for i in range(qdev.PHASE_MACHINE_READY, qdev.PHASE_NO_MACHINE, -1):
+        if qdev.phase_check(<qdev.MachineInitPhase>i):
+            return _PHASE_NAMES[i]
+    return _PHASE_NAMES[0]
+
+
+# _Construction states
+cdef enum:
+    _NEW            # arguments validated, nothing initialized
+    _INITIALIZING   # qemu_init() and the hook registration
+    _BUILDING       # qmp_x_exit_preconfig(): machine init and creation
+    _HOOK           # inside the hook: the build callable runs
+    _BUILT          # the machine is ready
+    _FAILED         # the hook or a step after qemu_init() failed
+    _CLOSED         # qemu_cleanup() ran, or nothing was initialized
+
+_STATE_NAMES = ('new', 'initializing', 'building', 'hook', 'built',
+                'failed', 'closed')
+
+
+cdef bytes _HOOK_RAISED = b'the pyqemu-board construction hook raised'
+cdef bytes _HOOK_FAILED = b'the pyqemu-board construction hook failed:'
+
+
+cdef bytes _hook_message(bytes prefix, object e):
+    try:
+        return (f'{prefix.decode()} {type(e).__name__}: '
+                f'{e}').encode(errors='replace')
+    except BaseException:
+        return prefix
+
+
+cdef c_bool _board_hook(MachineState *ms, void *opaque,
+                        Error **errp) noexcept with gil:
+    """
+    The trampoline that the pyqemu-board init calls, with the BQL held
+    and from the thread that holds the GIL (construct()), so "with gil"
+    re-enters.  No Python exception leaves it (_Construction._hook).
+    The body is a method: Cython's code for a try statement in a
+    "with gil" function shadows a local (-Wshadow).
+    """
+    return (<_Construction>opaque)._hook(errp)
+
+
+cdef class _Construction:
+    """
+    The construction of this process's pyqemu-board machine (private;
+    U17 wraps it).  The phases of high-level-api.md section 5:
+
+    - P1, _Construction(build, datadir): validate the arguments and
+      build the fixed argv: -M pyqemu-board -preconfig -S -nodefaults
+      -display none -L <datadir>.
+    - P2, construct(): qemu_init() is called with the GIL held and
+      takes the BQL; it returns at -preconfig with the BQL kept (stock
+      main() releases it), so the hook and the calls after construct()
+      run with both held.  The GIL is never released while the BQL is
+      held here, so no thread waits for one while holding the other.
+    - P3: the hook is registered on the machine instance; the instance
+      holds this object as a borrowed opaque pointer until its init.
+    - P4: qmp_x_exit_preconfig() initializes the machine; its init calls
+      build(self) once, with the BQL and the GIL held, in phase
+      late-backends-created; then creation finishes (machine-ready,
+      initial reset; the VM stays stopped, -S).
+    - P5: the hook's error is taken; a failure raises ConstructionError
+      from the build's exception.  A build that returns while a device
+      it parented with _add_child() is still unrealized fails too: the
+      device is unparented (QEMU aborts at machine-ready on an
+      unrealized device in the tree) and the cause is a RuntimeError.
+      The machine is then partial and the process cannot host another
+      one (Q4=F2).
+    - P8, close(): release the construction's references and call
+      qemu_cleanup() once.  QEMU cannot destroy a machine; the process
+      cannot construct another one after it.
+
+    One machine per process: construct() raises RuntimeError once a
+    machine exists (QEMU's phase, no new global).  qemu_init() exits the
+    process on an option error, which the fixed, validated argv avoids.
+    QEMU installs signal handlers and an atexit handler; the argv
+    strings are never freed, because QEMU keeps pointers into them
+    (error_init() keeps argv[0]).
+
+    build is called with this object.  Inside the hook, .machine gives
+    a handle on the machine, and _add_child() parents a device under it
+    so that a failure unparents it again (the device wrappers of U18
+    use this path).  The arguments are set once: a second __init__()
+    raises RuntimeError.
+
+    Known limit: qmp_x_exit_preconfig() still exits the process on
+    some failures after the hook (machine_run_board_init() and the -device
+    path with error_fatal, rom_check_and_register_reset()); the fixed
+    argv avoids the option-driven ones.
+    """
+    cdef object _build
+    cdef list _argv
+    cdef int _state
+    # borrowed: QEMU never frees the machine
+    cdef MachineState *_ms
+    cdef ObjectHandle _machine
+    # (name, ObjectHandle) of the devices this construction parented,
+    # each handle its own reference
+    cdef list _parented
+    cdef object _exc
+    cdef bint _configured
+
+    def __cinit__(self):
+        self._build = None
+        self._argv = []
+        self._state = _NEW
+        self._ms = NULL
+        self._machine = None
+        self._parented = []
+        self._exc = None
+        self._configured = False
+
+    def __init__(self, build, str datadir, *, str argv0=None):
+        if self._configured:
+            raise RuntimeError('a _Construction is configured once')
+        if not callable(build):
+            raise TypeError('build must be callable')
+        if not os.path.isdir(datadir):
+            raise ValueError(f'datadir {datadir!r} is not a directory')
+        if argv0 is None:
+            argv0 = sys.executable or 'python3'
+        self._build = build
+        self._argv = [argv0, '-M', 'pyqemu-board', '-preconfig', '-S',
+                      '-nodefaults', '-display', 'none',
+                      '-L', os.path.abspath(datadir)]
+        self._configured = True
+
+    @property
+    def argv(self):
+        """The argv of qemu_init(), a copy."""
+        return list(self._argv)
+
+    @property
+    def state(self):
+        return _STATE_NAMES[self._state]
+
+    @property
+    def machine(self):
+        """
+        A new handle on the machine, with its own reference (release it
+        with object_unref()), or None before qemu_init() and after
+        close().
+        """
+        if self._machine is None or self._state == _CLOSED:
+            return None
+        return object_ref(self._machine)
+
+    @property
+    def exception(self):
+        """The exception of the build callable, or None."""
+        return self._exc
+
+    def construct(self):
+        """P2-P5: initialize QEMU and construct the machine, or raise."""
+        cdef Error *err = NULL
+        cdef char **argv
+        cdef int argc, i
+        cdef bytes arg
+        if not self._configured:
+            raise RuntimeError('the _Construction has no arguments')
+        if self._state != _NEW:
+            raise RuntimeError(f'construct() runs once; the construction '
+                               f'is {self.state}')
+        if (qdev.phase_check(qdev.PHASE_MACHINE_CREATED) or
+                main_loop.bql_locked()):
+            raise RuntimeError('a machine already exists in this process; '
+                               'start each machine in a process of its own')
+        args = [os.fsencode(a) for a in self._argv]
+        argc = len(args)
+        # never freed: QEMU keeps pointers into the argv
+        argv = <char **>g_malloc0((argc + 1) * sizeof(char *))
+        for i in range(argc):
+            arg = args[i]
+            argv[i] = g_strdup(arg)
+
+        self._state = _INITIALIZING
+        qemu_init(argc, argv)
+        self._ms = pyqemu_board_current(&err)
+        if self._ms == NULL:
+            self._state = _FAILED
+            _raise_error(err)
+        self._machine = _acquire(self._ms)
+        if not pyqemu_board_set_hook(self._ms, _board_hook, <void *>self,
+                                     &err):
+            self._state = _FAILED
+            _raise_error(err)
+
+        self._state = _BUILDING
+        qmp_x_exit_preconfig(&err)
+        if err != NULL:
+            self._state = _FAILED
+            _raise_error(err)
+        if not pyqemu_board_take_error(self._ms, &err):
+            self._state = _FAILED
+            try:
+                msg = error_get_pretty(err).decode(errors='replace')
+            finally:
+                error_free(err)
+            raise ConstructionError(msg) from self._exc
+        self._state = _BUILT
+
+    def close(self):
+        """
+        P8: release the construction's references, then qemu_cleanup()
+        once.  Idempotent; not allowed inside the construction.
+        """
+        if self._state == _CLOSED:
+            return
+        if self._state in (_INITIALIZING, _BUILDING, _HOOK):
+            raise RuntimeError('close() inside the construction')
+        if self._state == _NEW:
+            self._state = _CLOSED
+            return
+        _check_bql('close()')
+        for _, h in reversed(self._parented):
+            if not h.released:
+                object_unref(h)
+        self._parented = []
+        if self._machine is not None and not self._machine.released:
+            object_unref(self._machine)
+        self._state = _CLOSED
+        qemu_cleanup(0)
+
+    def _add_child(self, str name, ObjectHandle dev not None):
+        """
+        Parent the unrealized device dev under the machine as name,
+        inside the hook only.  The construction takes its own reference;
+        if the hook fails, dev is unparented again unless realized.
+        """
+        cdef qom.Error *err = NULL
+        cdef qom.Object *child
+        cdef ObjectHandle h
+        if self._state != _HOOK:
+            raise RuntimeError('_add_child() runs inside the construction '
+                               'hook only')
+        child = <qom.Object *>_get_device(dev)
+        if child.parent != NULL:
+            raise ValueError(f'{object_get_typename(dev)} already has a '
+                             f'parent')
+        if (<qdev.DeviceState *>child).realized:
+            raise ValueError(f'{object_get_typename(dev)} is realized')
+        bname = name.encode()
+        # tracked before it is parented, so that the failure path of
+        # the hook always sees every device parented here
+        h = _acquire(child)
+        entry = (name, h)
+        self._parented.append(entry)
+        if qom.object_property_try_add_child(<qom.Object *>self._ms, bname,
+                                             child, &err) == NULL:
+            self._parented.remove(entry)
+            object_unref(h)
+            _raise_error(err)
+
+    cdef c_bool _hook(self, Error **errp) noexcept:
+        """
+        The hook's body: run build(self).  A failure of the build
+        callable (any BaseException), or a build that returns with a
+        device it parented still unrealized, is saved on the
+        construction, every unrealized device it parented is unparented
+        (an unrealized device left in the tree aborts at machine-ready,
+        hw/core/qdev.c), and *errp is set.
+        """
+        cdef bytes msg = _HOOK_RAISED
+        try:
+            msg = self._hook_build()
+        except BaseException:
+            msg = _HOOK_RAISED
+        if msg is None:
+            try:
+                msg = self._hook_check()
+            except BaseException:
+                msg = _HOOK_FAILED
+        if msg is None:
+            return True
+        try:
+            self._unparent_unrealized()
+        except BaseException:
+            pass
+        pyqemu_board_error(errp, msg)
+        return False
+
+    cdef bytes _hook_build(self):
+        """None if build(self) returned, else the error message."""
+        try:
+            self._run_build()
+            return None
+        except BaseException as e:
+            self._exc = e
+        return _hook_message(_HOOK_RAISED, self._exc)
+
+    cdef bytes _hook_check(self):
+        """
+        None if build(self) left no device it parented unrealized, else
+        the error message.  A separate method: Cython's code for more
+        than a try statement here shadows a local (-Wshadow).
+        """
+        unrealized = self._unrealized()
+        if unrealized:
+            self._exc = RuntimeError(
+                f'build returned with unrealized devices in the QOM tree: '
+                f'{", ".join(unrealized)}')
+            return _hook_message(_HOOK_FAILED, self._exc)
+        return None
+
+    cdef list _unrealized(self):
+        """The names of the parented devices that are not realized."""
+        cdef ObjectHandle h
+        cdef qom.Object *o
+        names = []
+        for name, h in self._parented:
+            o = h._obj
+            if (o != NULL and o.parent != NULL and
+                    not (<qdev.DeviceState *>o).realized):
+                typename = qom.object_get_typename(o).decode()
+                names.append(f'{name} ({typename})')
+        return names
+
+    cdef int _run_build(self) except -1:
+        self._state = _HOOK
+        try:
+            self._build(self)
+        finally:
+            self._state = _BUILDING
+        return 0
+
+    cdef int _unparent_unrealized(self) except -1:
+        cdef ObjectHandle h
+        cdef qom.Object *o
+        for _, h in self._parented:
+            o = h._obj
+            if (o != NULL and o.parent != NULL and
+                    not (<qdev.DeviceState *>o).realized):
+                qom.object_unparent(o)
+        return 0

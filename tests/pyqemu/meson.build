@@ -70,12 +70,13 @@ if host_os == 'linux' and pyqemu_readelf.found()
 endif
 # QOM module init of one extension in a fresh process: no type is
 # registered twice and the machine classes are the ones that
-# qemu-system-<target> -machine help lists, without its alias lines.
-# The counts follow the configured boards; update them with the
-# Kconfig defaults.  A target without a count has no test.
+# qemu-system-<target> -machine help lists, without its alias lines,
+# plus the fork's pyqemu-board of the shared core (D20, M1).  The counts
+# follow the configured boards; update them with the Kconfig defaults.
+# A target without a count has no test.
 pyqemu_machine_classes = {
-  'arm-softmmu': 96,
-  'aarch64-softmmu': 110,
+  'arm-softmmu': 97,
+  'aarch64-softmmu': 111,
 }
 foreach target, info : pyqemu_import_tests
   if target in pyqemu_machine_classes
@@ -117,6 +118,29 @@ foreach target, info : pyqemu_import_tests
                 '--module', info['module'],
                 '--target', info['name'],
                 '--machine', pyqemu_machine_prefixes[target]],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu')
+  endif
+endforeach
+# The pyqemu-board machine and its construction hook (U16): the private
+# construction driver boots it in a fresh process per scenario, with a
+# no-op hook and with raising hooks.  The device is an unrealized
+# device type of the target that a raising hook parents.  A target
+# without an entry has no test.
+pyqemu_hook_devices = {
+  'arm-softmmu': 'pl011',
+  'aarch64-softmmu': 'pl011',
+}
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_hook_devices
+    test('pyqemu-m1-hook-' + target, python,
+         args: [files('m1_hook.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module'],
+                '--target', info['name'],
+                '--datadir', meson.project_build_root() / 'pc-bios',
+                '--device', pyqemu_hook_devices[target]],
          depends: info['ext'],
          env: pyqemu_test_env,
          suite: 'pyqemu')
