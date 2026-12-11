@@ -220,7 +220,7 @@ cdef extern from "hw/core/qdev.h":
     void qdev_unplug(DeviceState*, Error**)
     int qdev_sync_config(DeviceState*, Error**)
     void qdev_simple_device_unplug_cb(HotplugHandler*, DeviceState*, Error**)
-    void qdev_machine_creation_done()
+    bint qdev_machine_creation_done(Error**)
     bint qdev_machine_modified()
     void qdev_add_unplug_blocker(DeviceState*, Error*)
     void qdev_del_unplug_blocker(DeviceState*, Error*)

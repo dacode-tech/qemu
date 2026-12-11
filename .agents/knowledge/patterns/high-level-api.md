@@ -488,17 +488,18 @@ integer types). Widening the list needs the same proof per property.
 
 **Hand externs in `_qemu.pyx`.** The manifest gained
 `include/system/system.h`, `runstate.h` and `reset.h`, which are
-cimported. Hand-declared instead: `hw/core/cpu.h` (pxdgen renders the
-`CPUState` member `struct kvm_dirty_gfn *kvm_dirty_gfns` as
-`CPUState.kvm_dirty_gfn*`, which Cython rejects, so the header is not in
-the manifest), `system/memory.h` (generated, but its pxd does not
+cimported. `hw/core/cpu.h` was hand-declared until `qemu:U118`: pxdgen
+rendered the `CPUState` member `struct kvm_dirty_gfn *kvm_dirty_gfns` as
+`CPUState.kvm_dirty_gfn*` (F4), which Cython rejects. Since fork
+`40a52d0` the header is in the manifest (class `common`) and
+`_qemu.pyx` cimports `hw.core.cpu`. Hand-declared still:
+`system/memory.h` (generated, but its pxd does not
 compile: `Int128` becomes `__int128`), the `RunState`/`ShutdownCause`
 values (the QAPI header is generated; pxdgen declares the enums opaque),
 `MEMTXATTRS_UNSPECIFIED`/`MEMTX_OK`, and `PyEval_SaveThread`/
 `PyEval_RestoreThread`: `run()` releases the GIL by hand around the
 generated `qemu_main_loop()`, which pxdgen does not mark `nogil`, rather
-than declaring the function twice. `vaddr` is `uintptr_t`, as in
-`include/exec/vaddr.h`.
+than declaring the function twice.
 
 **Memory.** A region is named by its canonical QOM path and resolved per
 call; `Region` holds a handle on `mr->owner` (not

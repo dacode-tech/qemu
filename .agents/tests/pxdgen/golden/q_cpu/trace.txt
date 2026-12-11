@@ -1,0 +1,190 @@
+ROOT TYPEDEF_DECL WriteCoreDumpFunction @QEMU_SRC@/include/hw/core/cpu.h:40:15
+IMP Import_1.5 new TYPEDEF_DECL size_t @LLVM@/lib/clang/23/include/__stddef_size_t.h:18:23
+ROOT TYPEDEF_DECL CPUClass @QEMU_SRC@/include/hw/core/cpu.h:65:25
+ROOT FUNCTION_DECL CPU_GET_CLASS @QEMU_SRC@/include/hw/core/cpu.h:66:1
+ROOT FUNCTION_DECL CPU_CLASS @QEMU_SRC@/include/hw/core/cpu.h:66:1
+ROOT TYPEDEF_DECL CPUWatchpoint @QEMU_SRC@/include/hw/core/cpu.h:87:30
+FWD Forward_Decl_1.5 new STRUCT_DECL CPUWatchpoint @QEMU_SRC@/include/exec/breakpoint.h:35:16
+ROOT STRUCT_DECL CPUAddressSpace @QEMU_SRC@/include/hw/core/cpu.h:90:8
+FWD Forward_Decl_3 new STRUCT_DECL CPUAddressSpace @QEMU_SRC@/include/hw/core/cpu.h:90:8
+ROOT STRUCT_DECL CPUJumpCache @QEMU_SRC@/include/hw/core/cpu.h:93:8
+FWD Forward_Decl_3 new STRUCT_DECL CPUJumpCache @QEMU_SRC@/include/hw/core/cpu.h:93:8
+ROOT STRUCT_DECL AccelCPUClass @QEMU_SRC@/include/hw/core/cpu.h:96:8
+FWD Forward_Decl_3 new STRUCT_DECL AccelCPUClass @QEMU_SRC@/include/hw/core/cpu.h:96:8
+ROOT STRUCT_DECL SysemuCPUOps @QEMU_SRC@/include/hw/core/cpu.h:99:8
+FWD Forward_Decl_3 new STRUCT_DECL SysemuCPUOps @QEMU_SRC@/include/hw/core/cpu.h:99:8
+ROOT STRUCT_DECL SemihostingCPUOps @QEMU_SRC@/include/hw/core/cpu.h:102:8
+FWD Forward_Decl_3 new STRUCT_DECL SemihostingCPUOps @QEMU_SRC@/include/hw/core/cpu.h:102:8
+ROOT STRUCT_DECL CPUClass @QEMU_SRC@/include/hw/core/cpu.h:158:8
+FWD Forward_Decl_0 new STRUCT_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:113:8
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:78:1
+FWD Forward_Decl_0 new STRUCT_DECL ObjectClass @QEMU_SRC@/include/qom/object.h:130:8
+FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs.h:83:28
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:25
+IMP Imported_3 new TYPEDEF_DECL uintptr_t /usr/include/stdint.h:83:27
+FWD Forward_Decl_2.2 new TYPEDEF_DECL uintptr_t /usr/include/stdint.h:83:27
+FWD Forward_Decl_2 new TYPEDEF_DECL vaddr @QEMU_SRC@/include/exec/vaddr.h:12:19
+IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
+FWD Forward_Decl_0 new STRUCT_DECL _IO_FILE /usr/include/x86_64-linux-gnu/bits/types/struct_FILE.h:51:8
+IMP Imported_2 new TYPEDEF_DECL FILE /usr/include/x86_64-linux-gnu/bits/types/FILE.h:7:25
+FWD Forward_Decl_0 new STRUCT_DECL CpuInfoFast @QEMU_BUILD@/qapi/qapi-types-machine.h:402:8
+FWD Forward_Decl_2 new TYPEDEF_DECL CpuInfoFast @QEMU_BUILD@/qapi/qapi-types-machine.h:76:28
+IMP Imported_2 new TYPEDEF_DECL int64_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:27:19
+FWD Forward_Decl_0 new STRUCT_DECL _GByteArray /usr/include/glib-2.0/glib/garray.h:49:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GByteArray /usr/include/glib-2.0/glib/garray.h:40:28
+FWD Forward_Decl_0 new STRUCT_DECL disassemble_info @QEMU_SRC@/include/disas/dis-asm.h:284:16
+FWD Forward_Decl_2 new TYPEDEF_DECL disassemble_info @QEMU_SRC@/include/disas/dis-asm.h:408:3
+FWD Forward_Decl_0 new STRUCT_DECL TCGCPUOps @QEMU_SRC@/include/qemu/typedefs.h:120:16
+FWD Forward_Decl_2 new TYPEDEF_DECL TCGCPUOps @QEMU_SRC@/include/qemu/typedefs.h:120:26
+ROOT TYPEDEF_DECL MMUIdxMap @QEMU_SRC@/include/hw/core/cpu.h:214:18
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+ROOT STRUCT_DECL CPUTLBEntryFull @QEMU_SRC@/include/hw/core/cpu.h:224:8
+FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint64_t /usr/include/x86_64-linux-gnu/bits/types.h:45:27
+FWD Forward_Decl_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+FWD Forward_Decl_2 new TYPEDEF_DECL hwaddr @QEMU_SRC@/include/exec/hwaddr.h:11:18
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:36
+FWD Forward_Decl_0 new STRUCT_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:25:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:71:3
+ROOT STRUCT_DECL CPUTLBDesc @QEMU_SRC@/include/hw/core/cpu.h:287:16
+FWD Forward_Decl_0 new UNION_DECL CPUTLBEntry @QEMU_SRC@/include/exec/tlb-common.h:25:15
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUTLBEntry @QEMU_SRC@/include/exec/tlb-common.h:41:3
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUTLBEntryFull @QEMU_SRC@/include/qemu/typedefs.h:45:32
+ROOT TYPEDEF_DECL CPUTLBDesc @QEMU_SRC@/include/hw/core/cpu.h:307:3
+ROOT STRUCT_DECL CPUTLBCommon @QEMU_SRC@/include/hw/core/cpu.h:312:16
+FWD Forward_Decl_0 new STRUCT_DECL QemuSpin @QEMU_SRC@/include/qemu/thread.h:251:8
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuSpin @QEMU_SRC@/include/qemu/typedefs.h:106:25
+ROOT TYPEDEF_DECL CPUTLBCommon @QEMU_SRC@/include/hw/core/cpu.h:329:3
+ROOT STRUCT_DECL CPUTLB @QEMU_SRC@/include/hw/core/cpu.h:337:16
+FWD Forward_Decl_0 new STRUCT_DECL CPUTLBDescFast @QEMU_SRC@/include/exec/tlb-common.h:49:16
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUTLBDescFast @QEMU_SRC@/include/exec/tlb-common.h:54:3
+ROOT TYPEDEF_DECL CPUTLB @QEMU_SRC@/include/hw/core/cpu.h:343:3
+ROOT UNION_DECL IcountDecr @QEMU_SRC@/include/hw/core/cpu.h:352:15
+IMP Imported_2 new TYPEDEF_DECL uint16_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:25:20
+ROOT TYPEDEF_DECL IcountDecr @QEMU_SRC@/include/hw/core/cpu.h:363:3
+ROOT STRUCT_DECL CPUNegativeOffsetState @QEMU_SRC@/include/hw/core/cpu.h:373:16
+FWD Forward_Decl_0 new STRUCT_DECL _GArray /usr/include/glib-2.0/glib/garray.h:43:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GArray /usr/include/glib-2.0/glib/garray.h:39:25
+IMP Imported_2 new TYPEDEF_DECL int32_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:26:19
+ROOT TYPEDEF_DECL CPUNegativeOffsetState @QEMU_SRC@/include/hw/core/cpu.h:386:3
+ROOT STRUCT_DECL KVMState @QEMU_SRC@/include/hw/core/cpu.h:388:8
+FWD Forward_Decl_3 new STRUCT_DECL KVMState @QEMU_SRC@/include/hw/core/cpu.h:388:8
+ROOT STRUCT_DECL kvm_run @QEMU_SRC@/include/hw/core/cpu.h:389:8
+FWD Forward_Decl_3 new STRUCT_DECL kvm_run @QEMU_SRC@/include/hw/core/cpu.h:389:8
+ROOT UNION_DECL run_on_cpu_data @QEMU_SRC@/include/hw/core/cpu.h:396:9
+ROOT TYPEDEF_DECL run_on_cpu_data @QEMU_SRC@/include/hw/core/cpu.h:401:3
+ROOT TYPEDEF_DECL run_on_cpu_func @QEMU_SRC@/include/hw/core/cpu.h:409:16
+ROOT STRUCT_DECL qemu_work_item @QEMU_SRC@/include/hw/core/cpu.h:411:8
+FWD Forward_Decl_3 new STRUCT_DECL qemu_work_item @QEMU_SRC@/include/hw/core/cpu.h:411:8
+ROOT STRUCT_DECL CPUState @QEMU_SRC@/include/hw/core/cpu.h:489:8
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:220:8
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+FWD Forward_Decl_1.5 new STRUCT_DECL QemuThread @QEMU_SRC@/include/qemu/thread-posix.h:35:8
+FWD Forward_Decl_1.5 new STRUCT_DECL QemuCond @QEMU_SRC@/include/qemu/thread-posix.h:24:8
+IMP Import_1.5 new TYPEDEF_DECL sigjmp_buf /usr/include/setjmp.h:74:30
+FWD Forward_Decl_0 new STRUCT_DECL QemuMutex @QEMU_SRC@/include/qemu/thread-posix.h:7:8
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuMutex @QEMU_SRC@/include/qemu/typedefs.h:102:26
+FWD Forward_Decl_0 new STRUCT_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:16
+FWD Forward_Decl_2 new TYPEDEF_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:29
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
+FWD Forward_Decl_0 new STRUCT_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:385:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QTailQLink @QEMU_SRC@/include/qemu/queue.h:388:3
+FWD Forward_Decl_1.5 new STRUCT_DECL CPUBreakpoint @QEMU_SRC@/include/exec/breakpoint.h:29:16
+FWD Forward_Decl_3 new STRUCT_DECL kvm_dirty_gfn @QEMU_SRC@/include/hw/core/cpu.h:555:12
+FWD Forward_Decl_0 new STRUCT_DECL QemuLockCnt @QEMU_SRC@/include/qemu/lockcnt.h:19:8
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuLockCnt @QEMU_SRC@/include/qemu/lockcnt.h:17:28
+FWD Forward_Decl_0 new STRUCT_DECL CPUPluginState @QEMU_SRC@/include/qemu/typedefs.h:43:16
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUPluginState @QEMU_SRC@/include/qemu/typedefs.h:43:31
+FWD Forward_Decl_0 new STRUCT_DECL AccelCPUState @QEMU_SRC@/include/qemu/typedefs.h:24:16
+FWD Forward_Decl_2 new TYPEDEF_DECL AccelCPUState @QEMU_SRC@/include/qemu/typedefs.h:24:30
+ROOT FUNCTION_DECL mmuidx_to_fast_index @QEMU_SRC@/include/hw/core/cpu.h:625:19
+ROOT FUNCTION_DECL cpu_tlb_fast @QEMU_SRC@/include/hw/core/cpu.h:630:31
+ROOT UNION_DECL CPUTailQ @QEMU_SRC@/include/hw/core/cpu.h:636:9
+ROOT TYPEDEF_DECL CPUTailQ @QEMU_SRC@/include/hw/core/cpu.h:636:41
+ROOT VAR_DECL cpus_queue @QEMU_SRC@/include/hw/core/cpu.h:637:17
+ROOT VAR_DECL current_cpu @QEMU_SRC@/include/hw/core/cpu.h:645:27
+ROOT FUNCTION_DECL cpu_paging_enabled @QEMU_SRC@/include/hw/core/cpu.h:653:6
+ROOT FUNCTION_DECL cpu_get_memory_mapping @QEMU_SRC@/include/hw/core/cpu.h:663:6
+FWD Forward_Decl_0 new STRUCT_DECL MemoryMappingList @QEMU_SRC@/include/qemu/typedefs.h:70:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemoryMappingList @QEMU_SRC@/include/qemu/typedefs.h:70:34
+ROOT FUNCTION_DECL cpu_write_elf64_note @QEMU_SRC@/include/hw/core/cpu.h:673:5
+ROOT FUNCTION_DECL cpu_write_elf64_qemunote @QEMU_SRC@/include/hw/core/cpu.h:683:5
+ROOT FUNCTION_DECL cpu_write_elf32_note @QEMU_SRC@/include/hw/core/cpu.h:693:5
+ROOT FUNCTION_DECL cpu_write_elf32_qemunote @QEMU_SRC@/include/hw/core/cpu.h:703:5
+ROOT FUNCTION_DECL cpu_get_dump_info @QEMU_SRC@/include/hw/core/cpu.h:714:5
+FWD Forward_Decl_0 new STRUCT_DECL ArchDumpInfo @QEMU_SRC@/include/qemu/typedefs.h:31:16
+FWD Forward_Decl_2 new TYPEDEF_DECL ArchDumpInfo @QEMU_SRC@/include/qemu/typedefs.h:31:29
+FWD Forward_Decl_0 new STRUCT_DECL GuestPhysBlockList @QEMU_SRC@/include/qemu/typedefs.h:56:16
+FWD Forward_Decl_2 new TYPEDEF_DECL GuestPhysBlockList @QEMU_SRC@/include/qemu/typedefs.h:56:35
+ROOT FUNCTION_DECL cpu_get_note_size @QEMU_SRC@/include/hw/core/cpu.h:727:9
+FWD Forward_Decl_2.2 new TYPEDEF_DECL __ssize_t /usr/include/x86_64-linux-gnu/bits/types.h:194:27
+FWD Forward_Decl_2 new TYPEDEF_DECL ssize_t /usr/include/x86_64-linux-gnu/sys/types.h:108:19
+ROOT FUNCTION_DECL cpu_memory_rw_debug @QEMU_SRC@/include/hw/core/cpu.h:747:5
+ROOT FUNCTION_DECL cpu_get_crash_info @QEMU_SRC@/include/hw/core/cpu.h:757:24
+FWD Forward_Decl_0 new STRUCT_DECL GuestPanicInformation @QEMU_BUILD@/qapi/qapi-types-run-state.h:299:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GuestPanicInformation @QEMU_BUILD@/qapi/qapi-types-run-state.h:157:38
+ROOT ENUM_DECL CPUDumpFlags @QEMU_SRC@/include/hw/core/cpu.h:766:6
+ROOT FUNCTION_DECL cpu_dump_state @QEMU_SRC@/include/hw/core/cpu.h:780:6
+ROOT STRUCT_DECL TranslateForDebugResult @QEMU_SRC@/include/hw/core/cpu.h:790:16
+ROOT TYPEDEF_DECL TranslateForDebugResult @QEMU_SRC@/include/hw/core/cpu.h:794:3
+ROOT FUNCTION_DECL cpu_translate_for_debug @QEMU_SRC@/include/hw/core/cpu.h:811:6
+ROOT FUNCTION_DECL cpu_asidx_from_attrs @QEMU_SRC@/include/hw/core/cpu.h:821:5
+ROOT FUNCTION_DECL cpu_internal_is_big_endian @QEMU_SRC@/include/hw/core/cpu.h:830:6
+ROOT FUNCTION_DECL cpu_has_work @QEMU_SRC@/include/hw/core/cpu.h:840:6
+ROOT FUNCTION_DECL cpu_list_add @QEMU_SRC@/include/hw/core/cpu.h:846:6
+ROOT FUNCTION_DECL cpu_list_remove @QEMU_SRC@/include/hw/core/cpu.h:852:6
+ROOT FUNCTION_DECL cpu_reset @QEMU_SRC@/include/hw/core/cpu.h:861:6
+ROOT FUNCTION_DECL cpu_class_by_name @QEMU_SRC@/include/hw/core/cpu.h:873:14
+ROOT FUNCTION_DECL cpu_model_from_type @QEMU_SRC@/include/hw/core/cpu.h:886:7
+ROOT FUNCTION_DECL cpu_create @QEMU_SRC@/include/hw/core/cpu.h:896:11
+ROOT FUNCTION_DECL parse_cpu_option @QEMU_SRC@/include/hw/core/cpu.h:907:13
+ROOT FUNCTION_DECL qemu_cpu_is_self @QEMU_SRC@/include/hw/core/cpu.h:917:6
+ROOT FUNCTION_DECL qemu_cpu_kick @QEMU_SRC@/include/hw/core/cpu.h:926:6
+ROOT FUNCTION_DECL cpu_is_stopped @QEMU_SRC@/include/hw/core/cpu.h:937:6
+ROOT FUNCTION_DECL do_run_on_cpu @QEMU_SRC@/include/hw/core/cpu.h:948:6
+ROOT FUNCTION_DECL run_on_cpu @QEMU_SRC@/include/hw/core/cpu.h:959:6
+ROOT FUNCTION_DECL async_run_on_cpu @QEMU_SRC@/include/hw/core/cpu.h:969:6
+ROOT FUNCTION_DECL async_safe_run_on_cpu @QEMU_SRC@/include/hw/core/cpu.h:983:6
+ROOT FUNCTION_DECL cpu_in_exclusive_context @QEMU_SRC@/include/hw/core/cpu.h:992:20
+ROOT FUNCTION_DECL qemu_get_cpu @QEMU_SRC@/include/hw/core/cpu.h:1005:11
+ROOT FUNCTION_DECL cpu_exists @QEMU_SRC@/include/hw/core/cpu.h:1015:6
+ROOT FUNCTION_DECL cpu_by_arch_id @QEMU_SRC@/include/hw/core/cpu.h:1025:11
+ROOT FUNCTION_DECL cpu_interrupt @QEMU_SRC@/include/hw/core/cpu.h:1035:6
+ROOT FUNCTION_DECL cpu_test_interrupt @QEMU_SRC@/include/hw/core/cpu.h:1044:20
+ROOT FUNCTION_DECL cpu_set_interrupt @QEMU_SRC@/include/hw/core/cpu.h:1057:6
+ROOT FUNCTION_DECL cpu_set_pc @QEMU_SRC@/include/hw/core/cpu.h:1066:20
+ROOT FUNCTION_DECL cpu_reset_interrupt @QEMU_SRC@/include/hw/core/cpu.h:1078:6
+ROOT FUNCTION_DECL cpu_exit @QEMU_SRC@/include/hw/core/cpu.h:1086:6
+ROOT FUNCTION_DECL cpu_pause @QEMU_SRC@/include/hw/core/cpu.h:1094:6
+ROOT FUNCTION_DECL cpu_resume @QEMU_SRC@/include/hw/core/cpu.h:1102:6
+ROOT FUNCTION_DECL cpu_remove_sync @QEMU_SRC@/include/hw/core/cpu.h:1110:6
+ROOT FUNCTION_DECL free_queued_cpu_work @QEMU_SRC@/include/hw/core/cpu.h:1116:6
+ROOT FUNCTION_DECL process_queued_cpu_work @QEMU_SRC@/include/hw/core/cpu.h:1122:6
+ROOT FUNCTION_DECL cpu_exec_start @QEMU_SRC@/include/hw/core/cpu.h:1131:6
+ROOT FUNCTION_DECL cpu_exec_end @QEMU_SRC@/include/hw/core/cpu.h:1140:6
+ROOT FUNCTION_DECL start_exclusive @QEMU_SRC@/include/hw/core/cpu.h:1152:6
+ROOT FUNCTION_DECL end_exclusive @QEMU_SRC@/include/hw/core/cpu.h:1159:6
+ROOT FUNCTION_DECL qemu_init_vcpu @QEMU_SRC@/include/hw/core/cpu.h:1167:6
+ROOT FUNCTION_DECL cpu_single_step @QEMU_SRC@/include/hw/core/cpu.h:1180:6
+ROOT FUNCTION_DECL cpu_single_stepping @QEMU_SRC@/include/hw/core/cpu.h:1188:20
+ROOT FUNCTION_DECL cpu_breakpoint_insert @QEMU_SRC@/include/hw/core/cpu.h:1193:5
+FWD Forward_Decl_2 new TYPEDEF_DECL CPUBreakpoint @QEMU_SRC@/include/exec/breakpoint.h:33:3
+ROOT FUNCTION_DECL cpu_breakpoint_remove @QEMU_SRC@/include/hw/core/cpu.h:1195:5
+ROOT FUNCTION_DECL cpu_breakpoint_remove_by_ref @QEMU_SRC@/include/hw/core/cpu.h:1196:6
+ROOT FUNCTION_DECL cpu_breakpoint_remove_all @QEMU_SRC@/include/hw/core/cpu.h:1197:6
+ROOT FUNCTION_DECL cpu_breakpoint_test @QEMU_SRC@/include/hw/core/cpu.h:1198:6
+ROOT FUNCTION_DECL cpu_get_address_space @QEMU_SRC@/include/hw/core/cpu.h:1208:15
+ROOT FUNCTION_DECL cpu_abort @QEMU_SRC@/include/hw/core/cpu.h:1210:17
+ROOT FUNCTION_DECL qemu_process_cpu_events @QEMU_SRC@/include/hw/core/cpu.h:1220:6
+ROOT FUNCTION_DECL cpu_common_realize @QEMU_SRC@/include/hw/core/cpu.h:1223:6
+ROOT FUNCTION_DECL cpu_common_unrealize @QEMU_SRC@/include/hw/core/cpu.h:1225:6
+ROOT FUNCTION_DECL cpu_exec_reset_hold @QEMU_SRC@/include/hw/core/cpu.h:1227:6
+ROOT VAR_DECL vmstate_cpu_common @QEMU_SRC@/include/hw/core/cpu.h:1229:33
+FWD Forward_Decl_0 new STRUCT_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:16
+FWD Forward_Decl_2 new TYPEDEF_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:35
+ROOT ENUM_DECL CacheType @QEMU_SRC@/include/hw/core/cpu.h:1234:6
+ROOT STRUCT_DECL CPUCoreCaches @QEMU_SRC@/include/hw/core/cpu.h:1240:8
+ROOT TYPEDEF_DECL CPUCoreCaches @QEMU_SRC@/include/hw/core/cpu.h:1250:30

@@ -71,10 +71,10 @@ Each run checks these values (`pins:toolchain` against `manifest.json`,
 
 | Input | Pin |
 |---|---|
-| Fork | `afd2626` (U64, D24 as amended: an anonymous namespace-level enum that no declaration names, such as a `REG32`/`FIELD` instantiation, is emitted as typed `const` declarations instead of a `cdef enum pxdgen_anon_toplevel_N` block; changes `s22_regmap`, `q_arm_cpu`, `q_main_loop` and `q_qdev` pxds; traces unchanged) on `003c1be` (U66: the residual diagnostics outside the collector leave stdout: `find_namespaces`' `Namespace: NAME` dump is printed only under `-v`, the three `get_import_string` import-resolution warnings and the `_child_filter` `SKIP attr error` go to stderr, the latter no longer re-reading the attribute that raised; new `s19_import_same_file`, `s20_import_no_module`, `s21_cxx_namespace_dump` and the `stderr_contains` check; no existing golden changed) on `0adfa56` (U60: the post-order Finish path skips the `Forward_Decl 2.2` underlying alias when the underlying typedef's definition is a main-header top-level child, the cycle rule the Visit path already applied; `Forward_Decl 2`, the standard import, the same-spec and external-underlying cases unchanged; new `s18_child_typedef`; no existing golden changed) on `69f2537` (U89: the classifier rules only a parsed non-main header reached are removed, `Import 1.5`/`Imported 2`/`Imported 3` for a project declaration; those labels name standard-library imports only, `Skip 2` kept for a main-header record; no golden changed) on `0086fc7` (U88, D15: the collector's scope is the main header only, so a `-r`/`-w` run collects exactly as file mode; `q_boards_rw`, `s03_scalar_whitelist` and `s15_parsed_header_deps` became byte-identical to their file-mode controls, F3 and U85 closed) on `28540a1` (U84: the F2 opaque forward also for an undefined record declared only outside the parsed headers behind any main-header typedef: a renaming, a pointer or a function pointer's result, `Forward_Decl 0.5`; no existing golden changed) on `6c872db` (U90 review: the same forward for a main-header variable, VAR_DECL) on `cba53a6` (U90: the U87 opaque forward also for an undefined external record named by a main-header function result or struct field, `Forward_Decl 0.7`; no existing golden changed) on `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `bc71b4d0d227621182fe6c9d64862e405d0a64a00c90a36593bb4417855294c9` |
+| Fork | `40a52d0` (U118, F4: a record or enum tag that a record body only declares, such as `struct kvm_dirty_gfn *kvm_dirty_gfns` in `CPUState` or `struct NVDIMMState *` in `MachineState`, resolves through its semantic parent to the enclosing scope instead of being dotted through the record (`CPUState.kvm_dirty_gfn*`); a nested definition keeps its lexical parent; new `q_cpu`, the F4 xfails of `q_boards`, `q_boards_rw`, `s04_tag_in_struct` and `_relpath` removed; changes the `q_arm_cpu`, `q_boards`, `q_boards_rw` and `s04` pxds; traces unchanged) on `afd2626` (U64, D24 as amended: an anonymous namespace-level enum that no declaration names, such as a `REG32`/`FIELD` instantiation, is emitted as typed `const` declarations instead of a `cdef enum pxdgen_anon_toplevel_N` block; changes `s22_regmap`, `q_arm_cpu`, `q_main_loop` and `q_qdev` pxds; traces unchanged) on `003c1be` (U66: the residual diagnostics outside the collector leave stdout: `find_namespaces`' `Namespace: NAME` dump is printed only under `-v`, the three `get_import_string` import-resolution warnings and the `_child_filter` `SKIP attr error` go to stderr, the latter no longer re-reading the attribute that raised; new `s19_import_same_file`, `s20_import_no_module`, `s21_cxx_namespace_dump` and the `stderr_contains` check; no existing golden changed) on `0adfa56` (U60: the post-order Finish path skips the `Forward_Decl 2.2` underlying alias when the underlying typedef's definition is a main-header top-level child, the cycle rule the Visit path already applied; `Forward_Decl 2`, the standard import, the same-spec and external-underlying cases unchanged; new `s18_child_typedef`; no existing golden changed) on `69f2537` (U89: the classifier rules only a parsed non-main header reached are removed, `Import 1.5`/`Imported 2`/`Imported 3` for a project declaration; those labels name standard-library imports only, `Skip 2` kept for a main-header record; no golden changed) on `0086fc7` (U88, D15: the collector's scope is the main header only, so a `-r`/`-w` run collects exactly as file mode; `q_boards_rw`, `s03_scalar_whitelist` and `s15_parsed_header_deps` became byte-identical to their file-mode controls, F3 and U85 closed) on `28540a1` (U84: the F2 opaque forward also for an undefined record declared only outside the parsed headers behind any main-header typedef: a renaming, a pointer or a function pointer's result, `Forward_Decl 0.5`; no existing golden changed) on `6c872db` (U90 review: the same forward for a main-header variable, VAR_DECL) on `cba53a6` (U90: the U87 opaque forward also for an undefined external record named by a main-header function result or struct field, `Forward_Decl 0.7`; no existing golden changed) on `a8c12f0` (U87: an undefined record declared only outside the parsed headers and named by a main-header parameter is forwarded opaque, `Forward_Decl 0.7`; directory-mode and U84 rename output unchanged) on `32a963b` (U54: forward typedef closure; a typedef forwarded from outside the parsed headers is preceded by the declarations its declarator names, an undefined record there as `Forward_Decl 0.7`, builtin and anonymous records skipped) on `3e3b459` (U82 review: a standard-library record such as `struct tm` behind a repeated typedef keeps its `libc` import instead of the forward) on `a583732` (U82, F2: a record with no definition behind a same-named typedef repeated in the main header is forwarded opaque, `Forward_Decl 0.5`) on `8d6a784` (U83 review: `static constexpr` probe in C++, scoped enums `unsupported-type`, targeted `-Werror=` overflow diagnostics instead of `-w`, solo re-probe of rejected names, `redeclared`/`probe-failed` reasons) on `79e0363` (U83, D14: object-like constant macros emitted as `const <canonical C type> NAME` without a value, type from a `__typeof__` probe; `non-constant`/`unsupported-type`/`redefined` drop reasons) on `66bc744` (U74: best-effort parentheses and unary sign, COMMENT filtering, one-token literal, warning-level drop report) on `bcf8df1` (U70 review: integer `u`/`l`/`ll` suffixes, negated literals signed, float exponent/dot forms, report after module-path lookup, one `Macro` per cursor) on `d4a5dcc` (U70 b2 macro policy: numeric `-f defines` only, the rest dropped and reported on stderr) on `f75d238` (R7 iterative `get_underlying_type`/`find_namespaces`) on `f1d6ad0` (R6 duplicate-insert DROPs) on `98fe169` (R6 Cursor key) on `5879c1d` (F8a collector trace opt-in) on `903335d` (F1 guard restricted to records) on `49e66c4` (F1 main-header definition guard) on `667ca24` (F1 underlying definition) on `4cfc710` (R4 classification extraction) on `d7e043b` (iterative declaration walk) on `0035bd4` (R1) on `460dff8` (the former uncommitted `cursors.py:121` edit); clean tree, empty diff; `cursors.py` sha256 `bc71b4d0d227621182fe6c9d64862e405d0a64a00c90a36593bb4417855294c9` |
 | libclang | 23.1.7 (`clang_getClangVersion`), with the Python bindings from the same tree |
 | Python / Cython | 3.14.4 / 3.3.2 (venv), `fork` start method |
-| QEMU | `59519ef1d8`; `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
+| QEMU | `c3071a5ad6` (since U118; `59519ef1d8` before, whose `include/` digest drifted with `2e910a119a`); `include/` digest, `trace/control.h`, `target/arm/*.h` digest |
 | Build | arm-softmmu; `config-host.h` and `arm-softmmu-config-target.h` digests; per-anchor flag profiles in `profiles/` |
 | Mode | file mode, one header per run, `-j 1`, `PYTHONHASHSEED=0` |
 | gcc | host `gcc` (15.2.0 at generation); level-3 only |
@@ -159,6 +159,7 @@ its defines and preprocessing flags equal those of the class anchor.
 | `include/hw/core/qdev.h` | common | `hw/core/qdev.c` | implementation TU (libhwcore) |
 | `include/hw/core/qdev-properties.h` | common | `hw/core/qdev-properties.c` | implementation TU (libhwcore) |
 | `include/hw/core/boards.h` | system | `hw/core/machine.c` | implementation TU; source of the 2025 hand edits |
+| `include/hw/core/cpu.h` | common | `hw/core/cpu-common.c` | implementation TU (libcommon); `cpu-system.c` (libsystem) is the system-only half, and the pxd is byte-identical under `common` and `system` (U118) |
 | `include/system/memory.h` | system | `system/memory.c` | implementation TU |
 | `include/exec/memattrs.h` | system | `system/memory.c` | header-only; memory API consumer |
 | `include/qemu/main-loop.h` | common | `util/main-loop.c` | implementation TU (libqemuutil) |
@@ -208,8 +209,9 @@ table does not have. Fixtures without `profile` are unchanged.
 | `q_registerfields` | `hw/core/registerfields.h`, `-f defines` | none (`cc` passes since U70; every macro is function-like or empty, so it is dropped and reported, no D14 probe runs, and the extern block is `pass`; `c0`/`c1_absent` `REG32`/`FIELD`). The instantiated constants are `s22_regmap` (U64, D24) |
 | `q_qdev` | `hw/core/qdev.h` | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`: `IRQState` forwarded before `qemu_irq`; since U64, fork `afd2626`, the anonymous enum's `DEV_NVECTORS_UNSPECIFIED` is `const int`, not a `cdef enum pxdgen_anon_toplevel_0` member) |
 | `q_qdev_properties` | `hw/core/qdev-properties.h` | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`: `Visitor`, `Error` forwarded before `ObjectPropertyAccessor`) |
-| `q_boards` | `hw/core/boards.h` | `cimport`/`stub`/`c0_absent` F4 (2025 hunk 2); `stdout_empty` passes since F8a |
-| `q_boards_rw` | `hw/core/boards.h`, `-r -w include/** build/** trace/**` | `cimport`/`stub`/`c2_absent` F4 (hunk 2, the `q_boards` failure). `c0_regex`/`c1_regex` (2025 hunk 1: `ram_addr_t`, `hwaddr`) pass since U88, fork `0086fc7`: F3 closed, pxd byte-identical to `q_boards`; `cimport`/`stub` retagged F3 -> F4 |
+| `q_boards` | `hw/core/boards.h` | none (`cimport`/`stub`/`cc`/`c0_absent` pass since U118, fork `40a52d0`: F4 closed, `NVDIMMState* nvdimms_state`, 2025 hunk 2 no longer needed); `stdout_empty` passes since F8a |
+| `q_boards_rw` | `hw/core/boards.h`, `-r -w include/** build/** trace/**` | none (`cimport`/`stub`/`cc`/`c2_absent` pass since U118, fork `40a52d0`: F4 closed). `c0_regex`/`c1_regex` (2025 hunk 1: `ram_addr_t`, `hwaddr`) pass since U88, fork `0086fc7`: F3 closed, pxd byte-identical to `q_boards`; neither 2025 hunk remains |
+| `q_cpu` | `hw/core/cpu.h` | none (U118, fork `40a52d0`: `c0_absent` `CPUState.kvm_dirty_gfn`, `c1_contains` `kvm_dirty_gfn* kvm_dirty_gfns`; at `afd2626` `cimport`/`stub` fail with `cpu.pxd:279: 'CPUState' is not a cimported module`) |
 | `q_memory` | `system/memory.h` | `cimport`/`stub` F6 (`__int128`); `stdout_empty` passes since F8a |
 | `q_memattrs` | `exec/memattrs.h` | none |
 | `q_main_loop` | `qemu/main-loop.h` | none (`cimport`/`stub`/`cc` pass since U87, fork `a8c12f0`: F7 closed, `MemReentrancyGuard` forwarded opaque; since U64, fork `afd2626`, `MAIN_LOOP_POLL_FILL/ERR/OK` are `const int`, not members of `cdef enum pxdgen_anon_toplevel_0`) |
@@ -222,8 +224,8 @@ table does not have. Fixtures without `profile` are unchanged.
 | `s02b_opaque_typedef_elsewhere` | control: typedef only in another header | none (passes today) |
 | `s03_scalar_whitelist` | `hwaddr`/`ram_addr_t` from whitelisted headers, `-r -w` | none (`cimport`/`stub`/`cc`/`c0_regex`/`c1_regex` pass since U88, fork `0086fc7`: F3 closed, pxd byte-identical to `s03_scalar_plain`) |
 | `s03_scalar_plain` | control: same input without `-r -w` | none |
-| `s04_tag_in_struct` | `struct NVDIMMState *` first declared inside a struct | `cimport`/`stub`/`c0_absent` F4 |
-| `s04_tag_in_struct_relpath` | same, relative header path | `cimport`/`stub` F4; `c0_same_as` passes |
+| `s04_tag_in_struct` | `struct NVDIMMState *` first declared inside a struct (also the `CPUState.kvm_dirty_gfns` shape) | none (`cimport`/`stub`/`cc`/`c0_absent` pass since U118, fork `40a52d0`: F4 closed; `c1_contains` `NVDIMMState* nvdimms_state`) |
+| `s04_tag_in_struct_relpath` | same, relative header path | none (`cimport`/`stub`/`cc` pass since U118); `c0_same_as` passes |
 | `s05_prototype_scope_tag` | tag in prototype scope whose only declaration is `struct X;` in an included header (main-loop.h/aio.h shape) | none (`cimport`/`stub`/`cc` pass since U87, fork `a8c12f0`: F7 closed) |
 | `s05b_prototype_only_tag` | control: tag only in prototype scope | none (passes today) |
 | `s06_bitfields` | bitfields | `c0_regex` F9 (width lost silently) |
@@ -274,7 +276,8 @@ The 2025 `hw/boards.pxd` hand edits correspond to these fixtures:
   `q_boards_rw` `c0_regex`/`c1_regex` and `s03_scalar_whitelist` (F3,
   closed by U88 under D15).
 - Hunk 2 (`MachineState.NVDIMMState` -> `NVDIMMState`) maps to
-  `q_boards`/`q_boards_rw` `absent` and `s04_tag_in_struct` (F4).
+  `q_boards`/`q_boards_rw` `absent` and `s04_tag_in_struct` (F4,
+  closed by U118, fork `40a52d0`).
 
 Cross-check: the `qom/object`, `boards`, `register` and `memory`
 goldens are byte-identical to the U53 outputs in
@@ -283,7 +286,90 @@ after path normalisation, even though U53 generated all of them with
 the `system_arm` flags. The cross-check holds up to fork `003c1be`.
 Since U64 (fork `afd2626`), `target/arm/cpu` differs from U53 in its
 anonymous enum constants only: they are typed `const` declarations,
-not `cdef enum pxdgen_anon_toplevel_N` blocks.
+not `cdef enum pxdgen_anon_toplevel_N` blocks. Since U118 (fork
+`40a52d0`), `boards` and `target/arm/cpu` also differ in their F4 lines.
+
+## Recorded runs (2026-12-11, U118)
+
+Fork `40a52d0` on `afd2626` (U118, F4). `struct S { struct X *p; }`
+first declares X in the enclosing scope, but libclang gives the
+declaration S as its lexical parent, and `containing_space` walked the
+lexical parents. The type reference therefore rendered as `S.X*`, which
+Cython reads as a module attribute, while the forward itself was
+already emitted at the top level. The new `scope_parent` starts the
+walk at the semantic parent for a record or enum declaration that is
+not a definition and whose lexical parent is a record. A nested
+definition keeps its lexical parent, which is where it is emitted. The
+fork test `test_record_scope` pins the C rendering (an undefined tag, a
+tag defined later in the file, a tag inside an anonymous union member,
+a function result), the C++ namespace case and a Cython/C stub. Its
+three tests fail at `afd2626`.
+
+New fixture `q_cpu` (`include/hw/core/cpu.h`, anchor
+`hw/core/cpu-common.c`, class `common`). The anchor's
+`compile_commands.json` entry is `libcommon.a.p/hw_core_cpu-common.c.o`
+with none of `CONFIG_SOFTMMU`, `COMPILING_SYSTEM_VS_USER`, `CPU_DEFS_H`
+or `COMPILING_PER_TARGET`; `hw/core/cpu-system.c` is
+`libsystem.a.p/...` with `CONFIG_SOFTMMU` and `COMPILING_SYSTEM_VS_USER`.
+`scripts/pxdgen-gen.py` gives a byte-identical `cpu.pxd` under both
+classes, at `afd2626` and at `40a52d0`; the implementation-TU rule
+picks `common`.
+
+Red cases at `afd2626`:
+
+```
+$ PXDGEN_FORK=<fork at afd2626> QEMU_BUILD=/media/2TB/mouse/qemu/qemu-u51/build-default \
+    python3 .agents/tests/pxdgen/run.py -k q_cpu   # exit 1
+q_cpu  cimport      FAIL  cpu.pxd:279: 'CPUState' is not a cimported module
+q_cpu  stub         FAIL  cpu.pxd:279: 'CPUState' is not a cimported module
+q_cpu  c0_absent    FAIL  found 'CPUState.kvm_dirty_gfn'
+q_cpu  c1_contains  FAIL  missing '        kvm_dirty_gfn* kvm_dirty_gfns\n'
+summary: FAIL=6 PASS=20 SKIP=1   (plus pins:toolchain and the bytes golden)
+$ tests/run_tests.py   # in the fork, test_record_scope only, utils.py at afd2626
+FAILED (failures=3)
+```
+
+Green, with the harness's durable arm build (the profiles and
+`qemu_include_sha256` are pinned to it):
+
+```
+$ cd /media/2TB/mouse/qemu/pxdgen && tests/run_tests.py   # at 40a52d0
+Ran 141 tests ... OK (skipped=2, expected failures=3)
+$ PXDGEN_FORK=<fork at 40a52d0> QEMU_SRC=<worktree> \
+  QEMU_BUILD=/media/2TB/mouse/qemu/qemu-u51/build-default \
+  python3 .agents/tests/pxdgen/run.py regen   # exit 0
+summary: PASS=411 SKIP=2 XFAIL=12
+$ PXDGEN_FORK=<fork at 40a52d0> QEMU_SRC=<worktree> \
+  QEMU_BUILD=/media/2TB/mouse/qemu/qemu-u51/build-default \
+  python3 .agents/tests/pxdgen/run.py   # exit 0, fresh scratch
+summary: PASS=411 SKIP=2 XFAIL=12
+$ ... run.py --no-xfail -k q_cpu      # exit 0, PASS=27
+$ ... run.py --no-xfail -k s04        # exit 0, PASS=35
+$ ... run.py --no-xfail -k q_boards   # exit 0, PASS=36
+```
+
+A different configured tree changes the per-anchor flag profiles and
+fails `manifest:*` (16 checks with the U118 worktree build, which is
+`-fPIE`); that is profile drift, not a fixture failure. `ninja pxdgen`
+itself was verified in both trees.
+
+The regen adds `golden/q_cpu` and `profiles/hw_core_cpu-common.c.json`
+and changes `golden/PINS.json` (`pxdgen_head`, `qemu_revision`,
+`qemu_include_sha256`). The include digest had drifted before U118:
+`2e910a119a` changed `qdev_machine_creation_done()` in
+`include/hw/core/qdev.h` (and `include/system/system.h`), so the base
+already failed `pins:inputs`; the `q_qdev` pxd changes in that one
+prototype. The F4 lines change in `q_boards`/`q_boards_rw`
+(`NVDIMMState* nvdimms_state`), `s04`/`_relpath`
+(`NVDIMMState* nvdimms_state`) and `q_arm_cpu` (`arm_boot_info*
+boot_info` and `ARMCPRegMigTolerance* lh_first`; the second was an
+`ArchCPU.struct (unnamed at <path>)` spelling, the F4 example of the
+refactor plan). `q_arm_cpu` keeps its F5 xfails (`cpu.pxd:604`, a
+different anonymous record). Every `trace.txt` and every existing
+profile is byte-identical. Against U64 (PASS=385 SKIP=6 XFAIL=23): 11
+F4 xfails pass and 4 `cc` checks move from SKIP to PASS; `q_cpu` adds 9
+PASS, its manifest row 1, and the `s04` `c1_contains` 1: 385 + 26 =
+411.
 
 ## Recorded runs (2026-12-10, U64)
 

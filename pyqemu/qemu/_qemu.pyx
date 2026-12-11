@@ -119,7 +119,7 @@ count stays one higher (_drain_call_rcu() waits for it, for tests).
 """
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
-                          uint32_t, uint64_t, uintptr_t)
+                          uint32_t, uint64_t)
 from libc.string cimport strcmp
 from cpython.mem cimport PyMem_Free, PyMem_Malloc
 from cpython.pystate cimport PyThreadState
@@ -140,6 +140,7 @@ cimport qemu.typedefs
 cimport qemu.main_loop as main_loop
 cimport qom.object as qom
 cimport hw.core.clock as clock
+cimport hw.core.cpu as cpu
 cimport hw.core.qdev as qdev
 cimport hw.core.qdev_clock as qdev_clock
 cimport hw.core.sysbus as sysbus
@@ -152,22 +153,6 @@ from system.system cimport (qemu_cleanup, qemu_exit_preconfig, qemu_init,
 
 cdef extern from "pyqemu-target.h":
     const char *pyqemu_select_target(Error **errp)
-
-# Hand-declared: hw/core/cpu.h is not in the generated trees, because
-# pxdgen renders its member "struct kvm_dirty_gfn *kvm_dirty_gfns" of
-# CPUState as "CPUState.kvm_dirty_gfn*", which Cython rejects.  Only
-# what the CPU wrappers use is declared; the C compiler checks it
-# against the header.
-cdef extern from "hw/core/cpu.h":
-    ctypedef uintptr_t vaddr
-    ctypedef struct CPUState:
-        int cpu_index
-    ctypedef struct CPUClass:
-        void (*set_pc)(CPUState *cpu, vaddr value)
-        vaddr (*get_pc)(CPUState *cpu)
-    CPUClass *CPU_GET_CLASS(const void *obj)
-    CPUState *qemu_get_cpu_c "qemu_get_cpu"(int index)
-    void cpu_reset_c "cpu_reset"(CPUState *cpu)
 
 # Hand-declared: system/memory.h is generated, but its pxd does not
 # compile (pxdgen renders Int128 as "__int128", not a Cython type), so
@@ -1405,14 +1390,14 @@ cdef const char *TYPE_CPU = b'cpu'                  # hw/core/cpu.h
 cdef const char *TYPE_MEMORY_REGION = b'memory-region'  # system/memory.h
 
 
-cdef CPUState *_get_cpu(ObjectHandle h) except NULL:
-    return <CPUState *>_get_typed(h, TYPE_CPU, 'cpu')
+cdef cpu.CPUState *_get_cpu(ObjectHandle h) except NULL:
+    return <cpu.CPUState *>_get_typed(h, TYPE_CPU, 'cpu')
 
 
-cdef CPUState *_get_realized_cpu(ObjectHandle h, str what) except NULL:
+cdef cpu.CPUState *_get_realized_cpu(ObjectHandle h, str what) except NULL:
     """h's CPU if it is realized and the VM is stopped, or raise."""
     _check_machine(what)
-    cdef CPUState *c = _get_cpu(h)
+    cdef cpu.CPUState *c = _get_cpu(h)
     if not (<qdev.DeviceState *>c).realized:
         raise ValueError(f'{what}: the CPU is not realized')
     if runstate.runstate_is_running():
@@ -1423,16 +1408,16 @@ cdef CPUState *_get_realized_cpu(ObjectHandle h, str what) except NULL:
 def qemu_get_cpu(int index):
     """A new reference to the CPU of cpu_index index, or None."""
     _check_bql('qemu_get_cpu()')
-    cdef CPUState *c = NULL
+    cdef cpu.CPUState *c = NULL
     if index >= 0:
-        c = qemu_get_cpu_c(index)
+        c = cpu.qemu_get_cpu(index)
     return None if c == NULL else _acquire(c)
 
 
 def cpu_index(ObjectHandle obj not None):
     """The CPU's cpu_index (-1 until it is realized)."""
     _check_bql('cpu_index()')
-    cdef CPUState *c = _get_cpu(obj)
+    cdef cpu.CPUState *c = _get_cpu(obj)
     if not (<qdev.DeviceState *>c).realized:
         return -1
     return c.cpu_index
@@ -1440,8 +1425,8 @@ def cpu_index(ObjectHandle obj not None):
 
 def cpu_get_pc(ObjectHandle obj not None):
     """The CPU's program counter (CPUClass get_pc); the VM is stopped."""
-    cdef CPUState *c = _get_realized_cpu(obj, 'cpu_get_pc()')
-    cdef CPUClass *cc = CPU_GET_CLASS(c)
+    cdef cpu.CPUState *c = _get_realized_cpu(obj, 'cpu_get_pc()')
+    cdef cpu.CPUClass *cc = cpu.CPU_GET_CLASS(c)
     if cc.get_pc == NULL:
         raise TypeError(f'{object_get_typename(obj)} has no get_pc')
     return cc.get_pc(c)
@@ -1449,8 +1434,8 @@ def cpu_get_pc(ObjectHandle obj not None):
 
 def cpu_set_pc(ObjectHandle obj not None, uint64_t value):
     """Set the CPU's program counter (CPUClass set_pc); VM stopped."""
-    cdef CPUState *c = _get_realized_cpu(obj, 'cpu_set_pc()')
-    cdef CPUClass *cc = CPU_GET_CLASS(c)
+    cdef cpu.CPUState *c = _get_realized_cpu(obj, 'cpu_set_pc()')
+    cdef cpu.CPUClass *cc = cpu.CPU_GET_CLASS(c)
     if cc.set_pc == NULL:
         raise TypeError(f'{object_get_typename(obj)} has no set_pc')
     cc.set_pc(c, value)
@@ -1458,7 +1443,7 @@ def cpu_set_pc(ObjectHandle obj not None, uint64_t value):
 
 def cpu_reset(ObjectHandle obj not None):
     """Reset the CPU (cpu_reset()); the VM is stopped."""
-    cpu_reset_c(_get_realized_cpu(obj, 'cpu_reset()'))
+    cpu.cpu_reset(_get_realized_cpu(obj, 'cpu_reset()'))
 
 
 def qemu_register_resettable(ObjectHandle obj not None):

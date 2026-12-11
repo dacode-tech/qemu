@@ -1061,7 +1061,7 @@ cdef extern from "target/arm/cpu.h":
         pxdgen_anon_CPUArchState_10 pmsav8
         pxdgen_anon_CPUArchState_11 sau
         NVICState* nvic
-        CPUArchState.arm_boot_info* boot_info
+        arm_boot_info* boot_info
         void* gicv3state
         pxdgen_anon_CPUArchState_12 gicv5
     ctypedef CPUArchState CPUARMState
@@ -1092,7 +1092,7 @@ cdef extern from "target/arm/cpu.h":
     ctypedef struct pxdgen_anon_ArchCPU_1:
         ARMELChangeHook* lh_first
     ctypedef struct pxdgen_anon_ArchCPU_2:
-        ArchCPU.struct (unnamed at @QEMU_SRC@/target/arm/cpu.h:1184:5).ARMCPRegMigTolerance* lh_first
+        ARMCPRegMigTolerance* lh_first
     ctypedef struct ArchCPU:
         CPUState parent_obj
         CPUARMState env

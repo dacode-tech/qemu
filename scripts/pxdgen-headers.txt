@@ -33,6 +33,7 @@ include/hw/core/qdev.h=common
 include/hw/core/qdev-properties.h=common
 include/hw/core/clock.h=common
 include/hw/core/qdev-clock.h=common
+include/hw/core/cpu.h=common
 trace/control.h=common
 
 include/hw/core/register.h=system

@@ -276,7 +276,7 @@ cdef extern from "hw/core/boards.h":
         CPUArchIdList* possible_cpus
         CpuTopology smp
         SmpCache smp_cache
-        MachineState.NVDIMMState* nvdimms_state
+        NVDIMMState* nvdimms_state
         NumaState* numa_state
         bint acpi_spcr_enabled
         bint new_accel_vmfd_on_reset
