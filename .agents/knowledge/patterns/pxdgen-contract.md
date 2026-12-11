@@ -299,24 +299,30 @@ acceptance criterion.
 
 ### 8. Diagnostics, stdout and determinism
 
-- A clang fatal diagnostic or a per-file exception is a non-zero exit
-  with no pxd for the affected header. **Violated** (rc=0, output
-  written).
+- A clang Error or Fatal diagnostic, or a per-file exception, is a
+  non-zero exit with no pxd and no stdout body for the affected
+  header. **Met** since F8b (`qemu:U107`, fork `f553207`): the header
+  is dropped before generation, the other headers are still handled,
+  and `main()` exits 1; the s10/s11 `hard_error` fixtures pin it. A
+  clean run is byte-identical.
 - Diagnostics go to stderr; no unconditional stdout. **Violated** by
   the collector debug print. Resolved policy (user, 2026-12-07): normal
   runs are silent; the collector debug output is opt-in through the
   existing `-v/--verbose`, default off, so the generator trace stays
-  available for debugging. F8a (`qemu:U65`) implements this; F8b covers
-  the hard-error/exit behavior. The residual unconditional prints
-  outside the collector are closed by `qemu:U66` (fork `003c1be`): the
-  `find_namespaces` dump is `-v`-only and the import-resolution and
-  `_child_filter` diagnostics go to stderr; the hard-error/rc=0
-  behavior above stays open for F8b.
+  available for debugging. F8a (`qemu:U65`) implements this; F8b
+  (`qemu:U107`, fork `f553207`) closes the hard-error/exit behavior.
+  The residual unconditional prints outside the collector are closed by
+  `qemu:U66` (fork `003c1be`): the `find_namespaces` dump is `-v`-only
+  and the import-resolution and `_child_filter` diagnostics go to
+  stderr.
 - Same generator state, toolchain, QEMU revision, flags, header batch
   and absolute path produce byte-identical output. Different batches
   must not change a file. **Partially violated** (batch-dependent).
-- Concurrent runs must not race on one output directory. **Violated**
-  (`FileExistsError`, `_pxdgen.py:76-77`, `:300-301`).
+- Concurrent runs must not race on one output directory. **Partially
+  fixed** by F8b (`qemu:U107`, fork `f553207`): the `makedirs`
+  `FileExistsError` is gone (`exist_ok=True`) and each pxd is staged to
+  a temp file and `os.replace`d. Two concurrent whole runs on one tree
+  still share the final targets (last writer wins, no partial file).
 - The generator records its own inputs in a manifest next to the tree.
 
 ### 9. Generated tree is an output
