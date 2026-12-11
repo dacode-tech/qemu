@@ -1,0 +1,3 @@
+ROOT STRUCT_DECL S26State @FIXTURES@/s26_empty_anon_struct/main.h:14:16
+ROOT TYPEDEF_DECL S26State @FIXTURES@/s26_empty_anon_struct/main.h:18:3
+ROOT FUNCTION_DECL s26_reset @FIXTURES@/s26_empty_anon_struct/main.h:19:5

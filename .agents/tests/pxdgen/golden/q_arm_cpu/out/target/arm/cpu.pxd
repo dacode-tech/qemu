@@ -601,8 +601,6 @@ cdef extern from "target/arm/cpu.h":
         pass
     ctypedef struct CPUWatchpoint:
         pass
-    ctypedef struct struct (unnamed at @QEMU_SRC@/target/arm/cpu.h:775:5):
-        pass
     ctypedef struct arm_boot_info:
         pass
     ctypedef ArchCPU ARMCPU

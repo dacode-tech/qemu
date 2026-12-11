@@ -202,8 +202,10 @@ acceptance criterion.
 - The output path mirrors the header path relative to the best `-p`/`-P`
   root: `.h` -> `.pxd`, `-` -> `_` across the whole relative path.
 - The output contains no absolute host path, in an include string, a
-  type name or a comment. **Violated** (`unnamed at <path>`; the `# F:`
-  line at HEAD also leaks paths and hash seeds).
+  type name or a comment. **Violated** (the `# F:` line at HEAD also
+  leaks paths and hash seeds). The `unnamed at <path>` spelling of
+  `target/arm/cpu.h:775` (`struct {} end_reset_fields;`) is closed
+  (`qemu:U146`, fork `304dd32`): see section 4.
 - Path resolution must be explicit and reproducible: the header path,
   the `-p`/`-P` roots and the cwd are recorded, and a relative input
   must either resolve deterministically or be rejected with a
@@ -251,6 +253,17 @@ acceptance criterion.
 - A C11 anonymous union/struct member must be hoisted into the parent
   or be marked unsupported. It must not be silently dropped. **Violated**
   (`FxS.ai`/`af` absent).
+- An empty anonymous record used as a named field (`struct {}
+  end_reset_fields;`) is declared once, under its `pxdgen_anon_<parent>_<i>`
+  name, like an anonymous record with members; it is not a `struct X;`
+  forward (`Forward_Decl 3`), which could only spell clang's raw
+  `struct (unnamed at <path>)`. The collector's leaf rule records
+  nothing for an anonymous record. **Met** (`qemu:U146`, fork
+  `304dd32`; U7 `s26_empty_anon_struct`; before, the raw forward
+  failed Cython with `Syntax error in struct or union definition` and
+  leaked a host path). A nested named record definition inside a
+  record (`struct ARMISARegisters { ... } isar;` in `ARMCPU`) is
+  emitted inline with a dotted field type: **Violated** (`qemu:U148`).
 
 ### 5. Functions and variadics
 
@@ -461,7 +474,8 @@ parsed non-main header reached: `Import 1.5` in `classify_type_ref`,
 mean a standard-library import only. `Skip 2` is kept: a main-header
 record reached as the child of a main-header typedef that no root
 visits (a C++ namespace typedef chain) is still dropped by it, and
-`Forward_Decl 3` (a member-less main-header record) is unchanged. The
+`Forward_Decl 3` (a member-less main-header record; not an anonymous
+one, `qemu:U146`) is unchanged. The
 classifiers assume the collector scope is `{main_header}`. A
 declaration in the main header is the namespace's own even when its
 name is a standard-library one (`struct tm;`, `typedef int
@@ -481,6 +495,15 @@ namespace already declares the name (a forward such as the U54
 closure's `Forward_Decl 2.2` alias): declared or cimported, never
 both (`qemu:U103`, fork `7f2c169`; before, no import was written and
 the cimport failed with `'sig_atomic_t' is not a type identifier`).
+The same `libc`/`libcpp` cimport, under the same guards, is written
+when the header has a module path but `get_import_string` writes no
+import because the importer is a forwarded typedef in the same file
+(`typedef sig_atomic_t *counter_p;` beside `typedef int
+sig_atomic_t;` in a parsed sibling): the namespace does not declare
+the name, so the pxd cimports it as file mode does (`qemu:U147`, fork
+`3956b57`; U7 `s25_same_file_std_alias`). The same-file warning stays
+on stderr. The `s19` closure (`counter_t`, a scalar typedef) declares
+`sig_atomic_t` itself (`Forward_Decl 2.2`) and gets no cimport.
 It is an import-layer rule: no collector decision changes.
 
 U60 (fork `0adfa56`) applies the cycle rule at the Finish site too:

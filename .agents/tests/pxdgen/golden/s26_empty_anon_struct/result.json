@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s26_empty_anon_struct",
+  "-P",
+  "@FIXTURES@/s26_empty_anon_struct",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s26_empty_anon_struct/out",
+  "@FIXTURES@/s26_empty_anon_struct/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "0483251c645bfc67a77681c187658382eb9c7aa8f5f21851710c879dce60282d"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "8820e7d007ad4a3e05b2b16c6500efceab76064caa8985d6d0a8a13c14429ec8"
+}

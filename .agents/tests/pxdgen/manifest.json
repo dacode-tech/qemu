@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "7f2c169",
+    "pxdgen_head": "304dd32",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "da365fff5ba30e02d77739980d066f17ffddf39bcbcb8c8eabd32c2825e13928",
+    "pxdgen_cursors_sha256": "a7ad1419a628e4d7715d38ff4589f62c458d51f77f7600f824891c6eae6417a5",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -84,7 +84,7 @@
      "why": "N1 closed (U54): the forward typedef closure supplies gboolean/gpointer before GSourceFunc"},
     {"id": "q_trace_control", "header": "trace/control.h"},
     {"id": "q_arm_cpu", "header": "target/arm/cpu.h",
-     "xfail": {"no_abs_path": "F5", "cimport": "F5", "stub": "F5"}, "why": "anonymous record spelled 'struct (unnamed at <abs path>)'"},
+     "xfail": {"cimport": "F5b", "stub": "F5b"}, "why": "U148: the nested struct ARMISARegisters definition inside ARMCPU is emitted as an inline ctypedef and its field as ArchCPU.ARMISARegisters (cpu.pxd:1150 'Expected an identifier, found ctypedef'); the F5 raw 'struct (unnamed at <abs path>)' forward is gone since U146"},
 
     {"id": "s01_two_file_typedef", "synthetic": "s01_two_file_typedef/obj.h",
      "checks": [{"type": "stub", "pyx": "s01_two_file_typedef/field_access.pyx"}]},
@@ -240,6 +240,20 @@
                 {"type": "contains", "pattern": "    extern sig_atomic_t s24_flag\n", "why": "U103: the variable position"},
                 {"type": "contains", "pattern": "    void s24_set(sig_atomic_t)\n", "why": "U103: the direct parameter control, loadable before the fix, kept"},
                 {"type": "absent", "pattern": "ctypedef int sig_atomic_t", "why": "U103: declared or cimported, never both (the s19/s20 closure shapes keep their local ctypedef and get no cimport)"},
-                {"type": "stub", "pyx": "s24_std_import_decl/use_std_import_decl.pyx", "why": "U103: the typedef, the field and the variable cythonize and C-compile against main.h"}]}
+                {"type": "stub", "pyx": "s24_std_import_decl/use_std_import_decl.pyx", "why": "U103: the typedef, the field and the variable cythonize and C-compile against main.h"}]},
+    {"id": "s25_same_file_std_alias", "synthetic": "s25_same_file_std_alias/main.h",
+     "args": ["-r", "-w", "@CASE@/**"],
+     "why": "U147: ext.h is a parsed sibling with a module path; the pointer typedef counter_p is forwarded from it, and the import of its sig_atomic_t is resolved against counter_p in the same file, so get_import_string writes none, while the closure does not declare sig_atomic_t either (unlike s19's counter_t). File mode cimports it from libc and D15 makes a -r/-w run declare what file mode declares; before the fix no import was written and the cimport failed ('sig_atomic_t' is not a type identifier)",
+     "checks": [{"type": "contains", "pattern": "from libc.signal cimport sig_atomic_t as sig_atomic_t\n", "why": "U147: the libc cimport file mode writes (was no import)"},
+                {"type": "contains", "pattern": "    ctypedef sig_atomic_t* counter_p\n    void s25_set(counter_p)\n", "why": "U147: the forwarded pointer typedef and its use"},
+                {"type": "absent", "pattern": "ctypedef int sig_atomic_t", "why": "U147: declared or cimported, never both (s19/s20 keep their local ctypedef and get no cimport)"},
+                {"type": "stderr_contains", "pattern": "Warning: sig_atomic_t <SourceLocation file '@FIXTURES@/s25_same_file_std_alias/ext.h', line 7, column 23> == <SourceLocation file '@FIXTURES@/s25_same_file_std_alias/ext.h', line 6, column 13>", "why": "U147: get_import_string's same-file warning is kept, on stderr only"},
+                {"type": "stub", "pyx": "s25_same_file_std_alias/use_same_file_std_alias.pyx", "why": "U147: sig_atomic_t and counter_p cythonize and C-compile against main.h"}]},
+    {"id": "s26_empty_anon_struct", "synthetic": "s26_empty_anon_struct/main.h",
+     "why": "U146: an empty anonymous struct as a named field (target/arm/cpu.h's struct {} end_reset_fields) has no members, so it was taken as a `struct X;` forward (Forward_Decl 3) and declared under clang's raw spelling 'struct (unnamed at <abs path>)', which Cython rejects; the enclosing record already declares it under its pxdgen_anon_ name",
+     "checks": [{"type": "absent", "pattern": "unnamed at", "why": "U146: no raw clang spelling (was the Forward_Decl 3 forward)"},
+                {"type": "contains", "pattern": "    ctypedef struct pxdgen_anon_S26State_0:\n        pass\n", "why": "U146: the empty record is declared under its pxdgen_anon_ name"},
+                {"type": "contains", "pattern": "        pxdgen_anon_S26State_0 end_reset_fields\n", "why": "U146: the field names the declared type"},
+                {"type": "stub", "pyx": "s26_empty_anon_struct/use_empty_anon_struct.pyx", "why": "U146: the record and the marker field cythonize and C-compile against main.h"}]}
   ]
 }

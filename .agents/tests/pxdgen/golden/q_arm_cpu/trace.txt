@@ -33,7 +33,6 @@ FWD Forward_Decl_0 new STRUCT_DECL float_status @QEMU_SRC@/include/fpu/softfloat
 FWD Forward_Decl_2 new TYPEDEF_DECL float_status @QEMU_SRC@/include/fpu/softfloat-types.h:453:3
 FWD Forward_Decl_1.5 new STRUCT_DECL CPUBreakpoint @QEMU_SRC@/include/exec/breakpoint.h:29:16
 FWD Forward_Decl_1.5 new STRUCT_DECL CPUWatchpoint @QEMU_SRC@/include/exec/breakpoint.h:35:16
-FWD Forward_Decl_3 new STRUCT_DECL struct (unnamed at @QEMU_SRC@/target/arm/cpu.h:775:5) @QEMU_SRC@/target/arm/cpu.h:775:5
 FWD Forward_Decl_3 new STRUCT_DECL arm_boot_info @QEMU_SRC@/target/arm/cpu.h:816:18
 ROOT TYPEDEF_DECL CPUARMState @QEMU_SRC@/target/arm/cpu.h:831:3
 ROOT FUNCTION_DECL set_feature @QEMU_SRC@/target/arm/cpu.h:833:20
