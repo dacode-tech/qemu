@@ -21,11 +21,9 @@
   "Fatal: <SourceLocation file '@FIXTURES@/s10_fatal_diag/fatal.h', line 6, column 10> 's10-does-not-exist.h' file not found"
  ],
  "exception": false,
- "files": {
-  "fatal.pxd": "a4287c24cfa7d5e773d3b4fe869ca6c7befa10efa1e55bfe70e1a5641a2233fe"
- },
- "rc": 0,
+ "files": {},
+ "rc": 1,
  "stdout": "",
  "trace_events": 0,
- "trace_sha256": "5e69eb3f1588ffc619c03127ddae713bcb74c464ffa7555091c87fee50aad28d"
+ "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }
