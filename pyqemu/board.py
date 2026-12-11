@@ -121,6 +121,10 @@ _UINT_TYPES = ('uint8', 'uint16', 'uint32', 'uint64', 'size', 'usize')
 _RAM_SIZE_ALIGN = 8192
 _REGION_ALIGN = 4096
 _UINT64 = (1 << 64) - 1
+# pyqemu-board's MachineClass has max_cpus = 1 (pyqemu/qemu/pyqemu-board.c);
+# a second CPU would make TCG register a second context and assert in
+# tcg_register_thread() (tcg/tcg.c).
+_MAX_CPUS = 1
 # D27: the machine QOM properties that props= may write, with their
 # Python type.  Each setter only stores a field (hw/core/machine.c) that
 # is read later for a madvise() hint, the FDT phandle numbering or the
@@ -1134,7 +1138,11 @@ class Machine:
         parented as /machine/cpu[n] and registered with the system
         reset.  KeyError for an unknown type, UnknownPropertyError (a
         KeyError) for an unknown property, TypeError for a type that is
-        not a CPU.
+        not a CPU, and RuntimeError for a second CPU: the pyqemu-board
+        machine supports one (max_cpus = 1).  The count is of realized
+        CPUs; a failed realize does not consume the slot, and on Arm it
+        is before the vCPU thread registers a TCG context, so a retry
+        cannot trip the TCG assertion.
 
         A failed realize is a construction failure (D26): RealizeError
         is raised here, and the construction is poisoned whatever build
@@ -1151,6 +1159,9 @@ class Machine:
             raise KeyError(f'no QOM type {typename!r}')
         if ext.object_class_dynamic_cast(cls, 'cpu') is None:
             raise TypeError(f'{typename!r} is not a CPU type')
+        if self._ncpus >= _MAX_CPUS:
+            raise RuntimeError(f'add_cpu(): the pyqemu-board machine '
+                               f'supports at most {_MAX_CPUS} CPU')
         handle = ext.object_new(typename)
         try:
             for name, value in props.items():

@@ -237,6 +237,33 @@ print(json.dumps(out))
     }
 
 
+def test_add_cpu_twice():
+    # U133: the pyqemu-board machine has one CPU (max_cpus = 1).  A
+    # second add_cpu() is a typed error in the hook, not a
+    # tcg_register_thread() abort; the machine still builds with one CPU.
+    out = run_child(r'''
+def build(m):
+    out['first'] = m.add_cpu(hb.CPU_TYPE).index
+    out['not_a_cpu'] = outcome(m.add_cpu, 'pl011')
+    out['unknown_type'] = outcome(m.add_cpu, 'no-such-cpu')
+    out['second'] = outcome(m.add_cpu, hb.CPU_TYPE)
+
+m = Machine.local(target, build)
+out['cpus'] = len(m.cpus)
+m.close()
+out['phase'] = m.phase
+print(json.dumps(out))
+''')
+    assert out == {
+        'first': 0,
+        'not_a_cpu': 'TypeError',
+        'unknown_type': 'KeyError',
+        'second': 'RuntimeError',
+        'cpus': 1,
+        'phase': 'closed',
+    }
+
+
 def test_construction_error():
     out = run_child(r'''
 try:
