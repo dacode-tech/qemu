@@ -292,6 +292,79 @@ print(json.dumps(out))
     }
 
 
+def test_preconfig_rom_overlap():
+    # U117 (decisions D28 and D29, option 1 each): a ROM overlap found
+    # when machine creation finishes is returned by
+    # qemu_exit_preconfig() as an Error, so construct() raises a plain
+    # QEMUError (not ConstructionError, the hook's failure) instead of
+    # the process exiting in qdev_machine_creation_done().  The machine
+    # is then machine-ready but half-built: run(), the machine resets
+    # and the bus and device cold resets refuse it (bus_cold_reset() is
+    # checked here; device_cold_reset() shares the guard).  Two -device
+    # loader blobs overlap at 0x200008; RAM is mapped there in the hook
+    # so the ROM check runs against a populated flat view.
+    out = run_child('''
+import os, tempfile
+datadir = os.path.join(os.path.dirname(os.path.abspath(os.getcwd())),
+                       'pc-bios')
+
+
+def build(c):
+    mach = c.machine
+    m._board_add_ram(mach, 'sram', 0x200000, 0x100000)
+    m.object_unref(mach)
+
+
+def refused(fn):
+    try:
+        fn()
+    except RuntimeError as e:
+        return 'construction failed' in str(e)
+    return 'ok'
+
+
+fd, blob = tempfile.mkstemp(suffix='.bin')
+try:
+    with os.fdopen(fd, 'wb') as f:
+        f.write(bytes(range(32)))
+    c = m._Construction(build, datadir, args=[
+        '-m', '1048576B',
+        '-device', f'loader,file={blob},force-raw=on,addr=0x200000',
+        '-device', f'loader,file={blob},force-raw=on,addr=0x200008'])
+    try:
+        c.construct()
+        out['construct'] = 'ok'
+    except m.QEMUError as e:
+        out['construct'] = [type(e).__name__, str(e)]
+    out['failed'] = c.state
+    out['phase'] = m._machine_phase()
+    out['reset'] = refused(m.qemu_system_reset)
+    out['reset_request'] = refused(m.qemu_system_reset_request)
+    bus = m.sysbus_get_default()
+    out['bus_cold_reset'] = refused(lambda: m.bus_cold_reset(bus))
+    m.object_unref(bus)
+    # Only with the guard in place: without it the main loop would run.
+    if out['reset'] is True:
+        out['run'] = refused(m._run_main_loop)
+    c.close()
+    out['state'] = c.state
+finally:
+    os.unlink(blob)
+print(json.dumps(out))
+''')
+    assert out == {
+        'construct': ['QEMUError',
+                      'machine creation failed: overlapping ROM regions'],
+        'failed': 'failed',
+        'phase': 'machine-ready',
+        'reset': True,
+        'reset_request': True,
+        'bus_cold_reset': True,
+        'run': True,
+        'state': 'closed',
+    }
+
+
 def test_l3_construction_wrappers():
     # U112, re-scoped after U18: the positive path of the L3 helpers
     # the high-level tests do not exercise.  test_highlevel.py's

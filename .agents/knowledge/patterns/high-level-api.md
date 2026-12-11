@@ -329,7 +329,7 @@ not `build` itself. The driver is `_Construction(build, datadir)` with
 | P1 | validate opts, build argv (`-M pyqemu-board -preconfig -S -nodefaults -display none -L <data>` ...) | none | no / held |
 | P2 | `qemu_init(argv)` (`system/vl.c:2868`) returns at `-preconfig` (`:3888-3890`) | `LATE_BACKENDS_CREATED` (`:3826-3863`) | taken, kept / held |
 | P3 | `pyqemu_board_set_hook(ms, trampoline, <PyObject*> build)`; Machine keeps the strong ref | same | held / held |
-| P4 | `qmp_x_exit_preconfig(&err)` (the C function, `vl.c:2828-2840`): `machine_run_board_init` -> `mc->init` -> trampoline -> `build(m)` | inside hook: `LATE_BACKENDS_CREATED`; then `MACHINE_INITIALIZED` (`machine.c:1705-1706`), `MACHINE_READY`, assert-realized, sysbus reset registration, initial reset (`machine.c:1741-1786`) | held / held |
+| P4 | `qemu_exit_preconfig(&err)` (`vl.c`, the body of the `x-exit-preconfig` QMP command, which returns its failure; D29): `machine_run_board_init` -> `mc->init` -> trampoline -> `build(m)` | inside hook: `LATE_BACKENDS_CREATED`; then `MACHINE_INITIALIZED` (`machine.c:1705-1706`), `MACHINE_READY`, assert-realized, sysbus reset registration, initial reset (`machine.c:1741-1786`) | held / held |
 | P5 | `pyqemu_board_take_error`; on error re-raise the saved exception as `ConstructionError`; machine is poisoned | `MACHINE_READY` | held / held |
 | P6 | inspect, `reset()`, memory access (VM stopped by `-S`) | ready | held / held |
 | P7 | `run()`: `vm_start`, `with nogil: qemu_main_loop()` (`runstate.c:1077-1083`); returns on shutdown | running | loop-managed / released |
@@ -402,9 +402,12 @@ coordinator stay extension-free; the spawned child imports
 U17 needed `include/hw/core/cpu.h`, `include/system/system.h`,
 `include/system/runstate.h` and `include/system/reset.h`; the last three
 are in `scripts/pxdgen-headers.txt`, `cpu.h` is a hand `extern` block
-(section 9); `qmp_x_exit_preconfig` is declared in the
-generated `qapi/qapi-commands-misc.h` and is a `T` symbol in
-`libqemu-<target>.a` (`system_vl.c.o`), so it is linkable.
+(section 9). The construction driver calls `qemu_exit_preconfig()`
+(D29), declared in `include/system/system.h` and cimported from the
+generated `system/system.pxd`; it is a `T` symbol of `system_vl.c.o`
+and is exported by `pyqemu-core.map`. The `qmp_x_exit_preconfig`
+QMP command wraps it and stays fatal on a failure after machine
+creation started.
 
 ## 8. Decisions (resolved 2026-12-10)
 
@@ -598,11 +601,14 @@ than `\Z`); both are U17/U18 follow-ups, not fixed here.
 - Never call `cpu_create`, `qdev_prop_set_*` or a `sysbus_*_and_unref`
   with `error_fatal` from a helper.
 - An unrealized device left parented aborts at machine-ready.
-- `qmp_x_exit_preconfig` can still exit: its machine pre-checks use
-  `error_fatal`, and `rom_check_and_register_reset` exits on an
-  overlapping ROM. The U16 fixed argv avoids the first; a U17/U18
-  build that adds ROMs must validate overlap before the hook returns
-  (`qemu:U117`).
+- `qemu_exit_preconfig()` can still exit the pyqemu process: the
+  `machine_run_board_init()` and `-device` paths use `error_fatal`; the
+  U16 fixed argv avoids the option-driven ones. Overlapping ROMs and a
+  confidential guest that is not ready are returned as an Error
+  (`qemu:U117`, D28/D29): `construct()` raises `QEMUError`, and the
+  half-built machine refuses run, resets and cold resets. The stock
+  `x-exit-preconfig` QMP command stays fatal on a failure after machine
+  creation started.
 - `-preconfig` rejects `loadvm` and non-`defer` `-incoming`
   (`vl.c:2554-2561`).
 - Cython typed memoryviews and generator expressions emit utility code
@@ -617,8 +623,9 @@ The U16 hook is built and tested on arm-softmmu only: the aarch64
 machine-class count (111) is the shared +1, not built; `-preconfig`
 with `-display none` and the GIL/BQL order under running vCPUs are
 read, not tested. The F3-F6 pxdgen state for the headers U17 needs is
-not checked. `qmp_x_exit_preconfig` linkability was checked on arm
-only, and its `error_fatal`/ROM-overlap exits remain (`qemu:U117`).
+not checked. `qemu_exit_preconfig` linkability was checked on arm
+only; its `machine_run_board_init()`/`-device` `error_fatal` exits
+remain, while the ROM-overlap exit is returned (`qemu:U117`).
 U18 is arm-softmmu only: the `destroy()` own-container/incoming-link/
 non-bus-child limits and the `usize` property type are read, not
 exercised, and hot-unplug is not implemented. The U18 pytest cases run

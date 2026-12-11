@@ -1738,7 +1738,7 @@ static void handle_machine_dumpdtb(MachineState *ms)
 #endif
 }
 
-void qdev_machine_creation_done(void)
+bool qdev_machine_creation_done(Error **errp)
 {
     cpu_synchronize_all_post_init();
 
@@ -1774,7 +1774,8 @@ void qdev_machine_creation_done(void)
     handle_machine_dumpdtb(current_machine);
 
     if (rom_check_and_register_reset() != 0) {
-        exit(1);
+        error_setg(errp, "machine creation failed: overlapping ROM regions");
+        return false;
     }
 
     replay_start();
@@ -1785,6 +1786,7 @@ void qdev_machine_creation_done(void)
     replay_checkpoint(CHECKPOINT_RESET);
     qemu_system_reset(SHUTDOWN_CAUSE_NONE);
     register_global_state();
+    return true;
 }
 
 static const TypeInfo machine_info = {

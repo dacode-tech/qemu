@@ -6,7 +6,7 @@
 # Every scenario runs in a fresh child process that imports exactly one
 # extension qemu._qemu_<target> and drives the private construction
 # driver _Construction: qemu_init() with -M pyqemu-board -preconfig,
-# the hook registered on the machine instance, qmp_x_exit_preconfig(),
+# the hook registered on the machine instance, qemu_exit_preconfig(),
 # the hook's error taken, close() with qemu_cleanup().  The scenarios:
 #
 # - noop: the build callable only looks around (phase, BQL-guarded

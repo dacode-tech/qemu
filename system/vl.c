@@ -2806,12 +2806,14 @@ static bool qemu_machine_creation_done(Error **errp)
 
     qdev_prop_check_globals();
 
-    qdev_machine_creation_done();
+    if (!qdev_machine_creation_done(errp)) {
+        return false;
+    }
 
     if (machine->cgs && !machine->cgs->ready) {
         error_setg(errp, "accelerator does not support confidential guest %s",
                    object_get_typename(OBJECT(machine->cgs)));
-        exit(1);
+        return false;
     }
 
     foreach_device_config_or_exit(DEV_GDB, gdbserver_start);
@@ -2825,17 +2827,22 @@ static bool qemu_machine_creation_done(Error **errp)
     return true;
 }
 
-void qmp_x_exit_preconfig(Error **errp)
+/*
+ * Finish the machine started with -preconfig: board init, CLI devices,
+ * machine-ready.  A failure after machine-ready leaves a half-built
+ * machine: the caller must not run it.
+ */
+bool qemu_exit_preconfig(Error **errp)
 {
     if (phase_check(PHASE_MACHINE_INITIALIZED)) {
         error_setg(errp, "The command is permitted only before machine initialization");
-        return;
+        return false;
     }
 
     qemu_init_board();
     qemu_create_cli_devices();
     if (!qemu_machine_creation_done(errp)) {
-        return;
+        return false;
     }
 
     if (loadvm) {
@@ -2862,6 +2869,24 @@ void qmp_x_exit_preconfig(Error **errp)
         }
     } else if (autostart) {
         qmp_cont(NULL);
+    }
+    return true;
+}
+
+void qmp_x_exit_preconfig(Error **errp)
+{
+    bool initialized = phase_check(PHASE_MACHINE_INITIALIZED);
+    Error *local_err = NULL;
+
+    if (!qemu_exit_preconfig(&local_err)) {
+        if (initialized) {
+            /* Refused before any change: a plain command error */
+            error_propagate(errp, local_err);
+            return;
+        }
+        /* The machine is half-built: stay fatal, as before */
+        error_report_err(local_err);
+        exit(1);
     }
 }
 

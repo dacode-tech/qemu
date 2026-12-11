@@ -3,7 +3,7 @@
  *
  * A generic, empty machine whose init calls one construction hook,
  * registered on the machine instance (not in a global) between
- * qemu_init() with -preconfig and qmp_x_exit_preconfig().  The Python
+ * qemu_init() with -preconfig and qemu_exit_preconfig().  The Python
  * extension's hook builds the machine; C callbacks stay in C and the
  * hook is the one place where C calls Python.
  *

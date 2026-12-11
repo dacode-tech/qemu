@@ -106,6 +106,7 @@ void qemu_boot_set(const char *boot_order, Error **errp);
 bool defaults_enabled(void);
 
 void qemu_init(int argc, char **argv);
+bool qemu_exit_preconfig(Error **errp);
 int qemu_main_loop(void);
 void qemu_cleanup(int);
 

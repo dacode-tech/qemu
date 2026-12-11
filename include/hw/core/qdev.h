@@ -531,7 +531,7 @@ void qdev_unplug(DeviceState *dev, Error **errp);
 int qdev_sync_config(DeviceState *dev, Error **errp);
 void qdev_simple_device_unplug_cb(const HotplugHandler *hotplug_dev,
                                   DeviceState *dev, Error **errp);
-void qdev_machine_creation_done(void);
+bool qdev_machine_creation_done(Error **errp);
 bool qdev_machine_modified(void);
 
 /**

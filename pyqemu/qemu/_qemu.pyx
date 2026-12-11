@@ -147,7 +147,8 @@ cimport hw.misc.unimp as unimp
 cimport system.address_spaces as address_spaces
 cimport system.reset as reset
 cimport system.runstate as runstate
-from system.system cimport qemu_cleanup, qemu_init, qemu_main_loop
+from system.system cimport (qemu_cleanup, qemu_exit_preconfig, qemu_init,
+                            qemu_main_loop)
 
 cdef extern from "pyqemu-target.h":
     const char *pyqemu_select_target(Error **errp)
@@ -235,9 +236,6 @@ cdef extern from "exec/memattrs.h":
     MemTxAttrs MEMTXATTRS_UNSPECIFIED
     enum:
         MEMTX_OK
-
-cdef extern from "qapi/qapi-commands-misc.h":
-    void qmp_x_exit_preconfig(Error **errp)
 
 cdef extern from "glib.h":
     char *g_strdup(const char *s)
@@ -458,6 +456,19 @@ cdef int _raise_error(void *errp) except -1:
 # allows one machine per process and one qemu_cleanup() (D1, D23), so
 # it never needs a reset and cannot couple two machines.
 cdef bint _cleaned_up = False
+
+# Set by _Construction.construct() when it fails after qemu_init(): the
+# machine may have reached machine-ready half-built (a failure after the
+# hook, D28), so it must not be reset or run.  Process-lifetime, like
+# _cleaned_up: one machine per process, never reset.
+cdef bint _construction_failed = False
+
+
+cdef int _check_not_failed(str what) except -1:
+    if _construction_failed:
+        raise RuntimeError(f'{what}: the machine construction failed; '
+                           f'the machine cannot be used')
+    return 0
 
 
 cdef int _check_alive() except -1:
@@ -1185,12 +1196,14 @@ def bus_cold_reset(ObjectHandle bus not None):
     never realized, is reset this way by the machine reset).
     """
     _check_machine('bus_cold_reset()')
+    _check_not_failed('bus_cold_reset()')
     qdev.bus_cold_reset(_get_bus(bus))
 
 
 def device_cold_reset(ObjectHandle dev not None):
     """Cold reset of a realized device and its child buses."""
     _check_machine('device_cold_reset()')
+    _check_not_failed('device_cold_reset()')
     cdef qdev.DeviceState *d = _get_device(dev)
     if not d.realized:
         raise ValueError(f'{object_get_typename(dev)} is not realized')
@@ -1463,6 +1476,7 @@ def runstate_is_running():
 
 cdef int _check_ready(str what) except -1:
     _check_machine(what)
+    _check_not_failed(what)
     if not qdev.phase_check(qdev.PHASE_MACHINE_READY):
         raise RuntimeError(f'{what} needs a machine that is ready (its '
                            f'construction finished)')
@@ -1690,7 +1704,7 @@ def _machine_phase():
 cdef enum:
     _NEW            # arguments validated, nothing initialized
     _INITIALIZING   # qemu_init() and the hook registration
-    _BUILDING       # qmp_x_exit_preconfig(): machine init and creation
+    _BUILDING       # qemu_exit_preconfig(): machine init and creation
     _HOOK           # inside the hook: the build callable runs
     _BUILT          # the machine is ready
     _FAILED         # the hook or a step after qemu_init() failed
@@ -1747,17 +1761,22 @@ cdef class _Construction:
       raises, construct() re-raises and the construction has failed.
       Then the hook is registered on the machine instance; the instance
       holds this object as a borrowed opaque pointer until its init.
-    - P4: qmp_x_exit_preconfig() initializes the machine; its init calls
-      build(self) once, with the BQL and the GIL held, in phase
-      late-backends-created; then creation finishes (machine-ready,
-      initial reset; the VM stays stopped, -S).
+    - P4: qemu_exit_preconfig() (the body of the x-exit-preconfig QMP
+      command, which returns its failure instead of exiting, D29)
+      initializes the machine; its init calls build(self) once, with
+      the BQL and the GIL held, in phase late-backends-created; then
+      creation finishes (machine-ready, initial reset; the VM stays
+      stopped, -S).  A failure there, such as overlapping ROM regions
+      (D28), raises QEMUError.
     - P5: the hook's error is taken; a failure raises ConstructionError
       from the build's exception.  A build that returns while a device
       it parented with _add_child() is still unrealized fails too: the
       device is unparented (QEMU aborts at machine-ready on an
       unrealized device in the tree) and the cause is a RuntimeError.
       The machine is then partial and the process cannot host another
-      one (Q4=F2).
+      one (Q4=F2).  After any failure past qemu_init(), run() and the
+      machine, bus and device resets raise RuntimeError: the machine may
+      be machine-ready but half-built.
     - P8, close(): release the construction's references and call
       qemu_cleanup() once.  QEMU cannot destroy a machine; the process
       cannot construct another one after it.
@@ -1777,10 +1796,13 @@ cdef class _Construction:
     destroyed device).  The arguments are set once: a second __init__()
     raises RuntimeError.
 
-    Known limit: qmp_x_exit_preconfig() still exits the process on
-    some failures after the hook (machine_run_board_init() and the -device
-    path with error_fatal, rom_check_and_register_reset()); the fixed
-    argv avoids the option-driven ones.
+    Known limit: qemu_exit_preconfig() still exits the process on some
+    failures (machine_run_board_init() and the -device path with
+    error_fatal); the fixed argv avoids the option-driven ones.
+    Overlapping ROM regions (D28) and a confidential guest that is not
+    ready are returned.  The stock x-exit-preconfig QMP command stays
+    fatal on a failure after machine creation started, while a call
+    after initialization returns a plain QMP error.
     """
     cdef object _build
     cdef list _argv
@@ -1886,33 +1908,38 @@ cdef class _Construction:
         qemu_init(argc, argv)
         self._ms = pyqemu_board_current(&err)
         if self._ms == NULL:
-            self._state = _FAILED
+            self._fail()
             _raise_error(err)
         self._machine = _acquire(self._ms)
         if self._preconfig is not None:
             try:
                 self._preconfig(self)
             except BaseException:
-                self._state = _FAILED
+                self._fail()
                 raise
         if not pyqemu_board_set_hook(self._ms, _board_hook, <void *>self,
                                      &err):
-            self._state = _FAILED
+            self._fail()
             _raise_error(err)
 
         self._state = _BUILDING
-        qmp_x_exit_preconfig(&err)
-        if err != NULL:
-            self._state = _FAILED
+        if not qemu_exit_preconfig(&err):
+            self._fail()
             _raise_error(err)
         if not pyqemu_board_take_error(self._ms, &err):
-            self._state = _FAILED
+            self._fail()
             try:
                 msg = error_get_pretty(err).decode(errors='replace')
             finally:
                 error_free(err)
             raise ConstructionError(msg) from self._exc
         self._state = _BUILT
+
+    cdef void _fail(self):
+        """A failure after qemu_init(): the machine is never used again."""
+        global _construction_failed
+        self._state = _FAILED
+        _construction_failed = True
 
     def close(self):
         """
