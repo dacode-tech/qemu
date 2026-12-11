@@ -462,7 +462,14 @@ mean a standard-library import only. `Skip 2` is kept: a main-header
 record reached as the child of a main-header typedef that no root
 visits (a C++ namespace typedef chain) is still dropped by it, and
 `Forward_Decl 3` (a member-less main-header record) is unchanged. The
-classifiers assume the collector scope is `{main_header}`.
+classifiers assume the collector scope is `{main_header}`. A
+declaration in the main header is the namespace's own even when its
+name is a standard-library one (`struct tm;`, `typedef int
+sig_atomic_t;`): when the collector reaches it as a root it is
+declared locally, and `Imported 3` applies only outside the scope
+(`qemu:U102`, fork `cf0393d`; before, the import had no parent and the
+header failed). A repeated forward of a type already imported from a
+standard header stays shadowing-filtered and keeps its import.
 
 U60 (fork `0adfa56`) applies the cycle rule at the Finish site too:
 `classify_finish` skips the `Forward_Decl 2.2` underlying alias when

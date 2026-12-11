@@ -1,0 +1,5 @@
+ROOT STRUCT_DECL tm @FIXTURES@/s23_std_named_decl/main.h:13:8
+FWD Forward_Decl_3 new STRUCT_DECL tm @FIXTURES@/s23_std_named_decl/main.h:13:8
+ROOT TYPEDEF_DECL sig_atomic_t @FIXTURES@/s23_std_named_decl/main.h:14:13
+ROOT FUNCTION_DECL s23_use_tm @FIXTURES@/s23_std_named_decl/main.h:15:5
+ROOT FUNCTION_DECL s23_get_sig @FIXTURES@/s23_std_named_decl/main.h:16:14

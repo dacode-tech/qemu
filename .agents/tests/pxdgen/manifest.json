@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "9a86e68",
+    "pxdgen_head": "cf0393d",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "7ffd5ee0db21ca24c5d2d472e65dfc53d7ae79775620cc1eefc6a07e95faa0e2",
+    "pxdgen_cursors_sha256": "dca99d1e0adab32a01d5daf74d566f31c34165816d7cc2ba51886bd38a437ee6",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -222,6 +222,14 @@
                 {"type": "contains", "pattern": "    const int R_CTRL_MODE_LENGTH\n", "why": "U64: FIELD length"},
                 {"type": "contains", "pattern": "    const int R_CTRL_MODE_MASK\n", "why": "U64: FIELD mask 0x70 fits int"},
                 {"type": "contains", "pattern": "    const unsigned int R_STATUS_BUSY_MASK\n", "why": "U64: bit-31 mask 0x80000000 does not fit int; the enumerator takes the enum's underlying unsigned int"},
-                {"type": "contains", "pattern": "    const unsigned long R_WIDE_HI_MASK\n", "why": "U64: 64-bit mask 0xffffffff00000000 (GNU enum extension); the enumerator takes the enum's underlying unsigned long (LP64 host)"}]}
+                {"type": "contains", "pattern": "    const unsigned long R_WIDE_HI_MASK\n", "why": "U64: 64-bit mask 0xffffffff00000000 (GNU enum extension); the enumerator takes the enum's underlying unsigned long (LP64 host)"}]},
+    {"id": "s23_std_named_decl", "synthetic": "s23_std_named_decl/main.h",
+     "why": "U102: a main-header top-level declaration with a standard-library name (struct tm; typedef int sig_atomic_t;) is the namespace's own declaration (D15): declared locally, never cimported; before the fix classify_leaf took it as Imported 3 with no parent and get_import_string(None) raised (no pxd; exit 1 since U107, exit 0 before)",
+     "checks": [{"type": "rc", "why": "U102: generation succeeds and writes the pxd (was AttributeError, no pxd)"},
+                {"type": "contains", "pattern": "    ctypedef struct tm:\n        pass\n", "why": "U102: the member-less main-header record is Forward_Decl 3, as for any struct X;"},
+                {"type": "contains", "pattern": "    ctypedef int sig_atomic_t\n", "why": "U102: the main header's typedef is its own declaration"},
+                {"type": "contains", "pattern": "    int s23_use_tm(tm*)\n", "why": "U102: the prototype names the local tm"},
+                {"type": "absent", "pattern": "cimport", "why": "U102: no libc import for a name the main header declares itself"},
+                {"type": "stub", "pyx": "s23_std_named_decl/use_std_named.pyx", "why": "U102: the local sig_atomic_t cythonizes and C-compiles against main.h (tm is not named: qemu:U92)"}]}
   ]
 }

@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s23_std_named_decl",
+  "-P",
+  "@FIXTURES@/s23_std_named_decl",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s23_std_named_decl/out",
+  "@FIXTURES@/s23_std_named_decl/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "918ad30b4f5e662bd37a86e4f03ed6090000f42adc771ef4ee36557c1d0bfc5e"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 1,
+ "trace_sha256": "b7a26bad44c6dda7138add0fd90141f431e09e2a4a65d3bf3b07d17d1c674423"
+}
