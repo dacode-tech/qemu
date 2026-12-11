@@ -6,6 +6,7 @@
 # imports it by its "highlevel_build:<function>" reference.  It never
 # imports an extension itself.
 
+import os
 import struct
 
 # An A-profile Arm program at address 0: r0 = PSCI SYSTEM_OFF
@@ -82,6 +83,44 @@ def devices(m):
     m.attach(uart, name='uart0')
     uart.mmio[0].map(UART_BASE)
     return clk, timer, intc, uart
+
+
+# U121: a guest program that sets a RAM flag and the PL011 IBRD once,
+# then idles.  A system reset clears IBRD but not RAM; the guest sees
+# the flag on the next boot and leaves IBRD at its reset value, so the
+# coordinator can observe the reset through QMP.  Assembled from:
+#   movw r1, #0; movt r1, #0x0008   @ r1 = RESET_FLAG
+#   ldr r0, [r1]; cmp r0, #1; beq loop
+#   movw r0, #1; str r0, [r1]       @ flag = 1
+#   movw r1, #0x1024; movt r1, #0x4000  @ PL011 IBRD
+#   movw r0, #5; str r0, [r1]; loop: b loop
+RESET_FLAG = 0x0008_0000
+RESET_PROBE_PROGRAM = struct.pack(
+    '<12I',
+    0xE3001000,  # movw r1, #0
+    0xE3401008,  # movt r1, #0x0008
+    0xE5910000,  # ldr  r0, [r1]
+    0xE3500001,  # cmp  r0, #1
+    0x0A000005,  # beq  loop
+    0xE3000001,  # movw r0, #1
+    0xE5810000,  # str  r0, [r1]
+    0xE3011024,  # movw r1, #0x1024
+    0xE3441000,  # movt r1, #0x4000
+    0xE3000005,  # movw r0, #5
+    0xE5810000,  # str  r0, [r1]
+    0xEAFFFFFE,  # loop: b loop
+)
+
+
+def reset_probe(m):
+    """devices() whose guest sets the PL011 IBRD exactly once."""
+    devices(m)
+    m.memory.write(0, RESET_PROBE_PROGRAM)
+
+
+def exit_before_report(m):
+    """Exit the child before its ready report (the report-EOF path)."""
+    os._exit(0)
 
 
 def failed_attach(m):

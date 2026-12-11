@@ -248,7 +248,8 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 | bad argument | `TypeError`/`ValueError`/`KeyError`/`IndexError` (U13) |
 | spawned child fails before `build` is called | `pyqemu.LaunchError` (`MachineError`) |
 | spawned child fails once `build` was called | `pyqemu.board.ConstructionError(MachineError)`: `.error_type`, `.cause`, `.exitcode`, `.output` |
-| spawn timeout, malformed or missing report, QMP connect | `pyqemu.LaunchError` |
+| spawn timeout, malformed or missing report, QMP connect while the child remains alive through the grace | `pyqemu.LaunchError` |
+| spawned child exits on its own after the ready report, before the QMP connect | `pyqemu.MachineExited` (`MachineError`): `.exitcode`, `.output` |
 
 The subclasses keep the pre-U19 catches working: `except KeyError` and
 `except QEMUError` both catch `UnknownPropertyError`, and every new
@@ -509,8 +510,11 @@ still an overlap.
 build reference, JSON arguments, a QMP socketpair fd and a report pipe
 fd; it reports `ready` or the error before running, and a malformed or
 missing report, or a timeout, is `LaunchError` with the child killed and
-reaped. The default datadir is resolved in the child, next to the
-extension it imports.
+reaped. A QMP connect failure after the ready report is `LaunchError`
+while the child remains alive through the one-second grace, but a child
+that exited on its own (a guest that shut down immediately) is reaped
+and is `MachineExited`. The default datadir is resolved in the child,
+next to the extension it imports.
 
 **U19, errors and lifetime.** The classes of section 4 are defined in
 `_qemu.pyx` next to `QEMUError`; `pyqemu.board` raises
@@ -566,21 +570,19 @@ supported, array (`list`) ones are not.
 
 **Debts.** `Machine.reset()` on a running VM (the
 `qemu_system_reset_request()` branch) is not reachable in-process while
-`run()` blocks and has no test; the spawned path is covered through QMP
-`system_reset`, which is QEMU's own request path. A guest that shuts
-down before the coordinator's QMP connect makes `Machine.spawn` raise
-`LaunchError`. The unnamed-overlap branch is fixed in C but has no
-test (no existing device or low-level call maps an unnamed region into
-system memory). The meson gate covers the local verify and D26/D27;
-`Machine.spawn` is manual-pytest only. The highlevel child's PYTHONPATH
-omits `<srcdir>/python` and relies on the build venv's `.pth`. The
-report-EOF branch is untested (the None case leaves the pipe writer open
-and hits the timeout). A datadir removed between the coordinator's
-check and the child's is not tested (no deterministic hook); it takes
-the same `setup` path as the missing default datadir.
-`add_cpu` calls `_poison`/`object_unparent` before `_object_leak`; a
-raise in either would let the outer unref free a listed CPU (no
-reachable path today).
+`run()` blocks, so it has no in-process test; the spawned path is
+covered through QMP `system_reset`, QEMU's own request path, with a
+reset-observable PL011 IBRD state assertion (U121). The unnamed-overlap
+branch is fixed in C but has no test (no existing device or low-level
+call maps an unnamed region into system memory). The meson gate covers
+the local verify and D26/D27; `Machine.spawn` is manual-pytest only,
+and the workflow note's "Test gate" records the command (U121). The
+highlevel child's PYTHONPATH omits `<srcdir>/python` and relies on the
+build venv's `.pth`. A datadir removed between the coordinator's check
+and the child's is not tested (no deterministic hook); it takes the
+same `setup` path as the missing default datadir. `add_cpu` calls
+`_poison`/`object_unparent` before `_object_leak`; a raise in either
+would let the outer unref free a listed CPU (no reachable path today).
 
 U18 debts: `Device.destroy()` is hook-only; the hotplug-bus branch of
 `docs/devel/qom.rst:448-454` is not implemented in v0. It refuses a

@@ -105,6 +105,34 @@ it is not an error. A sanitizer error would fail the run.
    registry, drops the machine reference and calls `qemu_cleanup()`
    once; `m.phase` becomes `closed`.
 
+## Test gate
+
+`tests/pyqemu/test_highlevel.py` is the automated gate, and it is the
+only gate that covers `Machine.spawn`: spawn and QMP control, the
+running-VM `system_reset` with an observable PL011 state, the pre-QMP
+exit typing, the construction/report errors, devices and teardown. It
+needs pytest in the build tree's venv (not a meson dependency) and
+runs from the source checkout:
+
+```bash
+SRC=/media/2TB/mouse/qemu/qemu   # source checkout at the build tree's commit
+BUILD=<configured ASan+UBSan build tree>
+cd "$SRC"
+LD_PRELOAD=$(cc -print-file-name=libasan.so) \
+ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+PYQEMU_PKGDIR=$BUILD/pyqemu \
+    $BUILD/pyvenv/bin/python3 -m pytest tests/pyqemu/test_highlevel.py -q
+```
+
+Substitute the configured build tree for `BUILD` (and its source
+checkout for `SRC` if the main checkout is not at that commit); drop
+the `LD_PRELOAD`, `ASAN_OPTIONS` and `UBSAN_OPTIONS` variables for a
+build without sanitizers. If pytest is missing from the venv, install
+it there with `$BUILD/pyvenv/bin/python3 -m pip install pytest`. The
+meson `pyqemu` suite (`$BUILD/run meson test --suite pyqemu`) covers
+the local verify and D26/D27, not `Machine.spawn`.
+
 ## API at a glance
 
 | Call | What it does |
@@ -141,9 +169,9 @@ it is not an error. A sanitizer error would fail the run.
   `detect_leaks=0` is required because QEMU keeps machine-lifetime
   allocations (and D26 keeps a failed CPU). The `makecontext` warning
   is ASan's, not a sanitizer report.
-- **This is not the test gate.** The pytest suite
-  `tests/pyqemu/test_highlevel.py` is the automated gate; the example
-  is a manual, recorded run.
+- **The example is not the test gate.** The pytest suite
+  `tests/pyqemu/test_highlevel.py` is the automated gate (see the Test
+  gate section); the example is a manual, recorded run.
 
 ## References
 

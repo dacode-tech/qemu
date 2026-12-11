@@ -61,7 +61,10 @@ coordinator import the extension (D23).  `Machine.spawn` raises
 `ConstructionError` only for a failure once ``build`` was called; a
 child that fails before (the extension or the build module cannot be
 imported, no firmware directory, an option QEMU refuses) is a
-``pyqemu.LaunchError``.
+``pyqemu.LaunchError``.  A child that exits on its own after its ready
+report, before the coordinator's QMP connect (a guest that shuts the
+machine down immediately), is reaped and reported as
+``pyqemu.MachineExited``.
 
 Machine properties are read freely; only the `WRITABLE_PROPS`
 allowlist is written, through ``props=`` before the hook (D27).
@@ -111,6 +114,13 @@ _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
 _LOCAL_OPTS = ('datadir', 'ram_size', 'props')
 _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
                              'shutdown_timeout')
+# Seconds to let a child that failed the QMP connect finish exiting
+# before it is classified as an exit rather than a launch failure.  A
+# child that sent its ready report and then shut down is running
+# qemu_cleanup(), not a full boot; this is the same one-second grace
+# MachineProcess uses for a broken QMP link.  It stays short so a
+# genuinely unresponsive child is reported quickly.
+_EXIT_GRACE = 1.0
 # object_property_add_str() says "string", the qdev string property "str"
 _STR_TYPES = ('str', 'string')
 _INT_TYPES = ('int', 'int8', 'int16', 'int32', 'int64')
@@ -1435,7 +1445,11 @@ class Machine:
         inside it, D26) raises `ConstructionError` once the child has
         exited; a child that fails before build is called (the extension
         or the build module cannot be imported, no datadir, an option
-        QEMU refuses) raises ``pyqemu.LaunchError``.
+        QEMU refuses) raises ``pyqemu.LaunchError``.  A child that
+        exits on its own after its ready report, before the QMP
+        connection is up, is reaped and raises ``pyqemu.MachineExited``
+        (a QMP connect failure while the child remains alive through the
+        grace stays a ``LaunchError``).
         """
         return SpawnedMachine(target, build, opts)
 
@@ -1615,7 +1629,13 @@ class SpawnedMachine:
         proc = self._proc
         assert proc is not None
         # connect() has no timeout of its own
-        watchdog = threading.Timer(self._launch_timeout, proc.kill)
+        killed = threading.Event()
+
+        def on_timeout() -> None:
+            killed.set()
+            proc.kill()
+
+        watchdog = threading.Timer(self._launch_timeout, on_timeout)
         watchdog.daemon = True
         watchdog.start()
         try:
@@ -1623,7 +1643,24 @@ class SpawnedMachine:
             qmp.settimeout(self._launch_timeout)
         except BaseException as exc:
             _close_qmp(qmp)
-            self.kill()
+            watchdog.cancel()
+            watchdog.join()
+            # The child reported ready already, so a connect failure
+            # while it exits on its own (a guest that shut the machine
+            # down) is a typed exit, not a launch failure.  The grace
+            # covers a child still in qemu_cleanup(); a connect failure
+            # while the child remains alive through the grace, or one
+            # the watchdog ended, stays a LaunchError.
+            try:
+                if not killed.is_set() and self._reap(_EXIT_GRACE):
+                    raise MachineExited(
+                        f'the machine child exited with {self._exitcode} '
+                        f'before the QMP connect', self._exitcode,
+                        self._output) from exc
+            finally:
+                # _reap() has already killed or reaped the child on the
+                # normal paths; this only covers an interrupt during it.
+                self.kill()
             raise LaunchError(f'QMP connect failed: {exc}', self._exitcode,
                               'pyqemu.board child', self._output) from exc
         finally:

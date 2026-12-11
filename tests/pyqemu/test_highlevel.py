@@ -26,8 +26,10 @@
 import glob
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -569,6 +571,14 @@ def spawn(build, **opts):
                                  **opts)
 
 
+def read_reset_probe(p):
+    """The PL011 IBRD over HMP (QMP xp): 5 after the guest set it, 0
+    after a system reset cleared it."""
+    out = p.qmp('human-monitor-command',
+                **{'command-line': f'xp /1xw {hb.UART_BASE + 0x24:#x}'})
+    return int(out.rsplit(':', 1)[1], 16)
+
+
 def test_spawn():
     ConstructionError = board().ConstructionError
     with spawn('highlevel_build:spin') as p:
@@ -601,13 +611,31 @@ def test_spawn():
 
     with pytest.raises(ValueError):
         spawn('highlevel_build:spin', props={'dumpdtb': 'x'})
-    with spawn('highlevel_build:spin',
+    with spawn('highlevel_build:reset_probe',
                props={'phandle-start': 0x3000}) as p:
         assert p.qmp('qom-get', path='/machine',
                      property='phandle-start') == 0x3000
-        # the running-VM reset request path, through QMP system_reset
+        # U121: the running-VM reset request path, through QMP
+        # system_reset.  The guest sets the PL011 IBRD once (a RAM flag
+        # stops it doing so again); the reset clears the device but not
+        # RAM, so the register stays at its reset value afterwards.
+        deadline = time.monotonic() + 5
+        while read_reset_probe(p) != 0x5:
+            assert time.monotonic() < deadline, \
+                'the guest did not set the PL011 IBRD'
+            time.sleep(0.02)
         p.qmp('system_reset')
         assert p.qmp('query-status')['status'] == 'running'
+        deadline = time.monotonic() + 5
+        while read_reset_probe(p) != 0:
+            assert time.monotonic() < deadline, \
+                'QMP system_reset did not reset the PL011'
+            time.sleep(0.02)
+        # Let the rebooted guest run: the RAM flag must stop it from
+        # writing IBRD again, so a settled read still sees the reset
+        # value (a test that merely saw 0 before the reboot fails here).
+        time.sleep(0.05)
+        assert read_reset_probe(p) == 0
     assert p.exitcode == 0
 
     with pytest.raises(ValueError):
@@ -663,6 +691,140 @@ def test_spawn_report_errors():
         finally:
             os.close(r)
             os.close(w)
+
+
+def test_spawn_report_eof():
+    # U121: a child that exits without a report closes its pipe; the
+    # read sees EOF and returns None.  (test_spawn_report_errors' None
+    # case keeps the writer open, so it is a timeout, not EOF.)
+    b = board()
+    sm = object.__new__(b.SpawnedMachine)
+    sm._launch_timeout = 5.0  # pylint: disable=protected-access
+    r, w = os.pipe()
+    os.close(w)
+    try:
+        assert sm._read_report(r) is None  # pylint: disable=protected-access
+    finally:
+        os.close(r)
+
+
+def test_spawn_exited_before_qmp():
+    # U121: a child that shuts down between its ready report and the
+    # coordinator's QMP connect is MachineExited, not LaunchError.  A
+    # socket whose peer is gone and a fake process that has exited
+    # stand in for the race; the exited child is reaped, not killed.
+    b = board()
+
+    class Exited:
+        pid = 4242
+        returncode = 0
+        killed = False
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.killed = True
+
+    proc = Exited()
+    sm = object.__new__(b.SpawnedMachine)
+    sm._proc = proc                # pylint: disable=protected-access
+    sm._qmp = None                 # pylint: disable=protected-access
+    sm._stderr = None              # pylint: disable=protected-access
+    sm._output = None              # pylint: disable=protected-access
+    sm._exitcode = None            # pylint: disable=protected-access
+    sm._launch_timeout = 5.0       # pylint: disable=protected-access
+    sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
+    sock, peer = socket.socketpair()
+    peer.close()
+    try:
+        with pytest.raises(b.MachineExited) as info:
+            sm._connect(sock)  # pylint: disable=protected-access
+    finally:
+        sock.close()
+    assert info.value.exitcode == 0
+    assert sm.exitcode == 0
+    assert not proc.killed
+
+
+def test_spawn_qmp_connect_alive(monkeypatch):
+    # U121: a QMP connect failure while the child is alive stays a
+    # LaunchError, and the child is killed and reaped.
+    b = board()
+
+    class Alive:
+        pid = 4243
+        returncode = -9
+        killed = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired('child', timeout)
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+
+    proc = Alive()
+    sm = object.__new__(b.SpawnedMachine)
+    sm._proc = proc                # pylint: disable=protected-access
+    sm._qmp = None                 # pylint: disable=protected-access
+    sm._stderr = None              # pylint: disable=protected-access
+    sm._output = None              # pylint: disable=protected-access
+    sm._exitcode = None            # pylint: disable=protected-access
+    sm._launch_timeout = 5.0       # pylint: disable=protected-access
+    sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
+    monkeypatch.setattr(b, '_EXIT_GRACE', 0.05)
+    sock, peer = socket.socketpair()
+    peer.close()
+    try:
+        with pytest.raises(b.LaunchError) as info:
+            sm._connect(sock)  # pylint: disable=protected-access
+    finally:
+        sock.close()
+    assert info.value.exitcode == -9
+    assert proc.killed
+
+
+def test_spawn_exit_before_report():
+    # U121: a child that exits without writing any report closes the
+    # pipe; _start reaps it and raises LaunchError ("before it was
+    # ready"), not MachineExited (which needs the ready report).
+    b = board()
+    with pytest.raises(b.LaunchError) as info:
+        spawn('highlevel_build:exit_before_report')
+    assert info.value.exitcode == 0
+    assert 'before it was ready' in str(info.value)
+
+
+def test_spawn_system_off():
+    # U121, end to end: a guest that shuts down immediately may exit
+    # before (spawn raises MachineExited) or just after the QMP connect
+    # (the first command raises it); both are typed exits, exit 0.
+    b = board()
+    try:
+        p = spawn('highlevel_build:system_off')
+    except b.MachineExited as exc:
+        assert exc.exitcode == 0
+        return
+    with p:
+        deadline = time.monotonic() + 5
+        try:
+            while p.qmp('query-status')['status'] != 'shutdown':
+                assert time.monotonic() < deadline, \
+                    'the guest did not shut down'
+                time.sleep(0.02)
+        except b.MachineExited:
+            # The link broke while the child was still in qemu_cleanup();
+            # close() reaps it and the exit status is what matters.
+            pass
+    assert p.exitcode == 0
 
 
 def test_devices():
