@@ -470,6 +470,18 @@ declared locally, and `Imported 3` applies only outside the scope
 (`qemu:U102`, fork `cf0393d`; before, the import had no parent and the
 header failed). A repeated forward of a type already imported from a
 standard header stays shadowing-filtered and keeps its import.
+A standard-library import declared in a parsed non-main header is
+cimported from that header's own pxd, which needs its module path.
+When the header has none (`-r -w` on a file outside every `-P`),
+`import_strings` writes the `libc`/`libcpp` cimport file mode writes
+(D15), so a typedef's underlying type, a struct field or a variable
+naming the type resolves; the direct extern parameter loaded without
+it and is unchanged in shape. The fallback is skipped when the
+namespace already declares the name (a forward such as the U54
+closure's `Forward_Decl 2.2` alias): declared or cimported, never
+both (`qemu:U103`, fork `7f2c169`; before, no import was written and
+the cimport failed with `'sig_atomic_t' is not a type identifier`).
+It is an import-layer rule: no collector decision changes.
 
 U60 (fork `0adfa56`) applies the cycle rule at the Finish site too:
 `classify_finish` skips the `Forward_Decl 2.2` underlying alias when

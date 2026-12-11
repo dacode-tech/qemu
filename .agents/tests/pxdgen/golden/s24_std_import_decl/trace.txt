@@ -1,0 +1,7 @@
+ROOT TYPEDEF_DECL counter_t @FIXTURES@/s24_std_import_decl/mod/main.h:15:22
+IMP Import_1.5 new TYPEDEF_DECL sig_atomic_t @FIXTURES@/s24_std_import_decl/mod/../ext.h:6:13
+ROOT STRUCT_DECL S24Holder @FIXTURES@/s24_std_import_decl/mod/main.h:16:16
+ROOT TYPEDEF_DECL S24Holder @FIXTURES@/s24_std_import_decl/mod/main.h:18:3
+ROOT VAR_DECL s24_flag @FIXTURES@/s24_std_import_decl/mod/main.h:19:21
+ROOT FUNCTION_DECL s24_get @FIXTURES@/s24_std_import_decl/mod/main.h:20:11
+ROOT FUNCTION_DECL s24_set @FIXTURES@/s24_std_import_decl/mod/main.h:21:6

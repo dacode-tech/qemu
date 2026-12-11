@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "cf0393d",
+    "pxdgen_head": "7f2c169",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "dca99d1e0adab32a01d5daf74d566f31c34165816d7cc2ba51886bd38a437ee6",
+    "pxdgen_cursors_sha256": "da365fff5ba30e02d77739980d066f17ffddf39bcbcb8c8eabd32c2825e13928",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -230,6 +230,16 @@
                 {"type": "contains", "pattern": "    ctypedef int sig_atomic_t\n", "why": "U102: the main header's typedef is its own declaration"},
                 {"type": "contains", "pattern": "    int s23_use_tm(tm*)\n", "why": "U102: the prototype names the local tm"},
                 {"type": "absent", "pattern": "cimport", "why": "U102: no libc import for a name the main header declares itself"},
-                {"type": "stub", "pyx": "s23_std_named_decl/use_std_named.pyx", "why": "U102: the local sig_atomic_t cythonizes and C-compiles against main.h (tm is not named: qemu:U92)"}]}
+                {"type": "stub", "pyx": "s23_std_named_decl/use_std_named.pyx", "why": "U102: the local sig_atomic_t cythonizes and C-compiles against main.h (tm is not named: qemu:U92)"}]},
+    {"id": "s24_std_import_decl", "synthetic": "s24_std_import_decl/mod/main.h",
+     "args": ["-r", "-w", "@CASE@/../ext.h"],
+     "why": "U103: ext.h is parsed but outside every search path (the case dir is mod/), so its standard-library name sig_atomic_t has no pxd to be cimported from; the main header names it in a typedef's underlying type, a struct field and a variable, positions Cython resolves. File mode cimports it from libc and D15 makes a -r/-w run declare what file mode declares, so the import is the libc one; before the fix no import was written and the cimport failed ('sig_atomic_t' is not a type identifier)",
+     "checks": [{"type": "contains", "pattern": "from libc.signal cimport sig_atomic_t as sig_atomic_t\n", "why": "U103: the libc cimport file mode writes (was no import)"},
+                {"type": "contains", "pattern": "    ctypedef sig_atomic_t counter_t\n", "why": "U103: the typedef-underlying position"},
+                {"type": "contains", "pattern": "    ctypedef struct S24Holder:\n        sig_atomic_t x\n", "why": "U103: the struct-field position"},
+                {"type": "contains", "pattern": "    extern sig_atomic_t s24_flag\n", "why": "U103: the variable position"},
+                {"type": "contains", "pattern": "    void s24_set(sig_atomic_t)\n", "why": "U103: the direct parameter control, loadable before the fix, kept"},
+                {"type": "absent", "pattern": "ctypedef int sig_atomic_t", "why": "U103: declared or cimported, never both (the s19/s20 closure shapes keep their local ctypedef and get no cimport)"},
+                {"type": "stub", "pyx": "s24_std_import_decl/use_std_import_decl.pyx", "why": "U103: the typedef, the field and the variable cythonize and C-compile against main.h"}]}
   ]
 }

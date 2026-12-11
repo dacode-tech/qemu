@@ -1,0 +1,32 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s24_std_import_decl/mod",
+  "-P",
+  "@FIXTURES@/s24_std_import_decl/mod",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-r",
+  "-w",
+  "@FIXTURES@/s24_std_import_decl/mod/../ext.h",
+  "-o",
+  "@SCRATCH@/work/s24_std_import_decl/out",
+  "@FIXTURES@/s24_std_import_decl/mod/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "0adb4c6190473f77ab7d6679fb5d34e1693ded5b9915b4bec7a71b9c348140ae"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 1,
+ "trace_sha256": "20fffd8716d779c848ec26414840ee1a0256f79175bb94b152f326ff4c79449e"
+}
