@@ -426,6 +426,34 @@ On sign-off: U17 implements `WRITABLE_PROPS`/`_check_writable`, records
 the list in `high-level-api.md` §9 and tests that `dumpdtb` raises
 without exiting.
 
+## D28 — U117 ROM-overlap exit: propagate the failure
+Store: qemu:D28
+Signed: 2026-12-11, user; amended by D29
+Resolution: Option 1. Propagate the ROM-overlap failure through
+`qmp_x_exit_preconfig()`: `qdev_machine_creation_done()` takes
+`Error **` and returns `bool`, sets a summary error instead of
+`exit(1)`, and `qemu_machine_creation_done()` propagates it. The pyqemu
+driver's post-call Error check raises `QEMUError`; stock QEMU keeps the
+fatal exit via `error_fatal`. D29 splits the caller so the stock QMP
+path stays fatal.
+On sign-off: U117 implements the Error propagation and the
+overlapping-loader test, heavy roster.
+
+## D29 — Stock x-exit-preconfig stays fatal on a post-ready failure
+Store: qemu:D29
+Signed: 2026-12-11, user
+Resolution: Option 1. Split the entry point: add
+`bool qemu_exit_preconfig(Error **errp)` in `system/vl.c` (declared in
+`include/system/system.h`) holding the old body. `qmp_x_exit_preconfig()`
+keeps the phase check and stays fatal on a failure after machine
+creation started (report + `exit(1)`); a call after initialization
+returns a plain QMP error. The pyqemu driver calls the returning helper
+and raises. The cgs `!ready` error returns false instead of `exit(1)`
+so its message survives the wrapper, and the half-built machine refuses
+run/reset/cold reset.
+On sign-off: U117 adds the split, the driver call, the guard and the
+tests; heavy roster and dual review.
+
 Format for a signed decision:
 
 ```
