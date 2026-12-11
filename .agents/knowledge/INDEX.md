@@ -64,9 +64,16 @@
 | Doc | Covers |
 |---|---|
 | [`qemu-build-and-test`](workflows/qemu-build-and-test.md) | Find the build tree, checkpatch, scoped tests, sanitizers |
+| [`high-level-api`](workflows/high-level-api.md) | Build, inspect and close a machine with `pyqemu.board`; runnable example and recorded output |
 | [`pxdgen`](workflows/pxdgen.md) | Configure and run `ninja pxdgen`, generated trees, manifests, deviation policy, verification |
 | [`parallel-worktrees`](workflows/parallel-worktrees.md) | Up to four implementer worktrees per wave, integration, cleanup |
 | [`task-tracking`](workflows/task-tracking.md) | Store nodes, verify/evidence, sweep, handover, local commit |
+
+## Examples
+
+| Example | Covers |
+|---|---|
+| [`highlevel_example.py`](../../tests/pyqemu/highlevel_example.py) | U20 runnable high-level API example: machine, devices, reset, inspect, close; output recorded in [`high-level-api`](workflows/high-level-api.md) |
 
 ## Records
 

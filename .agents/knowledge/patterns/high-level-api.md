@@ -7,15 +7,19 @@ boundary), D1 (isolation), D4 (callbacks), D20/D25 (M1 hook), D17/D23
 implementation notes added 2026-12-10 (section 9); U19 error classes,
 child fault mapping and post-cleanup guard added 2026-12-10 (sections 4
 and 9); U18 Device/Bus/Clock and the U127 reference resolution added
-2026-12-11 (sections 2, 4 and 9).
+2026-12-11 (sections 2, 4 and 9); U20 usage guide and runnable example
+added 2026-12-11 (`workflows/high-level-api.md`,
+`tests/pyqemu/highlevel_example.py`).
 
 ## When to use
 
-Before U17-U20 and U112 write any code, and before any change to the
+Before U17-U19 and U112 write any code, and before any change to the
 D20/M1 generic machine or its construction hook. It fixes the object
 model, the ownership/error/lifetime rules and the hook's phase and lock
 context. Q1-Q8 were resolved 2026-12-10 (section 8); nothing here
-re-opens a signed decision.
+re-opens a signed decision. For a usage walkthrough with a runnable
+example and its recorded output, see
+[`workflows/high-level-api.md`](../workflows/high-level-api.md).
 
 ## 1. Scope, layering, non-goals
 
@@ -392,7 +396,7 @@ coordinator stay extension-free; the spawned child imports
 | U17 | public `Machine` (local + spawn), `CPU`, `Memory`, wrapping U16's driver and owning P5-P8; D26/D27 | stored verify: create, read PC, reset, close under ASan/UBSan (`pyqemu-highlevel-<target>` in the meson suite; `tests/pyqemu/test_highlevel.py`) |
 | U18 | `Device`, `Bus`, props, attach/destroy (and `Clock`, Q2); landed at `12e445a5bf` | device props, typed unknown property, device/clock lifecycle under ASan/UBSan; U127 refcount 1->2->1 |
 | U19 | error classes, registry/close, post-cleanup guard | invalid property, failed realize, teardown under ASan/UBSan |
-| U20 | doc + runnable example, index link | example output recorded |
+| U20 | usage guide `workflows/high-level-api.md` and `tests/pyqemu/highlevel_example.py`, index link | example output recorded 2026-12-11 |
 | U112 | positive path of every U13 L3 call inside the hook | one ASan/UBSan test per stored verify |
 
 U17 needed `include/hw/core/cpu.h`, `include/system/system.h`,
@@ -624,6 +628,8 @@ include them.
 ## References
 
 - `.agents/decisions.md` — D1, D4, D8, D11, D17, D20, D23, D25
+- [`high-level-api` usage guide](../workflows/high-level-api.md) — U20
+  runnable example and recorded output
 - [`binding-boundary.md`](binding-boundary.md) — layers, L3 surface
   (`:81-88`), process model, wrapper rules (`:215-227`)
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — stage 3,
