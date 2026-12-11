@@ -290,3 +290,121 @@ print(json.dumps(out))
         'ref': 'RuntimeError',
         'construct_after': True,
     }
+
+
+def test_l3_construction_wrappers():
+    # U112, re-scoped after U18: the positive path of the L3 helpers
+    # the high-level tests do not exercise.  test_highlevel.py's
+    # test_devices and test_device_destroy cover qdev_new, realize and
+    # unrealize, sysbus MMIO/IRQ, GPIO-in, clock connection and the
+    # teardown; test_construction_rules covers
+    # create_unimplemented_device.  Here the qdev_prop_set_* family
+    # (only its no-BQL guard was tested), a named input GPIO, an output
+    # clock and a device input clock run under a constructed machine,
+    # with the wrapper-side errors.
+    out = run_child(r'''
+import os
+datadir = os.path.join(os.path.dirname(os.path.abspath(os.getcwd())),
+                       'pc-bios')
+
+
+def error(fn, *args):
+    try:
+        fn(*args)
+    except Exception as e:
+        return type(e).__name__
+    return 'ok'
+
+
+def build(c):
+    hook = {}
+    # One property of the matching type per setter.
+    dev = m.qdev_new('pl011')
+    m.qdev_prop_set_bit(dev, 'migrate-clk', False)
+    hook['bit'] = m.object_property_get_bool(dev, 'migrate-clk')
+    m.object_unref(dev)
+
+    dev = m.qdev_new('tmp105')
+    m.qdev_prop_set_uint8(dev, 'address', 0x48)
+    hook['uint8'] = m.object_property_get_int(dev, 'address')
+    m.object_unref(dev)
+
+    dev = m.qdev_new('virtio-blk-device')
+    m.qdev_prop_set_uint16(dev, 'num-queues', 2)
+    hook['uint16'] = m.object_property_get_int(dev, 'num-queues')
+    m.object_unref(dev)
+
+    dev = m.qdev_new('virtio-rng-device')
+    m.qdev_prop_set_uint32(dev, 'period', 5000)
+    hook['uint32'] = m.object_property_get_int(dev, 'period')
+    hook['prop_missing'] = error(m.qdev_prop_set_uint32, dev, 'nope', 1)
+    m.object_unref(dev)
+
+    dev = m.qdev_new('virtio-net-device')
+    m.qdev_prop_set_int32(dev, 'x-txburst', -1)
+    hook['int32'] = m.object_property_get_int(dev, 'x-txburst')
+    m.object_unref(dev)
+
+    dev = m.qdev_new('unimplemented-device')
+    m.qdev_prop_set_uint64(dev, 'size', 0x2000)
+    m.qdev_prop_set_string(dev, 'name', 'u2')
+    hook['uint64'] = m.object_property_get_int(dev, 'size')
+    hook['string'] = m.object_property_get_str(dev, 'name')
+    m.object_unref(dev)
+
+    # A named input GPIO and an output clock.
+    dev = m.qdev_new('gpio-pwr')
+    line = m.qdev_get_gpio_in_named(dev, 'reset', 0)
+    hook['gpio_in_named'] = m.object_get_typename(line)
+    m.object_unref(line)
+    hook['gpio_name'] = error(m.qdev_get_gpio_in_named, dev, 'nope', 0)
+    hook['gpio_index'] = error(m.qdev_get_gpio_in_named, dev, 'reset', 1)
+    m.object_unref(dev)
+
+    dev = m.qdev_new('stm32l4x5-rcc')
+    clk = m.qdev_get_clock_out(dev, 'cortex-refclk-out')
+    hook['clock_out'] = m.object_get_typename(clk)
+    m.object_unref(clk)
+    hook['clock_input_as_out'] = error(m.qdev_get_clock_out, dev, 'hse')
+    m.object_unref(dev)
+
+    # An input clock connected to a machine-owned source.
+    dev = m.qdev_new('cmsdk-apb-timer')
+    mach = c.machine
+    src = m.clock_new(mach, 'src')
+    m.clock_set_hz(src, 1000)
+    m.qdev_connect_clock_in(dev, 'pclk', src)
+    inp = m.qdev_get_clock_in(dev, 'pclk')
+    hook['clock_in'] = [m.clock_has_source(inp), m.clock_get_hz(inp)]
+    m.object_unref(inp)
+    m.object_unref(src)
+    m.object_unref(dev)
+    m.object_unref(mach)
+    out['hook'] = hook
+
+
+c = m._Construction(build, datadir)
+c.construct()
+out['state'] = c.state
+c.close()
+print(json.dumps(out))
+''')
+    assert out == {
+        'hook': {
+            'bit': False,
+            'uint8': 0x48,
+            'uint16': 2,
+            'uint32': 5000,
+            'prop_missing': 'QEMUError',
+            'int32': -1,
+            'uint64': 0x2000,
+            'string': 'u2',
+            'gpio_in_named': 'irq',
+            'gpio_name': 'IndexError',
+            'gpio_index': 'IndexError',
+            'clock_out': 'clock',
+            'clock_input_as_out': 'KeyError',
+            'clock_in': [True, 1000],
+        },
+        'state': 'built',
+    }
