@@ -592,9 +592,9 @@ weakref; revisit it with U75 (in-process multi-machine). `usize` has no
 arm-softmmu device that exercises it; array (`list`) properties are
 unsupported. Run `ninja` before the standalone pytest: pxdgen
 regenerates and relinks the extension, and a concurrent pytest sees a
-short `.so`. `add_cpu` twice aborts in `tcg_register_thread()`
-(`tcg/tcg.c:1291`), and `_NAME` accepts a trailing newline (`$` rather
-than `\Z`); both are U17/U18 follow-ups, not fixed here.
+short `.so`. `add_cpu` twice raises `RuntimeError` (U133,
+`test_add_cpu_twice`); `_NAME` still accepts a trailing newline (`$`
+rather than `\Z`, U134).
 
 ## Pitfalls
 
