@@ -83,7 +83,9 @@ plus a thin C shim. It does **not** expose high-level Machine/Object
 classes; those are D8/U16+. The first U12 module cimports
 `qom.object`, `qemu.typedefs`, `qapi.error` and the glib tree. It
 avoids `boards.h`, `target/arm/cpu.h` and `memory.h` until F4/F5/F6
-close (the contract's first-binding reach). The L3 construction surface
+close (the contract's first-binding reach). F4 closed in `qemu:U118`
+(`hw/core/cpu.h` cimported) and F6 in `qemu:U119` (`system/memory.h`
+cimported); `target/arm/cpu.h` (F5) is still not cimported. The L3 construction surface
 (qdev/sysbus/irq/clock/chardev/`unimp`) is added by U13 and U5's M1
 hook, not by U12.
 

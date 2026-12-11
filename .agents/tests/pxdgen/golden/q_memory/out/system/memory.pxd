@@ -9,7 +9,7 @@ cdef extern from "system/memory.h":
     ctypedef struct Range:
         pass
     # ctypedef Range Range
-    ctypedef __int128 __int128_t
+    ctypedef long long __int128_t
     ctypedef __int128_t Int128
     # ctypedef FlatView FlatView
     ctypedef unsigned long __uint64_t

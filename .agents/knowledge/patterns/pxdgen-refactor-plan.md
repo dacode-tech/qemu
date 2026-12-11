@@ -325,7 +325,16 @@ U8 fixes after the stages:
   (`NVDIMMState`, `ArchCPU.struct`).
 - **F5** anonymous records: `is_anonymous()` naming/hoisting; never
   `Type.spelling` `unnamed at <abs path>`.
-- **F6** `__int128`/host-ABI mapping.
+- **F6** `__int128`/host-ABI mapping. Done for 128-bit integers
+  (`qemu:U119`, fork `8d3c2fc`): a typedef whose underlying type is
+  `__int128`/`unsigned __int128` (the builtin `__int128_t` behind
+  `Int128`, or a header's own typedef) renders as `ctypedef long long`/
+  `ctypedef unsigned long long`, the generated C still naming the
+  typedef; the keyword without a typedef is rejected (commented out;
+  K&R, `_Atomic` and `__typeof__` positions since `3a0eb16`). Mixed
+  arithmetic with a 64-bit operand needs a cast to the 128-bit typedef
+  (contract §7). `q_memory` cimports; other host-ABI types are
+  unchanged.
 - **F7** prototype-scope tags opaque, or the `-i` context documented;
   U53: `-i qemu/mem-reentrancy.h` is sufficient for `main-loop.h`, and
   `-icpu.h` is not needed. Done (`qemu:U87`, fork `a8c12f0`): a record

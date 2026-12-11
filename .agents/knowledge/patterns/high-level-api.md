@@ -492,9 +492,12 @@ cimported. `hw/core/cpu.h` was hand-declared until `qemu:U118`: pxdgen
 rendered the `CPUState` member `struct kvm_dirty_gfn *kvm_dirty_gfns` as
 `CPUState.kvm_dirty_gfn*` (F4), which Cython rejects. Since fork
 `40a52d0` the header is in the manifest (class `common`) and
-`_qemu.pyx` cimports `hw.core.cpu`. Hand-declared still:
-`system/memory.h` (generated, but its pxd does not
-compile: `Int128` becomes `__int128`), the `RunState`/`ShutdownCause`
+`_qemu.pyx` cimports `hw.core.cpu`. `system/memory.h` was hand-declared
+until `qemu:U119`: pxdgen rendered the builtin `__int128_t` behind
+`Int128` as `ctypedef __int128 __int128_t`, which Cython rejects (F6).
+Since fork `8d3c2fc` it is `ctypedef long long __int128_t` and
+`_qemu.pyx` cimports `system.memory` (`memory.address_space_read`/
+`_write` need no C-name alias). Hand-declared still: the `RunState`/`ShutdownCause`
 values (the QAPI header is generated; pxdgen declares the enums opaque),
 `MEMTXATTRS_UNSPECIFIED`/`MEMTX_OK`, and `PyEval_SaveThread`/
 `PyEval_RestoreThread`: `run()` releases the GIL by hand around the

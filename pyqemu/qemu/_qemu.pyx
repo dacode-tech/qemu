@@ -146,6 +146,7 @@ cimport hw.core.qdev_clock as qdev_clock
 cimport hw.core.sysbus as sysbus
 cimport hw.misc.unimp as unimp
 cimport system.address_spaces as address_spaces
+cimport system.memory as memory
 cimport system.reset as reset
 cimport system.runstate as runstate
 from system.system cimport (qemu_cleanup, qemu_exit_preconfig, qemu_init,
@@ -153,33 +154,6 @@ from system.system cimport (qemu_cleanup, qemu_exit_preconfig, qemu_init,
 
 cdef extern from "pyqemu-target.h":
     const char *pyqemu_select_target(Error **errp)
-
-# Hand-declared: system/memory.h is generated, but its pxd does not
-# compile (pxdgen renders Int128 as "__int128", not a Cython type), so
-# it is not cimported (the first-binding reach of binding-boundary.md).
-# Only what the memory wrappers use is declared.
-cdef extern from "system/memory.h":
-    ctypedef uint64_t hwaddr
-    ctypedef uint32_t MemTxResult
-    ctypedef struct MemTxAttrs:
-        pass
-    ctypedef struct AddressSpace:
-        pass
-    ctypedef struct MemoryRegion:
-        bint ram
-        qom.Object *owner
-        MemoryRegion *container
-        hwaddr addr
-    uint64_t memory_region_size(MemoryRegion *mr)
-    const char *memory_region_name(const MemoryRegion *mr)
-    void memory_region_del_subregion(MemoryRegion *mr,
-                                     MemoryRegion *subregion)
-    MemTxResult address_space_read_c "address_space_read"(
-        AddressSpace *as_, hwaddr addr, MemTxAttrs attrs, void *buf,
-        hwaddr len)
-    MemTxResult address_space_write_c "address_space_write"(
-        AddressSpace *as_, hwaddr addr, MemTxAttrs attrs, const void *buf,
-        hwaddr len)
 
 # The pyqemu-board machine type and its construction hook (D20, M1),
 # from the shared core (pyqemu-board.c).
@@ -196,10 +170,11 @@ cdef extern from "pyqemu-board.h":
     void pyqemu_board_error(Error **errp, const char *msg)
     c_bool pyqemu_board_overlap(uint64_t base, uint64_t size,
                                 const char **name)
-    MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
-                                       uint64_t base, uint64_t size,
-                                       Error **errp)
-    MemoryRegion *pyqemu_board_ram(MachineState *ms)
+    memory.MemoryRegion *pyqemu_board_add_ram(MachineState *ms,
+                                              const char *name,
+                                              uint64_t base, uint64_t size,
+                                              Error **errp)
+    memory.MemoryRegion *pyqemu_board_ram(MachineState *ms)
 
 # Hand-declared: the generated QAPI headers and glib's string functions
 # are not in the generated trees.
@@ -218,7 +193,7 @@ cdef extern from "qapi/qapi-types-run-state.h":
 
 # Macros of exec/memattrs.h that the generated tree does not declare.
 cdef extern from "exec/memattrs.h":
-    MemTxAttrs MEMTXATTRS_UNSPECIFIED
+    memory.MemTxAttrs MEMTXATTRS_UNSPECIFIED
     enum:
         MEMTX_OK
 
@@ -1038,12 +1013,12 @@ cdef sysbus.SysBusDevice *_get_mmio(ObjectHandle dev, int n,
     """
     _check_machine(what)
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
-    cdef MemoryRegion *mr
+    cdef memory.MemoryRegion *mr
     if n < 0 or not sysbus.sysbus_has_mmio(s, n):
         raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
     if address_spaces.get_system_memory() == NULL:
         raise RuntimeError(f'{what} needs the system memory')
-    mr = <MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    mr = <memory.MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
     if mr.container != NULL and s.mmio[n].addr == <sysbus.hwaddr>-1:
         raise ValueError(f'MMIO region {n} of {object_get_typename(dev)} '
                          f'is mapped in another container')
@@ -1219,16 +1194,16 @@ def sysbus_mmio_info(ObjectHandle dev not None, int n):
     """
     _check_bql('sysbus_mmio_info()')
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
-    cdef MemoryRegion *mr
-    cdef MemoryRegion *sysmem
+    cdef memory.MemoryRegion *mr
+    cdef memory.MemoryRegion *sysmem
     if n < 0 or not sysbus.sysbus_has_mmio(s, n):
         raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
-    mr = <MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
-    sysmem = <MemoryRegion *>address_spaces.get_system_memory()
+    mr = <memory.MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    sysmem = <memory.MemoryRegion *>address_spaces.get_system_memory()
     mapped = (mr.container != NULL and mr.container == sysmem and
               s.mmio[n].addr != <sysbus.hwaddr>-1)
     return {
-        'size': memory_region_size(mr),
+        'size': memory.memory_region_size(mr),
         'mapped': mapped,
         'addr': mr.addr if mapped else None,
         'contained': mr.container != NULL,
@@ -1244,16 +1219,16 @@ def _sysbus_mmio_unmap(ObjectHandle dev not None, int n):
     """
     _check_machine('_sysbus_mmio_unmap()')
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
-    cdef MemoryRegion *mr
-    cdef MemoryRegion *sysmem
+    cdef memory.MemoryRegion *mr
+    cdef memory.MemoryRegion *sysmem
     if n < 0 or not sysbus.sysbus_has_mmio(s, n):
         raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
-    mr = <MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
-    sysmem = <MemoryRegion *>address_spaces.get_system_memory()
+    mr = <memory.MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    sysmem = <memory.MemoryRegion *>address_spaces.get_system_memory()
     if (sysmem == NULL or mr.container != sysmem or
             s.mmio[n].addr == <sysbus.hwaddr>-1):
         return False
-    memory_region_del_subregion(sysmem, mr)
+    memory.memory_region_del_subregion(sysmem, mr)
     s.mmio[n].addr = <sysbus.hwaddr>-1
     return True
 
@@ -1517,20 +1492,20 @@ def _run_main_loop():
     return status
 
 
-cdef MemoryRegion *_region(str path) except NULL:
+cdef memory.MemoryRegion *_region(str path) except NULL:
     """The region at the canonical QOM path path (borrowed), or raise."""
     cdef qom.Object *o = qom.object_resolve_path_type(path.encode(),
                                                       TYPE_MEMORY_REGION,
                                                       NULL)
     if o == NULL:
         raise KeyError(f'no memory region at {path!r}')
-    return <MemoryRegion *>o
+    return <memory.MemoryRegion *>o
 
 
-cdef str _region_path(MemoryRegion *mr):
+cdef str _region_path(memory.MemoryRegion *mr):
     cdef char *path = qom.object_get_canonical_path(<qom.Object *>mr)
     if path == NULL:
-        raise ValueError(f'the region {memory_region_name(mr)} is '
+        raise ValueError(f'the region {memory.memory_region_name(mr)} is '
                          f'not in the QOM tree')
     try:
         return path.decode()
@@ -1541,7 +1516,7 @@ cdef str _region_path(MemoryRegion *mr):
 def system_memory_path():
     """The canonical QOM path of the system memory container."""
     _check_machine('system_memory_path()')
-    return _region_path(<MemoryRegion *>
+    return _region_path(<memory.MemoryRegion *>
                         address_spaces.get_system_memory())
 
 
@@ -1554,7 +1529,7 @@ def memory_region_ref(str path):
     _check_bql('memory_region_ref()')
     # mr->owner, as memory_region_ref() itself; memory_region_owner()
     # returns the QOM parent, a container for an ownerless region
-    cdef qom.Object *owner = _region(path).owner
+    cdef qom.Object *owner = <qom.Object *>_region(path).owner
     return None if owner == NULL else _acquire(owner)
 
 
@@ -1564,10 +1539,10 @@ def memory_region_info(str path):
     its container and the container's path (None if it is not mapped).
     """
     _check_bql('memory_region_info()')
-    cdef MemoryRegion *mr = _region(path)
+    cdef memory.MemoryRegion *mr = _region(path)
     return {
-        'name': memory_region_name(mr).decode(),
-        'size': memory_region_size(mr),
+        'name': memory.memory_region_name(mr).decode(),
+        'size': memory.memory_region_size(mr),
         'ram': mr.ram,
         'addr': mr.addr,
         'container': (None if mr.container == NULL
@@ -1608,7 +1583,7 @@ def _board_add_ram(ObjectHandle machine not None, str name, uint64_t base,
     """
     _check_machine('_board_add_ram()')
     cdef Error *err = NULL
-    cdef MemoryRegion *mr = pyqemu_board_add_ram(
+    cdef memory.MemoryRegion *mr = pyqemu_board_add_ram(
         _get_board(machine), name.encode(), base, size, &err)
     if mr == NULL:
         _raise_error(err)
@@ -1618,7 +1593,7 @@ def _board_add_ram(ObjectHandle machine not None, str name, uint64_t base,
 def _board_ram(ObjectHandle machine not None):
     """The canonical QOM path of the machine's -m RAM, or None."""
     _check_machine('_board_ram()')
-    cdef MemoryRegion *mr = pyqemu_board_ram(_get_board(machine))
+    cdef memory.MemoryRegion *mr = pyqemu_board_ram(_get_board(machine))
     return None if mr == NULL else _region_path(mr)
 
 
@@ -1632,13 +1607,13 @@ def address_space_read(uint64_t addr, Py_ssize_t size):
     if size < 0:
         raise ValueError('size must not be negative')
     cdef char *buf = <char *>PyMem_Malloc(size if size else 1)
-    cdef MemTxResult res = MEMTX_OK
+    cdef memory.MemTxResult res = MEMTX_OK
     if buf == NULL:
         raise MemoryError()
     try:
         if size:
-            res = address_space_read_c(
-                <AddressSpace *>&address_spaces.address_space_memory,
+            res = memory.address_space_read(
+                <memory.AddressSpace *>&address_spaces.address_space_memory,
                 addr, MEMTXATTRS_UNSPECIFIED, buf, size)
         return res, buf[:size]
     finally:
@@ -1658,8 +1633,8 @@ def address_space_write(uint64_t addr, data):
     cdef const char *p = b
     if size == 0:
         return MEMTX_OK
-    return address_space_write_c(
-        <AddressSpace *>&address_spaces.address_space_memory,
+    return memory.address_space_write(
+        <memory.AddressSpace *>&address_spaces.address_space_memory,
         addr, MEMTXATTRS_UNSPECIFIED, p, size)
 
 

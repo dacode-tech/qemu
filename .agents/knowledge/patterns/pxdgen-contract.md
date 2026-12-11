@@ -280,8 +280,22 @@ acceptance criterion.
 - Target-dependent headers go into a separate tree or a tagged path, so
   two targets cannot collide on one `.pxd`. **Open choice (f).**
 - Host-ABI types (`__uint64_t`, `__int128`, glib types) are mapped to
-  libc/Cython spellings or rejected with a diagnostic. **Violated**
-  (`__int128` fails the Cython build).
+  libc/Cython spellings or rejected with a diagnostic. **Partially
+  violated.** 128-bit integers are closed by `qemu:U119` (fork
+  `8d3c2fc`): a typedef of `__int128`/`unsigned __int128` renders as a
+  Cython `long long`/`unsigned long long` ctypedef (the C names the
+  typedef, so its size and ABI are the compiler's), and the bare
+  keyword is rejected as a commented-out declaration in every
+  declarator position (fork `3a0eb16` adds K&R function pointers,
+  `_Atomic` and `__typeof__`). The rejection is not yet a stderr
+  diagnostic (`qemu:U141`). `system/memory.h` cimports.
+- The 128-bit mapping is a declaration-layer mapping only. Cython's
+  usual arithmetic conversions treat the typedef as `long long`: an
+  `Int128 x` mixed with an unsigned 64-bit operand (`x + <uint64_t>y`)
+  is typed `uint64_t`, and its Python conversion truncates the 128-bit
+  result C computed (`2**100 + 1` returns 1). When mixing with a
+  64-bit operand, cast it to the 128-bit typedef (`x + <Int128>y`);
+  the fork's `test_int128` pins that idiom with a >64-bit round trip.
 
 ### 8. Diagnostics, stdout and determinism
 
