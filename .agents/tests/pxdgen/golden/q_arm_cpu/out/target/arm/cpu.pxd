@@ -712,6 +712,10 @@ cdef extern from "target/arm/cpu.h":
         uint64_t _unused_csselr1
         uint64_t csselr_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_0:
+        uint64_t _unused_csselr0
+        uint64_t csselr_ns
+        uint64_t _unused_csselr1
+        uint64_t csselr_s
         uint64_t csselr_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_1_0:
         uint64_t _unused_sctlr
@@ -719,6 +723,10 @@ cdef extern from "target/arm/cpu.h":
         uint64_t hsctlr
         uint64_t sctlr_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_1:
+        uint64_t _unused_sctlr
+        uint64_t sctlr_ns
+        uint64_t hsctlr
+        uint64_t sctlr_s
         uint64_t sctlr_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_2_0:
         uint64_t _unused_ttbr0_0
@@ -726,6 +734,10 @@ cdef extern from "target/arm/cpu.h":
         uint64_t _unused_ttbr0_1
         uint64_t ttbr0_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_2:
+        uint64_t _unused_ttbr0_0
+        uint64_t ttbr0_ns
+        uint64_t _unused_ttbr0_1
+        uint64_t ttbr0_s
         uint64_t ttbr0_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_3_0:
         uint64_t _unused_ttbr1_0
@@ -733,6 +745,10 @@ cdef extern from "target/arm/cpu.h":
         uint64_t _unused_ttbr1_1
         uint64_t ttbr1_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_3:
+        uint64_t _unused_ttbr1_0
+        uint64_t ttbr1_ns
+        uint64_t _unused_ttbr1_1
+        uint64_t ttbr1_s
         uint64_t ttbr1_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_4_0:
         uint64_t dacr_ns
@@ -740,20 +756,28 @@ cdef extern from "target/arm/cpu.h":
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_4_1:
         uint64_t dacr32_el2
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_4:
-        pass
+        uint64_t dacr_ns
+        uint64_t dacr_s
+        uint64_t dacr32_el2
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_5_0:
         uint64_t ifsr_ns
         uint64_t ifsr_s
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_5_1:
         uint64_t ifsr32_el2
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_5:
-        pass
+        uint64_t ifsr_ns
+        uint64_t ifsr_s
+        uint64_t ifsr32_el2
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_6_0:
         uint64_t _unused_dfsr
         uint64_t dfsr_ns
         uint64_t hsr
         uint64_t dfsr_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_6:
+        uint64_t _unused_dfsr
+        uint64_t dfsr_ns
+        uint64_t hsr
+        uint64_t dfsr_s
         uint64_t esr_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_7_0:
         uint64_t _unused_far0
@@ -763,6 +787,12 @@ cdef extern from "target/arm/cpu.h":
         uint32_t ifar_s
         uint64_t _unused_far3
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_7:
+        uint64_t _unused_far0
+        uint32_t dfar_ns
+        uint32_t ifar_ns
+        uint32_t dfar_s
+        uint32_t ifar_s
+        uint64_t _unused_far3
         uint64_t far_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_8_0:
         uint64_t _unused_par_0
@@ -770,6 +800,10 @@ cdef extern from "target/arm/cpu.h":
         uint64_t _unused_par_1
         uint64_t par_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_8:
+        uint64_t _unused_par_0
+        uint64_t par_ns
+        uint64_t _unused_par_1
+        uint64_t par_s
         uint64_t par_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_9_0:
         uint64_t _unused_mair_0
@@ -779,6 +813,12 @@ cdef extern from "target/arm/cpu.h":
         uint32_t mair0_s
         uint32_t mair1_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_9:
+        uint64_t _unused_mair_0
+        uint32_t mair0_ns
+        uint32_t mair1_ns
+        uint64_t _unused_mair_1
+        uint32_t mair0_s
+        uint32_t mair1_s
         uint64_t mair_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_10_0:
         uint64_t _unused_vbar
@@ -786,6 +826,10 @@ cdef extern from "target/arm/cpu.h":
         uint64_t hvbar
         uint64_t vbar_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_10:
+        uint64_t _unused_vbar
+        uint64_t vbar_ns
+        uint64_t hvbar
+        uint64_t vbar_s
         uint64_t vbar_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_CPUArchState_0_11:
         uint32_t fcseidr_ns
@@ -796,6 +840,10 @@ cdef extern from "target/arm/cpu.h":
         uint64_t _unused_contextidr_1
         uint64_t contextidr_s
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_12:
+        uint64_t _unused_contextidr_0
+        uint64_t contextidr_ns
+        uint64_t _unused_contextidr_1
+        uint64_t contextidr_s
         uint64_t contextidr_el[4]
     ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_CPUArchState_0_13_0:
         uint64_t tpidrurw_ns
@@ -803,18 +851,42 @@ cdef extern from "target/arm/cpu.h":
         uint64_t htpidr
         uint64_t _tpidr_el3
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_13:
+        uint64_t tpidrurw_ns
+        uint64_t tpidrprw_ns
+        uint64_t htpidr
+        uint64_t _tpidr_el3
         uint64_t tpidr_el[4]
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_14:
         uint64_t tpidruro_ns
         uint64_t tpidrro_el[1]
     ctypedef struct pxdgen_anon_CPUArchState_0:
         uint32_t c0_cpuid
+        uint64_t _unused_csselr0
+        uint64_t csselr_ns
+        uint64_t _unused_csselr1
+        uint64_t csselr_s
+        uint64_t csselr_el[4]
+        uint64_t _unused_sctlr
+        uint64_t sctlr_ns
+        uint64_t hsctlr
+        uint64_t sctlr_s
+        uint64_t sctlr_el[4]
         uint64_t sctlr2_el[4]
         uint64_t vsctlr
         uint64_t cpacr_el1
         uint64_t cptr_el[4]
         uint64_t sder
         uint32_t nsacr
+        uint64_t _unused_ttbr0_0
+        uint64_t ttbr0_ns
+        uint64_t _unused_ttbr0_1
+        uint64_t ttbr0_s
+        uint64_t ttbr0_el[4]
+        uint64_t _unused_ttbr1_0
+        uint64_t ttbr1_ns
+        uint64_t _unused_ttbr1_1
+        uint64_t ttbr1_s
+        uint64_t ttbr1_el[4]
         uint64_t vttbr_el2
         uint64_t vsttbr_el2
         uint64_t tcr_el[4]
@@ -826,14 +898,37 @@ cdef extern from "target/arm/cpu.h":
         uint64_t s2pir_el2
         uint32_t c2_data
         uint32_t c2_insn
+        uint64_t dacr_ns
+        uint64_t dacr_s
+        uint64_t dacr32_el2
         uint32_t pmsav5_data_ap
         uint32_t pmsav5_insn_ap
         uint64_t hcr_el2
         uint64_t hcrx_el2
         uint64_t scr_el3
+        uint64_t ifsr_ns
+        uint64_t ifsr_s
+        uint64_t ifsr32_el2
+        uint64_t _unused_dfsr
+        uint64_t dfsr_ns
+        uint64_t hsr
+        uint64_t dfsr_s
+        uint64_t esr_el[4]
         uint32_t c6_region[8]
+        uint64_t _unused_far0
+        uint32_t dfar_ns
+        uint32_t ifar_ns
+        uint32_t dfar_s
+        uint32_t ifar_s
+        uint64_t _unused_far3
+        uint64_t far_el[4]
         uint64_t hpfar_el2
         uint64_t hstr_el2
+        uint64_t _unused_par_0
+        uint64_t par_ns
+        uint64_t _unused_par_1
+        uint64_t par_s
+        uint64_t par_el[4]
         uint32_t c9_insn
         uint32_t c9_data
         uint64_t c9_pmcr
@@ -842,13 +937,39 @@ cdef extern from "target/arm/cpu.h":
         uint64_t c9_pmuserenr
         uint64_t c9_pmselr
         uint64_t c9_pminten
+        uint64_t _unused_mair_0
+        uint32_t mair0_ns
+        uint32_t mair1_ns
+        uint64_t _unused_mair_1
+        uint32_t mair0_s
+        uint32_t mair1_s
+        uint64_t mair_el[4]
         uint64_t mair2_el[4]
+        uint64_t _unused_vbar
+        uint64_t vbar_ns
+        uint64_t hvbar
+        uint64_t vbar_s
+        uint64_t vbar_el[4]
         uint32_t mvbar
         uint64_t rvbar
+        uint32_t fcseidr_ns
+        uint32_t fcseidr_s
+        uint64_t _unused_contextidr_0
+        uint64_t contextidr_ns
+        uint64_t _unused_contextidr_1
+        uint64_t contextidr_s
+        uint64_t contextidr_el[4]
+        uint64_t tpidrurw_ns
+        uint64_t tpidrprw_ns
+        uint64_t htpidr
+        uint64_t _tpidr_el3
+        uint64_t tpidr_el[4]
         uint64_t tpidr2_el0
         uint64_t tpidrurw_s
         uint64_t tpidrprw_s
         uint64_t tpidruro_s
+        uint64_t tpidruro_ns
+        uint64_t tpidrro_el[1]
         uint64_t c14_cntfrq
         uint64_t c14_cntkctl
         uint64_t cnthctl_el2

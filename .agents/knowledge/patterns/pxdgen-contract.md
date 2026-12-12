@@ -251,8 +251,23 @@ acceptance criterion.
   explicitly as a plain member. Silent width loss is not acceptable for
   register and device state. **Violated.**
 - A C11 anonymous union/struct member must be hoisted into the parent
-  or be marked unsupported. It must not be silently dropped. **Violated**
-  (`FxS.ai`/`af` absent).
+  or be marked unsupported. It must not be silently dropped. **Met**
+  (`qemu:U154`, fork `2afb78c`; U7 `s07_anon_member`, `q_arm_cpu`): its
+  members are declared in the parent's body, in its place, recursively
+  through nested anonymous members, and its `pxdgen_anon_<parent>_<i>`
+  type is still declared. A member whose names would be declared twice
+  in the parent (C rejects a duplicate member; Cython's keyword renaming,
+  `type` -> `_type`, can still collide) is commented out whole under a
+  `# pxdgen: unsupported: anonymous ... member ... not hoisted` note.
+  A C++ anonymous union or struct member is not hoisted; it is out of
+  the C11 contract (`qemu:U156`). Before, `FxS.ai`/`af` were absent and
+  `&s.ai` failed Cython with `Cannot convert 'FxS *' to Python object`.
+- A named field whose type is an anonymous record (`struct { int x; }
+  s1;`) still names the synthesised `pxdgen_anon_<...>` type, which C
+  does not have; hoisting copies such a field into the parent, so a
+  binding that spells it can fail the C compile. This is pre-existing
+  for a named field of an anonymous type and is not exercised by the
+  QEMU manifest (`qemu:U155`).
 - An empty anonymous record used as a named field (`struct {}
   end_reset_fields;`) is declared once, under its `pxdgen_anon_<parent>_<i>`
   name, like an anonymous record with members; it is not a `struct X;`

@@ -8,6 +8,10 @@ cdef extern from "fx.h":
         int y
     ctypedef struct FxS:
         int kind
+        int ai
+        float af
+        int x
+        int y
     # ctypedef FxS FxS
     void fx_set(FxS*, int)
 
