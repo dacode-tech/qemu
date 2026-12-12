@@ -4204,8 +4204,9 @@ target_common_arch_libs = {}
 target_common_system_arch_libs = {}
 target_stubs_arch_libs = {}
 qemu_system_libs = []
-# Per system target: the qemu-<target> archive and the link dependencies
-# that the Python extension (pyqemu/qemu) needs outside the target loop.
+# Per system target: the qemu-<target> archive, the base arch (which
+# selects the pxd target tree) and the link dependencies that the Python
+# extension (pyqemu/qemu) needs outside the target loop.
 pyqemu_targets = {}
 qemu_libs = []
 if python_bindings
@@ -4566,6 +4567,7 @@ foreach target : target_dirs
     endif
     pyqemu_targets += {target: {
       'name': target_name,
+      'base_arch': target_base_arch,
       'lib': lib,
       'deps': arch_deps + [target_stubs],
       'stubs': lib_target_stubs,
@@ -4850,8 +4852,15 @@ pxdgen = find_program(pxdgen_program == '' ? 'pxdgen' : pxdgen_program,
                       required: get_option('pxdgen'))
 pxdgen_libclang = get_option('pxdgen_libclang')
 have_pxdgen = pxdgen.found()
-# The generated trees by target and by external library, for the
-# Python extension
+# The generated trees, for the Python extension (D30): the common tree
+# <build>/pxd/common (the common and system classes, once per build),
+# the per-base-arch trees <build>/pxd/target-<arch> (the system_target
+# headers under target/<arch>/, only for an arch that has one), each
+# system target's list of the trees it uses, and the external library
+# trees.  A consumer passes every tree of its list as a Cython include
+# root; nothing is copied into a per-target tree.
+pxdgen_common_tree = []
+pxdgen_target_arch_trees = {}
 pxdgen_target_trees = {}
 pxdgen_library_trees = {}
 if have_pxdgen and not (fs.is_absolute(pxdgen_libclang) and
@@ -4877,6 +4886,8 @@ if have_pxdgen
   }
   pxdgen_manifest = files('scripts/pxdgen-headers.txt')
   pxdgen_headers = keyval.load(pxdgen_manifest)
+  # The base arches with a system_target header
+  pxdgen_header_arches = []
   foreach header, value : pxdgen_headers
     # "class[,flag]"; the only flag is "defines" (pxdgen -f defines)
     spec = value.split(',')
@@ -4893,44 +4904,105 @@ if have_pxdgen
       error('scripts/pxdgen-headers.txt: ' + header +
             ': unknown flag ' + spec[1].strip())
     endif
+    # The common tree takes the headers outside target/, the tree of a
+    # base arch the system_target headers under target/<arch>/.
+    if header.startswith('target/') != (class == 'system_target')
+      error('scripts/pxdgen-headers.txt: ' + header + ': only the ' +
+            'headers under target/<arch>/ have the class system_target')
+    endif
+    if class == 'system_target'
+      arch = header.split('/')[1]
+      if arch not in pxdgen_header_arches
+        pxdgen_header_arches += arch
+      endif
+    endif
     files(header)
   endforeach
 
   pxdgen_gen = find_program('scripts/pxdgen-gen.py')
+  pxdgen_compdb = meson.project_build_root() / 'compile_commands.json'
   pxdgen_trees = []
+  # The base arches of the system targets, each once: arm-softmmu and
+  # aarch64-softmmu share TARGET_BASE_ARCH=arm and its libsystem_arm
+  # anchor, so they share one target tree.
+  pxdgen_arches = []
   foreach target : target_dirs
-    if not target.endswith('-softmmu')
-      continue
+    if target.endswith('-softmmu')
+      arch = config_target_mak[target]['TARGET_BASE_ARCH']
+      if arch not in pxdgen_arches
+        pxdgen_arches += arch
+      endif
     endif
-    arch = config_target_mak[target]['TARGET_BASE_ARCH']
-    classes = pxdgen_classes + {
-      'system_target': ['target' / arch / 'cpu.c',
-                        '@libsystem_' + arch + '.a.p/',
-                        '+CONFIG_SOFTMMU', '+COMPILING_SYSTEM_VS_USER',
-                        '+CPU_DEFS_H',
-                        '+TARGET_ARCH_PREFIX=target_' + arch.to_lower(),
-                        '!COMPILING_PER_TARGET'],
-    }
+  endforeach
+
+  if pxdgen_arches.length() > 0
+    # The common tree: the headers outside target/, once per build.
     class_args = []
-    foreach name, spec : classes
+    foreach name, spec : pxdgen_classes
       class_args += '--class=' + name + '=' + ','.join(spec)
     endforeach
-    tree = custom_target('pxdgen-' + target,
+    output = meson.current_build_dir() / 'pxd' / 'common'
+    pxdgen_common_tree = custom_target('pxdgen-common',
       input: [pxdgen_manifest, genh],
-      output: 'pxd-' + target + '.sha256',
+      output: 'pxd-common.sha256',
       command: [pxdgen_gen, '--pxdgen', pxdgen,
                 '--libclang', pxdgen_libclang,
-                '--compdb', meson.project_build_root() / 'compile_commands.json',
+                '--compdb', pxdgen_compdb,
                 '--manifest', '@INPUT0@',
+                '--scope', 'common',
                 '--source-root', meson.project_source_root(),
                 '--build-root', meson.project_build_root(),
-                '--arch', arch,
-                '--output-dir', meson.current_build_dir() / 'pxd' / target,
+                '--output-dir', output,
                 '--stamp', '@OUTPUT@'] + class_args,
       build_by_default: false,
       build_always_stale: true)
+    pxdgen_trees += pxdgen_common_tree
+  endif
+
+  # One target tree per base arch with a system_target header; an arch
+  # without one (i386 today) has no tree.
+  foreach arch : pxdgen_arches
+    if arch not in pxdgen_header_arches
+      continue
+    endif
+    spec = ['target' / arch / 'cpu.c',
+            '@libsystem_' + arch + '.a.p/',
+            '+CONFIG_SOFTMMU', '+COMPILING_SYSTEM_VS_USER',
+            '+CPU_DEFS_H',
+            '+TARGET_ARCH_PREFIX=target_' + arch.to_lower(),
+            '!COMPILING_PER_TARGET']
+    output = meson.current_build_dir() / 'pxd' / ('target-' + arch)
+    tree = custom_target('pxdgen-target-' + arch,
+      input: [pxdgen_manifest, genh],
+      output: 'pxd-target-' + arch + '.sha256',
+      command: [pxdgen_gen, '--pxdgen', pxdgen,
+                '--libclang', pxdgen_libclang,
+                '--compdb', pxdgen_compdb,
+                '--manifest', '@INPUT0@',
+                '--scope', 'target',
+                '--arch', arch,
+                '--source-root', meson.project_source_root(),
+                '--build-root', meson.project_build_root(),
+                '--output-dir', output,
+                '--stamp', '@OUTPUT@',
+                '--class=system_target=' + ','.join(spec)],
+      build_by_default: false,
+      build_always_stale: true)
     pxdgen_trees += tree
-    pxdgen_target_trees += {target: tree}
+    pxdgen_target_arch_trees += {arch: tree}
+  endforeach
+
+  # The trees each system target uses: the common tree, then the tree
+  # of its base arch when there is one.
+  foreach target : target_dirs
+    if target.endswith('-softmmu')
+      arch = config_target_mak[target]['TARGET_BASE_ARCH']
+      trees = [pxdgen_common_tree]
+      if arch in pxdgen_target_arch_trees
+        trees += pxdgen_target_arch_trees[arch]
+      endif
+      pxdgen_target_trees += {target: trees}
+    endif
   endforeach
 
   # External library trees, once per build and independent of the
@@ -4943,7 +5015,6 @@ if have_pxdgen
     foreach name, spec : pxdgen_classes
       class_args += '--class=' + name + '=' + ','.join(spec)
     endforeach
-    pxdgen_compdb = meson.project_build_root() / 'compile_commands.json'
     foreach library : pxdgen_libraries
       pxdgen_output = meson.current_build_dir() / 'pyqemu' / library
       tree = custom_target('pxdgen-' + library,

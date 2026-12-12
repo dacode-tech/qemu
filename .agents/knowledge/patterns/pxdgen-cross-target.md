@@ -42,10 +42,45 @@ The duplicate cost is material in CPU but small in wall time: about
 `target/arm/cpu.h` ~1.9 s; `aarch64` repeats `arm` in full. Ninja runs
 the three targets in parallel, so on this host the clean all-target run
 is 29.5 s versus ~26.5 s for one serial target. The tree-layout choice
-is `qemu:D30`; the recommendation there is B (common set once, plus
-`system_target` per base arch).
+is `qemu:D30`; the user signed option B (common set once, plus
+`system_target` per base arch) on 2026-12-12, implemented by
+`qemu:U158` (below).
 
-## Tree and stamp
+## D30 B implementation (qemu:U158)
+
+Measured 2026-12-12 with fork `2afb78c` (U154), same toolchain and
+host, build tree `/media/2TB/mouse/qemu/qemu-wt-u158-build`
+(`arm-softmmu,aarch64-softmmu,x86_64-softmmu`).
+
+- `ninja pxdgen` runs `pxdgen-common` once (`--scope common`, the 23
+  `common`/`system` headers -> `pxd/common`), `pxdgen-target-arm` once
+  for the shared base arch of arm and aarch64 (`--scope target --arch
+  arm` -> `pxd/target-arm/target/arm/cpu.pxd`) and glib once. There is
+  no `pxd/target-i386` (no manifest header) and no `pxd/<target>`.
+- Stamps, identical over a fresh run, two reruns and a run after `rm
+  -rf pxd pyqemu pxd-*.sha256`: `pxd-common.sha256` `7fa1e883...`
+  (the U62 x86_64 per-target stamp, as expected), `pxd-target-arm.sha256`
+  `f72a3d53...`, glib `f38d2d94...`.
+- Overlay: `pxd/common` + `pxd/target-arm` copied into one directory is
+  `diff -r` identical (24 files, no path normalisation) to the U79
+  per-target `pxd/arm-softmmu` (fork `2afb78c`); the two stamps' lines
+  sorted by path are the U79 `pxd-arm-softmmu.sha256` (`e98bb72e...`).
+- Cost, generator runs serial on this host (driver CPU incl. pxdgen,
+  user+sys): the pre-U158 driver gave 23.3 s (arm), 23.6 s
+  (aarch64) and 21.7 s (x86_64), **68.7 s** for the three targets;
+  U158 gives 21.6 s (common) + 1.7 s (target-arm), **23.2 s**. Saving
+  45.4 s CPU (66 %), i.e. ~22 s per extra softmmu target, and it grows
+  linearly with the target list. `ninja pxdgen` with glib, warm, is
+  ~27 s CPU / ~22 s wall (was ~80 s CPU / ~30 s wall in U62 on
+  `547f46f`). Wall time barely changes: the common run is the critical
+  path either way.
+- Consumers: `pyqemu/qemu/meson.build` passes `-I pxd/common`, `-I
+  pxd/target-<base_arch>` when it exists, and the glib root. Checked:
+  the arm extension (ASan/UBSan tree, `meson test --suite pyqemu` 8/8)
+  and an x86_64-only extension (common root only; builds, imports,
+  its pyqemu suite 2/2).
+
+## Tree and stamp (U62 per-target layout, before D30)
 
 | Tree | `.pxd` files | bytes | stamp sha256 (of `pxd-<t>.sha256`) |
 |---|---|---|---|
@@ -84,7 +119,11 @@ header exposes it. The field probe also passed: 1037 fields on
 arm/aarch64 and 669 on x86 (13 bitfields), except `qdev_clock`; the
 cross-module assignment/argument probe passed on all three trees.
 
-## Commands
+## Commands (U62 per-target layout, before D30)
+
+These are the U62 per-target commands; D30/U158 replaced the layout
+with `pxd/common` + `pxd/target-<base_arch>` (see the D30 section and
+`.agents/knowledge/workflows/pxdgen.md`).
 
 ```sh
 mkdir -p /media/2TB/mouse/qemu/qemu-u62-build
@@ -108,7 +147,7 @@ read-only. The durable harness commands are in
 
 ## Pitfalls
 
-- **The x86 tree has no target pxd.** The manifest is the scope, not
+- **The x86 build has no target tree.** The manifest is the scope, not
   the generator. Adding `target/i386/cpu.h=system_target` fails class
   resolution: there is no `libsystem_i386` compile. An x86 target
   header needs a per-target class anchored in

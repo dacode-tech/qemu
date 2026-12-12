@@ -16,10 +16,11 @@ tree `<build>/pyqemu/glib-2.0`, part of `ninja pxdgen`).
   three filter cases: an excluded header requested, a header the
   umbrellas do not reach, and a macro-only header (empty tree, allowed).
   It then cythonizes `stub.pyx` and `poison.pyx` against the glib tree
-  and the per-target QEMU tree (`$B/pxd/arm-softmmu`, from
-  `ninja pxdgen`), and compiles each with `ccstub.py`. That is the full
-  `qom/object.c` (libqom) compile command of the build, `-Werror`
-  included, plus `-include qemu/osdep.h` and the Python include dir.
+  and the common QEMU tree (`$B/pxd/common`, from `ninja pxdgen`;
+  `$B/pxd/arm-softmmu` before D30/U158), and compiles each with
+  `ccstub.py`. That is the full `qom/object.c` (libqom) compile command
+  of the build, `-Werror` included, plus `-include qemu/osdep.h` and the
+  Python include dir.
 - `stub.pyx` cimports every module of the tree and passes the QEMU
   `GSList` from `qom.object.object_class_get_list` to the tree's
   `g_slist_length` (the qemu-old `MachineClass` listing). It calls only
@@ -45,7 +46,7 @@ not from the full umbrella reach (80 pxds in U63):
 |---|---|
 | `glib/gslist.h` | `glib/gslist.pxi`: `cimport glib.gslist` and the `g_slist_*` calls of the `GSList` wrapper; `qemu.pyx` lists machine classes through `object_class_get_list` → `GSList` |
 | `glib/gtypes.h` | the types `gslist.pxi` cimports: `gpointer`, `gconstpointer`, `gint`, `guint`, `GCompareFunc`, `GCompareDataFunc`, plus `gboolean`, `GDestroyNotify` |
-| `glib/glist.h`, `glib/gqueue.h`, `glib/ghash.h`, `glib/garray.h`, `glib/gmain.h` | the glib types that the generated QEMU pxds (`pxd/arm-softmmu`) declare and pass around: `GList`, `GQueue`, `GHashTable`/`GHashTableIter`, `GArray`/`GPtrArray`/`GByteArray`, `GMainContext`/`GSource`/`GSourceFunc`/`GIOCondition` |
+| `glib/glist.h`, `glib/gqueue.h`, `glib/ghash.h`, `glib/garray.h`, `glib/gmain.h` | the glib types that the generated QEMU pxds (`pxd/common` plus `pxd/target-arm`; `pxd/arm-softmmu` before D30/U158) declare and pass around: `GList`, `GQueue`, `GHashTable`/`GHashTableIter`, `GArray`/`GPtrArray`/`GByteArray`, `GMainContext`/`GSource`/`GSourceFunc`/`GIOCondition` |
 | `gmodule.h` | always generated (the tree is the library set); only linking libgmodule follows `gmodule.found()` |
 
 The qemu-old `qemu/` tree was generated from all of `include/`. Its
@@ -67,7 +68,7 @@ use more of glib.
 
 Run from the worktree root. `B` must be a configured
 `-Dpxdgen=enabled` build whose source directory is this worktree, with
-`ninja pxdgen` already run (the stub needs `$B/pxd/arm-softmmu`). `OUT`
+`ninja pxdgen` already run (the stub needs `$B/pxd/common`). `OUT`
 must not exist.
 
 ```sh

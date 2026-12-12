@@ -11,6 +11,11 @@
 # directories as the code that uses it.  The optional flag "defines"
 # also makes pxdgen write the header's macros (pxdgen -f defines).
 #
+# --scope selects the manifest headers of one tree: "common" the headers
+# outside target/, which do not depend on the target; "target" the
+# headers under target/ARCH/ for --arch ARCH; "all" (the default) both,
+# as one tree.
+#
 # With --library, a tree for an external library (glib) is generated
 # instead; see main_library().
 #
@@ -436,6 +441,17 @@ def main_library(args, classes, compdb, resdir):
         install(tree, stage, args.output_dir, args.stamp)
 
 
+# The --scope values
+SCOPES = ('all', 'common', 'target')
+
+
+def in_scope(header, scope, arch):
+    """Whether a manifest header belongs to the tree of SCOPE."""
+    if not header.startswith('target/'):
+        return scope != 'target'
+    return scope != 'common' and header.startswith('target/' + arch + '/')
+
+
 def main():
     ap = argparse.ArgumentParser(
         description='Generate Cython .pxd files with pxdgen')
@@ -452,6 +468,9 @@ def main():
                     help='key=value specification of the --library tree')
     ap.add_argument('--source-root', required=True)
     ap.add_argument('--build-root', required=True)
+    ap.add_argument('--scope', choices=SCOPES, default='all',
+                    help='manifest headers to generate: outside target/ '
+                    '(common), under target/ARCH/ (target) or both (all)')
     ap.add_argument('--arch',
                     help='target base architecture (target/ARCH/ headers)')
     ap.add_argument('--class', dest='classes', action='append', default=[],
@@ -466,10 +485,16 @@ def main():
     if not os.path.isabs(args.libclang):
         error(f'--libclang must be an absolute path: {args.libclang}')
     if args.library:
-        if not args.spec or args.manifest or args.arch:
-            error('--library needs --spec and takes no --manifest or --arch')
-    elif not args.manifest or not args.arch or args.spec:
-        error('--manifest and --arch are required without --library')
+        if not args.spec or args.manifest or args.arch or \
+           args.scope != 'all':
+            error('--library needs --spec and takes no --manifest, '
+                  '--arch or --scope')
+    elif not args.manifest or args.spec:
+        error('--manifest is required without --library')
+    elif args.scope == 'common' and args.arch:
+        error('--scope common takes no --arch')
+    elif args.scope != 'common' and not args.arch:
+        error(f'--scope {args.scope} requires --arch')
     classes = dict(parse_class(c) for c in args.classes)
     compdb = CompDB(args.compdb)
     resdir = resource_dir(args.libclang)
@@ -477,17 +502,18 @@ def main():
         main_library(args, classes, compdb, resdir)
         return
 
-    target_dir = 'target/' + args.arch + '/'
     headers = []
     for header, cls, flag in parse_manifest(args.manifest):
-        if header.startswith('target/') and \
-           not header.startswith(target_dir):
+        if not in_scope(header, args.scope, args.arch):
             continue
         if cls not in classes:
             error(f'{header}: unknown class {cls}')
         if flag is not None and flag not in FLAGS:
             error(f'{header}: unknown flag {flag}')
         headers.append((header, cls, flag))
+    if not headers:
+        error(f'{args.manifest}: no header in scope {args.scope}' +
+              (f' for arch {args.arch}' if args.arch else ''))
 
     with staging(args.output_dir) as (stage, tree):
         for n, (header, cls, flag) in enumerate(headers):

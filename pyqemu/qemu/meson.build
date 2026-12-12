@@ -136,13 +136,20 @@ foreach target, info : pyqemu_ext_targets
   foreach dep : info['deps']
     link_deps += dep.partial_dependency(compile_args: true, includes: true)
   endforeach
+  # The pxd include roots (D30): the common tree, the tree of the
+  # target's base arch when it has one (target/<arch>/ headers), and
+  # glib.  No tree is copied per target.
+  pxd_roots = ['-I', meson.project_build_root() / 'pxd' / 'common']
+  if info['base_arch'] in pxdgen_target_arch_trees
+    pxd_roots += ['-I', meson.project_build_root() / 'pxd' /
+                  ('target-' + info['base_arch'])]
+  endif
+  pxd_roots += ['-I', meson.project_build_root() / 'pyqemu' / pyqemu_glib]
   glue = static_library('pyqemu-' + target + '-glue',
     files('_qemu.pyx', 'target-select.c'),
     # the generated trees are cimported, so they are built first
     pxdgen_target_trees[target], pxdgen_library_trees[pyqemu_glib], genh,
-    cython_args: ['--module-name', 'qemu.' + module,
-                  '-I', meson.project_build_root() / 'pxd' / target,
-                  '-I', meson.project_build_root() / 'pyqemu' / pyqemu_glib],
+    cython_args: ['--module-name', 'qemu.' + module] + pxd_roots,
     # qemu/osdep.h comes first in every C file, including Cython's output
     c_args: ['-include', 'qemu/osdep.h',
              '-DPYQEMU_TARGET_NAME="' + info['name'] + '"'],

@@ -52,8 +52,9 @@ It records the module boundary chosen by D17 and the evidence from
 The first module is `arm-softmmu`. Each target gets its own `.so`
 because:
 
-- the generated pxd tree is per target (`<build>/pxd/<target>`), and
-  its flags/headers are target-specific;
+- the generated pxd roots differ per base arch (`<build>/pxd/common`
+  plus `<build>/pxd/target-<arch>`, D30), and the `system_target`
+  flags/headers are arch-specific;
 - the QEMU archives are per target (`libqemu-<target>.a`, plus
   `common_<arch>`/`system_<arch>`/`stubs_<arch>` objects);
 - linking two targets into one image is supported upstream

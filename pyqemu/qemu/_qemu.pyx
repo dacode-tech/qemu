@@ -7,9 +7,10 @@ The extension is built once per target from this file (Meson passes
 --module-name).  It links the target's own QEMU objects and the shared
 target-independent core libpyqemu-core.so, which every target's
 extension uses (D23).  It only cimports the raw declarations generated
-by pxdgen (the per-target tree under <build>/pxd/<target> and the glib
-tree under <build>/pyqemu/glib-2.0); the lifetime and error rules are
-the ones of this file, below.
+by pxdgen (the common tree under <build>/pxd/common, the tree of the
+target's base arch under <build>/pxd/target-<arch> when the arch has
+one, and the glib tree under <build>/pyqemu/glib-2.0; D30); the lifetime
+and error rules are the ones of this file, below.
 
 One target per process (D23 process-model guard): importing the
 extension selects its target in the process (target-select.c), and

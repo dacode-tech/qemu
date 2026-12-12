@@ -73,7 +73,7 @@ check $? "macro-only header allowed, empty tree"
 
 # 4. Consumer stub: cimport + C under qemu/osdep.h (anchor flags, -Werror)
 for m in stub poison; do
-    $V/bin/cython -3 -I "$OUT/a/pyqemu/glib-2.0" -I $B/pxd/arm-softmmu \
+    $V/bin/cython -3 -I "$OUT/a/pyqemu/glib-2.0" -I $B/pxd/common \
         -o "$OUT/$m.c" $H/$m.pyx > "$OUT/$m.cython.log" 2>&1
     check $? "cython $m"
     LC_ALL=C PYTHONDONTWRITEBYTECODE=1 python3 $H/ccstub.py --build $B \

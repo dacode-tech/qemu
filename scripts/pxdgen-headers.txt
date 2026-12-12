@@ -10,8 +10,11 @@
 #
 #   common         target-independent libraries (libqom, libqemuutil, ...)
 #   system         libsystem (CONFIG_SOFTMMU, COMPILING_SYSTEM_VS_USER)
-#   system_target  libsystem_<arch>; only for headers under target/<arch>/,
-#                  generated for each configured system target of <arch>
+#   system_target  libsystem_<arch>; exactly the headers under target/<arch>/,
+#                  generated once per configured base arch of a system
+#                  target into <build>/pxd/target-<arch>
+#
+# The other headers are generated once per build into <build>/pxd/common.
 #
 # The only flag is "defines", which runs pxdgen with "-f defines" so
 # that the header's macros are written too.  pxdgen declares each

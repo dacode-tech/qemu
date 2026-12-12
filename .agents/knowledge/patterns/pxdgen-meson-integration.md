@@ -1,6 +1,6 @@
 # pxdgen Meson integration
 
-Store: `qemu:U9` · Epic: E2 · Decisions: D12, D13 · Status: option A implemented and closed at `9f31bdf8de` · 2026-12-06
+Store: `qemu:U9` · Epic: E2 · Decisions: D12, D13, D30 · Status: option A implemented and closed at `9f31bdf8de` · 2026-12-06; tree layout changed to D30 option B by `qemu:U158` · 2026-12-12
 
 ## When to Use
 
@@ -80,8 +80,8 @@ and the driver entry point are open.
 
 ## Implementation (U9, committed at `9f31bdf8de`)
 
-Files: `meson_options.txt:64-69`, `meson.build:4812-4891` (block) and
-`:5037` (summary), `scripts/meson-buildoptions.sh` (regenerated),
+Files: `meson_options.txt:64-69`, `meson.build:4845-5043` (block) and
+`:5043` (summary), `scripts/meson-buildoptions.sh` (regenerated),
 `scripts/pxdgen-gen.py`, `scripts/pxdgen-headers.txt`, `MAINTAINERS`
 (both scripts under "Meson", next to `scripts/check_sparse.py`).
 
@@ -98,14 +98,28 @@ Files: `meson_options.txt:64-69`, `meson.build:4812-4891` (block) and
   by `keyval.load`, so editing it reconfigures; each header is checked
   with `files()`). Classes live in `pxdgen_classes` in `meson.build`:
   anchor TU, `@<lib>.a.p/` output prefix and `+DEF`/`!DEF` signature;
-  `system_target` is added per softmmu target as
+  `system_target` is added per base arch as
   `target/<base_arch>/cpu.c` in `libsystem_<base_arch>.a.p/`. Headers under
   `target/<arch>/` are generated only for targets of that arch.
-- **Target**: one `custom_target('pxdgen-<target>')` per softmmu
-  target, `input: [manifest, genh]`, output `pxd-<target>.sha256`
-  (sorted sha256 list), tree in `<build>/pxd/<target>/`,
+- **Target** (U9 original, superseded by U158): one
+  `custom_target('pxdgen-<target>')` per softmmu target, tree in
+  `<build>/pxd/<target>/`, stamp `pxd-<target>.sha256`.
+- **Targets since D30 B (`qemu:U158`)**: `custom_target('pxdgen-common')`
+  once (`--scope common`, classes `common`+`system`, tree
+  `<build>/pxd/common/`, stamp `pxd-common.sha256`), and
+  `custom_target('pxdgen-target-<arch>')` once per deduplicated
+  `TARGET_BASE_ARCH` of the softmmu targets that has a manifest header
+  under `target/<arch>/` (`--scope target --arch <arch>`, class
+  `system_target` only, tree `<build>/pxd/target-<arch>/`, stamp
+  `pxd-target-<arch>.sha256`). Each has `input: [manifest, genh]`,
   `build_by_default: false`, `build_always_stale: true` (header
-  includes are not tracked); `alias_target('pxdgen')`.
+  includes are not tracked). `pxdgen_target_trees[target]` is the list
+  `[pxdgen_common_tree, pxdgen_target_arch_trees[arch]?]`;
+  `alias_target('pxdgen')` covers common, the arch trees and glib.
+  Configure rejects a manifest line whose `target/` path and
+  `system_target` class disagree. `pyqemu_targets[target]` carries
+  `base_arch`; `pyqemu/qemu/meson.build` passes `-I pxd/common`, `-I
+  pxd/target-<base_arch>` when that tree exists, and the glib root.
 - **Mapping** (`scripts/pxdgen-gen.py`, process boundary only): the
   anchor's compdb entry gives `-iquote`/`-I`/`-isystem`/`-idirafter`
   (flattened to `-I` in that order, Meson `*.p` dirs dropped), `-D`,
@@ -126,9 +140,10 @@ Files: `meson_options.txt:64-69`, `meson.build:4812-4891` (block) and
   output.
 - **Staging**: `tempfile.mkdtemp` beside the tree, removed in
   `finally` (SIGTERM is turned into an exit; ninja's SIGINT raises
-  `KeyboardInterrupt`); the swap into `pxd/<target>/` and the stamp
-  write run under `flock` on `pxd/<target>.lock`. Only SIGKILL leaves
-  a `.<target>-*` directory; it is never reused.
+  `KeyboardInterrupt`); the swap into `pxd/<tree>/` and the stamp
+  write run under `flock` on `pxd/<tree>.lock` (`<tree>` is `common`
+  or `target-<arch>` since U158). Only SIGKILL leaves a `.<tree>-*`
+  directory; it is never reused.
 
 ### Commands
 
@@ -145,7 +160,9 @@ echo /media/2TB/mouse/qemu/toolchains/llvm-23.1.7/python \
   --pxdgen-program=$V/bin/pxdgen \
   --pxdgen-libclang=/media/2TB/mouse/qemu/toolchains/llvm-23.1.7/lib \
   --target-list=arm-softmmu --disable-docs
-ninja pxdgen            # -> pxd/arm-softmmu/, pxd-arm-softmmu.sha256
+ninja pxdgen            # -> pxd/common/, pxd/target-arm/, pyqemu/glib-2.0/
+                        #    and their pxd-*.sha256 stamps (U158 layout;
+                        #    U9 wrote pxd/arm-softmmu/)
 
 # disable: omit the option, or
 ../configure --disable-pxdgen ...   # or: meson configure -Dpxdgen=disabled
@@ -240,19 +257,23 @@ role.
    source tree.
 3. The driver is the fork's `pxdgen` console script invoked by a
    QEMU-side mapping script; the fork stays external.
-4. Output tree per target/class remains open (contract choice f); use
-   a build-directory layout for the first implementation.
+4. Output tree per target/class: **settled by D30 option B
+   (2026-12-12, `qemu:U158`)**: one common tree for the `common` and
+   `system` classes, one `target-<base_arch>` tree for the
+   `system_target` headers, overlaid through two Cython include roots,
+   no copies.
 5. `scripts/pxdgen-headers.txt` omits `hw/core/registerfields.h`; the
    policy is settled (b2, `qemu:U70`); adding it is `qemu:U55`.
 6. Lower-stakes follow-ups: **settled 2026-12-07**: keep
    `pxdgen_program` (the configure option, not a machine-file
    `[binaries]` entry); keep one tree per target, reconsidering
-   per-base-arch only if `qemu:U62` shows a material duplication cost;
+   per-base-arch only if `qemu:U62` shows a material duplication cost
+   (it did; superseded by D30 B, question 4);
    keep `build_always_stale`, with a depfile to be verified later
    (`qemu:U69`). Remaining: the anchor prefix depends on Meson's
    private `.a.p/` naming (the define signature guards it); `ninja
-   clean` leaves `pxd/`; the stamp hashes `target/arm/cpu.pxd`, which
-   embeds the checkout path (U8 F5).
+   clean` leaves `pxd/`. The stamp's checkout-path dependence (U8 F5)
+   is closed by `qemu:U146`.
 
 ## Evidence
 
