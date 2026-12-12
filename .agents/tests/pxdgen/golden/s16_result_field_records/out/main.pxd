@@ -1,10 +1,10 @@
 
 cdef extern from "main.h":
-    ctypedef struct Ret:
+    struct Ret:
         pass
-    ctypedef struct Fld:
+    struct Fld:
         pass
-    ctypedef struct VUndef:
+    struct VUndef:
         pass
     Ret* get_ret()
     ctypedef struct Holder:

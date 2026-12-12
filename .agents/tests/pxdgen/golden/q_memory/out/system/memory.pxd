@@ -55,7 +55,7 @@ cdef extern from "system/memory.h":
     ctypedef struct QEMUBH:
         pass
     # ctypedef QEMUBH QEMUBH
-    ctypedef struct rcu_head:
+    struct rcu_head:
         pass
     ctypedef struct QemuMutex:
         pass
@@ -64,13 +64,13 @@ cdef extern from "system/memory.h":
         pass
     ctypedef struct FlatRange:
         pass
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef uint64_t ram_addr_t

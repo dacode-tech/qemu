@@ -14,7 +14,10 @@ def stub(pxd, mod):
     i = 0
     while i < len(lines):
         line = lines[i]
-        m = re.match(r'^    ctypedef struct (\w+):$', line)
+        # qemu:U92: a C tag with no same-name typedef is declared
+        # `struct X:` (Cython spells it `struct X`), a typedef'd one
+        # `ctypedef struct X:`; both are named.
+        m = re.match(r'^    (?:ctypedef )?struct (\w+):$', line)
         if m:
             body = []
             j = i + 1

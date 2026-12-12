@@ -76,7 +76,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "qapi/error.pxd": "510fd181ce9e0fdc95329e277048677c3dfce5753eb8ab02cebbdd9dd4ba8b16"
+  "qapi/error.pxd": "f78529c4cf3f3390d8b5aec1d486d85021b4efc813f8ac781afbb60c47fe31c7"
  },
  "rc": 0,
  "stdout": "",

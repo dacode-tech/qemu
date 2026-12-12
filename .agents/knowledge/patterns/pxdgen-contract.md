@@ -238,6 +238,19 @@ acceptance criterion.
   definition; `typedef` of an anonymous struct, union or enum must be
   valid Cython and valid C. `cdef enum Name:` / `cdef union Name:` for
   a typedef'd anonymous type is invalid C. **Violated.**
+- A C struct tag is a C type name only through a same-name typedef. A
+  tag that no `typedef struct X X;` of the translation unit names
+  (before or after the definition) is declared `struct X:` inside
+  `cdef extern from`, defined or forwarded, which Cython spells
+  `struct X` in C; a tag with a same-name typedef stays `ctypedef
+  struct X:`, spelled `X`. A C++ struct names its own type and keeps
+  `ctypedef`. Cython 3.3.2 accepts the two forms of one tag from two
+  modules for the same pointer, so a1 holds when a typedef is visible
+  in one translation unit and not in another. **Met** (`qemu:U92`,
+  fork `a433a72`; U7 `s28_bare_struct`; production
+  `struct ClockPortInitElem` in `include/hw/core/qdev-clock.h`, named
+  only by an array typedef; before, every struct was `ctypedef` and a
+  stub naming it failed gcc with `'ClockPortInitElem' undeclared`).
 - Tagged enums and unions, function-pointer typedefs, function-pointer
   fields and parameters render correctly. **Met** on the probes.
 - Parameter names may be dropped; this is acceptable for `cdef extern`.
@@ -496,7 +509,8 @@ target-independent and byte-identical across `arm-softmmu`,
 `libsystem_arm` anchor, so their whole trees are identical. The
 manifest lists only `target/arm/cpu.h` as `system_target`, so the x86
 tree has no target pxd. The one common-header stub failure is `U92`
-(a bare struct rendered as `ctypedef`), target-independent. a1 holds
+(a bare struct rendered as `ctypedef`), target-independent; U92 closes
+it (contract 3: a tag with no same-name typedef is `struct X:`). a1 holds
 for this target set; F3/F4 are closed and the C11 part of F5 is closed
 by `U154`. The duplicate generation cost (~26 s CPU per target;
 `aarch64` repeats `arm` fully) is the input to `qemu:D30`. See

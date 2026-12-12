@@ -8,8 +8,8 @@
  * sites.  A function result, a struct field and a variable name a record
  * with no definition anywhere, declared only in ext.h; each needs the
  * opaque forward (Forward_Decl 0.7) a parameter gets.  Holder is
- * typedef'd only so the C stub can name it: a bare `struct Holder {...}`
- * renders as `ctypedef struct Holder`, a separate defect (qemu:U92).
+ * typedef'd so this fixture keeps the typedef'd shape; a bare
+ * `struct Holder {...}` is `s28_bare_struct` (qemu:U92).
  */
 struct Ret *get_ret(void);
 typedef struct Holder {

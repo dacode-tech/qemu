@@ -3,11 +3,11 @@ cdef extern from "main.h":
     ctypedef int gboolean
     ctypedef void* gpointer
     ctypedef gpointer SibHandle
-    ctypedef struct IRQState:
+    struct IRQState:
         pass
     ctypedef IRQState* SibIrq
     ctypedef gboolean (*SibCallback)(SibHandle, SibIrq)
-    ctypedef struct SibExternal:
+    struct SibExternal:
         pass
     ctypedef struct SibRecord:
         pass

@@ -1,6 +1,6 @@
 
 cdef extern from "board.h":
-    ctypedef struct NVDIMMState:
+    struct NVDIMMState:
         pass
     ctypedef struct MachineState:
         int ram_slots

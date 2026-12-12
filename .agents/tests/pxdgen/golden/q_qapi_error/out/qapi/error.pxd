@@ -6,13 +6,13 @@ cdef extern from "qapi/error.h":
     ctypedef void* __builtin_va_list
     ctypedef void* __gnuc_va_list
     ctypedef __gnuc_va_list va_list
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     cdef enum ErrorClass:

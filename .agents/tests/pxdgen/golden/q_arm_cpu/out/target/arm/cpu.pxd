@@ -601,19 +601,19 @@ cdef extern from "target/arm/cpu.h":
         pass
     ctypedef struct CPUWatchpoint:
         pass
-    ctypedef struct arm_boot_info:
+    struct arm_boot_info:
         pass
     ctypedef ArchCPU ARMCPU
     ctypedef struct CPUState:
         pass
     # ctypedef CPUState CPUState
-    ctypedef struct _GHashTable:
+    struct _GHashTable:
         pass
     ctypedef _GHashTable GHashTable
     ctypedef struct QEMUTimer:
         pass
     # ctypedef QEMUTimer QEMUTimer
-    ctypedef struct IRQState:
+    struct IRQState:
         pass
     ctypedef IRQState* qemu_irq
     ctypedef struct MemoryRegion:
@@ -628,7 +628,7 @@ cdef extern from "target/arm/cpu.h":
     ctypedef struct Error:
         pass
     # ctypedef Error Error
-    ctypedef struct ARMCPRegMigTolerance:
+    struct ARMCPRegMigTolerance:
         pass
     ctypedef struct ObjectClass:
         pass
@@ -652,7 +652,7 @@ cdef extern from "target/arm/cpu.h":
     cdef enum ARMSecuritySpace:
         pass
     # ctypedef ARMSecuritySpace ARMSecuritySpace
-    ctypedef struct _GByteArray:
+    struct _GByteArray:
         pass
     ctypedef _GByteArray GByteArray
     ctypedef int (*WriteCoreDumpFunction)(const void*, size_t, void*)

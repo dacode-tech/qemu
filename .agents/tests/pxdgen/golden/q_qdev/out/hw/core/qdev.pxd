@@ -4,13 +4,13 @@ from libc.stddef cimport size_t as size_t
 
 cdef extern from "hw/core/qdev.h":
     const int DEV_NVECTORS_UNSPECIFIED
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef struct Error:
@@ -26,7 +26,7 @@ cdef extern from "hw/core/qdev.h":
     ctypedef struct VMStateDescription:
         pass
     # ctypedef VMStateDescription VMStateDescription
-    ctypedef struct IRQState:
+    struct IRQState:
         pass
     ctypedef IRQState* qemu_irq
     ctypedef struct Clock:
@@ -50,7 +50,7 @@ cdef extern from "hw/core/qdev.h":
     ctypedef struct MonitorHMP:
         pass
     # ctypedef MonitorHMP MonitorHMP
-    ctypedef struct rcu_head:
+    struct rcu_head:
         pass
     ctypedef struct HotplugHandler:
         pass

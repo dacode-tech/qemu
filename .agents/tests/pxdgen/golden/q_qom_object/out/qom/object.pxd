@@ -7,7 +7,7 @@ from libc.stdint cimport uint8_t as uint8_t
 from libc.stdint cimport uint16_t as uint16_t
 
 cdef extern from "qom/object.h":
-    ctypedef struct TypeImpl:
+    struct TypeImpl:
         pass
     # ctypedef Object Object
     ctypedef struct Visitor:
@@ -22,10 +22,10 @@ cdef extern from "qom/object.h":
     ctypedef struct QObject:
         pass
     # ctypedef QObject QObject
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GHashTable:
+    struct _GHashTable:
         pass
     ctypedef _GHashTable GHashTable
     # ctypedef ObjectClass ObjectClass
@@ -35,13 +35,13 @@ cdef extern from "qom/object.h":
     ctypedef struct QDict:
         pass
     # ctypedef QDict QDict
-    ctypedef struct _GHashTableIter:
+    struct _GHashTableIter:
         pass
     ctypedef _GHashTableIter GHashTableIter
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef TypeImpl* Type

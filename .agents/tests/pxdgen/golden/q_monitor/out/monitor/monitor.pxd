@@ -5,13 +5,13 @@ cdef extern from "monitor/monitor.h":
         pass
     ctypedef struct MonitorClass:
         pass
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef struct MonitorQMP:

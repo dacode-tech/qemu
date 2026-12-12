@@ -5,7 +5,7 @@ cdef extern from "trace/control.h":
     ctypedef struct TraceEvent:
         pass
     # ctypedef TraceEvent TraceEvent
-    ctypedef struct _IO_FILE:
+    struct _IO_FILE:
         pass
     ctypedef struct QemuOptsList:
         pass

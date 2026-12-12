@@ -7,13 +7,13 @@ cdef extern from "qemu/main-loop.h":
     const int MAIN_LOOP_POLL_OK
     ctypedef struct MainLoopClass:
         pass
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef struct EventLoopBase:
@@ -30,7 +30,7 @@ cdef extern from "qemu/main-loop.h":
         pass
     # ctypedef EventNotifier EventNotifier
     ctypedef void EventNotifierHandler(EventNotifier*)
-    ctypedef struct _GSource:
+    struct _GSource:
         pass
     ctypedef _GSource GSource
     ctypedef struct QemuMutex:
@@ -45,9 +45,9 @@ cdef extern from "qemu/main-loop.h":
         pass
     # ctypedef QEMUBH QEMUBH
     ctypedef void QEMUBHFunc(void*)
-    ctypedef struct MemReentrancyGuard:
+    struct MemReentrancyGuard:
         pass
-    ctypedef struct _GArray:
+    struct _GArray:
         pass
     ctypedef _GArray GArray
     ctypedef struct Notifier:

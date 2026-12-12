@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s28_bare_struct",
+  "-P",
+  "@FIXTURES@/s28_bare_struct",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s28_bare_struct/out",
+  "@FIXTURES@/s28_bare_struct/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "e7e153996d5c07a5ee012f6cc3d99f35f3800b60d203e741240a247322d10162"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 1,
+ "trace_sha256": "aca5381c8ac1c02632c1b57a27e71e765d41c9d871d7b6077bbc6c1b27e2af61"
+}

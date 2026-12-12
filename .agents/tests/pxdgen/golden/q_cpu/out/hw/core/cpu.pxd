@@ -11,15 +11,15 @@ from libc.setjmp cimport sigjmp_buf as sigjmp_buf
 cdef extern from "hw/core/cpu.h":
     ctypedef struct CPUWatchpoint:
         pass
-    ctypedef struct CPUAddressSpace:
+    struct CPUAddressSpace:
         pass
-    ctypedef struct CPUJumpCache:
+    struct CPUJumpCache:
         pass
-    ctypedef struct AccelCPUClass:
+    struct AccelCPUClass:
         pass
-    ctypedef struct SysemuCPUOps:
+    struct SysemuCPUOps:
         pass
-    ctypedef struct SemihostingCPUOps:
+    struct SemihostingCPUOps:
         pass
     ctypedef struct DeviceClass:
         pass
@@ -33,12 +33,12 @@ cdef extern from "hw/core/cpu.h":
     # ctypedef CPUState CPUState
     ctypedef unsigned long uintptr_t
     ctypedef uintptr_t vaddr
-    ctypedef struct _IO_FILE:
+    struct _IO_FILE:
         pass
     ctypedef struct CpuInfoFast:
         pass
     # ctypedef CpuInfoFast CpuInfoFast
-    ctypedef struct _GByteArray:
+    struct _GByteArray:
         pass
     ctypedef _GByteArray GByteArray
     ctypedef struct disassemble_info:
@@ -66,14 +66,14 @@ cdef extern from "hw/core/cpu.h":
     ctypedef struct CPUTLBDescFast:
         pass
     # ctypedef CPUTLBDescFast CPUTLBDescFast
-    ctypedef struct _GArray:
+    struct _GArray:
         pass
     ctypedef _GArray GArray
-    ctypedef struct KVMState:
+    struct KVMState:
         pass
-    ctypedef struct kvm_run:
+    struct kvm_run:
         pass
-    ctypedef struct qemu_work_item:
+    struct qemu_work_item:
         pass
     ctypedef struct DeviceState:
         pass
@@ -96,7 +96,7 @@ cdef extern from "hw/core/cpu.h":
     # ctypedef QTailQLink QTailQLink
     ctypedef struct CPUBreakpoint:
         pass
-    ctypedef struct kvm_dirty_gfn:
+    struct kvm_dirty_gfn:
         pass
     ctypedef struct QemuLockCnt:
         pass

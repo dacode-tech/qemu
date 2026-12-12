@@ -126,7 +126,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/register.pxd": "3f0702055452f4e403cf41fb5cbc916e4ebdbfb68adbffb4dbcc6fa5972e8b0c"
+  "hw/core/register.pxd": "374e8d66168bd303906de5b306868e4806cfdd5b2569ae81cd827d911d3de372"
  },
  "rc": 0,
  "stdout": "",

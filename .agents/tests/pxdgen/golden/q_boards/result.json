@@ -126,7 +126,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/boards.pxd": "7bbad6b3f0fc50e334ad56f6859cff07163eac7effdc96344e97ea03d8f48bcb"
+  "hw/core/boards.pxd": "5ce2a4014fef020ddb63045af146d8e95a582abd0821ccfe5ccc9ab72788aa54"
  },
  "rc": 0,
  "stdout": "",

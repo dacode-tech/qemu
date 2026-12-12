@@ -208,7 +208,7 @@ cdef extern from "qemu/typedefs.h":
         pass
     ctypedef struct VMStateDescription:
         pass
-    ctypedef struct IRQState:
+    struct IRQState:
         pass
     # ctypedef AccelCPUState AccelCPUState
     # ctypedef AccelOpsClass AccelOpsClass

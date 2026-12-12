@@ -1,12 +1,12 @@
 
 cdef extern from "main.h":
-    ctypedef struct Foo:
+    struct Foo:
         pass
-    ctypedef struct PT:
+    struct PT:
         pass
-    ctypedef struct FR:
+    struct FR:
         pass
-    ctypedef struct FP:
+    struct FP:
         pass
     ctypedef Foo Bar
     ctypedef PT* PTp

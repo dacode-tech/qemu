@@ -62,7 +62,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "qemu/typedefs.pxd": "5789c380a250a4a9d3ff613faf861190cc9b0b8ef9a381fd08842d4642b19a5e"
+  "qemu/typedefs.pxd": "af0f881e512879e9420413eb75699ff9cc46fcd697c884685174bb0718db5199"
  },
  "rc": 0,
  "stdout": "",

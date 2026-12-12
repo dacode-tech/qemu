@@ -1,0 +1,9 @@
+ROOT STRUCT_DECL S28Fld @FIXTURES@/s28_bare_struct/main.h:15:8
+FWD Forward_Decl_3 new STRUCT_DECL S28Fld @FIXTURES@/s28_bare_struct/main.h:15:8
+ROOT STRUCT_DECL S28Holder @FIXTURES@/s28_bare_struct/main.h:17:8
+ROOT TYPEDEF_DECL S28HolderArray @FIXTURES@/s28_bare_struct/main.h:23:26
+ROOT TYPEDEF_DECL S28Typed @FIXTURES@/s28_bare_struct/main.h:25:25
+ROOT STRUCT_DECL S28Typed @FIXTURES@/s28_bare_struct/main.h:26:8
+ROOT STRUCT_DECL S28After @FIXTURES@/s28_bare_struct/main.h:31:8
+ROOT TYPEDEF_DECL S28After @FIXTURES@/s28_bare_struct/main.h:34:25
+ROOT FUNCTION_DECL s28_get @FIXTURES@/s28_bare_struct/main.h:36:19

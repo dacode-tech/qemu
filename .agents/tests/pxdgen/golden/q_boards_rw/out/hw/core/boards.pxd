@@ -2,13 +2,13 @@ from libc.stdint cimport int64_t as int64_t
 from libc.stddef cimport size_t as size_t
 
 cdef extern from "hw/core/boards.h":
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef struct Error:
@@ -56,7 +56,7 @@ cdef extern from "hw/core/boards.h":
     cdef enum BlockInterfaceType:
         pass
     # ctypedef BlockInterfaceType BlockInterfaceType
-    ctypedef struct _GPtrArray:
+    struct _GPtrArray:
         pass
     ctypedef _GPtrArray GPtrArray
     ctypedef uint64_t ram_addr_t
@@ -87,7 +87,7 @@ cdef extern from "hw/core/boards.h":
     ctypedef struct AccelState:
         pass
     # ctypedef AccelState AccelState
-    ctypedef struct NVDIMMState:
+    struct NVDIMMState:
         pass
     ctypedef struct NumaState:
         pass

@@ -6,13 +6,13 @@ cdef extern from "hw/core/register.h":
     ctypedef unsigned long __uint64_t
     ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef struct Object:

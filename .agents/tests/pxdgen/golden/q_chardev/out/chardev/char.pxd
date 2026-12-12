@@ -10,10 +10,10 @@ cdef extern from "chardev/char.h":
     ctypedef struct QemuMutex:
         pass
     # ctypedef QemuMutex QemuMutex
-    ctypedef struct _GSource:
+    struct _GSource:
         pass
     ctypedef _GSource GSource
-    ctypedef struct _GMainContext:
+    struct _GMainContext:
         pass
     ctypedef _GMainContext GMainContext
     # ctypedef Chardev Chardev
@@ -29,13 +29,13 @@ cdef extern from "chardev/char.h":
     ctypedef struct ChardevBackend:
         pass
     # ctypedef ChardevBackend ChardevBackend
-    ctypedef struct _GList:
+    struct _GList:
         pass
     ctypedef _GList GList
-    ctypedef struct _GSList:
+    struct _GSList:
         pass
     ctypedef _GSList GSList
-    ctypedef struct _GQueue:
+    struct _GQueue:
         pass
     ctypedef _GQueue GQueue
     ctypedef struct ObjectClass:
