@@ -721,13 +721,41 @@ both in the fixtures and with the anchor profiles.
   a `def` that returns the constant. gcc rejects that code ("type of
   formal parameter 1 is incomplete"). A stub that only adds constants
   into typed C variables compiled, and hid the defect.
-- **Still the enum block.** The synthesised enum is kept when it is
-  needed or cannot be replaced: an anonymous enum that a declaration
-  names as its type (`enum { X } var;`), one at struct scope, or one
-  whose enumerator type has no builtin spelling. Named enums do not
-  change. A `def` that returns a member of the first two has the same
-  incomplete-type defect; none of the U7 corpus does this, and it is
-  a follow-up.
+- **Still the enum block.** The synthesised enum is kept for an
+  unreferenced anonymous enum at struct scope and for an unreferenced
+  one whose enumerator type has no builtin spelling. Named enums and
+  typedef-named anonymous enums (`typedef enum { T_A } T;` gives
+  `cdef enum T:`) do not change.
+- **Referenced anonymous enum (qemu:U108, fork `547f46f`, D24 amended
+  2026-12-12, route a).** An anonymous enum that a variable or field
+  names (`enum { V_A = 2 } v;`, `struct S { enum { F_A = 3 } f; };`)
+  gets no enum block either. Its enumerators are typed constants as
+  above (`Enumeration.constant_lines()`, the same widths), and the
+  declaration takes the enum's underlying integer type
+  (`enum_type`, mapped by `Macro.cython_type`), keeping its pointer
+  and array tokens: `const int V_A`, `extern unsigned int v`,
+  `const int F_A`, `ctypedef struct S:` / `unsigned int f`. In C the
+  underlying type clang reports is the enum's GCC-compatible type, so
+  reading, writing, `&v` and `&s.f` (as `unsigned int *`) compile with
+  `-Werror=incompatible-pointer-types -Werror=pointer-sign`. This is
+  layout- and ABI-compatible, not type-identical. In C++ the enum is a
+  distinct type: a read compiles, `&v` into `unsigned int *` fails
+  (`cannot convert '<unnamed enum>*' to 'unsigned int*'`), and so does
+  writing a plain integer (`invalid conversion from 'int'`); both fail
+  at compile time. A C++ struct-scope enum's enumerators are members
+  (`S::F_A`), so they are commented out under `# pxdgen: unsupported:
+  C++ member enumerators of S cannot be declared at namespace scope`
+  rather than declared as wrong file-scope names; the field keeps the
+  underlying type. When the underlying or an enumerator type has no
+  builtin spelling (C++ `enum : wchar_t { W_A } w;`), the enumerators
+  and the declaration are commented out under `# pxdgen: unsupported:
+  anonymous enum underlying type wchar_t has no Cython spelling`. Later
+  anonymous records of the same block are numbered without the dropped
+  enum, as with U64. No U7 header has this shape; the regression is
+  the fork test `test_anon_enum` (def returns of `REF_A` and `INNER`,
+  a variable and a field read and their addresses). At `62a2ed6` the
+  same def returns fail `cc` with "type of formal parameter 1 is
+  incomplete" (`__Pyx_PyLong_From_enum__pxdgen_anon_toplevel_0(REF_A)`).
 - **Header-only run.** `registerfields.h` on its own still gives the
   empty `extern` block (`q_registerfields`): no instantiation, no
   constant.

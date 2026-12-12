@@ -368,7 +368,7 @@ U109 (MAINTAINERS), U110 (arm-only core objects), U111 (derived counts).
 
 ## D24 — U64 register-constant source: hybrid by layer
 Store: qemu:D24
-Signed: 2026-12-09, user; amended 2026-12-10
+Signed: 2026-12-09, user; amended 2026-12-10 and 2026-12-12
 Resolution: Hybrid by layer. The bindings tree (U64/E2) generates the
 `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK` constants from a synthetic
 register-map header that instantiates `REG32`/`FIELD`, plus opt-in real
@@ -381,6 +381,16 @@ the 64-bit mask are part of the proof; the fork change gets a new pin.
 On sign-off: U64 lands the typed-const fork change, the s22 fixture and
 the contract text; E5/U22 records the SVD cross-check (U105). Follow-ups:
 U106 (real headers), U107 (F8b), U108 (named anon enum).
+2026-12-12 amendment (user, U108 route (a)): a referenced anonymous
+enum — a variable or struct field names it and no typedef does — is
+rendered like an unreferenced one. Its enumerators become typed const
+declarations, the naming variable/field is declared with the enum's
+underlying C integer type (layout/ABI-compatible), and no synthesised
+`pxdgen_anon_` block is emitted. Named enums and typedef-named
+anonymous enums keep the block. A def-return of a referenced enumerator
+is part of the proof. An enumerator type that cannot be typed is a
+clear generator error or a commented declaration, never an unusable
+synthesised enum. The fork change gets a new pin.
 
 ## D25 — D20 work order: M1 hook ownership
 Store: qemu:D25
