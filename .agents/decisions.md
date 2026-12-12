@@ -5,23 +5,8 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: D30 (per-base-arch pxd tree generation after U62) is
-open in the store. The 29 earlier dossiers are signed as of
-2026-12-12; the signed record follows, then the open dossier.
-
----
-
-## Open decisions
-
-### D30 — Per-base-arch pxd tree generation after U62
-Store: qemu:D30
-Opened: 2026-12-12; recommendation B, confidence medium.
-U62 measured the duplicate cost: the common/system set is
-target-independent and byte-identical across arm/aarch64/x86; the arm
-and aarch64 trees are identical because they share `libsystem_arm`;
-each extra target repeats ~26 s CPU. The options A/B/C are in the store
-and in `.agents/knowledge/patterns/pxdgen-cross-target.md`. No
-implementation until the user signs.
+Open decisions: none. All 30 dossiers are signed as of 2026-12-12; the
+signed record follows.
 
 ---
 
@@ -478,6 +463,18 @@ so its message survives the wrapper, and the half-built machine refuses
 run/reset/cold reset.
 On sign-off: U117 adds the split, the driver call, the guard and the
 tests; heavy roster and dual review.
+
+## D30 — Per-base-arch pxd tree generation after U62
+Store: qemu:D30
+Signed: 2026-12-12, user
+Resolution: B. Generate the common/system pxd set once and the
+system_target files per base arch. Work order: U158 implements shared
+`pxd/common` + `pxd/target-<base_arch>` roots (no copied trees), a
+`--scope common|target` driver mode, the Meson alias/stamps and the
+pyqemu include paths, and proves the overlaid pxd content is
+byte-identical to the per-target trees. U135 re-measures the remaining
+per-header parse/walk cost after the layout lands; a PCH/cache/thread
+model remains a separate signed decision. No fork change; heavy review.
 
 Format for a signed decision:
 
