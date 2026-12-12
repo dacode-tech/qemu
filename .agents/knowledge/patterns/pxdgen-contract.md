@@ -261,9 +261,30 @@ acceptance criterion.
   nothing for an anonymous record. **Met** (`qemu:U146`, fork
   `304dd32`; U7 `s26_empty_anon_struct`; before, the raw forward
   failed Cython with `Syntax error in struct or union definition` and
-  leaked a host path). A nested named record definition inside a
-  record (`struct ARMISARegisters { ... } isar;` in `ARMCPU`) is
-  emitted inline with a dotted field type: **Violated** (`qemu:U148`).
+  leaked a host path).
+- A named record or enum defined inside a record body in C (`struct
+  ARMISARegisters { ... } isar;` in `ARMCPU`) belongs to the enclosing
+  scope, as C says and clang's semantic parent records: it is declared
+  once, at the namespace level under its own tag, after the definitions
+  nested in it and before the record that contains it, and every
+  reference names it bare (`ARMISARegisters isar`). A file-scope
+  forward typedef of the same tag does not forward it opaque beside the
+  definition, and a definition without a declarator is the same case.
+  A definition reached through an anonymous record is hoisted too, but
+  a top-level anonymous-record variable still declares its anonymous
+  block before the hoisted type, which Cython rejects (a known
+  residual); a tag first declared as a pointer field before its
+  definition may still keep the pre-existing opaque forward, which
+  Cython accepts. **Met** (`qemu:U148`, `qemu:U138`, fork
+  `62a2ed6`; U7 `s27_nested_record_def`, `q_arm_cpu`; before, the
+  definition was a `ctypedef` nested in the outer struct body, the
+  field `ArchCPU.ARMISARegisters`, and Cython failed with `Expected an
+  identifier, found 'ctypedef'`). A C++ member type (`S::X`) keeps its
+  record scope: nested in a `cppclass` it is declared there and named
+  `S.X`; nested in a struct or union, which Cython cannot nest into, its
+  definition and every declaration naming it are commented out under a
+  `# pxdgen: unsupported: C++ member type` note. **Documented
+  limitation** (fork test `test_nested_record`).
 
 ### 5. Functions and variadics
 

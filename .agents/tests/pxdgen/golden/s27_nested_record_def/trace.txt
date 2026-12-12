@@ -1,0 +1,7 @@
+ROOT TYPEDEF_DECL S27ISARegs @FIXTURES@/s27_nested_record_def/main.h:18:27
+ROOT STRUCT_DECL S27ISARegs @FIXTURES@/s27_nested_record_def/main.h:22:12
+ROOT STRUCT_DECL S27Inner @FIXTURES@/s27_nested_record_def/main.h:26:12
+ROOT STRUCT_DECL S27CPU @FIXTURES@/s27_nested_record_def/main.h:20:16
+ROOT TYPEDEF_DECL S27CPU @FIXTURES@/s27_nested_record_def/main.h:30:3
+ROOT TYPEDEF_DECL S27Inner @FIXTURES@/s27_nested_record_def/main.h:32:25
+ROOT FUNCTION_DECL s27_get @FIXTURES@/s27_nested_record_def/main.h:34:5

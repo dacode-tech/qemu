@@ -44,9 +44,9 @@ ROOT STRUCT_DECL ARMELChangeHook @QEMU_SRC@/target/arm/cpu.h:850:8
 ROOT ENUM_DECL ARMPSCIState @QEMU_SRC@/target/arm/cpu.h:858:14
 ROOT TYPEDEF_DECL ARMPSCIState @QEMU_SRC@/target/arm/cpu.h:862:3
 ROOT TYPEDEF_DECL ARMISARegisters @QEMU_SRC@/target/arm/cpu.h:864:32
-FWD Forward_Decl_1.5 new STRUCT_DECL ARMISARegisters @QEMU_SRC@/target/arm/cpu.h:1121:12
 ROOT STRUCT_DECL ARMVQMap @QEMU_SRC@/target/arm/cpu.h:875:9
 ROOT TYPEDEF_DECL ARMVQMap @QEMU_SRC@/target/arm/cpu.h:877:3
+ROOT STRUCT_DECL ARMISARegisters @QEMU_SRC@/target/arm/cpu.h:1121:12
 ROOT STRUCT_DECL ArchCPU @QEMU_SRC@/target/arm/cpu.h:948:8
 FWD Forward_Decl_0 new STRUCT_DECL CPUState @QEMU_SRC@/include/hw/core/cpu.h:489:8
 FWD Forward_Decl_2 new TYPEDEF_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:25

@@ -604,8 +604,6 @@ cdef extern from "target/arm/cpu.h":
     ctypedef struct arm_boot_info:
         pass
     ctypedef ArchCPU ARMCPU
-    ctypedef struct ARMISARegisters:
-        pass
     ctypedef struct CPUState:
         pass
     # ctypedef CPUState CPUState
@@ -1085,6 +1083,15 @@ cdef extern from "target/arm/cpu.h":
         uint32_t init
         uint32_t supported
     # ctypedef ARMVQMap ARMVQMap
+    ctypedef struct ARMISARegisters:
+        uint32_t mvfr0
+        uint32_t mvfr1
+        uint32_t mvfr2
+        uint32_t dbgdidr
+        uint32_t dbgdevid
+        uint32_t dbgdevid1
+        uint64_t reset_pmcr_el0
+        uint64_t idregs[63]
     ctypedef struct pxdgen_anon_ArchCPU_0:
         ARMELChangeHook* lh_first
     ctypedef struct pxdgen_anon_ArchCPU_1:
@@ -1147,16 +1154,7 @@ cdef extern from "target/arm/cpu.h":
         bint backcompat_cntfrq
         bint backcompat_pauth_default_use_qarma5
         int32_t core_count
-        ctypedef struct ARMISARegisters:
-            uint32_t mvfr0
-            uint32_t mvfr1
-            uint32_t mvfr2
-            uint32_t dbgdidr
-            uint32_t dbgdevid
-            uint32_t dbgdevid1
-            uint64_t reset_pmcr_el0
-            uint64_t idregs[63]
-        ArchCPU.ARMISARegisters isar
+        ARMISARegisters isar
         uint32_t reset_fpsid
         uint64_t ctr
         uint32_t reset_sctlr

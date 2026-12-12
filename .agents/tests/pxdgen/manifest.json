@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "304dd32",
+    "pxdgen_head": "62a2ed6",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "a7ad1419a628e4d7715d38ff4589f62c458d51f77f7600f824891c6eae6417a5",
+    "pxdgen_cursors_sha256": "57153ce676953b5dc1a47ecaed06c66d9a7f59677c78a0ac0237d9958d7ad82a",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
@@ -84,7 +84,12 @@
      "why": "N1 closed (U54): the forward typedef closure supplies gboolean/gpointer before GSourceFunc"},
     {"id": "q_trace_control", "header": "trace/control.h"},
     {"id": "q_arm_cpu", "header": "target/arm/cpu.h",
-     "xfail": {"cimport": "F5b", "stub": "F5b"}, "why": "U148: the nested struct ARMISARegisters definition inside ARMCPU is emitted as an inline ctypedef and its field as ArchCPU.ARMISARegisters (cpu.pxd:1150 'Expected an identifier, found ctypedef'); the F5 raw 'struct (unnamed at <abs path>)' forward is gone since U146"},
+     "why": "U148 closed: struct ARMISARegisters, defined inside struct ArchCPU (target/arm/cpu.h:1121) with a file-scope forward typedef (:864), was an inline ctypedef in the ArchCPU body, its field ArchCPU.ARMISARegisters and its tag also forwarded opaque (Cython: 'Expected an identifier, found ctypedef'); C puts the tag at file scope, so the definition is hoisted before ArchCPU and named bare (s27_nested_record_def); the F5 raw 'struct (unnamed at <abs path>)' forward is gone since U146",
+     "checks": [{"type": "absent", "pattern": "ArchCPU.ARMISARegisters", "why": "U148: the nested tag dotted through its lexical parent"},
+                {"type": "absent", "pattern": "    ctypedef struct ARMISARegisters:\n        pass\n", "why": "U148: no opaque forward beside the hoisted definition (was Forward_Decl 1.5)"},
+                {"type": "regex", "pattern": "(?m)^    ctypedef struct ARMISARegisters:\n        uint32_t mvfr0$", "why": "U148: the definition is declared once, at the namespace level"},
+                {"type": "contains", "pattern": "        ARMISARegisters isar\n", "why": "U148: the ArchCPU field names the hoisted type bare"},
+                {"type": "absent", "pattern": "\n        ctypedef ", "why": "U148: no declaration nested in a struct or union body (Cython rejects it)"}]},
 
     {"id": "s01_two_file_typedef", "synthetic": "s01_two_file_typedef/obj.h",
      "checks": [{"type": "stub", "pyx": "s01_two_file_typedef/field_access.pyx"}]},
@@ -254,6 +259,14 @@
      "checks": [{"type": "absent", "pattern": "unnamed at", "why": "U146: no raw clang spelling (was the Forward_Decl 3 forward)"},
                 {"type": "contains", "pattern": "    ctypedef struct pxdgen_anon_S26State_0:\n        pass\n", "why": "U146: the empty record is declared under its pxdgen_anon_ name"},
                 {"type": "contains", "pattern": "        pxdgen_anon_S26State_0 end_reset_fields\n", "why": "U146: the field names the declared type"},
-                {"type": "stub", "pyx": "s26_empty_anon_struct/use_empty_anon_struct.pyx", "why": "U146: the record and the marker field cythonize and C-compile against main.h"}]}
+                {"type": "stub", "pyx": "s26_empty_anon_struct/use_empty_anon_struct.pyx", "why": "U146: the record and the marker field cythonize and C-compile against main.h"}]},
+    {"id": "s27_nested_record_def", "synthetic": "s27_nested_record_def/main.h",
+     "why": "U148, U138: a named record defined inside a record body belongs to the enclosing (file) scope in C; it was emitted as a ctypedef nested in the outer struct body with the field named through it (S27CPU.S27ISARegs isar), which Cython rejects ('Expected an identifier, found ctypedef'), and the file-scope forward typedef of the target/arm/cpu.h ARMISARegisters shape also forwarded the tag opaque; the definition is now hoisted before the outer record and named bare",
+     "checks": [{"type": "absent", "pattern": "S27CPU.", "why": "U148: no type dotted through the outer record"},
+                {"type": "absent", "pattern": "\n        ctypedef ", "why": "U138: no declaration nested in a struct body"},
+                {"type": "absent", "pattern": "    ctypedef struct S27ISARegs:\n        pass\n", "why": "U148: no opaque forward beside the definition (was Forward_Decl 1.5 from the forward typedef)"},
+                {"type": "contains", "pattern": "    ctypedef struct S27ISARegs:\n        unsigned int mvfr0\n        unsigned long long idregs[4]\n    ctypedef struct S27Inner:\n        int x\n    ctypedef struct S27CPU:\n", "why": "U148, U138: the nested definitions are declared at the namespace level, in source order, before the record that contains them"},
+                {"type": "contains", "pattern": "        S27ISARegs isar\n        S27Inner inner\n", "why": "U148, U138: the fields name the hoisted types bare"},
+                {"type": "stub", "pyx": "s27_nested_record_def/use_nested_record_def.pyx", "why": "U148, U138: the record, its fields and the hoisted types as standalone variables cythonize and C-compile against main.h"}]}
   ]
 }

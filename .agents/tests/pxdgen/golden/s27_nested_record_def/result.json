@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "-L",
+  "@LLVM@/lib",
+  "-x",
+  "c",
+  "-j",
+  "1",
+  "-p",
+  "@FIXTURES@/s27_nested_record_def",
+  "-P",
+  "@FIXTURES@/s27_nested_record_def",
+  "-I",
+  "@LLVM@/lib/clang/23/include",
+  "-o",
+  "@SCRATCH@/work/s27_nested_record_def/out",
+  "@FIXTURES@/s27_nested_record_def/main.h"
+ ],
+ "cwd": "@SCRATCH@",
+ "diagnostics": [],
+ "exception": false,
+ "files": {
+  "main.pxd": "d893ebefb47013f8451a82f680d256e77a87c17749812e1566fdda812f48228e"
+ },
+ "rc": 0,
+ "stdout": "",
+ "trace_events": 0,
+ "trace_sha256": "ed492db7050f3943c6d8d26251a03b50bf8744484ad7574f0c30671ffc599889"
+}
