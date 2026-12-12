@@ -20,9 +20,9 @@ build outputs:
 
 | Output | Mode | Reference contents |
 |---|---|---|
-| `<build>/pxd/<target>/` | QEMU headers, one tree per configured `*-softmmu` target | 15 `.pxd` files for `arm-softmmu` |
+| `<build>/pxd/<target>/` | QEMU headers, one tree per configured `*-softmmu` target | 24 `.pxd` files for `arm-softmmu` |
 | `<build>/pxd-<target>.sha256` | the same run | one `sha256  path` line per file |
-| `<build>/pyqemu/<library>/` | external library, once per build | 8 `.pxd` files for `glib-2.0` |
+| `<build>/pyqemu/<library>/` | external library, once per build | 9 `.pxd` files for `glib-2.0` |
 | `<build>/pxd-<library>.sha256` | the same run | one `sha256  path` line per file |
 
 The per-target tree is generated once per configured system target; its
@@ -34,21 +34,23 @@ always generated; only linking `libgmodule` follows `gmodule.found()`.
 
 ## Pinned inputs
 
-The reference run (2026-12-09) used:
+The reference run (2026-12-12) used:
 
 | Input | Value |
 |---|---|
-| pxdgen fork | `/media/2TB/mouse/qemu/pxdgen`, branch `fixes` @ `afd262683b66` (U64 typed consts) on `003c1be` (U66; includes D15/U88 `0086fc7`) |
+| pxdgen fork | `/media/2TB/mouse/qemu/pxdgen`, branch `fixes` @ `2afb78c` (U154 C11 anonymous members) on `547f46f` (U108) on `62a2ed6` (U148); the U7 README pin row is authoritative |
 | LLVM / libclang | `/media/2TB/mouse/qemu/toolchains/llvm-23.1.7`; `libclang` at `<toolchain>/lib`, `clang` at `<toolchain>/bin/clang` |
 | Python bindings | `<toolchain>/python/clang` (the matching tree) |
 | Runner | `/media/2TB/mouse/qemu/toolchains/pxdgen-venv`: Python 3.14.4, Cython 3.3.2, pxdgen 1.1.1 (editable to the fork) |
 | Host glib | 2.88.0 (the tree describes the host API; see D16) |
-| QEMU | `f7d723915a` (2026-12-09); the U7 harness checks header/build content digests |
+| QEMU | `791e4c4267` (the U7 pin; the source include content is unchanged through `dc1dec65b1`); the harness checks header/build content digests |
 | Build | arm-softmmu, Meson 1.12.0, gcc 15.2.0 |
 
-The per-target stamp includes absolute source paths (F5), so compare
-stamps only within one source path; a worktree and the main checkout
-differ legitimately. The glib tree has no absolute paths.
+The old F5 absolute-path leak in the per-target tree is closed
+(`qemu:U146`); the U62 run found no absolute host path in the trees or
+stamps. Compare stamps only with the same fork pin and manifest, and
+prefer the U7 harness's digests over a raw stamp. The glib tree has no
+absolute paths.
 
 ## Configure
 
@@ -140,7 +142,8 @@ renames the tree into place; the stamp is written last.
 become typed `const` declarations, and function-like, empty,
 non-constant and unsupported macros are dropped with a warning.
 `include/hw/core/registerfields.h=system,defines` produces the
-expected 39 warnings (38 function-like, one empty) and an empty
+expected 40 warnings (39 from `registerfields.h`: 38 function-like and
+one empty; plus one empty from `unimp.h`) and an empty
 `extern` block; that noise is intentional.
 
 `scripts/pxdgen-glib-2.0.txt` is `key=value`, keys `class`,
@@ -183,12 +186,12 @@ needed, an umbrella when the bindings start using more of glib. See
    ```
 
    The reference values are
-   `888c09a5aaa9015e888f8e692f8432a194e154cb50f3fb2c6f41bb4208558bd4`
-   (arm, after the U64 typed-const rendering; U66's was
-   `6c083a93...`) and
-   `e0ec7a763bba31e7ca56894e91d48b021059615caf1a677c47c6f547dc7feccb`
-   (glib), with 15 and 8 pxds. A different source path changes the
-   per-target stamp (F5).
+   `e98bb72e8b1e30cd00e1d453ab5e1951bff598e1d281048ac2421cd71c1a0ffe`
+   (arm, after U154; U108 was `7c308e92...`, the U62 run on `547f46f`
+   was `05ea2c54...`) and
+   `f38d2d94c104bde0dbab525426a7f1ea432874711cb672d09709a517edc5026b`
+   (glib), with 24 and 9 pxds. The old F5 source-path cause is closed
+   by `qemu:U146`; the U62 run found no absolute host path.
 2. **U7 fixtures.**
 
    ```sh
@@ -231,21 +234,24 @@ needed, an umbrella when the bindings start using more of glib. See
 | `class X: no entry matches` / `N entries match` | the anchor's compdb flags changed or are ambiguous; read the printed candidates and the class's `+`/`!` defines |
 | `pxdgen failed ... N clang errors` | any `[Clang] Error/Fatal` is fatal even at rc=0; the header's context is wrong (F4/F5 or a bad manifest line) |
 | `pxdgen wrote nothing` | a header with no declarations; only library mode allows empty members; use a header that declares something or an `exclude` |
-| stamp changes on a no-op run | the source path changed (F5), the fork pin changed, or a manifest/spec changed; diff the stamp |
-| 39 `dropped macro` lines | expected from `registerfields.h`; the driver forwards them by policy (U79) |
+| stamp changes on a no-op run | the fork pin changed, or a manifest/spec changed; the old F5 source-path cause is closed by U146; diff the stamp |
+| 40 `dropped macro` lines | 39 from `registerfields.h` plus one from `unimp.h`; the driver forwards them by policy (U79) |
 
 ## Known limitations
 
-- Open generator defects: F4/F5/F6 and the s10/s11/s06/s08 F8/F9
-  shapes (carried by `qemu:U8`; the fatal-exit part is `qemu:U107`),
-  F10/C++ templates (`qemu:U67`), the `const` drop (`qemu:U98`),
-  the type-level recipe check (`qemu:U99`), the library-mode cimport
-  closure and `bin/clang` derivation (`qemu:U100`), the depfile
-  (`qemu:U69`), the manifest grammar test (`qemu:U80`) and the
-  referenced-anonymous-enum residual (`qemu:U108`).
-- The per-target stamp is source-path dependent (F5). The glib tree is
-  host-glib-versioned; regenerate it on a different host, do not copy
-  it between hosts.
+- Open generator defects: U92 (a bare struct rendered as `ctypedef`,
+  now a production-manifest stub failure), the s06/s08 bitfield and
+  variadic shapes (F9), F10/C++ templates (`qemu:U67`), the `const`
+  drop (`qemu:U98`), the type-level recipe check (`qemu:U99`), the
+  library-mode cimport closure and `bin/clang` derivation (`qemu:U100`),
+  the depfile (`qemu:U69`), the manifest grammar test (`qemu:U80`) and
+  the referenced-anonymous-enum residual (`qemu:U108`). F5's C11
+  anonymous-member part is closed by U154; its named anonymous-type
+  field and C++ residuals are `qemu:U155`/`U156`. The U7 coverage gap
+  for eight manifest headers is `qemu:U157`.
+- The old per-target stamp source-path dependence (F5) is closed by
+  U146. The glib tree is host-glib-versioned; regenerate it on a
+  different host, do not copy it between hosts.
 - The U97 harness's example build tree was removed; use the U79 gate
   tree or configure a fresh one.
 

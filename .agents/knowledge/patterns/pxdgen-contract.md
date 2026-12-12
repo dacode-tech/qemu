@@ -489,8 +489,18 @@ the recovered per-target profile force-includes `cpu.h` and target
 `-I`/`CONFIG_*`, so a "shared" file is only shared if generated with a
 target-independent compile class and a restricted header closure. a1
 avoids that question; each target tree carries its own `typedefs.pxd`.
-The cross-target comparison is `qemu:U62`; F1 is fixed and F3/F4 remain
-the a1 costs.
+The cross-target comparison was measured as `qemu:U62` (2026-12-12,
+fork `547f46f`): under the D10 classes the common/system set is
+target-independent and byte-identical across `arm-softmmu`,
+`aarch64-softmmu` and `x86_64-softmmu`; `arm` and `aarch64` share the
+`libsystem_arm` anchor, so their whole trees are identical. The
+manifest lists only `target/arm/cpu.h` as `system_target`, so the x86
+tree has no target pxd. The one common-header stub failure is `U92`
+(a bare struct rendered as `ctypedef`), target-independent. a1 holds
+for this target set; F3/F4 are closed and the C11 part of F5 is closed
+by `U154`. The duplicate generation cost (~26 s CPU per target;
+`aarch64` repeats `arm` fully) is the input to `qemu:D30`. See
+[`pxdgen-cross-target`](pxdgen-cross-target.md).
 
 **Directory mode (2026-12-08, D15): option 8.** In a multi-header
 `-r`/`-w` run the collector's scope is the main header only: every

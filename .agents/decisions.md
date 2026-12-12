@@ -5,8 +5,23 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 24 dossiers are signed as of 2026-12-10; the
-signed record follows.
+Open decisions: D30 (per-base-arch pxd tree generation after U62) is
+open in the store. The 29 earlier dossiers are signed as of
+2026-12-12; the signed record follows, then the open dossier.
+
+---
+
+## Open decisions
+
+### D30 — Per-base-arch pxd tree generation after U62
+Store: qemu:D30
+Opened: 2026-12-12; recommendation B, confidence medium.
+U62 measured the duplicate cost: the common/system set is
+target-independent and byte-identical across arm/aarch64/x86; the arm
+and aarch64 trees are identical because they share `libsystem_arm`;
+each extra target repeats ~26 s CPU. The options A/B/C are in the store
+and in `.agents/knowledge/patterns/pxdgen-cross-target.md`. No
+implementation until the user signs.
 
 ---
 
