@@ -2,6 +2,7 @@ glib/garray.pxd
 glib/ghash.pxd
 glib/glist.pxd
 glib/gmain.pxd
+glib/gmem.pxd
 glib/gqueue.pxd
 glib/gslist.pxd
 glib/gtypes.pxd
