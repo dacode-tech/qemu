@@ -476,6 +476,33 @@ byte-identical to the per-target trees. U135 re-measures the remaining
 per-header parse/walk cost after the layout lands; a PCH/cache/thread
 model remains a separate signed decision. No fork change; heavy review.
 
+## D31 — U161 anonymous-record fields: `__typeof__` cname
+Store: qemu:D31
+Signed: 2026-12-13, user
+Resolution: A, with B as the per-field fallback. A named field whose
+type is an anonymous struct or union is declared with a GNU `__typeof__`
+cname on the synthetic type, `__typeof__(((Owner *)0)->field)`, so the
+pxd names the real C type and the field stays usable. The U155
+hoisted-copy marker is retired for the same shape and uses the same
+cname through the promoted field path; direct and hoisted fields then
+agree. The explicit unsupported marker remains for C++ anonymous
+members and for any owner or field that cannot be spelled; no
+`pxdgen_anon_` name is ever written into C. Anonymous unions switch
+from `cdef union X:` to `ctypedef union X "__typeof__(...)"` because
+`cdef union X "..."` emits `union __typeof__(...)` and fails C;
+anonymous structs already use `ctypedef struct`. QEMU's supported
+compilers are GCC/Clang, where `__typeof__` is a reserved extension
+(C23 `typeof`), so the generated pxd is deliberately GCC/Clang-only.
+Probe 2026-12-13 with Cython 3.3.2, gcc 15.2 and clang 23.1.7 compiled
+pointer, array, pointer-to-pointer, `sizeof`, by-value conversion and
+the promoted `Two.s1` shape.
+On sign-off: U161 implements the fork rendering and test, folds
+U162's pointer/three-level/parent-only shapes into that test, updates
+`pxdgen-contract` section 4 from pre-existing to Met, regenerates the
+affected U7 goldens (`q_arm_cpu` and any other hit), updates
+`manifest.json` pins and the U7 README pin row, and runs the fork
+suite, full U7 and `ninja pxdgen`. Heavy roster and heavy review.
+
 Format for a signed decision:
 
 ```
