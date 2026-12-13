@@ -287,16 +287,18 @@ needed, an umbrella when the bindings start using more of glib. See
 
 ## Known limitations
 
-- Open generator defects: U92 (a bare struct rendered as `ctypedef`,
-  now a production-manifest stub failure), the s06/s08 bitfield and
-  variadic shapes (F9), F10/C++ templates (`qemu:U67`), the `const`
-  drop (`qemu:U98`), the type-level recipe check (`qemu:U99`), the
-  library-mode cimport closure and `bin/clang` derivation (`qemu:U100`),
-  the depfile (`qemu:U69`), the manifest grammar test (`qemu:U80`) and
-  the referenced-anonymous-enum residual (`qemu:U108`). F5's C11
-  anonymous-member part is closed by U154; its named anonymous-type
-  field and C++ residuals are `qemu:U155`/`U156`. The U7 coverage gap
-  for eight manifest headers is `qemu:U157`.
+- Open generator defects: the s06/s08 bitfield and variadic shapes
+  (F9), F10/C++ templates (`qemu:U67`), the `const` drop (`qemu:U98`),
+  the type-level recipe check (`qemu:U99`), the library-mode cimport
+  closure and `bin/clang` derivation (`qemu:U100`), the depfile
+  (`qemu:U69`), the manifest grammar test (`qemu:U80`), the
+  pre-existing named anonymous-type field in a named record
+  (`qemu:U161`) and the U155/U156 test/cleanup notes (`qemu:U162`).
+  U92 (bare struct), U108 (referenced anonymous enum), U154 (C11
+  anonymous members) and U155/U156 (the hoisted anonymous-typed field
+  and the C++ silent drop) are closed. The U7 coverage gap for eight
+  manifest headers is `qemu:U157`; the u97 expected-files debt is
+  `qemu:U159`.
 - The old per-target stamp source-path dependence (F5) is closed by
   U146. The glib tree is host-glib-versioned; regenerate it on a
   different host, do not copy it between hosts.
