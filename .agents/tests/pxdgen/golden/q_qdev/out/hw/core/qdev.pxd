@@ -106,7 +106,7 @@ cdef extern from "hw/core/qdev.h":
         VMStateDescription* vmsd
         const char* bus_type
     # ctypedef NamedGPIOList NamedGPIOList
-    ctypedef struct pxdgen_anon_NamedGPIOList_0:
+    ctypedef struct pxdgen_anon_NamedGPIOList_0 "__typeof__(((NamedGPIOList *)0)->node)":
         NamedGPIOList* le_next
         NamedGPIOList** le_prev
     ctypedef struct NamedGPIOList:
@@ -117,7 +117,7 @@ cdef extern from "hw/core/qdev.h":
         pxdgen_anon_NamedGPIOList_0 node
     # ctypedef Clock Clock
     # ctypedef NamedClockList NamedClockList
-    ctypedef struct pxdgen_anon_NamedClockList_0:
+    ctypedef struct pxdgen_anon_NamedClockList_0 "__typeof__(((NamedClockList *)0)->node)":
         NamedClockList* le_next
         NamedClockList** le_prev
     ctypedef struct NamedClockList:
@@ -155,7 +155,7 @@ cdef extern from "hw/core/qdev.h":
         GSList* unplug_blockers
         MemReentrancyGuard mem_reentrancy_guard
     # ctypedef DeviceListener DeviceListener
-    cdef union pxdgen_anon_DeviceListener_0:
+    ctypedef union pxdgen_anon_DeviceListener_0 "__typeof__(((DeviceListener *)0)->link)":
         DeviceListener* tqe_next
         QTailQLink tqe_circ
     ctypedef struct DeviceListener:
@@ -176,7 +176,7 @@ cdef extern from "hw/core/qdev.h":
         BusUnrealize unrealize
         int max_dev
         int automatic_ids
-    cdef union pxdgen_anon_BusChild_0:
+    ctypedef union pxdgen_anon_BusChild_0 "__typeof__(((BusChild *)0)->sibling)":
         BusChild* tqe_next
         QTailQLink tqe_circ
     ctypedef struct BusChild:

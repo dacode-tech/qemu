@@ -34,9 +34,9 @@ cdef extern from "hw/core/clock.h":
         ClockPreUpdate = 2
     # ctypedef ClockEvent ClockEvent
     ctypedef void ClockCallback(void*, ClockEvent)
-    ctypedef struct pxdgen_anon_Clock_0:
+    ctypedef struct pxdgen_anon_Clock_0 "__typeof__(((Clock *)0)->children)":
         Clock* lh_first
-    ctypedef struct pxdgen_anon_Clock_1:
+    ctypedef struct pxdgen_anon_Clock_1 "__typeof__(((Clock *)0)->sibling)":
         Clock* le_next
         Clock** le_prev
     ctypedef struct Clock:

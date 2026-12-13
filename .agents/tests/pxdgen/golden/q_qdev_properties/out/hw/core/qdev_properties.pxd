@@ -47,7 +47,7 @@ cdef extern from "hw/core/qdev-properties.h":
     ctypedef struct GlobalProperty:
         pass
     # ctypedef GlobalProperty GlobalProperty
-    cdef union pxdgen_anon_Property_0:
+    ctypedef union pxdgen_anon_Property_0 "__typeof__(((Property *)0)->defval)":
         int64_t i
         uint64_t u
     ctypedef struct Property:

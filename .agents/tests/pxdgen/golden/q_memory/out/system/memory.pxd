@@ -132,7 +132,7 @@ cdef extern from "system/memory.h":
         IOMMU_NOTIFIER_DEVIOTLB_UNMAP = 4
     # ctypedef IOMMUNotifierFlag IOMMUNotifierFlag
     ctypedef void (*IOMMUNotify)(IOMMUNotifier*, IOMMUTLBEntry*)
-    ctypedef struct pxdgen_anon_IOMMUNotifier_0:
+    ctypedef struct pxdgen_anon_IOMMUNotifier_0 "__typeof__(((IOMMUNotifier *)0)->node)":
         IOMMUNotifier* le_next
         IOMMUNotifier** le_prev
     ctypedef struct IOMMUNotifier:
@@ -149,12 +149,12 @@ cdef extern from "system/memory.h":
         IOMMUTLBEntry entry
     # ctypedef IOMMUTLBEvent IOMMUTLBEvent
     void iommu_notifier_init(IOMMUNotifier*, IOMMUNotify, IOMMUNotifierFlag, hwaddr, hwaddr, int)
-    ctypedef struct pxdgen_anon_MemoryRegionOps_0:
+    ctypedef struct pxdgen_anon_MemoryRegionOps_0 "__typeof__(((MemoryRegionOps *)0)->valid)":
         unsigned int min_access_size
         unsigned int max_access_size
         bint unaligned
         bint (*accepts)(void*, hwaddr, unsigned int, bint, MemTxAttrs)
-    ctypedef struct pxdgen_anon_MemoryRegionOps_1:
+    ctypedef struct pxdgen_anon_MemoryRegionOps_1 "__typeof__(((MemoryRegionOps *)0)->impl)":
         unsigned int min_access_size
         unsigned int max_access_size
         bint unaligned
@@ -183,13 +183,13 @@ cdef extern from "system/memory.h":
     MemoryRegion* memory_translate_iotlb(IOMMUTLBEntry*, hwaddr*, Error**)
     # ctypedef CoalescedMemoryRange CoalescedMemoryRange
     # ctypedef MemoryRegionIoeventfd MemoryRegionIoeventfd
-    cdef union pxdgen_anon_MemoryRegion_0:
+    ctypedef union pxdgen_anon_MemoryRegion_0 "__typeof__(((MemoryRegion *)0)->subregions)":
         MemoryRegion* tqh_first
         QTailQLink tqh_circ
-    cdef union pxdgen_anon_MemoryRegion_1:
+    ctypedef union pxdgen_anon_MemoryRegion_1 "__typeof__(((MemoryRegion *)0)->subregions_link)":
         MemoryRegion* tqe_next
         QTailQLink tqe_circ
-    cdef union pxdgen_anon_MemoryRegion_2:
+    ctypedef union pxdgen_anon_MemoryRegion_2 "__typeof__(((MemoryRegion *)0)->coalesced)":
         CoalescedMemoryRange* tqh_first
         QTailQLink tqh_circ
     ctypedef struct MemoryRegion:
@@ -232,16 +232,16 @@ cdef extern from "system/memory.h":
         RamDiscardManager* rdm
         bint disable_reentrancy_guard
         bint ram_device_skip_iommu_map
-    ctypedef struct pxdgen_anon_IOMMUMemoryRegion_0:
+    ctypedef struct pxdgen_anon_IOMMUMemoryRegion_0 "__typeof__(((IOMMUMemoryRegion *)0)->iommu_notify)":
         IOMMUNotifier* lh_first
     ctypedef struct IOMMUMemoryRegion:
         MemoryRegion parent_obj
         pxdgen_anon_IOMMUMemoryRegion_0 iommu_notify
         IOMMUNotifierFlag iommu_notify_flags
-    cdef union pxdgen_anon_MemoryListener_0:
+    ctypedef union pxdgen_anon_MemoryListener_0 "__typeof__(((MemoryListener *)0)->link)":
         MemoryListener* tqe_next
         QTailQLink tqe_circ
-    cdef union pxdgen_anon_MemoryListener_1:
+    ctypedef union pxdgen_anon_MemoryListener_1 "__typeof__(((MemoryListener *)0)->link_as)":
         MemoryListener* tqe_next
         QTailQLink tqe_circ
     ctypedef struct MemoryListener:
@@ -267,20 +267,20 @@ cdef extern from "system/memory.h":
         AddressSpace* address_space
         pxdgen_anon_MemoryListener_0 link
         pxdgen_anon_MemoryListener_1 link_as
-    ctypedef struct pxdgen_anon_AddressSpaceMapClient_0:
+    ctypedef struct pxdgen_anon_AddressSpaceMapClient_0 "__typeof__(((AddressSpaceMapClient *)0)->link)":
         AddressSpaceMapClient* le_next
         AddressSpaceMapClient** le_prev
     ctypedef struct AddressSpaceMapClient:
         QEMUBH* bh
         pxdgen_anon_AddressSpaceMapClient_0 link
     # ctypedef AddressSpaceMapClient AddressSpaceMapClient
-    cdef union pxdgen_anon_AddressSpace_0:
+    ctypedef union pxdgen_anon_AddressSpace_0 "__typeof__(((AddressSpace *)0)->listeners)":
         MemoryListener* tqh_first
         QTailQLink tqh_circ
-    cdef union pxdgen_anon_AddressSpace_1:
+    ctypedef union pxdgen_anon_AddressSpace_1 "__typeof__(((AddressSpace *)0)->address_spaces_link)":
         AddressSpace* tqe_next
         QTailQLink tqe_circ
-    ctypedef struct pxdgen_anon_AddressSpace_2:
+    ctypedef struct pxdgen_anon_AddressSpace_2 "__typeof__(((AddressSpace *)0)->map_client_list)":
         AddressSpaceMapClient* lh_first
     ctypedef struct AddressSpace:
         rcu_head rcu

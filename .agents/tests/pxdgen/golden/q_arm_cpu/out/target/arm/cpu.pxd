@@ -666,9 +666,9 @@ cdef extern from "target/arm/cpu.h":
         pass
     # ctypedef MemTxAttrs MemTxAttrs
     const char* arm_exception_name(int)
-    ctypedef struct pxdgen_anon_pxdgen_anon_DynamicGDBFeatureInfo_0_0:
+    ctypedef struct pxdgen_anon_pxdgen_anon_DynamicGDBFeatureInfo_0_0 "__typeof__(((DynamicGDBFeatureInfo *)0)->data.cpregs)":
         uint32_t* keys
-    cdef union pxdgen_anon_DynamicGDBFeatureInfo_0:
+    ctypedef union pxdgen_anon_DynamicGDBFeatureInfo_0 "__typeof__(((DynamicGDBFeatureInfo *)0)->data)":
         pxdgen_anon_pxdgen_anon_DynamicGDBFeatureInfo_0_0 cpregs
     ctypedef struct DynamicGDBFeatureInfo:
         GDBFeature desc
@@ -859,7 +859,7 @@ cdef extern from "target/arm/cpu.h":
     cdef union pxdgen_anon_pxdgen_anon_CPUArchState_0_14:
         uint64_t tpidruro_ns
         uint64_t tpidrro_el[1]
-    ctypedef struct pxdgen_anon_CPUArchState_0:
+    ctypedef struct pxdgen_anon_CPUArchState_0 "__typeof__(((CPUArchState *)0)->cp15)":
         uint32_t c0_cpuid
         uint64_t _unused_csselr0
         uint64_t csselr_ns
@@ -1025,7 +1025,7 @@ cdef extern from "target/arm/cpu.h":
         uint64_t mecid_rl_a_el3
         uint64_t vmecid_p_el2
         uint64_t vmecid_a_el2
-    ctypedef struct pxdgen_anon_CPUArchState_1:
+    ctypedef struct pxdgen_anon_CPUArchState_1 "__typeof__(((CPUArchState *)0)->gicv5_cpuif)":
         uint64_t icc_icsr_el1
         uint64_t icc_apr[4]
         uint64_t icc_cr0[4]
@@ -1036,7 +1036,7 @@ cdef extern from "target/arm/cpu.h":
         uint64_t ppi_enable[2]
         uint64_t ppi_priority[16]
         GICv5PendingIrq ppi_hppi[4]
-    ctypedef struct pxdgen_anon_CPUArchState_2:
+    ctypedef struct pxdgen_anon_CPUArchState_2 "__typeof__(((CPUArchState *)0)->v7m)":
         uint32_t other_sp
         uint32_t other_ss_msp
         uint32_t other_ss_psp
@@ -1068,16 +1068,16 @@ cdef extern from "target/arm/cpu.h":
         uint32_t nsacr
         uint32_t ltpsize
         uint32_t vpr
-    ctypedef struct pxdgen_anon_CPUArchState_3:
+    ctypedef struct pxdgen_anon_CPUArchState_3 "__typeof__(((CPUArchState *)0)->exception)":
         uint64_t syndrome
         uint64_t vaddress
         uint32_t fsr
         uint32_t target_el
-    ctypedef struct pxdgen_anon_CPUArchState_4:
+    ctypedef struct pxdgen_anon_CPUArchState_4 "__typeof__(((CPUArchState *)0)->serror)":
         uint8_t pending
         uint8_t has_esr
         uint64_t esr
-    ctypedef struct pxdgen_anon_CPUArchState_5:
+    ctypedef struct pxdgen_anon_CPUArchState_5 "__typeof__(((CPUArchState *)0)->vfp)":
         ARMVectorReg zregs[32]
         ARMPredicateReg pregs[17]
         ARMPredicateReg preg_tmp
@@ -1091,23 +1091,23 @@ cdef extern from "target/arm/cpu.h":
         float_status fp_status[10]
         uint64_t zcr_el[4]
         uint64_t smcr_el[4]
-    ctypedef struct pxdgen_anon_CPUArchState_6:
+    ctypedef struct pxdgen_anon_CPUArchState_6 "__typeof__(((CPUArchState *)0)->keys)":
         ARMPACKey apia
         ARMPACKey apib
         ARMPACKey apda
         ARMPACKey apdb
         ARMPACKey apga
-    ctypedef struct pxdgen_anon_CPUArchState_7:
+    ctypedef struct pxdgen_anon_CPUArchState_7 "__typeof__(((CPUArchState *)0)->za_state)":
         uint64_t zt0[8]
         ARMVectorReg za[256]
-    ctypedef struct pxdgen_anon_CPUArchState_8:
+    ctypedef struct pxdgen_anon_CPUArchState_8 "__typeof__(((CPUArchState *)0)->end_reset_fields)":
         pass
-    ctypedef struct pxdgen_anon_CPUArchState_9:
+    ctypedef struct pxdgen_anon_CPUArchState_9 "__typeof__(((CPUArchState *)0)->pmsav7)":
         uint32_t* drbar
         uint32_t* drsr
         uint32_t* dracr
         uint32_t rnr[2]
-    ctypedef struct pxdgen_anon_CPUArchState_10:
+    ctypedef struct pxdgen_anon_CPUArchState_10 "__typeof__(((CPUArchState *)0)->pmsav8)":
         uint32_t* rbar[2]
         uint32_t* rlar[2]
         uint32_t* hprbar
@@ -1115,12 +1115,12 @@ cdef extern from "target/arm/cpu.h":
         uint32_t mair0[2]
         uint32_t mair1[2]
         uint32_t hprselr
-    ctypedef struct pxdgen_anon_CPUArchState_11:
+    ctypedef struct pxdgen_anon_CPUArchState_11 "__typeof__(((CPUArchState *)0)->sau)":
         uint32_t* rbar
         uint32_t* rlar
         uint32_t rnr
         uint32_t ctrl
-    ctypedef struct pxdgen_anon_CPUArchState_12:
+    ctypedef struct pxdgen_anon_CPUArchState_12 "__typeof__(((CPUArchState *)0)->gicv5)":
         void* gicv5state
         uint64_t iaffid
         uint32_t cpuidx
@@ -1186,7 +1186,7 @@ cdef extern from "target/arm/cpu.h":
     void unset_feature(CPUARMState*, int)
     ctypedef void ARMELChangeHookFn(ARMCPU*, void*)
     # ctypedef ARMELChangeHook ARMELChangeHook
-    ctypedef struct pxdgen_anon_ARMELChangeHook_0:
+    ctypedef struct pxdgen_anon_ARMELChangeHook_0 "__typeof__(((ARMELChangeHook *)0)->node)":
         ARMELChangeHook* le_next
         ARMELChangeHook** le_prev
     ctypedef struct ARMELChangeHook:
@@ -1213,11 +1213,11 @@ cdef extern from "target/arm/cpu.h":
         uint32_t dbgdevid1
         uint64_t reset_pmcr_el0
         uint64_t idregs[63]
-    ctypedef struct pxdgen_anon_ArchCPU_0:
+    ctypedef struct pxdgen_anon_ArchCPU_0 "__typeof__(((ArchCPU *)0)->pre_el_change_hooks)":
         ARMELChangeHook* lh_first
-    ctypedef struct pxdgen_anon_ArchCPU_1:
+    ctypedef struct pxdgen_anon_ArchCPU_1 "__typeof__(((ArchCPU *)0)->el_change_hooks)":
         ARMELChangeHook* lh_first
-    ctypedef struct pxdgen_anon_ArchCPU_2:
+    ctypedef struct pxdgen_anon_ArchCPU_2 "__typeof__(((ArchCPU *)0)->cpreg_mig_tolerances)":
         ARMCPRegMigTolerance* lh_first
     ctypedef struct ArchCPU:
         CPUState parent_obj

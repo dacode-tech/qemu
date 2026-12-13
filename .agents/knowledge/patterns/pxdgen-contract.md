@@ -279,20 +279,20 @@ acceptance criterion.
   it silently. Before `qemu:U154`, `FxS.ai`/`af` were absent and
   `&s.ai` failed Cython with `Cannot convert 'FxS *' to Python object`.
 - A named field whose type is an anonymous record (`struct { int x; }
-  s1;`) cannot be named in C. When `qemu:U154` hoists the anonymous
-  member's body into the parent, such a field is not copied there: it
-  is commented out under `# pxdgen: unsupported: field ... has an
-  anonymous ... type C cannot name; not hoisted` (`qemu:U155`, fork
-  `1bf47fd`; fork test `test_anon_member`). Before, the hoisted copy
-  named the synthesised `pxdgen_anon_<...>` type and a by-value
-  conversion of the parent (`cdef Two d; return d`) failed gcc with
-  `unknown type name`. The anonymous type's own `pxdgen_anon_`
-  declaration keeps the field, which is pre-existing; a named field of
-  an anonymous record type directly in a named record
-  (`CPUArchState.cp15`) also keeps the synthesised spelling, as before
-  (`qemu:U161`). An anonymous member's hoisted copy can therefore still
-  omit such a field, but never silently: the field is either declared
-  or marked.
+  s1;`) is declared with a synthetic type whose Cython cname names the
+  real C type, `__typeof__(((Owner *)0)->path)` (`qemu:U161`, D31, fork
+  `6e55142`; fork test `test_anon_member`). The path covers a plain
+  field and a field promoted through C11 anonymous members; the U155
+  hoisted-copy marker is retired for that shape. An anonymous union
+  takes `ctypedef union` (`cdef union X "..."` would emit
+  `union __typeof__(...)`). The cname is GCC/Clang-only (`__typeof__`,
+  C23 `typeof`), the compilers QEMU supports. A declarator no member
+  path spells, and a C++ anonymous member, keep the explicit
+  `# pxdgen: unsupported` marker; no `pxdgen_anon_` name is written
+  into C. Before, the field named the synthesised
+  `pxdgen_anon_<...>` type and a by-value conversion of the parent
+  (`cdef Two d; return d`) failed gcc with `unknown type name`.
+  **Met.**
 - An empty anonymous record used as a named field (`struct {}
   end_reset_fields;`) is declared once, under its `pxdgen_anon_<parent>_<i>`
   name, like an anonymous record with members; it is not a `struct X;`

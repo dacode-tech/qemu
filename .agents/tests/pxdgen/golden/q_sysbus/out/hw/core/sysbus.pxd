@@ -50,7 +50,7 @@ cdef extern from "hw/core/sysbus.h":
     ctypedef struct SysBusDeviceClass:
         DeviceClass parent_class
         char* (*explicit_ofw_unit_address)(SysBusDevice*)
-    ctypedef struct pxdgen_anon_SysBusDevice_0:
+    ctypedef struct pxdgen_anon_SysBusDevice_0 "__typeof__(((SysBusDevice *)0)->mmio[0])":
         hwaddr addr
         MemoryRegion* memory
     ctypedef struct SysBusDevice:

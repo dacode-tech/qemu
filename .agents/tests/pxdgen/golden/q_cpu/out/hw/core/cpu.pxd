@@ -159,11 +159,11 @@ cdef extern from "hw/core/cpu.h":
         bint gdb_stop_before_watchpoint
         int max_as
     ctypedef uint32_t MMUIdxMap
-    ctypedef struct pxdgen_anon_pxdgen_anon_CPUTLBEntryFull_0_0:
+    ctypedef struct pxdgen_anon_pxdgen_anon_CPUTLBEntryFull_0_0 "__typeof__(((CPUTLBEntryFull *)0)->extra.arm)":
         uint8_t pte_attrs
         uint8_t shareability
         bint guarded
-    cdef union pxdgen_anon_CPUTLBEntryFull_0:
+    ctypedef union pxdgen_anon_CPUTLBEntryFull_0 "__typeof__(((CPUTLBEntryFull *)0)->extra)":
         pxdgen_anon_pxdgen_anon_CPUTLBEntryFull_0_0 arm
     ctypedef struct CPUTLBEntryFull:
         hwaddr xlat_offset
@@ -198,7 +198,7 @@ cdef extern from "hw/core/cpu.h":
         CPUTLBDesc d[22]
         CPUTLBDescFast f[22]
     # ctypedef CPUTLB CPUTLB
-    ctypedef struct pxdgen_anon_IcountDecr_0:
+    ctypedef struct pxdgen_anon_IcountDecr_0 "__typeof__(((union IcountDecr *)0)->u16)":
         uint16_t low
         uint16_t high
     cdef union IcountDecr:
@@ -221,16 +221,16 @@ cdef extern from "hw/core/cpu.h":
         vaddr target_ptr
     # ctypedef run_on_cpu_data run_on_cpu_data
     ctypedef void (*run_on_cpu_func)(CPUState*, run_on_cpu_data)
-    ctypedef struct pxdgen_anon_CPUState_0:
+    ctypedef struct pxdgen_anon_CPUState_0 "__typeof__(((CPUState *)0)->work_list)":
         qemu_work_item* sqh_first
         qemu_work_item** sqh_last
-    cdef union pxdgen_anon_CPUState_1:
+    ctypedef union pxdgen_anon_CPUState_1 "__typeof__(((CPUState *)0)->node)":
         CPUState* tqe_next
         QTailQLink tqe_circ
-    cdef union pxdgen_anon_CPUState_2:
+    ctypedef union pxdgen_anon_CPUState_2 "__typeof__(((CPUState *)0)->breakpoints)":
         CPUBreakpoint* tqh_first
         QTailQLink tqh_circ
-    cdef union pxdgen_anon_CPUState_3:
+    ctypedef union pxdgen_anon_CPUState_3 "__typeof__(((CPUState *)0)->watchpoints)":
         CPUWatchpoint* tqh_first
         QTailQLink tqh_circ
     ctypedef struct CPUState:
