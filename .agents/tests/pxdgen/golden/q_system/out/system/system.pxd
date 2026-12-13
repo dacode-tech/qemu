@@ -13,7 +13,7 @@ cdef extern from "system/system.h":
     ctypedef struct QemuOpts:
         pass
     # ctypedef QemuOpts QemuOpts
-    cdef enum QEMUClockType:
+    ctypedef enum QEMUClockType:
         pass
     # ctypedef QEMUClockType QEMUClockType
     ctypedef struct Chardev:
@@ -43,7 +43,7 @@ cdef extern from "system/system.h":
     void configure_rtc(QemuOpts*)
     void qemu_init_subsystems()
     extern int autostart
-    cdef enum VGAInterfaceType:
+    ctypedef enum VGAInterfaceType:
         VGA_NONE = 0
         VGA_STD = 1
         VGA_CIRRUS = 2
@@ -66,7 +66,7 @@ cdef extern from "system/system.h":
     extern uint8_t* boot_splash_filedata
     extern bint enable_cpu_pm
     extern QEMUClockType rtc_clock
-    cdef enum MlockState:
+    ctypedef enum MlockState:
         MLOCK_OFF = 0
         MLOCK_ON = 1
         MLOCK_ON_FAULT = 2

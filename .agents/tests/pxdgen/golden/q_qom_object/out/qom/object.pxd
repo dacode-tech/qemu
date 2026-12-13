@@ -187,7 +187,7 @@ cdef extern from "qom/object.h":
     Object* object_resolve_path_component(Object*, const char*)
     ObjectProperty* object_property_try_add_child(Object*, const char*, Object*, Error**)
     ObjectProperty* object_property_add_child(Object*, const char*, Object*)
-    cdef enum ObjectPropertyLinkFlags:
+    ctypedef enum ObjectPropertyLinkFlags:
         OBJ_PROP_LINK_STRONG = 1
         OBJ_PROP_LINK_DIRECT = 2
         OBJ_PROP_LINK_CLASS = 4
@@ -202,7 +202,7 @@ cdef extern from "qom/object.h":
     ObjectProperty* object_class_property_add_bool(ObjectClass*, const char*, bint (*)(Object*, Error**), void (*)(Object*, bint, Error**))
     ObjectProperty* object_property_add_enum(Object*, const char*, const char*, QAPITypeInfo*, int (*)(Object*, Error**), void (*)(Object*, int, Error**))
     ObjectProperty* object_class_property_add_enum(ObjectClass*, const char*, const char*, QAPITypeInfo*, int (*)(Object*, Error**), void (*)(Object*, int, Error**))
-    cdef enum ObjectPropertyFlags:
+    ctypedef enum ObjectPropertyFlags:
         OBJ_PROP_FLAG_READ = 1
         OBJ_PROP_FLAG_WRITE = 2
         OBJ_PROP_FLAG_READWRITE = 3
@@ -220,7 +220,7 @@ cdef extern from "qom/object.h":
     ObjectProperty* object_property_add_uint64_ptr(Object*, const char*, uint64_t*, ObjectPropertyFlags)
     ObjectProperty* object_class_property_add_uint64_ptr(ObjectClass*, const char*, ptrdiff_t, ObjectPropertyFlags)
     ObjectProperty* object_class_static_property_add_uint64_ptr(ObjectClass*, const char*, uint64_t*, ObjectPropertyFlags)
-    cdef enum ObjectPropertyAliasFlags:
+    ctypedef enum ObjectPropertyAliasFlags:
         OBJ_PROP_ALIAS_CLASS = 1
     # ctypedef ObjectPropertyAliasFlags ObjectPropertyAliasFlags
     ObjectProperty* object_property_add_alias(Object*, const char*, Object*, const char*)

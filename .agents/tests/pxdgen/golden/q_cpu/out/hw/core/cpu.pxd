@@ -214,7 +214,7 @@ cdef extern from "hw/core/cpu.h":
         IcountDecr icount_decr
         bint can_do_io
     # ctypedef CPUNegativeOffsetState CPUNegativeOffsetState
-    cdef union run_on_cpu_data:
+    ctypedef union run_on_cpu_data:
         int host_int
         unsigned long host_ulong
         void* host_ptr

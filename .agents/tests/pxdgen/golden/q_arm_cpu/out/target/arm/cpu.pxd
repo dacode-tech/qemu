@@ -700,7 +700,7 @@ cdef extern from "target/arm/cpu.h":
         FPST_STD = 8
         FPST_STD_F16 = 9
     # ctypedef ARMFPStatusFlavour ARMFPStatusFlavour
-    cdef enum ARMHaltReason:
+    ctypedef enum ARMHaltReason:
         NOT_HALTED = 0
         HALT_PSCI = 1
         HALT_WFI = 2

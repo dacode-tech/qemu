@@ -53,7 +53,7 @@ cdef extern from "hw/core/boards.h":
     cdef enum ResetType:
         pass
     # ctypedef ResetType ResetType
-    cdef enum BlockInterfaceType:
+    ctypedef enum BlockInterfaceType:
         pass
     # ctypedef BlockInterfaceType BlockInterfaceType
     struct _GPtrArray:

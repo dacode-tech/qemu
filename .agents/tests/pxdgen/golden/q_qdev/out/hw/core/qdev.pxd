@@ -185,7 +185,7 @@ cdef extern from "hw/core/qdev.h":
         int index
         pxdgen_anon_BusChild_0 sibling
     # ctypedef BusChild BusChild
-    cdef union BusChildHead:
+    ctypedef union BusChildHead:
         BusChild* tqh_first
         QTailQLink tqh_circ
     # ctypedef BusChildHead BusChildHead
@@ -225,7 +225,7 @@ cdef extern from "hw/core/qdev.h":
     void qdev_add_unplug_blocker(DeviceState*, Error*)
     void qdev_del_unplug_blocker(DeviceState*, Error*)
     bint qdev_unplug_blocked(DeviceState*, Error**)
-    cdef enum GpioPolarity:
+    ctypedef enum GpioPolarity:
         GPIO_POLARITY_ACTIVE_LOW = 0
         GPIO_POLARITY_ACTIVE_HIGH = 1
     # ctypedef GpioPolarity GpioPolarity

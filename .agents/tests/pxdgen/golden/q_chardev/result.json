@@ -62,7 +62,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "chardev/char.pxd": "81a4e0fcf42a0a2dc8252704df48ab6bc998f74562b9382e4793ef268df0ff47"
+  "chardev/char.pxd": "b397231120e0122b6529a682080a0634b1768b40b816440fcdfcbf19f8a30d14"
  },
  "rc": 0,
  "stdout": "",

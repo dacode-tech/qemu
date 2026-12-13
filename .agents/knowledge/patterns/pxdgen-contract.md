@@ -236,8 +236,23 @@ acceptance criterion.
   reproduces it. **Violated** (N1).
 - `typedef struct X X` yields a forward declaration plus a usable
   definition; `typedef` of an anonymous struct, union or enum must be
-  valid Cython and valid C. `cdef enum Name:` / `cdef union Name:` for
-  a typedef'd anonymous type is invalid C. **Violated.**
+  valid Cython and valid C. A union or enum with no tag, named by a
+  typedef (`typedef union { ... } U;`, `typedef enum { ... } E;`), is
+  declared `ctypedef union U:` / `ctypedef enum E:`, which Cython
+  spells `U`/`E` in C, as an anonymous struct behind a typedef already
+  was (`ctypedef struct ST:`). A tagged union or enum, with or without
+  a same-name typedef (`union TaggedU`, `typedef union U { ... } U;`),
+  keeps `cdef union X:` / `cdef enum X:`, spelled `union X`/`enum X`.
+  The test is on the cursor, not the `typedef` keyword argument: the
+  USR marks a tag named by its typedef `UA`/`EA`
+  (`utils.is_typedef_named_anon`). The guard is C-only; C++ still has
+  the same defect for this shape (`qemu:U174`). **Met** for C
+  (`qemu:U160`, fork `38ebb6a`; fork test `test_anon_typedef`:
+  `U`, `E` and `UT` by value as a field, an extern variable, a
+  parameter and a result Cythonize and pass gcc; 17 header lines in 9
+  U7 goldens have the shape, such as `ObjectPropertyLinkFlags`,
+  `run_on_cpu_data` and `BusChildHead`; before, `cdef union U:` emitted
+  `union U` and gcc failed with `parameter has incomplete type`).
 - A C struct tag is a C type name only through a same-name typedef. A
   tag that no `typedef struct X X;` of the translation unit names
   (before or after the definition) is declared `struct X:` inside
@@ -292,7 +307,11 @@ acceptance criterion.
   field and a field promoted through C11 anonymous members; the U155
   hoisted-copy marker is retired for that shape. An anonymous union
   takes `ctypedef union` (`cdef union X "..."` would emit
-  `union __typeof__(...)`). The cname is GCC/Clang-only (`__typeof__`,
+  `union __typeof__(...)`). The owner of a union is spelled as C names
+  it: `union U` for a tagged union, the typedef name `UT` for a union
+  with no tag named by a typedef (`__typeof__(((UT *)0)->s)`;
+  `qemu:U167`, fork `38ebb6a`; before, `union UT`, which C does not
+  have). The cname is GCC/Clang-only (`__typeof__`,
   C23 `typeof`), the compilers QEMU supports. A declarator no member
   path spells, and a C++ anonymous member, keep the explicit
   `# pxdgen: unsupported` marker; no `pxdgen_anon_` name is written

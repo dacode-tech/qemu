@@ -108,7 +108,7 @@ cdef extern from "system/memory.h":
         bint nonvolatile
         bint unmergeable
     # ctypedef IOMMUTLBEntry IOMMUTLBEntry
-    cdef enum IOMMUAccessFlags:
+    ctypedef enum IOMMUAccessFlags:
         IOMMU_NONE = 0
         IOMMU_RO = 1
         IOMMU_WO = 2
@@ -125,7 +125,7 @@ cdef extern from "system/memory.h":
         hwaddr addr_mask
         IOMMUAccessFlags perm
         uint32_t pasid
-    cdef enum IOMMUNotifierFlag:
+    ctypedef enum IOMMUNotifierFlag:
         IOMMU_NOTIFIER_NONE = 0
         IOMMU_NOTIFIER_UNMAP = 1
         IOMMU_NOTIFIER_MAP = 2

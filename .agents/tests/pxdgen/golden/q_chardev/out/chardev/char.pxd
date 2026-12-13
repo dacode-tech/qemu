@@ -41,7 +41,7 @@ cdef extern from "chardev/char.h":
     ctypedef struct ObjectClass:
         pass
     # ctypedef ObjectClass ObjectClass
-    cdef enum GIOCondition:
+    ctypedef enum GIOCondition:
         pass
     # ctypedef GIOCondition GIOCondition
     ctypedef unsigned int guint
@@ -50,7 +50,7 @@ cdef extern from "chardev/char.h":
     ctypedef void* gpointer
     ctypedef gboolean (*GSourceFunc)(gpointer)
     # ctypedef CharFrontend CharFrontend
-    cdef enum QEMUChrEvent:
+    ctypedef enum QEMUChrEvent:
         CHR_EVENT_BREAK = 0
         CHR_EVENT_OPENED = 1
         CHR_EVENT_MUX_IN = 2
@@ -58,7 +58,7 @@ cdef extern from "chardev/char.h":
         CHR_EVENT_RESIZE = 4
         CHR_EVENT_CLOSED = 5
     # ctypedef QEMUChrEvent QEMUChrEvent
-    cdef enum ChardevFeature:
+    ctypedef enum ChardevFeature:
         QEMU_CHAR_FEATURE_RECONNECTABLE = 0
         QEMU_CHAR_FEATURE_FD_PASS = 1
         QEMU_CHAR_FEATURE_REPLAY = 2
