@@ -56,6 +56,7 @@
 | [`pxdgen-meson-integration`](patterns/pxdgen-meson-integration.md) | U9 existing Meson collections, gap, gated integration options |
 | [`pxdgen-cross-target`](patterns/pxdgen-cross-target.md) | U62 per-target tree comparison, byte identity, duplicate cost, a1 result, D30 |
 | [`pxdgen-external-libraries`](patterns/pxdgen-external-libraries.md) | U63 external-library set, Meson flag delivery, glib tree recipe, layout, link set |
+| [`pxdgen-performance`](patterns/pxdgen-performance.md) | U135 wall/phase/CPU/RSS measurements, duplicate parses and walks, pool/thread/PCH results, ranked follow-ups |
 | [`renode-model`](patterns/renode-model.md) | machine definitions, SVD and Python peripheral reference |
 | [`qemu-esp-wifi-bt`](patterns/qemu-esp-wifi-bt.md) | Espressif Wi-Fi/Bluetooth and host bridging reference |
 | [`qemu-global-state`](patterns/qemu-global-state.md) | U31 mutable globals on the machine path, TI/PT split, isolation |
