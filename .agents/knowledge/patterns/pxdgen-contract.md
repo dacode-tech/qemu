@@ -273,14 +273,26 @@ acceptance criterion.
   `type` -> `_type`, can still collide) is commented out whole under a
   `# pxdgen: unsupported: anonymous ... member ... not hoisted` note.
   A C++ anonymous union or struct member is not hoisted; it is out of
-  the C11 contract (`qemu:U156`). Before, `FxS.ai`/`af` were absent and
+  the C11 contract, and since `qemu:U156` (fork `1bf47fd`) the parent
+  declares `# pxdgen: unsupported: C++ anonymous ... member ... not
+  hoisted` with the anonymous body commented out, instead of dropping
+  it silently. Before `qemu:U154`, `FxS.ai`/`af` were absent and
   `&s.ai` failed Cython with `Cannot convert 'FxS *' to Python object`.
 - A named field whose type is an anonymous record (`struct { int x; }
-  s1;`) still names the synthesised `pxdgen_anon_<...>` type, which C
-  does not have; hoisting copies such a field into the parent, so a
-  binding that spells it can fail the C compile. This is pre-existing
-  for a named field of an anonymous type and is not exercised by the
-  QEMU manifest (`qemu:U155`).
+  s1;`) cannot be named in C. When `qemu:U154` hoists the anonymous
+  member's body into the parent, such a field is not copied there: it
+  is commented out under `# pxdgen: unsupported: field ... has an
+  anonymous ... type C cannot name; not hoisted` (`qemu:U155`, fork
+  `1bf47fd`; fork test `test_anon_member`). Before, the hoisted copy
+  named the synthesised `pxdgen_anon_<...>` type and a by-value
+  conversion of the parent (`cdef Two d; return d`) failed gcc with
+  `unknown type name`. The anonymous type's own `pxdgen_anon_`
+  declaration keeps the field, which is pre-existing; a named field of
+  an anonymous record type directly in a named record
+  (`CPUArchState.cp15`) also keeps the synthesised spelling, as before
+  (`qemu:U161`). An anonymous member's hoisted copy can therefore still
+  omit such a field, but never silently: the field is either declared
+  or marked.
 - An empty anonymous record used as a named field (`struct {}
   end_reset_fields;`) is declared once, under its `pxdgen_anon_<parent>_<i>`
   name, like an anonymous record with members; it is not a `struct X;`
