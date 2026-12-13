@@ -1,6 +1,6 @@
 # pxdgen performance: hot paths, duplicate work, memory
 
-Store: `qemu:U135` · Epic: E2 · Decisions: D30 (layout) · Status: measured 2026-12-13, nothing changed in pxdgen or QEMU
+Store: `qemu:U135` · Epic: E2 · Decisions: D30 (layout) · Status: measured 2026-12-13; ranking #1 implemented as `qemu:U169` (fork `93d0be9`) on 2026-12-13; the rest unchanged
 
 ## When to Use
 
@@ -289,6 +289,19 @@ subset:
    instrumented: `find_namespaces`, the filter iteration and
    `_same_name_struct_typedefs`. Restricting them to main-file
    cursors is the next, unmeasured step.
+
+   **Landed (U169, fork `93d0be9`, 2026-12-13).** The file test now
+   runs before `_child_filter`, so a top-level cursor outside the main
+   header is skipped without being specialised; an unreadable location
+   falls through to the filter and keeps its report. Measured on the
+   integrated tree, interleaved, load average 15-18 on 16 threads: the
+   common driver took 30.56/32.95 s before and 13.46/13.85 s after;
+   `ninja pxdgen` twice was 19.72/18.98 s with the three production
+   stamps byte-identical to the pre-change copies. The reduction is
+   larger than the what-if's -45..-48%, on a less loaded host.
+   `test_child_filter_scope` pins that no outside cursor reaches the
+   filter. The stage-2 walks above remain unmeasured; the review notes
+   are `qemu:U170`.
 2. **Run the common tree's headers in parallel.** Through the fork pool
    with a header list, or several driver jobs: 12 headers take
    2.7-3.45 s against 15.0-16.9 s, with 790 MB peak worker memory at 12
