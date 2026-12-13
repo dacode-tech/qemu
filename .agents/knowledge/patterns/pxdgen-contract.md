@@ -379,6 +379,21 @@ acceptance criterion.
   is dropped before generation, the other headers are still handled,
   and `main()` exits 1; the s10/s11 `hard_error` fixtures pin it. A
   clean run is byte-identical.
+- The U169 early skip tolerates exceptions a skipped cursor would
+  raise (**Met**, `qemu:U170`, fork `325650a`): a cursor outside the
+  main header, or one with `location.file` None, is skipped before
+  `_child_filter`/`specialize()`, so an exception its specialisation
+  would raise (e.g. the Struct member/parameter walk,
+  `get_template_params`, `CCursor` address work, `_child_filter`'s own
+  `access_specifier`/`is_extra_decl` reads, `RecursionError`) is no
+  longer seen; the header no longer fails for a declaration it never
+  emits. An unknown `CursorKind` on a file-bearing cursor still fails
+  the header (`find_namespaces` reads it first), and an outside type a
+  kept declaration reaches is still specialised by the collector and
+  still fails. If `.location` or `.file` raises, the filter reports it
+  on stderr and drops the cursor; if only `File.name` raises, the
+  cursor is kept (not reachable with libclang). `test_child_filter_scope`
+  pins both reachable shapes.
 - Diagnostics go to stderr; no unconditional stdout. **Violated** by
   the collector debug print. Resolved policy (user, 2026-12-07): normal
   runs are silent; the collector debug output is opt-in through the

@@ -285,23 +285,35 @@ subset:
 1. **Stop specialising every TU cursor.** Check the file before
    `_child_filter`. Measured: -45..-48 % wall, byte-identical output.
    This is an output-neutral fork change and needs no design decision.
-   After it, the TU-wide walks are about 8.9 s of the remaining 22.5 s
+   After it, the TU-wide walks were about 8.9 s of the remaining 22.5 s
    instrumented: `find_namespaces`, the filter iteration and
-   `_same_name_struct_typedefs`. Restricting them to main-file
-   cursors is the next, unmeasured step.
+   `_same_name_struct_typedefs`. The filter iteration is now U169's own
+   file test. Restricting the walks to main-file cursors is not
+   output-neutral (`find_namespaces` must keep the `recursive or
+   valid_headers` predicate for list, directory and `-r` modes;
+   `_same_name_struct_typedefs` must stay TU-wide for the bare-tag
+   rule). The safe variant, a
+   `valid_headers` short-circuit in `find_namespaces` before
+   `is_cppclass`, was measured by `qemu:U171`: -0.40/-0.24 s
+   (-2.2/-1.4 %, load ~27 on 16 threads), output identical; not landed.
 
    **Landed (U169, fork `93d0be9`, 2026-12-13).** The file test now
-   runs before `_child_filter`, so a top-level cursor outside the main
-   header is skipped without being specialised; an unreadable location
-   falls through to the filter and keeps its report. Measured on the
+   runs before `_child_filter`, so a cursor outside the main header is
+   skipped without being specialised; if `.location` or `.file` raises,
+   the filter reports it, while if only `File.name` raises the cursor is
+   kept (not reachable with libclang). Measured on the
    integrated tree, interleaved, load average 15-18 on 16 threads: the
    common driver took 30.56/32.95 s before and 13.46/13.85 s after;
    `ninja pxdgen` twice was 19.72/18.98 s with the three production
    stamps byte-identical to the pre-change copies. The reduction is
    larger than the what-if's -45..-48%, on a less loaded host.
    `test_child_filter_scope` pins that no outside cursor reaches the
-   filter. The stage-2 walks above remain unmeasured; the review notes
-   are `qemu:U170`.
+   filter. The skip's error tolerance is documented in
+   `pxdgen-contract.md` §8 (`qemu:U170`, fork `325650a`). `qemu:U171`
+   measured the `find_namespaces` `valid_headers` short-circuit:
+   -0.40/-0.24 s (-2.2/-1.4 %) on the common driver at load ~27,
+   output identical; not landed. `_same_name_struct_typedefs` stays
+   TU-wide (the bare-tag rule); the main-file restriction is rejected.
 2. **Run the common tree's headers in parallel.** Through the fork pool
    with a header list, or several driver jobs: 12 headers take
    2.7-3.45 s against 15.0-16.9 s, with 790 MB peak worker memory at 12
