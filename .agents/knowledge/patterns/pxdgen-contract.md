@@ -251,6 +251,13 @@ acceptance criterion.
   `struct ClockPortInitElem` in `include/hw/core/qdev-clock.h`, named
   only by an array typedef; before, every struct was `ctypedef` and a
   stub naming it failed gcc with `'ClockPortInitElem' undeclared`).
+- A constant-array run is spelled outermost dimension first, as C
+  declares it: `int g[2][3]` is `int g[2][3]`, not `g[3][2]`, and
+  `typedef int t[2][3][4]` is `int[2][3][4]`. The pointer/array
+  interleaving around a run is unchanged, and the D31 `__typeof__`
+  member path still strips one `[0]` per level. **Met** (`qemu:U165`,
+  fork `b39f28e`; fork test `test_array_dims`; no U7 golden has a 2-D
+  array).
 - Tagged enums and unions, function-pointer typedefs, function-pointer
   fields and parameters render correctly. **Met** on the probes.
 - Parameter names may be dropped; this is acceptable for `cdef extern`.
