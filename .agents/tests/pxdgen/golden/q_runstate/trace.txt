@@ -1,0 +1,69 @@
+ROOT FUNCTION_DECL runstate_check @QEMU_SRC@/include/system/runstate.h:7:6
+FWD Forward_Decl_0 new ENUM_DECL RunState @QEMU_BUILD@/qapi/qapi-types-run-state.h:18:14
+FWD Forward_Decl_2 new TYPEDEF_DECL RunState @QEMU_BUILD@/qapi/qapi-types-run-state.h:36:3
+ROOT FUNCTION_DECL runstate_set @QEMU_SRC@/include/system/runstate.h:8:6
+ROOT FUNCTION_DECL runstate_get @QEMU_SRC@/include/system/runstate.h:9:10
+ROOT FUNCTION_DECL runstate_is_running @QEMU_SRC@/include/system/runstate.h:10:6
+ROOT FUNCTION_DECL runstate_needs_reset @QEMU_SRC@/include/system/runstate.h:11:6
+ROOT FUNCTION_DECL runstate_replay_enable @QEMU_SRC@/include/system/runstate.h:12:6
+ROOT TYPEDEF_DECL VMChangeStateHandler @QEMU_SRC@/include/system/runstate.h:14:14
+ROOT TYPEDEF_DECL VMChangeStateHandlerWithRet @QEMU_SRC@/include/system/runstate.h:15:13
+ROOT FUNCTION_DECL qemu_add_vm_change_state_handler @QEMU_SRC@/include/system/runstate.h:27:21
+FWD Forward_Decl_0 new STRUCT_DECL VMChangeStateEntry @QEMU_SRC@/include/qemu/typedefs.h:126:16
+FWD Forward_Decl_2 new TYPEDEF_DECL VMChangeStateEntry @QEMU_SRC@/include/qemu/typedefs.h:126:35
+ROOT FUNCTION_DECL qemu_add_vm_change_state_handler_prio @QEMU_SRC@/include/system/runstate.h:41:21
+ROOT FUNCTION_DECL qemu_add_vm_change_state_handler_prio_full @QEMU_SRC@/include/system/runstate.h:62:1
+ROOT FUNCTION_DECL qdev_add_vm_change_state_handler @QEMU_SRC@/include/system/runstate.h:66:21
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:16
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:28
+ROOT FUNCTION_DECL qdev_add_vm_change_state_handler_full @QEMU_SRC@/include/system/runstate.h:70:21
+ROOT FUNCTION_DECL qemu_del_vm_change_state_handler @QEMU_SRC@/include/system/runstate.h:73:6
+ROOT FUNCTION_DECL vm_state_notify @QEMU_SRC@/include/system/runstate.h:84:5
+ROOT FUNCTION_DECL shutdown_caused_by_guest @QEMU_SRC@/include/system/runstate.h:86:20
+FWD Forward_Decl_0 new ENUM_DECL ShutdownCause @QEMU_BUILD@/qapi/qapi-types-run-state.h:43:14
+FWD Forward_Decl_2 new TYPEDEF_DECL ShutdownCause @QEMU_BUILD@/qapi/qapi-types-run-state.h:56:3
+ROOT FUNCTION_DECL runstate_is_live @QEMU_SRC@/include/system/runstate.h:95:20
+ROOT FUNCTION_DECL vm_start @QEMU_SRC@/include/system/runstate.h:100:6
+ROOT FUNCTION_DECL vm_prepare_start @QEMU_SRC@/include/system/runstate.h:107:5
+ROOT FUNCTION_DECL vm_resume @QEMU_SRC@/include/system/runstate.h:115:6
+ROOT FUNCTION_DECL vm_stop @QEMU_SRC@/include/system/runstate.h:117:5
+ROOT FUNCTION_DECL vm_stop_force_state @QEMU_SRC@/include/system/runstate.h:118:5
+ROOT FUNCTION_DECL vm_shutdown @QEMU_SRC@/include/system/runstate.h:119:5
+ROOT FUNCTION_DECL vm_set_suspended @QEMU_SRC@/include/system/runstate.h:120:6
+ROOT FUNCTION_DECL vm_get_suspended @QEMU_SRC@/include/system/runstate.h:121:6
+ROOT ENUM_DECL WakeupReason @QEMU_SRC@/include/system/runstate.h:123:14
+ROOT TYPEDEF_DECL WakeupReason @QEMU_SRC@/include/system/runstate.h:129:3
+ROOT FUNCTION_DECL qemu_system_reset_request @QEMU_SRC@/include/system/runstate.h:131:6
+ROOT FUNCTION_DECL qemu_system_suspend_request @QEMU_SRC@/include/system/runstate.h:132:6
+ROOT FUNCTION_DECL qemu_register_suspend_notifier @QEMU_SRC@/include/system/runstate.h:133:6
+FWD Forward_Decl_0 new STRUCT_DECL Notifier @QEMU_SRC@/include/qemu/notify.h:21:8
+FWD Forward_Decl_2 new TYPEDEF_DECL Notifier @QEMU_SRC@/include/qemu/notify.h:19:25
+ROOT FUNCTION_DECL qemu_wakeup_suspend_enabled @QEMU_SRC@/include/system/runstate.h:134:6
+ROOT FUNCTION_DECL qemu_system_wakeup_request @QEMU_SRC@/include/system/runstate.h:135:6
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT FUNCTION_DECL qemu_system_wakeup_enable @QEMU_SRC@/include/system/runstate.h:136:6
+ROOT FUNCTION_DECL qemu_register_wakeup_notifier @QEMU_SRC@/include/system/runstate.h:137:6
+ROOT FUNCTION_DECL qemu_register_wakeup_support @QEMU_SRC@/include/system/runstate.h:138:6
+ROOT FUNCTION_DECL qemu_system_shutdown_request_with_code @QEMU_SRC@/include/system/runstate.h:139:6
+ROOT FUNCTION_DECL qemu_system_shutdown_request @QEMU_SRC@/include/system/runstate.h:141:6
+ROOT FUNCTION_DECL qemu_system_powerdown_request @QEMU_SRC@/include/system/runstate.h:142:6
+ROOT FUNCTION_DECL qemu_register_powerdown_notifier @QEMU_SRC@/include/system/runstate.h:143:6
+ROOT FUNCTION_DECL qemu_register_shutdown_notifier @QEMU_SRC@/include/system/runstate.h:144:6
+ROOT FUNCTION_DECL qemu_system_debug_request @QEMU_SRC@/include/system/runstate.h:145:6
+ROOT FUNCTION_DECL qemu_system_vmstop_request @QEMU_SRC@/include/system/runstate.h:146:6
+ROOT FUNCTION_DECL qemu_system_vmstop_request_prepare @QEMU_SRC@/include/system/runstate.h:147:6
+ROOT FUNCTION_DECL qemu_vmstop_requested @QEMU_SRC@/include/system/runstate.h:148:6
+ROOT FUNCTION_DECL qemu_shutdown_requested_get @QEMU_SRC@/include/system/runstate.h:149:15
+ROOT FUNCTION_DECL qemu_force_shutdown_requested @QEMU_SRC@/include/system/runstate.h:150:6
+ROOT FUNCTION_DECL qemu_reset_requested_get @QEMU_SRC@/include/system/runstate.h:151:15
+ROOT FUNCTION_DECL qemu_system_killed @QEMU_SRC@/include/system/runstate.h:152:6
+FWD Forward_Decl_2.2 new TYPEDEF_DECL __pid_t /usr/include/x86_64-linux-gnu/bits/types.h:154:25
+FWD Forward_Decl_2 new TYPEDEF_DECL pid_t /usr/include/x86_64-linux-gnu/sys/types.h:97:17
+ROOT FUNCTION_DECL qemu_system_reset @QEMU_SRC@/include/system/runstate.h:153:6
+ROOT FUNCTION_DECL qemu_system_guest_panicked @QEMU_SRC@/include/system/runstate.h:154:6
+FWD Forward_Decl_0 new STRUCT_DECL GuestPanicInformation @QEMU_BUILD@/qapi/qapi-types-run-state.h:299:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GuestPanicInformation @QEMU_BUILD@/qapi/qapi-types-run-state.h:157:38
+ROOT FUNCTION_DECL qemu_system_guest_crashloaded @QEMU_SRC@/include/system/runstate.h:155:6
+ROOT FUNCTION_DECL qemu_system_guest_pvshutdown @QEMU_SRC@/include/system/runstate.h:156:6
+ROOT FUNCTION_DECL qemu_system_dump_in_progress @QEMU_SRC@/include/system/runstate.h:157:6

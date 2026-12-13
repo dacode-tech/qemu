@@ -1,0 +1,89 @@
+ROOT VAR_DECL only_migratable @QEMU_SRC@/include/system/system.h:11:12
+ROOT VAR_DECL qemu_name @QEMU_SRC@/include/system/system.h:12:20
+ROOT VAR_DECL qemu_uuid @QEMU_SRC@/include/system/system.h:13:17
+FWD Forward_Decl_0 new STRUCT_DECL QemuUUID @QEMU_SRC@/include/qemu/uuid.h:22:9
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuUUID @QEMU_SRC@/include/qemu/uuid.h:35:3
+ROOT VAR_DECL qemu_uuid_set @QEMU_SRC@/include/system/system.h:14:13
+ROOT FUNCTION_DECL qemu_get_vm_name @QEMU_SRC@/include/system/system.h:16:13
+ROOT FUNCTION_DECL qemu_add_exit_notifier @QEMU_SRC@/include/system/system.h:19:6
+FWD Forward_Decl_0 new STRUCT_DECL Notifier @QEMU_SRC@/include/qemu/notify.h:21:8
+FWD Forward_Decl_2 new TYPEDEF_DECL Notifier @QEMU_SRC@/include/qemu/notify.h:19:25
+ROOT FUNCTION_DECL qemu_remove_exit_notifier @QEMU_SRC@/include/system/system.h:20:6
+ROOT FUNCTION_DECL qemu_add_machine_init_done_notifier @QEMU_SRC@/include/system/system.h:22:6
+ROOT FUNCTION_DECL qemu_remove_machine_init_done_notifier @QEMU_SRC@/include/system/system.h:23:6
+ROOT FUNCTION_DECL configure_rtc @QEMU_SRC@/include/system/system.h:25:6
+FWD Forward_Decl_0 new STRUCT_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuOpts @QEMU_SRC@/include/qemu/typedefs.h:103:25
+ROOT FUNCTION_DECL qemu_init_subsystems @QEMU_SRC@/include/system/system.h:27:6
+ROOT VAR_DECL autostart @QEMU_SRC@/include/system/system.h:29:12
+ROOT ENUM_DECL VGAInterfaceType @QEMU_SRC@/include/system/system.h:31:9
+ROOT TYPEDEF_DECL VGAInterfaceType @QEMU_SRC@/include/system/system.h:35:3
+ROOT VAR_DECL vga_interface_type @QEMU_SRC@/include/system/system.h:37:12
+ROOT VAR_DECL vga_interface_created @QEMU_SRC@/include/system/system.h:38:13
+ROOT VAR_DECL graphic_width @QEMU_SRC@/include/system/system.h:40:12
+ROOT VAR_DECL graphic_height @QEMU_SRC@/include/system/system.h:41:12
+ROOT VAR_DECL graphic_depth @QEMU_SRC@/include/system/system.h:42:12
+ROOT VAR_DECL display_opengl @QEMU_SRC@/include/system/system.h:43:12
+ROOT VAR_DECL keyboard_layout @QEMU_SRC@/include/system/system.h:44:20
+ROOT VAR_DECL boot_splash_filedata @QEMU_SRC@/include/system/system.h:45:17
+IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
+ROOT VAR_DECL enable_cpu_pm @QEMU_SRC@/include/system/system.h:46:13
+ROOT VAR_DECL rtc_clock @QEMU_SRC@/include/system/system.h:47:22
+FWD Forward_Decl_0 new ENUM_DECL QEMUClockType @QEMU_SRC@/include/qemu/timer.h:48:9
+FWD Forward_Decl_2 new TYPEDEF_DECL QEMUClockType @QEMU_SRC@/include/qemu/timer.h:54:3
+ROOT ENUM_DECL MlockState @QEMU_SRC@/include/system/system.h:49:9
+ROOT TYPEDEF_DECL MlockState @QEMU_SRC@/include/system/system.h:53:3
+ROOT FUNCTION_DECL should_mlock @QEMU_SRC@/include/system/system.h:55:6
+ROOT FUNCTION_DECL is_mlock_on_fault @QEMU_SRC@/include/system/system.h:56:6
+ROOT VAR_DECL mlock_state @QEMU_SRC@/include/system/system.h:58:19
+ROOT STRUCT_DECL QEMUOptionRom @QEMU_SRC@/include/system/system.h:61:16
+IMP Imported_2 new TYPEDEF_DECL int32_t /usr/include/x86_64-linux-gnu/bits/stdint-intn.h:26:19
+ROOT TYPEDEF_DECL QEMUOptionRom @QEMU_SRC@/include/system/system.h:64:3
+ROOT VAR_DECL option_rom @QEMU_SRC@/include/system/system.h:65:22
+ROOT VAR_DECL nb_option_roms @QEMU_SRC@/include/system/system.h:66:12
+ROOT VAR_DECL prom_envs @QEMU_SRC@/include/system/system.h:69:20
+ROOT VAR_DECL nb_prom_envs @QEMU_SRC@/include/system/system.h:70:21
+ROOT FUNCTION_DECL serial_hd @QEMU_SRC@/include/system/system.h:75:10
+FWD Forward_Decl_0 new STRUCT_DECL Chardev @QEMU_SRC@/include/qemu/typedefs.h:39:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Chardev @QEMU_SRC@/include/qemu/typedefs.h:39:24
+ROOT VAR_DECL parallel_hds @QEMU_SRC@/include/system/system.h:81:17
+ROOT FUNCTION_DECL add_boot_device_path @QEMU_SRC@/include/system/system.h:83:6
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:16
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:28
+ROOT FUNCTION_DECL get_boot_devices_list @QEMU_SRC@/include/system/system.h:85:7
+IMP Import_1.5 new TYPEDEF_DECL size_t @LLVM@/lib/clang/23/include/__stddef_size_t.h:18:23
+ROOT FUNCTION_DECL get_boot_device @QEMU_SRC@/include/system/system.h:87:14
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+ROOT FUNCTION_DECL check_boot_index @QEMU_SRC@/include/system/system.h:88:6
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT FUNCTION_DECL del_boot_device_path @QEMU_SRC@/include/system/system.h:89:6
+ROOT FUNCTION_DECL device_add_bootindex_property @QEMU_SRC@/include/system/system.h:90:6
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
+ROOT FUNCTION_DECL restore_boot_order @QEMU_SRC@/include/system/system.h:93:6
+ROOT FUNCTION_DECL validate_bootdevices @QEMU_SRC@/include/system/system.h:94:6
+ROOT FUNCTION_DECL add_boot_device_lchs @QEMU_SRC@/include/system/system.h:95:6
+ROOT FUNCTION_DECL del_boot_device_lchs @QEMU_SRC@/include/system/system.h:97:6
+ROOT FUNCTION_DECL get_boot_devices_lchs_list @QEMU_SRC@/include/system/system.h:98:7
+ROOT TYPEDEF_DECL QEMUBootSetHandler @QEMU_SRC@/include/system/system.h:101:14
+ROOT FUNCTION_DECL qemu_register_boot_set @QEMU_SRC@/include/system/system.h:103:6
+ROOT FUNCTION_DECL qemu_boot_set @QEMU_SRC@/include/system/system.h:104:6
+ROOT FUNCTION_DECL defaults_enabled @QEMU_SRC@/include/system/system.h:106:6
+ROOT FUNCTION_DECL qemu_init @QEMU_SRC@/include/system/system.h:108:6
+ROOT FUNCTION_DECL qemu_exit_preconfig @QEMU_SRC@/include/system/system.h:109:6
+ROOT FUNCTION_DECL qemu_main_loop @QEMU_SRC@/include/system/system.h:110:5
+ROOT FUNCTION_DECL qemu_cleanup @QEMU_SRC@/include/system/system.h:111:6
+ROOT VAR_DECL qemu_legacy_drive_opts @QEMU_SRC@/include/system/system.h:113:21
+FWD Forward_Decl_0 new STRUCT_DECL QemuOptsList @QEMU_SRC@/include/qemu/typedefs.h:104:16
+FWD Forward_Decl_2 new TYPEDEF_DECL QemuOptsList @QEMU_SRC@/include/qemu/typedefs.h:104:29
+ROOT VAR_DECL qemu_common_drive_opts @QEMU_SRC@/include/system/system.h:114:21
+ROOT VAR_DECL qemu_drive_opts @QEMU_SRC@/include/system/system.h:115:21
+ROOT VAR_DECL bdrv_runtime_opts @QEMU_SRC@/include/system/system.h:116:21
+ROOT VAR_DECL qemu_chardev_opts @QEMU_SRC@/include/system/system.h:117:21
+ROOT VAR_DECL qemu_device_opts @QEMU_SRC@/include/system/system.h:118:21
+ROOT VAR_DECL qemu_netdev_opts @QEMU_SRC@/include/system/system.h:119:21
+ROOT VAR_DECL qemu_nic_opts @QEMU_SRC@/include/system/system.h:120:21
+ROOT VAR_DECL qemu_net_opts @QEMU_SRC@/include/system/system.h:121:21
+ROOT VAR_DECL qemu_global_opts @QEMU_SRC@/include/system/system.h:122:21
+ROOT VAR_DECL qemu_semihosting_config_opts @QEMU_SRC@/include/system/system.h:123:21

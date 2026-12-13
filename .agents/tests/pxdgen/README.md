@@ -223,6 +223,14 @@ table does not have. Fixtures without `profile` are unchanged.
 | `q_monitor` | `monitor/monitor.h` | none (`cimport`/`stub`/`cc` pass since F2, fork `a583732`: `Monitor` forwarded) |
 | `q_chardev` | `chardev/char.h` | none (`cimport`/`stub`/`cc` pass since U54, fork `32a963b`: `gint`, `gboolean`, `gpointer` before `GSourceFunc`) |
 | `q_trace_control` | `trace/control.h` | none |
+| `q_clock` | `hw/core/clock.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; common class, `clock.c` anchor) |
+| `q_qdev_clock` | `hw/core/qdev-clock.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; common class, `qdev-clock.c` anchor; this is where U92 surfaced, covered by `s28_bare_struct`) |
+| `q_sysbus` | `hw/core/sysbus.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `sysbus.c` anchor) |
+| `q_unimp` | `hw/misc/unimp.h`, `-f defines` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `unimp.c` anchor; `TYPE_UNIMPLEMENTED_DEVICE` is a `const char*` const, D14) |
+| `q_address_spaces` | `system/address-spaces.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `physmem.c` anchor) |
+| `q_system` | `system/system.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `runstate.c` anchor) |
+| `q_runstate` | `system/runstate.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `runstate.c` anchor) |
+| `q_reset` | `system/reset.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `reset.c` anchor) |
 | `q_arm_cpu` | `target/arm/cpu.h` | none (`cimport`/`stub`/`cc` pass since U148, fork `62a2ed6`: F5b closed, `struct ARMISARegisters` is hoisted before `ArchCPU` and the field is `ARMISARegisters isar`; `c0_absent` `ArchCPU.ARMISARegisters`, `c1_absent` the opaque forward, `c2_regex` the namespace-level definition, `c3_contains` the field, `c4_absent` any declaration nested in a struct body. At `304dd32` `cimport`/`stub` failed with `cpu.pxd:1150: Expected an identifier, found 'ctypedef'`). `no_abs_path` passes since U146, fork `304dd32`: the F5 raw `struct (unnamed at <path>)` forward of `struct {} end_reset_fields;` (`cpu.pxd:604`) is gone. Since U64, fork `afd2626`, the 571 `FIELD`-instantiation anonymous enum blocks are 573 typed constants: 545 `int`, 8 `unsigned int`, 20 `unsigned long`. The outcomes are unchanged. Since U154, fork `2afb78c`, the C11 anonymous members of the `CPUArchState` `cp15` record (`union { struct { uint64_t _unused_sctlr; uint64_t sctlr_ns; ... }; uint64_t sctlr_el[4]; };` and its siblings) are also declared in `cp15` and in their enclosing anonymous union types (the two `dacr`/`ifsr` unions were `pass`): 123 lines added, only those two `pass` lines removed; the outcomes are unchanged |
 | `s01_two_file_typedef` | typedef and definition in two files (libclang >= 22) | none (`c0_stub` passes since F1, fork `667ca24`) |
 | `s02_opaque_typedef` | typedef repeated in the main header via a macro, no definition (Monitor shape) | none (`cimport`/`stub`/`cc` pass since F2, fork `a583732`; pxd byte-identical to `s02b`) |
@@ -310,6 +318,26 @@ Since U64 (fork `afd2626`), `target/arm/cpu` differs from U53 in its
 anonymous enum constants only: they are typed `const` declarations,
 not `cdef enum pxdgen_anon_toplevel_N` blocks. Since U118 (fork
 `40a52d0`), `boards` and `target/arm/cpu` also differ in their F4 lines.
+
+## Recorded runs (2026-12-13, U157)
+
+The eight production-manifest headers without a fixture now have one:
+`q_clock`, `q_qdev_clock`, `q_sysbus`, `q_unimp` (with the production
+`-f defines`), `q_address_spaces`, `q_system`, `q_runstate` and
+`q_reset`, plus their `headers` rows and anchors. Pinned fork
+`1bf47fd`, default `QEMU_SRC`/`QEMU_BUILD`.
+
+```
+$ ... run.py regen -k q_           # creates the 8 fixtures and their profiles
+summary: PASS=218
+$ ... run.py                       # full suite
+summary: PASS=570 XFAIL=4
+```
+
+All eight pass `bytes`, `stdout_empty`, `no_abs_path`, `rc_on_error`,
+`cimport`, `stub` and `cc`; the `pins` and all `manifest:` suite rows
+PASS. No existing golden changed; `golden/PINS.json` is unchanged and
+`profiles/` gains the eight anchor files.
 
 ## Recorded runs (2026-12-12, U92)
 

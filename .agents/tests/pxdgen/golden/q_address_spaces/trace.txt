@@ -1,0 +1,8 @@
+ROOT FUNCTION_DECL get_system_memory @QEMU_SRC@/include/system/address-spaces.h:25:15
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:16
+FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
+ROOT FUNCTION_DECL get_system_io @QEMU_SRC@/include/system/address-spaces.h:30:15
+ROOT VAR_DECL address_space_memory @QEMU_SRC@/include/system/address-spaces.h:32:21
+FWD Forward_Decl_0 new STRUCT_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:16
+FWD Forward_Decl_2 new TYPEDEF_DECL AddressSpace @QEMU_SRC@/include/qemu/typedefs.h:27:29
+ROOT VAR_DECL address_space_io @QEMU_SRC@/include/system/address-spaces.h:33:21

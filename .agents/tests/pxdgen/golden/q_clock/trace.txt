@@ -1,0 +1,48 @@
+ROOT TYPEDEF_DECL Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT TYPEDEF_DECL Clock_autoptr @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT TYPEDEF_DECL Clock_listautoptr @QEMU_SRC@/include/hw/core/clock.h:23:1
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
+ROOT TYPEDEF_DECL Clock_slistautoptr @QEMU_SRC@/include/hw/core/clock.h:23:1
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
+ROOT TYPEDEF_DECL Clock_queueautoptr @QEMU_SRC@/include/hw/core/clock.h:23:1
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
+ROOT FUNCTION_DECL glib_autoptr_clear_Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT FUNCTION_DECL CLOCK @QEMU_SRC@/include/hw/core/clock.h:23:1
+ROOT ENUM_DECL ClockEvent @QEMU_SRC@/include/hw/core/clock.h:31:14
+ROOT TYPEDEF_DECL ClockEvent @QEMU_SRC@/include/hw/core/clock.h:34:3
+ROOT TYPEDEF_DECL ClockCallback @QEMU_SRC@/include/hw/core/clock.h:36:14
+ROOT STRUCT_DECL Clock @QEMU_SRC@/include/hw/core/clock.h:71:8
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
+FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
+IMP Imported_2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+ROOT VAR_DECL vmstate_clock @QEMU_SRC@/include/hw/core/clock.h:97:33
+FWD Forward_Decl_0 new STRUCT_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:16
+FWD Forward_Decl_2 new TYPEDEF_DECL VMStateDescription @QEMU_SRC@/include/qemu/typedefs.h:127:35
+ROOT FUNCTION_DECL clock_setup_canonical_path @QEMU_SRC@/include/hw/core/clock.h:114:6
+ROOT FUNCTION_DECL clock_new @QEMU_SRC@/include/hw/core/clock.h:127:8
+ROOT FUNCTION_DECL clock_set_callback @QEMU_SRC@/include/hw/core/clock.h:141:6
+ROOT FUNCTION_DECL clock_set_source @QEMU_SRC@/include/hw/core/clock.h:154:6
+ROOT FUNCTION_DECL clock_has_source @QEMU_SRC@/include/hw/core/clock.h:166:20
+ROOT FUNCTION_DECL clock_set @QEMU_SRC@/include/hw/core/clock.h:180:6
+ROOT FUNCTION_DECL clock_set_hz @QEMU_SRC@/include/hw/core/clock.h:182:20
+ROOT FUNCTION_DECL clock_set_ns @QEMU_SRC@/include/hw/core/clock.h:187:20
+ROOT FUNCTION_DECL clock_propagate @QEMU_SRC@/include/hw/core/clock.h:202:6
+ROOT FUNCTION_DECL clock_update @QEMU_SRC@/include/hw/core/clock.h:213:20
+ROOT FUNCTION_DECL clock_update_hz @QEMU_SRC@/include/hw/core/clock.h:220:20
+ROOT FUNCTION_DECL clock_update_ns @QEMU_SRC@/include/hw/core/clock.h:225:20
+ROOT FUNCTION_DECL clock_get @QEMU_SRC@/include/hw/core/clock.h:236:24
+ROOT FUNCTION_DECL clock_get_hz @QEMU_SRC@/include/hw/core/clock.h:241:24
+ROOT FUNCTION_DECL clock_ticks_to_ns @QEMU_SRC@/include/hw/core/clock.h:267:24
+ROOT FUNCTION_DECL clock_ns_to_ticks @QEMU_SRC@/include/hw/core/clock.h:305:24
+ROOT FUNCTION_DECL clock_is_enabled @QEMU_SRC@/include/hw/core/clock.h:329:20
+ROOT FUNCTION_DECL clock_display_freq @QEMU_SRC@/include/hw/core/clock.h:344:7
+ROOT FUNCTION_DECL clock_set_mul_div @QEMU_SRC@/include/hw/core/clock.h:371:6

@@ -1,0 +1,11 @@
+ROOT TYPEDEF_DECL QEMUResetHandler @QEMU_SRC@/include/system/reset.h:33:14
+ROOT FUNCTION_DECL qemu_register_resettable @QEMU_SRC@/include/system/reset.h:51:6
+FWD Forward_Decl_0 new STRUCT_DECL Object @QEMU_SRC@/include/qom/object.h:156:8
+FWD Forward_Decl_2 new TYPEDEF_DECL Object @QEMU_SRC@/include/qemu/typedefs.h:82:23
+ROOT FUNCTION_DECL qemu_unregister_resettable @QEMU_SRC@/include/system/reset.h:63:6
+ROOT FUNCTION_DECL qemu_register_reset @QEMU_SRC@/include/system/reset.h:86:6
+ROOT FUNCTION_DECL qemu_register_reset_nosnapshotload @QEMU_SRC@/include/system/reset.h:98:6
+ROOT FUNCTION_DECL qemu_unregister_reset @QEMU_SRC@/include/system/reset.h:110:6
+ROOT FUNCTION_DECL qemu_devices_reset @QEMU_SRC@/include/system/reset.h:125:6
+FWD Forward_Decl_0 new ENUM_DECL ResetType @QEMU_SRC@/include/hw/core/resettable.h:37:14
+FWD Forward_Decl_2 new TYPEDEF_DECL ResetType @QEMU_SRC@/include/hw/core/resettable.h:43:3

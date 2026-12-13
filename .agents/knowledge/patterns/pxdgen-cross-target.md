@@ -161,8 +161,10 @@ read-only. The durable harness commands are in
 - **Wall time hides the duplication.** The 16-core host runs targets in
   parallel; CPU time and CI cost scale linearly with the number of
   softmmu targets. Use CPU time, not wall time, for the decision.
-- **U7 covers 16 of 24 manifest headers.** The eight untested headers
-  are `qemu:U157`; `hw/core/qdev-clock.h` is where U92 surfaced.
+- **U7 covers all 24 manifest headers (U157, 2026-12-13).** The eight
+  added fixtures are `q_clock`, `q_qdev_clock` (where U92 surfaced),
+  `q_sysbus`, `q_unimp`, `q_address_spaces`, `q_system`, `q_runstate`
+  and `q_reset`.
 - The timings are one host, one sample, warm cache.
 
 ## References

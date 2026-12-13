@@ -1,0 +1,18 @@
+ROOT FUNCTION_DECL qdev_init_clock_in @QEMU_SRC@/include/hw/core/qdev-clock.h:33:8
+FWD Forward_Decl_0 new STRUCT_DECL Clock @QEMU_SRC@/include/hw/core/clock.h:71:8
+FWD Forward_Decl_2 new TYPEDEF_DECL Clock @QEMU_SRC@/include/hw/core/clock.h:23:1
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:16
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/qemu/typedefs.h:46:28
+FWD Forward_Decl_0 new ENUM_DECL ClockEvent @QEMU_SRC@/include/hw/core/clock.h:31:14
+FWD Forward_Decl_2 new TYPEDEF_DECL ClockEvent @QEMU_SRC@/include/hw/core/clock.h:34:3
+FWD Forward_Decl_1.5 new TYPEDEF_DECL ClockCallback @QEMU_SRC@/include/hw/core/clock.h:36:14
+ROOT FUNCTION_DECL qdev_init_clock_out @QEMU_SRC@/include/hw/core/qdev-clock.h:46:8
+ROOT FUNCTION_DECL qdev_get_clock_in @QEMU_SRC@/include/hw/core/qdev-clock.h:56:8
+ROOT FUNCTION_DECL qdev_get_clock_out @QEMU_SRC@/include/hw/core/qdev-clock.h:66:8
+ROOT FUNCTION_DECL qdev_connect_clock_in @QEMU_SRC@/include/hw/core/qdev-clock.h:79:6
+ROOT FUNCTION_DECL qdev_alias_clock @QEMU_SRC@/include/hw/core/qdev-clock.h:94:8
+ROOT FUNCTION_DECL qdev_finalize_clocklist @QEMU_SRC@/include/hw/core/qdev-clock.h:103:6
+ROOT STRUCT_DECL ClockPortInitElem @QEMU_SRC@/include/hw/core/qdev-clock.h:115:8
+IMP Import_1.5 new TYPEDEF_DECL size_t @LLVM@/lib/clang/23/include/__stddef_size_t.h:18:23
+ROOT TYPEDEF_DECL ClockPortInitArray @QEMU_SRC@/include/hw/core/qdev-clock.h:154:34
+ROOT FUNCTION_DECL qdev_init_clocks @QEMU_SRC@/include/hw/core/qdev-clock.h:162:6

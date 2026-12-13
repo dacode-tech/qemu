@@ -1,0 +1,59 @@
+ROOT FUNCTION_DECL SYSTEM_BUS @QEMU_SRC@/include/hw/core/sysbus.h:14:1
+FWD Forward_Decl_0 new STRUCT_DECL BusState @QEMU_SRC@/include/hw/core/qdev.h:380:8
+FWD Forward_Decl_2 new TYPEDEF_DECL BusState @QEMU_SRC@/include/qemu/typedefs.h:38:25
+ROOT TYPEDEF_DECL SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT TYPEDEF_DECL SysBusDeviceClass @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT TYPEDEF_DECL SysBusDevice_autoptr @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT TYPEDEF_DECL SysBusDevice_listautoptr @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
+ROOT TYPEDEF_DECL SysBusDevice_slistautoptr @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
+ROOT TYPEDEF_DECL SysBusDevice_queueautoptr @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
+ROOT FUNCTION_DECL glib_autoptr_clear_SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL SYS_BUS_DEVICE @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL SYS_BUS_DEVICE_GET_CLASS @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT FUNCTION_DECL SYS_BUS_DEVICE_CLASS @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+ROOT STRUCT_DECL SysBusDeviceClass @QEMU_SRC@/include/hw/core/sysbus.h:33:8
+FWD Forward_Decl_0 new STRUCT_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:113:8
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceClass @QEMU_SRC@/include/hw/core/qdev.h:78:1
+ROOT STRUCT_DECL SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:55:8
+FWD Forward_Decl_0 new STRUCT_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:220:8
+FWD Forward_Decl_2 new TYPEDEF_DECL DeviceState @QEMU_SRC@/include/hw/core/qdev.h:78:1
+FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint64_t /usr/include/x86_64-linux-gnu/bits/types.h:45:27
+FWD Forward_Decl_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+FWD Forward_Decl_2 new TYPEDEF_DECL hwaddr @QEMU_SRC@/include/exec/hwaddr.h:11:18
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/system/memory.h:560:8
+FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+ROOT TYPEDEF_DECL FindSysbusDeviceFunc @QEMU_SRC@/include/hw/core/sysbus.h:69:14
+ROOT FUNCTION_DECL sysbus_init_mmio @QEMU_SRC@/include/hw/core/sysbus.h:71:6
+ROOT FUNCTION_DECL sysbus_mmio_get_region @QEMU_SRC@/include/hw/core/sysbus.h:72:15
+ROOT FUNCTION_DECL sysbus_init_irq @QEMU_SRC@/include/hw/core/sysbus.h:73:6
+FWD Forward_Decl_0.7 new STRUCT_DECL IRQState @QEMU_SRC@/include/qemu/typedefs.h:135:16
+FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq @QEMU_SRC@/include/qemu/typedefs.h:135:26
+ROOT FUNCTION_DECL sysbus_pass_irq @QEMU_SRC@/include/hw/core/sysbus.h:74:6
+ROOT FUNCTION_DECL sysbus_init_ioports @QEMU_SRC@/include/hw/core/sysbus.h:75:6
+ROOT FUNCTION_DECL sysbus_has_irq @QEMU_SRC@/include/hw/core/sysbus.h:78:6
+ROOT FUNCTION_DECL sysbus_has_mmio @QEMU_SRC@/include/hw/core/sysbus.h:79:6
+ROOT FUNCTION_DECL sysbus_connect_irq @QEMU_SRC@/include/hw/core/sysbus.h:80:6
+ROOT FUNCTION_DECL sysbus_is_irq_connected @QEMU_SRC@/include/hw/core/sysbus.h:81:6
+ROOT FUNCTION_DECL sysbus_get_connected_irq @QEMU_SRC@/include/hw/core/sysbus.h:82:10
+ROOT FUNCTION_DECL sysbus_mmio_map @QEMU_SRC@/include/hw/core/sysbus.h:83:6
+ROOT FUNCTION_DECL sysbus_mmio_map_name @QEMU_SRC@/include/hw/core/sysbus.h:84:5
+ROOT FUNCTION_DECL sysbus_mmio_map_overlap @QEMU_SRC@/include/hw/core/sysbus.h:85:6
+ROOT FUNCTION_DECL sysbus_realize @QEMU_SRC@/include/hw/core/sysbus.h:88:6
+FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
+FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
+ROOT FUNCTION_DECL sysbus_realize_and_unref @QEMU_SRC@/include/hw/core/sysbus.h:89:6
+ROOT FUNCTION_DECL foreach_dynamic_sysbus_device @QEMU_SRC@/include/hw/core/sysbus.h:92:6
+ROOT FUNCTION_DECL sysbus_create_varargs @QEMU_SRC@/include/hw/core/sysbus.h:95:14
+ROOT FUNCTION_DECL sysbus_create_simple @QEMU_SRC@/include/hw/core/sysbus.h:98:28
