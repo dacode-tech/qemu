@@ -279,6 +279,22 @@ acceptance criterion.
   **Met.**
 - `va_list` as an opaque pointer typedef chain is acceptable, but the
   contract must say so. **Met** (documented).
+- A C++ template parameter (type, non-type or template-template) is
+  declared by its template's parameter list and never forward-declared
+  at namespace scope: a field `T& t`, a member-template constructor
+  `A[U](U)`, a template-template reference `C<int>` and a function
+  template `V f(V)` render `cppclass A[T]`, `A[U](U)` and `f[V](V)`,
+  not a `Forward_Decl 1.5`, and a class template no longer aborts
+  rendering. A class-template member typedef (`typedef T value_type`,
+  `using alias = T*`) keeps its record scope: it is declared in the
+  `cppclass` and named `X.value_type`, never as a namespace-scope
+  `ctypedef T ...` where the parameter is not declared. A
+  template-template parameter is listed by name (`cppclass B[C]`);
+  Cython cannot specialise it (`C[int]` crashes the compiler), so a
+  member naming `C<int>` is commented unsupported. **Met** (`qemu:U67`,
+  fork `39032f6`; fork tests `test_template_param`,
+  `test_template_member_typedef`, `test_template_param.py`, and the
+  plain `test_basic_cplusplus_output`; C output unchanged).
 
 ### 4. Bitfields and anonymous members
 
