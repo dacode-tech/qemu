@@ -2,10 +2,10 @@
   "_comment": "Hand-maintained source of truth for the qemu:U7 pxdgen fixtures. golden/ and profiles/ are generated from it by 'run.py regen'; never edit those by hand. See README.md.",
   "pins": {
     "pxdgen_fork": "/media/2TB/mouse/qemu/pxdgen",
-    "pxdgen_head": "365d9ec",
+    "pxdgen_head": "44a9af0",
     "pxdgen_dirty_files": [],
     "pxdgen_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "pxdgen_cursors_sha256": "83193c14ca25a8974909760f2847160e6039c4cf99a613335ba57995a7d381c1",
+    "pxdgen_cursors_sha256": "097a42ecc7b6651d7884f8830dbd15556eaeac79727a476862a9822275c36cfb",
     "llvm_root": "/media/2TB/mouse/qemu/toolchains/llvm-23.1.7",
     "libclang_version": "23.1.7",
     "venv": "/media/2TB/mouse/qemu/toolchains/pxdgen-venv",
