@@ -2,7 +2,7 @@
 description: Search and answer questions across QEMU, the pyqemu reference trees and
   local knowledge. Read-only.
 mode: subagent
-model: alibaba-personal-plan/deepseek-v4.1-flash-1017
+model: alibaba-personal-plan/deepseek-v4.1-flash-1214
 temperature: 0.1
 reasoningEffort: medium
 permission:

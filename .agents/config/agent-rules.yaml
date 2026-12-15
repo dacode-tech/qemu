@@ -99,7 +99,7 @@ limits:
 # Adapters are GENERATED. Do not hand-edit them; edit here and re-sync.
 #
 # The default family is DeepSeek through the ntrip-style personal-plan
-# proxy (alibaba-personal-plan / deepseek-v4.1-flash-1017). The opt-in
+# proxy (alibaba-personal-plan / deepseek-v4.1-flash-1214). The opt-in
 # heavy family is Anthropic (opus/sonnet) through the local proxy. Model
 # IDs are bare here and resolved per harness target; `provider_for`
 # below maps each family to its provider.
@@ -111,7 +111,7 @@ harness:
   # caution (ABI/lifetime work, QOM/RCU/BQL concurrency, multi-instance
   # isolation, security-boundary changes, upstream-facing patches).
   aliases:
-    deepseek: "deepseek-v4.1-flash-1017"  # default orchestration/implementation/review/search
+    deepseek: "deepseek-v4.1-flash-1214"  # default orchestration/implementation/review/search
     opus:     "claude-opus-5-5"           # opt-in heavy implementation + primary review
     sonnet:   "claude-sonnet-5-5"         # opt-in heavy secondary review
     haiku:    "claude-haiku-5-5"          # reserved for a future cheap explorer binding
@@ -132,7 +132,7 @@ harness:
   # so their roles omit the key. Add a row only with its source (a spawn
   # that accepted the value).
   reasoning_values:
-    deepseek-v4.1-flash-1017: [low, medium, high, max]
+    deepseek-v4.1-flash-1214: [low, medium, high, max]
 
   targets:
     opencode:

@@ -1,7 +1,7 @@
 ---
 description: Deep correctness, lifecycle, concurrency, ABI and security review.
 mode: subagent
-model: alibaba-personal-plan/deepseek-v4.1-flash-1017
+model: alibaba-personal-plan/deepseek-v4.1-flash-1214
 temperature: 0.1
 reasoningEffort: max
 permission:
