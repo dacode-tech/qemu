@@ -797,11 +797,18 @@ both in the fixtures and with the anchor profiles.
 - **Bindings tree (E2).** The `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK`
   constants are generated from a header that instantiates
   `REG32`/`REG8`/`REG16`/`REG64`/`FIELD` from the real
-  `include/hw/core/registerfields.h`. Today that is the synthetic
-  register-map header of U7 `s22_regmap`. Real device headers are to
-  be opted in one by one; the production header set is a later
-  decision, and no real device header is opted in yet. Production
-  scope is that set, not every device in the tree.
+  `include/hw/core/registerfields.h`. The synthetic register-map
+  header of U7 `s22_regmap` is the contract case (every `REG8`/
+  `REG16`/`REG32`/`REG64` width and the 64-bit mask). Real device
+  headers are opted in one by one: the first is
+  `include/hw/rtc/xlnx-zynqmp-rtc.h` (`qemu:U106`; system class,
+  `hw/rtc/xlnx-zynqmp-rtc.c` anchor, `-f defines`), listed in the
+  "Device register maps (opt-in)" group of
+  `scripts/pxdgen-headers.txt` and covered by the U7 fixture
+  `q_xlnx_zynqmp_rtc` (100 typed constants, the bit-31
+  `R_CONTROL_BATTERY_DISABLE_MASK` as `const unsigned int`). The
+  production header set stays that opt-in list, extended one header
+  at a time with a fixture, not every device in the tree.
 - **Machine metadata (E5, `qemu:U22`).** SVD stays the source of the
   machine register map. Cross-checking the values for a device that
   both an instantiated header and an SVD file cover is a follow-up for

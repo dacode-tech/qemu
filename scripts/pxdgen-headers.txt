@@ -25,6 +25,12 @@
 # macros are dropped with a warning.  include/hw/core/registerfields.h
 # has only function-like and empty macros, so its .pxd is an empty
 # extern block.
+#
+# The A_*, R_*, _SHIFT, _LENGTH and _MASK register constants are not
+# generated for every device: a device header that instantiates REG32
+# and FIELD from hw/core/registerfields.h is opted in by listing it in
+# the "Device register maps" group below.  Each instantiation becomes
+# "const <C type> NAME" declarations, with no value.
 
 include/qom/object.h=common
 include/qemu/typedefs.h=common
@@ -50,5 +56,8 @@ include/exec/memattrs.h=system
 include/system/system.h=system
 include/system/runstate.h=system
 include/system/reset.h=system
+
+# Device register maps (opt-in)
+include/hw/rtc/xlnx-zynqmp-rtc.h=system,defines
 
 target/arm/cpu.h=system_target

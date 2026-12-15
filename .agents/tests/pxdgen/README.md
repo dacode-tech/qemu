@@ -179,6 +179,7 @@ its defines and preprocessing flags equal those of the class anchor.
 | `include/monitor/monitor.h` | common | `monitor/monitor.c` | implementation TU (libqmp) |
 | `include/chardev/char.h` | common | `chardev/char.c` | implementation TU (libchardev) |
 | `trace/control.h` | common | `trace/control.c` | implementation TU; outside `include/` |
+| `include/hw/rtc/xlnx-zynqmp-rtc.h` | system | `hw/rtc/xlnx-zynqmp-rtc.c` | implementation TU (libsystem); the first D24 opt-in real device header (U106), `-f defines` as in the production manifest |
 | `target/arm/cpu.h` | system_arm | `target/arm/cpu.c` | only class with `CPU_DEFS_H`/`TARGET_ARCH_PREFIX` and the target include dirs |
 
 Class signatures (U53): common has no `CONFIG_SOFTMMU`,
@@ -239,6 +240,7 @@ table does not have. Fixtures without `profile` are unchanged.
 | `q_system` | `system/system.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `runstate.c` anchor) |
 | `q_runstate` | `system/runstate.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `runstate.c` anchor) |
 | `q_reset` | `system/reset.h` | none (U157: `bytes`/`cimport`/`stub`/`cc` pass; system class, `reset.c` anchor) |
+| `q_xlnx_zynqmp_rtc` | `hw/rtc/xlnx-zynqmp-rtc.h`, `-f defines` | none (U106, D24 opt-in real device header: 17 `REG32` and 22 `FIELD` instantiations of the real `registerfields.h` give 100 typed constants, 99 `const int` and `const unsigned int R_CONTROL_BATTERY_DISABLE_MASK` (bit 31), with no `pxdgen_anon_toplevel` (`c1_absent`); `-f defines` adds `const char* TYPE_XLNX_ZYNQMP_RTC` and `const int XLNX_ZYNQMP_RTC_R_MAX`; `c0_stub` (`qemu_stubs/xlnx_zynqmp_rtc_regs.pyx`) uses A_/R_/_SHIFT/_LENGTH/_MASK constants of seven registers, sizes an array by `XLNX_ZYNQMP_RTC_R_MAX`, returns four constants from `def` functions and pins their values with C `_Static_assert`s under the `xlnx-zynqmp-rtc.c` profile; `c2`-`c6_contains` pin the types. `s22_regmap` stays the contract case) |
 | `q_arm_cpu` | `target/arm/cpu.h` | none (`cimport`/`stub`/`cc` pass since U148, fork `62a2ed6`: F5b closed, `struct ARMISARegisters` is hoisted before `ArchCPU` and the field is `ARMISARegisters isar`; `c0_absent` `ArchCPU.ARMISARegisters`, `c1_absent` the opaque forward, `c2_regex` the namespace-level definition, `c3_contains` the field, `c4_absent` any declaration nested in a struct body. At `304dd32` `cimport`/`stub` failed with `cpu.pxd:1150: Expected an identifier, found 'ctypedef'`). `no_abs_path` passes since U146, fork `304dd32`: the F5 raw `struct (unnamed at <path>)` forward of `struct {} end_reset_fields;` (`cpu.pxd:604`) is gone. Since U64, fork `afd2626`, the 571 `FIELD`-instantiation anonymous enum blocks are 573 typed constants: 545 `int`, 8 `unsigned int`, 20 `unsigned long`. The outcomes are unchanged. Since U154, fork `2afb78c`, the C11 anonymous members of the `CPUArchState` `cp15` record (`union { struct { uint64_t _unused_sctlr; uint64_t sctlr_ns; ... }; uint64_t sctlr_el[4]; };` and its siblings) are also declared in `cp15` and in their enclosing anonymous union types (the two `dacr`/`ifsr` unions were `pass`): 123 lines added, only those two `pass` lines removed; the outcomes are unchanged. Since U161/D31, fork `6e55142`, the named anonymous-record fields carry a `__typeof__` cname (for example `((CPUArchState *)0)->cp15`), so a by-value conversion or any binding that spells the field type compiles; the field is declared, not marked |
 | `s01_two_file_typedef` | typedef and definition in two files (libclang >= 22) | none (`c0_stub` passes since F1, fork `667ca24`) |
 | `s02_opaque_typedef` | typedef repeated in the main header via a macro, no definition (Monitor shape) | none (`cimport`/`stub`/`cc` pass since F2, fork `a583732`; pxd byte-identical to `s02b`) |
@@ -326,6 +328,50 @@ Since U64 (fork `afd2626`), `target/arm/cpu` differs from U53 in its
 anonymous enum constants only: they are typed `const` declarations,
 not `cdef enum pxdgen_anon_toplevel_N` blocks. Since U118 (fork
 `40a52d0`), `boards` and `target/arm/cpu` also differ in their F4 lines.
+
+## Recorded runs (2026-12-15, U106)
+
+Fork `d59914f` (U187/U113 integrated), pins unchanged from U113, run
+from the QEMU worktree root with the default `QEMU_SRC` and
+`QEMU_BUILD=/media/2TB/mouse/qemu/qemu-u51/build-default`.
+
+```
+$ PXDGEN_SCRATCH=/tmp/opencode/u106-u7 python3 .agents/tests/pxdgen/run.py regen -k q_xlnx
+summary: PASS=41
+$ PXDGEN_SCRATCH=/tmp/opencode/u106-u7 python3 .agents/tests/pxdgen/run.py
+suite                        pins:toolchain                               PASS
+suite                        pins:inputs                                  PASS
+summary: PASS=585 XFAIL=4
+```
+
+`-k q_xlnx` prints the 27 suite rows and the fixture's 14 checks; the
+regen left the golden unchanged under the U113 fork. (The fixture was
+first generated on fork `365d9ec`; its bytes are identical under
+`d59914f`.)
+
+D24's first opt-in real device header: `include/hw/rtc/xlnx-zynqmp-rtc.h`
+(system class, `hw/rtc/xlnx-zynqmp-rtc.c` anchor, `-f defines`) joins
+the class manifest, the fixtures (`q_xlnx_zynqmp_rtc`) and the
+"Device register maps (opt-in)" group of `scripts/pxdgen-headers.txt`.
+It was picked from the U106 candidate list (a libsystem TU with a
+bit-31 field and an enum-derived `-f defines` macro) and is not yet
+confirmed by the user. The regen added `golden/q_xlnx_zynqmp_rtc` and
+`profiles/hw_rtc_xlnx-zynqmp-rtc.c.json`; `golden/PINS.json`, every
+other pxd, trace and profile is byte-identical. PASS 570 -> 585: the
+fixture's 14 checks and its `manifest:` row.
+
+What the stub proves: `c0_stub` cythonizes against the generated pxd
+(every name it uses must be declared there), `def` functions convert
+four constants through their declared C types, and gcc compiles the
+result with the real header. Its `_Static_assert`s check the values
+the header defines, not the pxd (the pxd has no values); the declared
+types are pinned by `c2`-`c6_contains`. With one assert changed to a
+wrong mask value gcc fails (`static assertion failed: "BATTERY"`).
+
+Production `ninja pxdgen` twice in `qemu-u79-build`: rc 0, 19.71/11.42 s,
+stamps `0bb7b5aa...`/`b5619ccd...`/`bb6a3af0...`, repeat-identical; the
+common tree has 24 pxds and 41 dropped-macro lines, target-arm and glib
+are unchanged from U113, and there is no `redeclared` warning.
 
 ## Recorded runs (2026-12-15, U113)
 

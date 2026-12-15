@@ -1,0 +1,131 @@
+ROOT MACRO_DEFINITION HW_RTC_XLNX_ZYNQMP_RTC_H @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:28:9
+ROOT MACRO_DEFINITION TYPE_XLNX_ZYNQMP_RTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:34:9
+ROOT MACRO_DEFINITION XLNX_ZYNQMP_RTC_R_MAX @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:78:9
+ROOT TYPEDEF_DECL XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT TYPEDEF_DECL XlnxZynqMPRTC_autoptr @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT TYPEDEF_DECL XlnxZynqMPRTC_listautoptr @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+FWD Forward_Decl_0 new STRUCT_DECL _GList /usr/include/glib-2.0/glib/glist.h:41:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GList /usr/include/glib-2.0/glib/glist.h:39:23
+ROOT TYPEDEF_DECL XlnxZynqMPRTC_slistautoptr @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+FWD Forward_Decl_0 new STRUCT_DECL _GSList /usr/include/glib-2.0/glib/gslist.h:41:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GSList /usr/include/glib-2.0/glib/gslist.h:39:24
+ROOT TYPEDEF_DECL XlnxZynqMPRTC_queueautoptr @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+FWD Forward_Decl_0 new STRUCT_DECL _GQueue /usr/include/glib-2.0/glib/gqueue.h:49:8
+FWD Forward_Decl_2 new TYPEDEF_DECL GQueue /usr/include/glib-2.0/glib/gqueue.h:38:24
+ROOT FUNCTION_DECL glib_autoptr_clear_XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT FUNCTION_DECL glib_autoptr_cleanup_XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT FUNCTION_DECL glib_autoptr_destroy_XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT FUNCTION_DECL glib_listautoptr_cleanup_XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT FUNCTION_DECL glib_slistautoptr_cleanup_XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT FUNCTION_DECL glib_queueautoptr_cleanup_XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT FUNCTION_DECL XLNX_ZYNQMP_RTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:36:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:38:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:38:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:38:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:38:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:39:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:39:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:39:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:39:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:40:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:40:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:40:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:40:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:41:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:41:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:41:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:41:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:41:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:41:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:42:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:42:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:42:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:42:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:42:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:42:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:43:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:43:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:43:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:43:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:43:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:43:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:44:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:44:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:44:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:44:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:45:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:45:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:45:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:45:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:45:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:45:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:46:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:46:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:46:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:46:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:46:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:46:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:47:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:47:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:47:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:47:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:47:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:47:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:48:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:48:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:48:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:48:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:49:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:49:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:49:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:49:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:50:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:50:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:50:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:50:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:50:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:50:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:51:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:51:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:51:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:51:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:52:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:52:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:52:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:52:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:53:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:53:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:53:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:53:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:53:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:53:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:54:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:54:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:54:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:54:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:54:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:54:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:55:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:55:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:55:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:55:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:56:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:56:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:56:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:56:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:56:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:56:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:57:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:57:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:57:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:57:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:57:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:57:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:58:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:58:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:58:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:58:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:59:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:59:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:59:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:59:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:59:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:59:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:60:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:60:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:60:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:60:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:60:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:60:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:61:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:61:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:61:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:61:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:62:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:62:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:62:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:62:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:62:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:62:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:63:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:63:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:63:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:63:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:63:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:63:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:64:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:64:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:64:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:64:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:65:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:65:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:65:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:65:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:65:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:65:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:66:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:66:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:66:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:66:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:67:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:67:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:67:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:67:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:67:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:67:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:68:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:68:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:68:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:68:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:69:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:69:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:69:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:69:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:69:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:69:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:70:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:70:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:70:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:70:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:71:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:71:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:71:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:71:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:71:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:71:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:72:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:72:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:72:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:72:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:73:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:73:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:73:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:73:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:73:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:73:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:74:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:74:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:74:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:74:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:74:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:74:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:75:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:75:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:75:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:75:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:75:5) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:75:5
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:76:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:76:1
+ROOT ENUM_DECL enum (unnamed at @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:76:1) @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:76:1
+ROOT STRUCT_DECL XlnxZynqMPRTC @QEMU_SRC@/include/hw/rtc/xlnx-zynqmp-rtc.h:80:8
+FWD Forward_Decl_0 new STRUCT_DECL SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:55:8
+FWD Forward_Decl_2 new TYPEDEF_DECL SysBusDevice @QEMU_SRC@/include/hw/core/sysbus.h:19:1
+FWD Forward_Decl_0 new STRUCT_DECL MemoryRegion @QEMU_SRC@/include/system/memory.h:560:8
+FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegion @QEMU_SRC@/include/qemu/typedefs.h:71:29
+FWD Forward_Decl_0.7 new STRUCT_DECL IRQState @QEMU_SRC@/include/qemu/typedefs.h:135:16
+FWD Forward_Decl_1.5 new TYPEDEF_DECL qemu_irq @QEMU_SRC@/include/qemu/typedefs.h:135:26
+IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+FWD Forward_Decl_0 new STRUCT_DECL RegisterInfo @QEMU_SRC@/include/hw/core/register.h:77:8
+FWD Forward_Decl_2 new TYPEDEF_DECL RegisterInfo @QEMU_SRC@/include/hw/core/register.h:19:29

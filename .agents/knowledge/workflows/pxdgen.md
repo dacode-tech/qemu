@@ -20,7 +20,7 @@ writes three kinds of tree, all build outputs:
 
 | Output | Mode | Reference contents |
 |---|---|---|
-| `<build>/pxd/common/` | QEMU headers outside `target/` (`common` and `system` classes), once per build | 23 `.pxd` files |
+| `<build>/pxd/common/` | QEMU headers outside `target/` (`common` and `system` classes), once per build | 24 `.pxd` files (23 before the U106 opt-in `hw/rtc/xlnx_zynqmp_rtc.pxd`) |
 | `<build>/pxd-common.sha256` | the same run | one `sha256  path` line per file |
 | `<build>/pxd/target-<arch>/` | QEMU headers under `target/<arch>/` (`system_target`), once per configured base arch that has one | 1 `.pxd` (`target/arm/cpu.pxd`) for `arm` |
 | `<build>/pxd-target-<arch>.sha256` | the same run | one `sha256  path` line per file |
@@ -170,10 +170,18 @@ renames the tree into place; the stamp is written last.
 `defines`, which adds `pxdgen -f defines`; object-like constant macros
 become typed `const` declarations, and function-like, empty,
 non-constant and unsupported macros are dropped with a warning.
-`include/hw/core/registerfields.h=system,defines` produces the
-expected 40 warnings (39 from `registerfields.h`: 38 function-like and
-one empty; plus one empty from `unimp.h`) and an empty
-`extern` block; that noise is intentional.
+`include/hw/core/registerfields.h=system,defines` produces 39
+warnings (38 function-like and one empty) and an empty `extern` block.
+With the empty include guards of `unimp.h` and of the opt-in
+`xlnx-zynqmp-rtc.h` (U106) the common run prints 41 warnings (40
+before U106); that noise is intentional.
+
+The `A_*`/`R_*`/`_SHIFT`/`_LENGTH`/`_MASK` register constants come
+only from the device headers in the manifest's "Device register maps
+(opt-in)" group (D24): today
+`include/hw/rtc/xlnx-zynqmp-rtc.h=system,defines` (`qemu:U106`). Opt a
+device in one header at a time, with a U7 fixture; production scope is
+not every device.
 
 `scripts/pxdgen-glib-2.0.txt` is `key=value`, keys `class`,
 `umbrella`, `header`, `define` and `exclude`, with exactly one class.
@@ -221,7 +229,10 @@ needed, an umbrella when the bindings start using more of glib. See
    `f72a3d5311f9e0ccfdc3fce3541106f227f5fc73d5301ebfe1bbd5801a97c081`
    (target-arm, 1 pxd) and
    `f38d2d94c104bde0dbab525426a7f1ea432874711cb672d09709a517edc5026b`
-   (glib, 9 pxds). The common and target-arm stamp lines together,
+   (glib, 9 pxds). These are history: since `qemu:U106` the common
+   tree has 24 pxds (the opt-in `hw/rtc/xlnx_zynqmp_rtc.pxd`), so the
+   common stamp differs from the U158 value; no new reference stamp
+   has been recorded yet. The common and target-arm stamp lines together,
    sorted with `LC_ALL=C sort -k2`, are the old per-target
    `pxd-arm-softmmu.sha256` (`e98bb72e...` after U154):
 
@@ -237,6 +248,10 @@ needed, an umbrella when the bindings start using more of glib. See
    O=$(mktemp -d); cp -r <build>/pxd/common/. <build>/pxd/target-arm/. $O/
    diff -r $O <old-build>/pxd/arm-softmmu       # rc 0, 24 files
    ```
+
+   Since `qemu:U106` the overlay has a 25th file,
+   `hw/rtc/xlnx_zynqmp_rtc.pxd`, that a pre-U158 tree does not have;
+   expect only that `Only in` line (rc 1).
 3. **U7 fixtures.**
 
    ```sh
@@ -283,7 +298,7 @@ needed, an umbrella when the bindings start using more of glib. See
 | `only the headers under target/<arch>/ have the class system_target` | configure: a manifest line's path and class disagree; keep `system_target` exactly for `target/<arch>/` headers |
 | `pxdgen wrote nothing` | a header with no declarations; only library mode allows empty members; use a header that declares something or an `exclude` |
 | stamp changes on a no-op run | the fork pin changed, or a manifest/spec changed; the old F5 source-path cause is closed by U146; diff the stamp |
-| 40 `dropped macro` lines | 39 from `registerfields.h` plus one from `unimp.h`; the driver forwards them by policy (U79) |
+| 41 `dropped macro` lines | 39 from `registerfields.h`, one each from `unimp.h` and `xlnx-zynqmp-rtc.h` (U106; 40 before); the driver forwards them by policy (U79) |
 
 ## Known limitations
 
