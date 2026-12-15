@@ -17,8 +17,7 @@ ROOT STRUCT_DECL MemoryRegionSection @QEMU_SRC@/include/system/memory.h:97:8
 FWD Forward_Decl_2.2 new TYPEDEF_DECL __int128_t <nofile>
 FWD Forward_Decl_2 new TYPEDEF_DECL Int128 @QEMU_SRC@/include/qemu/int128.h:10:20
 FWD Forward_Decl_2 new TYPEDEF_DECL FlatView @QEMU_SRC@/include/qemu/typedefs.h:54:25
-FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint64_t /usr/include/x86_64-linux-gnu/bits/types.h:45:27
-FWD Forward_Decl_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+IMP Imported_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL hwaddr @QEMU_SRC@/include/exec/hwaddr.h:11:18
 ROOT TYPEDEF_DECL IOMMUTLBEntry @QEMU_SRC@/include/system/memory.h:108:30
 ROOT ENUM_DECL IOMMUAccessFlags @QEMU_SRC@/include/system/memory.h:119:9
@@ -35,8 +34,7 @@ ROOT STRUCT_DECL IOMMUTLBEvent @QEMU_SRC@/include/system/memory.h:209:16
 ROOT TYPEDEF_DECL IOMMUTLBEvent @QEMU_SRC@/include/system/memory.h:212:3
 ROOT FUNCTION_DECL iommu_notifier_init @QEMU_SRC@/include/system/memory.h:277:20
 ROOT STRUCT_DECL MemoryRegionOps @QEMU_SRC@/include/system/memory.h:292:8
-FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint32_t /usr/include/x86_64-linux-gnu/bits/types.h:42:22
-FWD Forward_Decl_2.2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
+IMP Imported_2.2 dup TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
 FWD Forward_Decl_2 new TYPEDEF_DECL MemTxResult @QEMU_SRC@/include/exec/memattrs.h:91:18
 FWD Forward_Decl_0 new STRUCT_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:25:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemTxAttrs @QEMU_SRC@/include/exec/memattrs.h:71:3
@@ -119,6 +117,7 @@ ROOT FUNCTION_DECL memory_region_init_io @QEMU_SRC@/include/system/memory.h:1104
 ROOT FUNCTION_DECL memory_region_init_ram_flags_nomigrate @QEMU_SRC@/include/system/memory.h:1130:6
 ROOT FUNCTION_DECL memory_region_init_resizeable_ram @QEMU_SRC@/include/system/memory.h:1160:6
 ROOT FUNCTION_DECL memory_region_init_ram_from_file @QEMU_SRC@/include/system/memory.h:1194:6
+IMP Imported_2.2 dup TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL ram_addr_t @QEMU_SRC@/include/system/ram_addr.h:21:18
 ROOT FUNCTION_DECL memory_region_init_ram_from_fd @QEMU_SRC@/include/system/memory.h:1225:6
 ROOT FUNCTION_DECL memory_region_init_ram_ptr @QEMU_SRC@/include/system/memory.h:1249:6

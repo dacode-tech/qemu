@@ -126,10 +126,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/register.pxd": "374e8d66168bd303906de5b306868e4806cfdd5b2569ae81cd827d911d3de372"
+  "hw/core/register.pxd": "d030f9b426220ea55f6737b041303d6dab072d532f85e29339a4342e291c0644"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 20,
- "trace_sha256": "23d0f8a3e2118ae84cd4630a31b3cff78bcd1a83e638e647a9a84b356491fbc6"
+ "trace_events": 19,
+ "trace_sha256": "e1b0751839f3c450c32158224ba8847d126912dd30770a5dae756138c1698655"
 }

@@ -1,3 +1,4 @@
+from libc.stdint cimport uint64_t as uint64_t
 from libc.stdint cimport int64_t as int64_t
 from libc.stddef cimport size_t as size_t
 
@@ -32,8 +33,6 @@ cdef extern from "hw/core/boards.h":
     cdef enum CacheLevelAndType:
         pass
     # ctypedef CacheLevelAndType CacheLevelAndType
-    ctypedef unsigned long __uint64_t
-    ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
     ctypedef struct DeviceState:
         pass

@@ -1,3 +1,4 @@
+from libc.stdint cimport uint64_t as uint64_t
 from libc.stdint cimport uint32_t as uint32_t
 
 cdef extern from "hw/core/sysbus.h":
@@ -19,8 +20,6 @@ cdef extern from "hw/core/sysbus.h":
     ctypedef struct DeviceState:
         pass
     # ctypedef DeviceState DeviceState
-    ctypedef unsigned long __uint64_t
-    ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
     ctypedef struct MemoryRegion:
         pass

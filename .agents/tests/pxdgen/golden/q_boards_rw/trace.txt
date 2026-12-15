@@ -53,8 +53,7 @@ FWD Forward_Decl_2 new TYPEDEF_DECL CacheLevelAndType @QEMU_BUILD@/qapi/qapi-typ
 ROOT FUNCTION_DECL machine_set_cache_topo_level @QEMU_SRC@/include/hw/core/boards.h:60:6
 ROOT FUNCTION_DECL machine_check_smp_cache @QEMU_SRC@/include/hw/core/boards.h:62:6
 ROOT FUNCTION_DECL machine_memory_devices_init @QEMU_SRC@/include/hw/core/boards.h:63:6
-FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint64_t /usr/include/x86_64-linux-gnu/bits/types.h:45:27
-FWD Forward_Decl_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+IMP Imported_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL hwaddr @QEMU_SRC@/include/exec/hwaddr.h:11:18
 ROOT FUNCTION_DECL machine_defines_cache_at_topo_level @QEMU_SRC@/include/hw/core/boards.h:64:6
 ROOT FUNCTION_DECL machine_find_lowest_level_cache_at_topo_level @QEMU_SRC@/include/hw/core/boards.h:66:6
@@ -86,6 +85,7 @@ FWD Forward_Decl_0 new ENUM_DECL BlockInterfaceType @QEMU_SRC@/include/system/bl
 FWD Forward_Decl_2 new TYPEDEF_DECL BlockInterfaceType @QEMU_SRC@/include/system/blockdev.h:25:3
 FWD Forward_Decl_0 new STRUCT_DECL _GPtrArray /usr/include/glib-2.0/glib/garray.h:55:8
 FWD Forward_Decl_2 new TYPEDEF_DECL GPtrArray /usr/include/glib-2.0/glib/garray.h:41:27
+IMP Imported_2.2 dup TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL ram_addr_t @QEMU_SRC@/include/system/ram_addr.h:21:18
 FWD Forward_Decl_0 new STRUCT_DECL strList @QEMU_BUILD@/qapi/qapi-builtin-types.h:64:8
 FWD Forward_Decl_2 new TYPEDEF_DECL strList @QEMU_BUILD@/qapi/qapi-builtin-types.h:18:24

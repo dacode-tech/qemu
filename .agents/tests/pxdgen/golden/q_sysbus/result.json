@@ -126,10 +126,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/sysbus.pxd": "1e11ae27b2ca9f9bc09e42c3401cbde22ffeb60e076111c0d278464b6f4cac6a"
+  "hw/core/sysbus.pxd": "cf65494880cd495d3429ac2ea461eb9305fb071de3de15920cdc06e1a3996b73"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 22,
- "trace_sha256": "e6863f52798001354a63951455bd89c765fcd2e30ef91c2f8c69d3539e1ec321"
+ "trace_events": 21,
+ "trace_sha256": "aa83783efe428802904505161287dd1b1707aa39842ef48bc22297d5c4920cf5"
 }

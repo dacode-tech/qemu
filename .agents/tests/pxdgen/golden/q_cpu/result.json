@@ -54,10 +54,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/cpu.pxd": "269a7c9495e63895207c9a58b5af199409a3524d6d7991b5ef605e501be88851"
+  "hw/core/cpu.pxd": "24dd78e851396717a34b46aaf5c6c6abec4154b6d78bb3516acbacb860f86823"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 85,
- "trace_sha256": "0dc693093abc740b7ceef5e840af4d5ced7613b50bd35317a666c70749b745cf"
+ "trace_events": 83,
+ "trace_sha256": "d06070751d955ba2ae34ad3c8848c6ec06ec4ba4a1dfac33f68334334b9165ba"
 }

@@ -1,7 +1,6 @@
+from libc.stdint cimport uint64_t as uint64_t
 
 cdef extern from "board.h":
-    ctypedef unsigned long __uint64_t
-    ctypedef __uint64_t uint64_t
     ctypedef uint64_t ram_addr_t
     ctypedef uint64_t hwaddr
     ctypedef struct MachineClass:

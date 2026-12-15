@@ -1,4 +1,5 @@
 from libc.stddef cimport size_t as size_t
+from libc.stdint cimport uint64_t as uint64_t
 from libc.stdint cimport uint32_t as uint32_t
 from libc.stdint cimport uint8_t as uint8_t
 from libc.stdint cimport int32_t as int32_t
@@ -12,12 +13,8 @@ cdef extern from "system/memory.h":
     ctypedef long long __int128_t
     ctypedef __int128_t Int128
     # ctypedef FlatView FlatView
-    ctypedef unsigned long __uint64_t
-    ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
     # ctypedef AddressSpace AddressSpace
-    ctypedef unsigned int __uint32_t
-    ctypedef __uint32_t uint32_t
     ctypedef uint32_t MemTxResult
     ctypedef struct MemTxAttrs:
         pass

@@ -3,8 +3,6 @@ from libc.stdint cimport uint8_t as uint8_t
 from libc.stdint cimport uint32_t as uint32_t
 
 cdef extern from "hw/core/register.h":
-    ctypedef unsigned long __uint64_t
-    ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
     struct _GList:
         pass

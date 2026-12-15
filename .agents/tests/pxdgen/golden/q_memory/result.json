@@ -126,10 +126,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "system/memory.pxd": "3147b2ec84272bb6a90b86a43793a707214304a4f7c43b2cc645803c6bdc910e"
+  "system/memory.pxd": "9d9d7e25eaaee46eaefb699f80fa8e01245a002cb510499f18febb0352bfb872"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 60,
- "trace_sha256": "89b3f1da6b16a17916e5ceac88694a271e362e5996656c16ca2d18cec6c658c6"
+ "trace_events": 59,
+ "trace_sha256": "aa503ea4458c0e5b2f8a26ddca87d1e49c2d00beef7c37d23664fdd2ca082b47"
 }

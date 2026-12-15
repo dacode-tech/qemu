@@ -133,10 +133,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/boards.pxd": "3982129828125ca354319b2f987c0e9bcd3e5bfeda69ace7b62b23966d8e0dff"
+  "hw/core/boards.pxd": "11c7ec8f1d2acd46f550bc7095eac7ab6edae7304419e82ff9dd723da3e9c080"
  },
  "rc": 0,
  "stdout": "",
  "trace_events": 64,
- "trace_sha256": "d89796fd36680d1204f422bb6aa068193daacb880614a656df9fff60e72e002d"
+ "trace_sha256": "8b2b62a88c6c83fa16065564502572c9966724b2b57998d429b10602b50eb477"
 }

@@ -23,8 +23,7 @@ FWD Forward_Decl_2 new TYPEDEF_DECL ObjectClass @QEMU_SRC@/include/qemu/typedefs
 FWD Forward_Decl_0 new STRUCT_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:16
 FWD Forward_Decl_2 new TYPEDEF_DECL Error @QEMU_SRC@/include/qemu/typedefs.h:52:22
 FWD Forward_Decl_2 new TYPEDEF_DECL CPUState @QEMU_SRC@/include/qemu/typedefs.h:44:25
-IMP Imported_3 new TYPEDEF_DECL uintptr_t /usr/include/stdint.h:83:27
-FWD Forward_Decl_2.2 new TYPEDEF_DECL uintptr_t /usr/include/stdint.h:83:27
+IMP Imported_2.2 new TYPEDEF_DECL uintptr_t /usr/include/stdint.h:83:27
 FWD Forward_Decl_2 new TYPEDEF_DECL vaddr @QEMU_SRC@/include/exec/vaddr.h:12:19
 IMP Imported_2 new TYPEDEF_DECL uint8_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:24:19
 FWD Forward_Decl_0 new STRUCT_DECL _IO_FILE /usr/include/x86_64-linux-gnu/bits/types/struct_FILE.h:51:8
@@ -41,8 +40,7 @@ FWD Forward_Decl_2 new TYPEDEF_DECL TCGCPUOps @QEMU_SRC@/include/qemu/typedefs.h
 ROOT TYPEDEF_DECL MMUIdxMap @QEMU_SRC@/include/hw/core/cpu.h:214:18
 IMP Imported_2 new TYPEDEF_DECL uint32_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:26:20
 ROOT STRUCT_DECL CPUTLBEntryFull @QEMU_SRC@/include/hw/core/cpu.h:224:8
-FWD Forward_Decl_1.5 new TYPEDEF_DECL __uint64_t /usr/include/x86_64-linux-gnu/bits/types.h:45:27
-FWD Forward_Decl_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
+IMP Imported_2.2 new TYPEDEF_DECL uint64_t /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h:27:20
 FWD Forward_Decl_2 new TYPEDEF_DECL hwaddr @QEMU_SRC@/include/exec/hwaddr.h:11:18
 FWD Forward_Decl_0 new STRUCT_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:16
 FWD Forward_Decl_2 new TYPEDEF_DECL MemoryRegionSection @QEMU_SRC@/include/qemu/typedefs.h:73:36

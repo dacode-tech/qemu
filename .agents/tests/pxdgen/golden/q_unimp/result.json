@@ -128,10 +128,10 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/misc/unimp.pxd": "1b6679d5825654783f9eb62d8e0b898c916021de03fab7ebea75d5d866024b2f"
+  "hw/misc/unimp.pxd": "2e391bf7130fce6c3426db296964176c44dbcd961d707dfc0ca6ee32ec357a14"
  },
  "rc": 0,
  "stdout": "",
- "trace_events": 16,
- "trace_sha256": "b5c66c75b9f16810f77831df7e928b4c63f8acc48f9502538c8a0c14d2bf2d63"
+ "trace_events": 15,
+ "trace_sha256": "b04fc207d8511930d83ca3df9a9f201a770ceea0169f87cd47017213627cb819"
 }

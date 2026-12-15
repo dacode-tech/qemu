@@ -19,8 +19,6 @@ cdef extern from "hw/misc/unimp.h":
     ctypedef struct Object:
         pass
     # ctypedef Object Object
-    ctypedef unsigned long __uint64_t
-    ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
     const char* TYPE_UNIMPLEMENTED_DEVICE
     # ctypedef UnimplementedDeviceState UnimplementedDeviceState

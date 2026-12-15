@@ -4,6 +4,7 @@ from libc.stdint cimport uint8_t as uint8_t
 from libc.stdio cimport FILE as FILE
 from libc.stdint cimport int64_t as int64_t
 from libc.stdint cimport uint32_t as uint32_t
+from libc.stdint cimport uint64_t as uint64_t
 from libc.stdint cimport uint16_t as uint16_t
 from libc.stdint cimport int32_t as int32_t
 from libc.setjmp cimport sigjmp_buf as sigjmp_buf
@@ -31,7 +32,6 @@ cdef extern from "hw/core/cpu.h":
         pass
     # ctypedef Error Error
     # ctypedef CPUState CPUState
-    ctypedef unsigned long uintptr_t
     ctypedef uintptr_t vaddr
     struct _IO_FILE:
         pass
@@ -47,8 +47,6 @@ cdef extern from "hw/core/cpu.h":
     ctypedef struct TCGCPUOps:
         pass
     # ctypedef TCGCPUOps TCGCPUOps
-    ctypedef unsigned long __uint64_t
-    ctypedef __uint64_t uint64_t
     ctypedef uint64_t hwaddr
     ctypedef struct MemoryRegionSection:
         pass
