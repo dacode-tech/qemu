@@ -452,6 +452,23 @@ def in_scope(header, scope, arch):
     return scope != 'common' and header.startswith('target/' + arch + '/')
 
 
+def manifest_headers(manifest, scope, arch, classes):
+    """The (header, class, flag) entries of the manifest in scope."""
+    headers = []
+    for header, cls, flag in parse_manifest(manifest):
+        if not in_scope(header, scope, arch):
+            continue
+        if cls not in classes:
+            error(f'{header}: unknown class {cls}')
+        if flag is not None and flag not in FLAGS:
+            error(f'{header}: unknown flag {flag}')
+        headers.append((header, cls, flag))
+    if not headers:
+        error(f'{manifest}: no header in scope {scope}' +
+              (f' for arch {arch}' if arch else ''))
+    return headers
+
+
 def main():
     ap = argparse.ArgumentParser(
         description='Generate Cython .pxd files with pxdgen')
@@ -502,18 +519,7 @@ def main():
         main_library(args, classes, compdb, resdir)
         return
 
-    headers = []
-    for header, cls, flag in parse_manifest(args.manifest):
-        if not in_scope(header, args.scope, args.arch):
-            continue
-        if cls not in classes:
-            error(f'{header}: unknown class {cls}')
-        if flag is not None and flag not in FLAGS:
-            error(f'{header}: unknown flag {flag}')
-        headers.append((header, cls, flag))
-    if not headers:
-        error(f'{args.manifest}: no header in scope {args.scope}' +
-              (f' for arch {args.arch}' if args.arch else ''))
+    headers = manifest_headers(args.manifest, args.scope, args.arch, classes)
 
     with staging(args.output_dir) as (stage, tree):
         for n, (header, cls, flag) in enumerate(headers):
