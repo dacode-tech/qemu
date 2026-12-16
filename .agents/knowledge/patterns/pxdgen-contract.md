@@ -405,6 +405,14 @@ acceptance criterion.
   declarator position (fork `3a0eb16` adds K&R function pointers,
   `_Atomic` and `__typeof__`). The rejection is not yet a stderr
   diagnostic (`qemu:U141`). `system/memory.h` cimports.
+- C11 atomic-qualified types are rejected, not mapped (`qemu:U142`,
+  fork `9fa7b69`, user decision 2026-12-16): every `_Atomic(T)` (also
+  behind a typedef, pointer, array, `__typeof__`, or in a function
+  result or parameter) is commented out under a `# pxdgen: unsupported:
+  ... has the C11 atomic type ...` marker, and declarations naming a
+  rejected atomic typedef are commented out with it; Cython has no
+  atomic type and a plain `T` mapping would drop the atomicity.
+  Non-atomic output is unchanged; no current QEMU header uses `_Atomic`.
 - The 128-bit mapping is a declaration-layer mapping only. Cython's
   usual arithmetic conversions treat the typedef as `long long`: an
   `Int128 x` mixed with an unsigned 64-bit operand (`x + <uint64_t>y`)
