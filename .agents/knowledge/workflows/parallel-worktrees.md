@@ -96,7 +96,7 @@ whose diff has not been integrated and verified.
   integrated commit is the reviewed one.
 - Leaving stale worktrees behind until disk pressure forces a cleanup
   that loses unintegrated work. Report the worktree list in the
-  handover.
+  handover recording (`handover_add`).
 
 ## References
 

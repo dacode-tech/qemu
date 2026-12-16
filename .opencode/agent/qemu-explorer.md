@@ -240,8 +240,9 @@ This repo has several sources of truth:
 - QEMU code and upstream docs under `docs/devel/`
 - `AGENTS.md` and `docs/devel/llm-usage.rst` for the fork AI policy
   (the upstream files govern upstream-bound text)
-- `.agents/handover/`, `.agents/decisions.md` and `.agents/knowledge/`
-  for local state
+- the todo-mcp store (epics, tasks, handover recordings), the frozen
+  `.agents/handover/` history, `.agents/decisions.md` and
+  `.agents/knowledge/` for local state
 - `.agents/skills/pyqemu/SKILL.md` for the bindings agenda
 
 ## Use the layers, do not grep everything

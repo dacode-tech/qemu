@@ -29,8 +29,9 @@ orchestrator must consult them itself before making plan-level decisions.
    `multiple-iothreads.rst`).
 
 3. **The design record** — `.agents/decisions.md` and the live epic's
-   handover `.agents/handover/E<n>.md`. If a decision is unsigned, stop
-   and name it; do not implement past it.
+   handover recording (the store's latest, read with `handover_show`;
+   the `.agents/handover/E<n>.md` files are frozen history). If a
+   decision is unsigned, stop and name it; do not implement past it.
 
 4. **The nearest precedent** — find the existing QEMU code that already
    does this kind of thing and imitate it. A shape the codebase already
@@ -165,8 +166,8 @@ After each successful commit, assess whether the task surfaced:
    into the design record or the relevant local note, not only into the
    commit.
 5. **A plan-level discovery** → propose an update to the live epic's
-   handover or `.agents/decisions.md` to the user. The design does not
-   move silently.
+   handover recording (`handover_add`) or `.agents/decisions.md` to the
+   user. The design does not move silently.
 6. **A canonical-tool rediscovery** → `pitfalls-live.md`, and if the
    recipe is short, into the relevant workflow article.
 7. **A recurring convention that reviewers keep enforcing by hand** →

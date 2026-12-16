@@ -9,7 +9,7 @@ Default (DeepSeek) roster:
 - `qemu-reviewer-primary` — deep correctness, lifecycle, concurrency and security review
 - `qemu-reviewer-secondary` — build, tests, style, scope, ABI and policy review
 - `qemu-explorer` — read-only search across QEMU and local knowledge
-- `qemu-md-writer` — local documentation, knowledge notes, handovers, drafts
+- `qemu-md-writer` — local documentation, knowledge notes, drafts
 
 Opt-in heavy (Anthropic) roster:
 

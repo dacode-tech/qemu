@@ -120,7 +120,8 @@ is the tracking input.
    marker locally. Anything destined upstream follows the upstream
    policy: human-written message, `AI-used-for:`, and the draft marker
    only on an agent draft. Report the hash and subject.
-8. Update the store and the epic handover in the same delivery.
+8. Update the store and record the epic's handover (`handover_add`) in
+   the same delivery.
 
 ## Review gate
 
@@ -151,10 +152,12 @@ creation — the method, decided up front. Closing requires `evidence` and
 blocking requires a `note`; the domain enforces both at the write.
 
 **The epic's handover is the narrative record.**
-`.agents/handover/E<n>.md`, one file per epic, rewritten at the end of
-every session working that epic — workspace, landed, next step, blocked
-on the user, unverified. State, not reasoning: reasoning goes in
-`.agents/decisions.md` or the relevant design note.
+The store's latest handover recording for the epic — `handover_add` at
+the end of every session working that epic, the handover shape
+(workspace, landed, next step, blocked on the user, unverified); the
+migrated `.agents/handover/E<n>.md` files are frozen history. State,
+not reasoning: reasoning goes in `.agents/decisions.md` or the relevant
+design note.
 
 **The sweep is the gate.** At session end: `status_summary` +
 `next_task` over the repo, read against what this session actually

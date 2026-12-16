@@ -8,10 +8,11 @@ is in your prompt. If it is not there, say so in `blocked_on` rather than
 guessing at intent.
 
 Load the `md-writer` skill before creating or updating an area
-`AGENTS.md`, a knowledge article, or a handover. The local record homes
-are:
+`AGENTS.md`, a knowledge article, or a local note. The local record
+homes are:
 
-- `.agents/handover/E<n>.md` — per-epic handover state
+- the todo-mcp store — the live epic's handover recording (`handover_add`
+  by the main session); `.agents/handover/E<n>.md` is frozen history
 - `.agents/decisions.md` — open and signed local design decisions
 - `.agents/knowledge/` — workflows, patterns and area notes
 - `.agents/pitfalls.md`, `.agents/pitfalls-live.md` — confirmed and

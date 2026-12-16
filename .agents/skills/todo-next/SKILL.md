@@ -1,6 +1,6 @@
 ---
 name: todo-next
-description: "Resume QEMU/pyqemu work from a cold start. Reads the todo-mcp store and the live epic's handover, reports what is blocked on what, proposes the single next actionable step, and names the verification method. Use at the start of a session or any time you need to know what to work on next. There is no separate close command; delivery rules are in the exit gate below."
+description: "Resume QEMU/pyqemu work from a cold start. Reads the todo-mcp store and the live epic's handover recording, reports what is blocked on what, proposes the single next actionable step, and names the verification method. Use at the start of a session or any time you need to know what to work on next. There is no separate close command; delivery rules are in the exit gate below."
 ---
 
 # todo-next — find and start the next step
@@ -18,8 +18,9 @@ step 5 has produced an agreed next step.
 ## How it is invoked
 
 `/todo-next` loads this skill and injects the live state (the store, the
-most recent handover, the workspace and harness check). When invoked
-directly rather than through the command, run steps 1–3 yourself.
+workspace and the harness check). Read the live epic's handover with
+`handover_show`; when invoked directly rather than through the command,
+run steps 1–3 yourself.
 
 **Prefer unfinished work over new work.** An open store node, a node
 closed on evidence that does not name a command, a handover whose
@@ -61,10 +62,14 @@ Also run `.agents/tools/agents-sync.py --check` and look at `git status`.
 
 ### 2. Read the live epic's handover
 
-`.agents/handover/E<n>.md` — one file per epic, keyed by the epic's
-number. Sessions are epic-scoped, so the file a cold session reads first
-is its own epic's; the most recently modified file is the live arc's. It
-carries workspace, landed, next step, blocked on the user, unverified.
+`handover_show` with the live epic's id — the store's latest recording
+for that scope. Sessions are epic-scoped (the work-stream rule), so the
+recording a cold session reads first is its own epic's; `handover_list`
+shows every scope. It carries the handover shape — workspace, landed,
+next step, blocked on the user, unverified. The
+`.agents/handover/E<n>.md` files are frozen history, migrated once
+(`qemu:H2`–`qemu:H7`, 2026-12-16; `qemu:H1` is an earlier E2 recording);
+never read them as current state.
 
 ### 3. Check the working tree
 
@@ -136,9 +141,11 @@ Before reporting any unit of work as done, in this order:
    every open node you touched: closed with evidence, blocked with a
    note, or left open with its consumer named. Never report success over
    an undispositioned node.
-3. **The epic's handover moved.** `.agents/handover/E<n>.md` gains this
-   session's entry in the handover shape. New findings and debt become
-   store nodes (`kind: finding` / `kind: debt`), not prose.
+3. **The epic's handover moved.** The store's latest recording for the
+   epic (or wave) is this session's state in the handover shape, written
+   with `handover_add`; the `.agents/handover/E<n>.md` files are frozen
+   history. New findings and debt become store nodes (`kind: finding` /
+   `kind: debt`), not prose — the handover is state, not a ledger.
 4. **If a decision was signed off:** record it in
    `.agents/decisions.md`, execute its work order, and move the design
    note it gates in the same change.
@@ -164,18 +171,20 @@ Before reporting any unit of work as done, in this order:
    `Signed-off-by:` from the configured human identity, `AI-used-for:`
    when agent content is included, and the draft marker in the body.
    Report the hash. The human rewrites the message before publication.
-10. **Hand over** — write the next session's starting point, in chat and
-    appended to the epic's handover file. This is the last step, not an
-    optional courtesy.
+10. **Hand over** — write the next session's starting point in the shape
+    below, both in chat and into the store with `handover_add` against
+    the epic (or wave) scope. This is the last step, not an optional
+    courtesy.
 
 If a step could not be run, report it as `skipped` and say why. Never
 imply a check passed that you did not run.
 
 ## Handover — the last thing a session produces
 
-Every session ends with a handover, in chat *and* appended to the epic's
-handover file. The two are the same content; the chat copy is for the
-user, the file copy is for whoever opens this repository next.
+Every session ends with a handover, in chat *and* recorded in the store
+with `handover_add` against the epic (or wave) scope. The two are the
+same content; the chat copy is for the user, the store copy is for
+whoever opens this repository next — possibly on another machine.
 
 ```
 Workspace:    branch, clean or dirty, worktrees, build trees, anything
@@ -223,11 +232,11 @@ Three rules that make it worth reading:
 | | the store | `.agents/decisions.md` + design notes |
 |---|---|---|
 | Lives at | `.agents/todo-mcp-root`, per-repo | this repo, committed |
-| Scope | epics, work units, findings, debt | signed decisions, the normative local design |
-| Updated by | `task_add` / `task_update` through the wired tools | whoever delivers the decision's work order |
-| Answers | "what is open, what is verified, what is next" | "what was decided, and why" |
+| Scope | epics, work units, findings, debt — and the epic's handover recordings | signed decisions, the normative local design |
+| Updated by | `task_add` / `task_update` / `handover_add` through the wired tools | whoever delivers the decision's work order |
+| Answers | "what is open, what is verified, what is next" — and "where did this epic stand" | "what was decided, and why" |
 
-The handover file is the narrative surface — state, not reasoning.
+The handover recording is the narrative surface — state, not reasoning.
 An instruction to "record it" is ambiguous between the store and the
 decision record: if context does not settle it, **ask**.
 
@@ -238,7 +247,7 @@ decision record: if context does not settle it, **ask**.
 | QEMU participation and AI policy | `AGENTS.md`, `docs/devel/llm-usage.rst` |
 | QEMU subsystem map and docs | `docs/devel/codebase.rst`, `docs/devel/style.rst`, `docs/devel/testing/main.rst` |
 | The tracker of record | `.agents/todo-mcp-root` via `todo-mcp --root .agents/todo-mcp-root --repo qemu` or the wired `todo-mcp_*` tools |
-| The live epic's handover | `.agents/handover/E<n>.md` |
+| The live epic's handover | the store — `handover_show` (frozen history: `.agents/handover/E<n>.md`) |
 | Open decisions | `.agents/decisions.md` |
 | Domain knowledge | `.agents/skills/pyqemu/SKILL.md` |
 | Search policy | `.agents/roles/_search.md` |

@@ -32,7 +32,7 @@ Local agent setup for this checkout. It is additive to QEMU's
 ├── pitfalls.md                 # confirmed lessons
 ├── pitfalls-live.md            # in-flight lessons
 ├── decisions.md                # open and signed local design decisions
-├── handover/                   # one E<n>.md per epic
+├── handover/                   # frozen E<n>.md history (live handover: the store)
 ├── todo-mcp-root/              # gitignored todo-mcp store
 ├── tmp/                        # gitignored scratch
 ├── tools/agents-sync.py        # generates .opencode/ and .mcp.json
@@ -83,7 +83,8 @@ To switch a role's family, edit its `alias:` in
   `.agents/todo-mcp-root`, repo `qemu`. It is a global server, so every
   agent sees the tool surface; the orchestrator has an explicit allow
   and its native todo tool is denied. The main session owns the store
-  writes; subagents report findings through their YAML summary.
+  writes (including handover recordings: `handover_add`, `handover_show`,
+  `handover_list`); subagents report findings through their YAML summary.
 - `ast_grep` — structural search over C/Python/Cython. Wired for the
   coding and search roles, denied globally.
 
@@ -116,20 +117,22 @@ generator. Do not hand-edit `.opencode/` or `.mcp.json`.
 
 ## Slash commands
 
-- `/todo-next` — read the store and the live handover, report what is
-  blocked, propose one step, then stop. There is deliberately no
+- `/todo-next` — read the store and the live handover recording, report
+  what is blocked, propose one step, then stop. There is deliberately no
   `/todo-close`; the exit gate is part of the `todo-next` skill.
 
 ## Local records
 
 - `.agents/decisions.md` — signed decisions and open alternatives
-- `.agents/handover/E<n>.md` — per-epic state
+- `.agents/handover/E<n>.md` — frozen per-epic handover history; the
+  live handover is the store's latest `handover_show` recording
 - `.agents/knowledge/` — workflows, patterns, index
 - `.agents/pitfalls*.md` — lessons
 
-The todo-mcp store is the tracker of record even though it lives inside
-the checkout. It is gitignored; reproducible artifacts (handovers,
-decisions, fixtures) stay in git.
+The todo-mcp store is the tracker of record (tasks, decisions, waves and
+handover recordings) even though it lives inside the checkout. It is
+gitignored; reproducible artifacts (decisions, fixtures, the frozen
+handover history) stay in git.
 
 ## Policy reminder
 

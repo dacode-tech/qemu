@@ -1,16 +1,20 @@
 Find the next thing to do on QEMU/pyqemu, and stop for agreement
 before doing it.
 
-**Load the `todo-next` skill now** and follow its procedure. The live
-state is already injected below, so do not re-run these commands.
+**Load the `todo-next` skill now** and follow its procedure. The store
+and workspace state are injected below; do not re-run those commands.
 
 ## Store state (the tracker of record)
 
 !`todo-mcp --root .agents/todo-mcp-root --repo qemu progress --json 2>&1 | head -c 6000`
 
-## Handover (the live epic's, most recent first)
+## Handover (the live epic's — in the store)
 
-!`ls -t .agents/handover/*.md 2>/dev/null | head -5; echo '--- the live epic handover (most recent) ---'; F=$(ls -t .agents/handover/*.md 2>/dev/null | head -1); if [ -n "$F" ]; then head -160 "$F"; else echo '<no handover files — .agents/handover/ is empty>'; fi`
+The handover source is the store. Call `handover_show` with the live
+epic's id for its latest recording (`handover_list` shows every scope).
+The `.agents/handover/E<n>.md` files are frozen history, migrated once
+(`qemu:H2`–`qemu:H7`, 2026-12-16; `qemu:H1` is an earlier E2 recording);
+do not read them as current state.
 
 ## Workspace and harness state
 

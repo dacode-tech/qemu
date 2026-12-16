@@ -10,7 +10,7 @@
 # ─── Template Versioning ───────────────────────────────────────────────
 version:
   template: "0.1"          # Inherited from the dacode agent-rules layout
-  custom: 1                # Local adjustment counter
+  custom: 3                # Local adjustment counter
 
 # ─── Project Identity ──────────────────────────────────────────────────
 project:
@@ -26,7 +26,7 @@ paths:
   docs_dir: "docs"                   # Upstream QEMU Sphinx documentation
   tools_dir: ".agents/tools"         # Local harness generators, not QEMU tools/
   tmp_dir: ".agents/tmp"             # Scratch, gitignored
-  handover_dir: ".agents/handover"   # One E<n>.md per epic
+  handover_dir: ".agents/handover"   # Frozen E<n>.md history (live handover: the store)
   decisions_file: ".agents/decisions.md"
   knowledge_dir: ".agents/knowledge"
   build_dir: "build"                 # Default out-of-tree build; detect others
@@ -150,6 +150,16 @@ harness:
       plan:
         permission:
           ast_grep*: allow
+    provider:
+      alibaba-personal-plan:
+        models:
+          deepseek-v4.1-flash-1214:
+            name: "DeepSeek V4.1 Flash 1214"
+            reasoning: true
+            tool_call: true
+            limit:
+              context: 1000000
+              output: 32000
 
 # ─── Role → model binding ──────────────────────────────────────────────
 # `agent` is the generated opencode agent name.
@@ -193,7 +203,7 @@ roles:
     layers: [_common, _search, _qemu]
     alias: deepseek
     mode: subagent
-    purpose: "Write and maintain local harness documentation, knowledge notes, handovers and drafts."
+    purpose: "Write and maintain local harness documentation, knowledge notes and drafts."
   review_primary:
     agent: "qemu-reviewer-primary"
     layers: [_common, _search, _qemu]
@@ -242,7 +252,7 @@ roles:
 # is deliberately no `/todo-close`.
 commands:
   todo-next:
-    description: "Next step: read the store and handover, report what is blocked, propose one step"
+    description: "Next step: read the store and live handover recording, report what is blocked, propose one step"
     agent: "qemu"
 
 # ─── Review Configuration ──────────────────────────────────────────────
@@ -464,7 +474,7 @@ architecture:
     - path: "docs/devel/testing/main.rst"
       description: "Build and test entry points"
     - path: ".agents/handover/"
-      description: "Local per-epic handover state"
+      description: "Frozen per-epic handover history (the live recordings are in the todo-mcp store)"
   module_boundaries: |
     - target/<arch>/ is per-target code; shared libraries live in hw/,
       system/, util/, qom/, include/.

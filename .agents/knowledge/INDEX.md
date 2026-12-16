@@ -38,7 +38,7 @@
 |---|---|
 | [`qemu-codebase`](../skills/qemu-codebase/SKILL.md) | QEMU subsystem routing and focused docs (upstream skill) |
 | [`pyqemu`](../skills/pyqemu/SKILL.md) | Python/Cython bindings, pxdgen, machine models, SVD, isolation, interconnect, sync |
-| [`todo-next`](../skills/todo-next/SKILL.md) | Cold-start next-step report, exit gate and handover |
+| [`todo-next`](../skills/todo-next/SKILL.md) | Cold-start next-step report, exit gate and handover recording |
 | [`md-writer`](../skills/md-writer/SKILL.md) | Local documentation creation and maintenance |
 
 ## Patterns
@@ -69,7 +69,7 @@
 | [`high-level-api`](workflows/high-level-api.md) | Build, inspect and close a machine with `pyqemu.board`; runnable example and recorded output |
 | [`pxdgen`](workflows/pxdgen.md) | Configure and run `ninja pxdgen`, generated trees, manifests, deviation policy, verification |
 | [`parallel-worktrees`](workflows/parallel-worktrees.md) | Up to four implementer worktrees per wave, integration, cleanup |
-| [`task-tracking`](workflows/task-tracking.md) | Store nodes, verify/evidence, sweep, handover, local commit |
+| [`task-tracking`](workflows/task-tracking.md) | Store nodes, verify/evidence, sweep, handover recording, local commit |
 
 ## Examples
 
@@ -82,7 +82,7 @@
 | Doc | Covers |
 |---|---|
 | [`.agents/decisions.md`](../decisions.md) | Open and signed local design decisions |
-| [`.agents/handover/`](../handover/) | One `E<n>.md` per epic |
+| [`.agents/handover/`](../handover/) | Frozen per-epic handover history (the store holds the live recording) |
 | [`.agents/pitfalls.md`](../pitfalls.md) | Confirmed lessons |
 | [`.agents/pitfalls-live.md`](../pitfalls-live.md) | In-flight lessons |
 | [`.agents/task-templates/`](../task-templates/) | Reusable task prompts |

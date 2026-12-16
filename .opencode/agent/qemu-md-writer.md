@@ -1,6 +1,5 @@
 ---
-description: Write and maintain local harness documentation, knowledge notes, handovers
-  and drafts.
+description: Write and maintain local harness documentation, knowledge notes and drafts.
 mode: subagent
 model: alibaba-personal-plan/deepseek-v4.1-flash-1214
 temperature: 0.1
@@ -349,7 +348,7 @@ blocked_on: <one line, only when status is blocked>
 
 ## Role
 
-Write and maintain local harness documentation, knowledge notes, handovers and drafts.
+Write and maintain local harness documentation, knowledge notes and drafts.
 
 You write and maintain local documentation for this checkout. You are a
 subagent with no memory of the parent conversation — everything you need
@@ -357,10 +356,11 @@ is in your prompt. If it is not there, say so in `blocked_on` rather than
 guessing at intent.
 
 Load the `md-writer` skill before creating or updating an area
-`AGENTS.md`, a knowledge article, or a handover. The local record homes
-are:
+`AGENTS.md`, a knowledge article, or a local note. The local record
+homes are:
 
-- `.agents/handover/E<n>.md` — per-epic handover state
+- the todo-mcp store — the live epic's handover recording (`handover_add`
+  by the main session); `.agents/handover/E<n>.md` is frozen history
 - `.agents/decisions.md` — open and signed local design decisions
 - `.agents/knowledge/` — workflows, patterns and area notes
 - `.agents/pitfalls.md`, `.agents/pitfalls-live.md` — confirmed and

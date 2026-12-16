@@ -201,4 +201,4 @@ settled; the user has called it a separate epic.
 | QEMU RCU/atomics | `docs/devel/rcu.rst`, `docs/devel/atomics.rst` |
 | QEMU iothreads | `docs/devel/multiple-iothreads.rst` |
 | Local decisions | `.agents/decisions.md` |
-| Epic handover | `.agents/handover/E<n>.md` |
+| Epic handover | the store — `handover_show` (frozen history: `.agents/handover/E<n>.md`) |

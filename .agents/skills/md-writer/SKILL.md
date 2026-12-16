@@ -1,6 +1,6 @@
 ---
 name: md-writer
-description: "Local documentation management for the QEMU/pyqemu harness. Creates and maintains per-epic handovers, decision records, workflow and pattern notes under .agents/, and area AGENTS.md files where one is justified. Use when asked to write or update local documentation, not for QEMU upstream docs."
+description: "Local documentation management for the QEMU/pyqemu harness. Creates and maintains decision records, workflow and pattern notes under .agents/, and area AGENTS.md files where one is justified. Use when asked to write or update local documentation, not for QEMU upstream docs."
 ---
 
 # md-writer — local documentation skill
@@ -18,7 +18,8 @@ before publication.
 
 ## Where these files may live
 
-- `.agents/handover/E<n>.md` — one per epic, the narrative state
+- `.agents/handover/E<n>.md` — frozen per-epic handover history (the
+  live handover is the store's latest `handover_show` recording)
 - `.agents/decisions.md` — open and signed local design decisions
 - `.agents/knowledge/workflows/` — build, test, tracking, worktree
   recipes
@@ -50,8 +51,8 @@ An area **should** have its own `AGENTS.md` when:
 An area should **NOT** have one when:
 
 - the QEMU docs already cover it and the note would only duplicate them
-- nothing has landed yet — a plan belongs in the epic handover or the
-  decision record, not in an area note
+- nothing has landed yet — a plan belongs in the store handover
+  recording or the decision record, not in an area note
 - it would be a single commit with no follow-on work
 
 ## Workflow

@@ -13,16 +13,22 @@ tracked through the wired `todo-mcp_*` tools. The native todo tool stays
 denied for the orchestrator — the MCP server is that role's wired todo
 surface.
 
-| | the store | the handover file | `.agents/decisions.md` |
-|---|---|---|---|
-| Lives at | `.agents/todo-mcp-root`, per-repo | `.agents/handover/E<n>.md` | this repo, committed |
-| Scope | epics, work units, findings, debt | the epic's session state | signed decisions, the normative local design |
-| Updated by | `task_add` / `task_update` | every session working that epic | the decision's work order |
-| Answers | "what is open, what is verified, what is next" | "where did this epic stand" | "what was decided, and why" |
+| | the store | `.agents/decisions.md` + design notes |
+|---|---|---|
+| Lives at | `.agents/todo-mcp-root`, per-repo | this repo, committed |
+| Scope | epics, work units, findings, debt — and the epic's handover recordings | signed decisions, the normative local design |
+| Updated by | `task_add` / `task_update` / `handover_add` | the decision's work order |
+| Answers | "what is open, what is verified, what is next" — and "where did this epic stand" | "what was decided, and why" |
 
-Reasoning never goes in the store or the handover — it goes in
-`.agents/decisions.md` or the relevant design note. The store and the
-handover are state.
+The handover recording is the narrative surface: `handover_add` against
+the epic or wave scope, the latest per scope is current. The pre-D33
+`.agents/handover/E<n>.md` files were migrated once (`qemu:H2`–`qemu:H7`,
+2026-12-16; `qemu:H1` is an earlier E2 recording) and are frozen history —
+never write to them.
+
+Reasoning never goes in the store or the handover recording — it goes in
+`.agents/decisions.md` or the relevant design note. The store and its
+handover recordings are state.
 
 ## The node mapping
 
@@ -35,8 +41,8 @@ handover are state.
 | debt | a task with `kind: debt` |
 
 The id vocabulary is the store's own numbering, prefixed `qemu:` (e.g.
-`qemu:T7`). External references (a QEMU doc section, a handover file, a
-benchmark run) go in the node's `references`.
+`qemu:T7`). External references (a QEMU doc section, a handover
+recording, a benchmark run) go in the node's `references`.
 
 ## The session-tracking convention
 
@@ -97,7 +103,7 @@ user asks something
   → work happens; findings and debt recorded as they appear
   → task_update → closed with evidence
   → the sweep: status_summary + next_task read against the deliveries
-  → the epic's handover gains the session entry
+  → handover_add records the session entry against the epic's (or wave's) scope
   → a hard-won fact goes into the design record
   → a signed decision executes its work order
   → local commit with AI-used-for and the draft marker
@@ -130,8 +136,9 @@ message is a draft for the human:
   rule, and the store is where it becomes visible.
 - **The store is inside the checkout but not in git.** Its durability
   is the directory's, not git's. Anything that must be reproducible
-  from a fresh clone (fixtures, handover files, design notes) stays in
-  git; the store holds the tracking state and is gitignored.
+  from a fresh clone (fixtures, design notes, the frozen handover
+  history) stays in git; the store holds the tracking state (handover
+  recordings included) and is gitignored.
 - **A render is not a record.** `progress --json` is a rendering of the
   store, never a source of it. If a rendering disagrees with the store,
   the store wins.

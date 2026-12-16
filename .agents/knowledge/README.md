@@ -20,7 +20,7 @@ knowledge/
 └── workflows/
     ├── qemu-build-and-test.md      # build discovery, checkpatch, test entry points
     ├── parallel-worktrees.md       # up to four implementer worktrees per wave
-    └── task-tracking.md            # store nodes, verify methods, handover, commit
+    └── task-tracking.md            # store nodes, verify methods, handover recording, commit
 ```
 
 ## What goes where
@@ -31,7 +31,7 @@ knowledge/
 | QEMU subsystem and API docs | `docs/devel/` | QOM, qdev, memory, RCU |
 | pyqemu domain knowledge | `.agents/skills/pyqemu/SKILL.md` | bindings, SVD, multi-instance |
 | Local design decisions | `.agents/decisions.md` | signed choices and open alternatives |
-| Epic state | `.agents/handover/E<n>.md` | workspace, landed, next, blocked |
+| Epic state | the store — `handover_show` (frozen history: `.agents/handover/E<n>.md`) | workspace, landed, next, blocked |
 | Reusable code shapes | `.agents/knowledge/patterns/` | how a Python peripheral is hosted |
 | Build/verification procedures | `.agents/knowledge/workflows/` | how to run a scoped qtest |
 | Traps and workarounds | `.agents/pitfalls-live.md` | a QEMU global that breaks two instances |
