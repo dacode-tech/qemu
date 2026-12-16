@@ -5,7 +5,8 @@ named agents in `.agents/config/agent-rules.yaml` and propagated by
 
 Default (DeepSeek) roster:
 
-- `qemu-implementer` — code + tests for one scoped task in its own worktree
+- `qemu-implementer` — code + tests for one scoped task in its own git
+  worktree (one per repository touched)
 - `qemu-reviewer-primary` — deep correctness, lifecycle, concurrency and security review
 - `qemu-reviewer-secondary` — build, tests, style, scope, ABI and policy review
 - `qemu-explorer` — read-only search across QEMU and local knowledge
@@ -22,6 +23,19 @@ Opt-in heavy (Anthropic) roster:
 
 Selection rules:
 
+- Delegate every implementation task to `qemu-implementer` or
+  `qemu-implementer-heavy`, even a small single-file edit. A subagent
+  absorbs the read/edit/test turns and exits, so the orchestrator's
+  context stays small; self-implementing only to save a spawn is a false
+  economy. Orchestrator-owned bookkeeping and inline questions stay in
+  the main session.
+- Work that can be done in parallel runs in parallel: group independent
+  tasks into one wave and spawn up to four implementer subagents
+  concurrently in their separate worktrees; do not serialize them.
+- Every task runs in its own git worktree and branch per repository it
+  touches (QEMU and any external fork such as pxdgen); a wave may share
+  files across separate worktrees and is integrated serially by the
+  orchestrator. Reviewers read the assigned worktree/branch read-only.
 - The orchestrator chooses the heavy roster for a task when the risk or
   ambiguity warrants it; the user may name it explicitly.
 - pxdgen work, the first qemu-old/pxdgen/Renode analysis, the pyqemu

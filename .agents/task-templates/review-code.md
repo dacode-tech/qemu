@@ -7,10 +7,16 @@ Review this QEMU/pyqemu change. Load the `qemu-codebase` skill (and
 `pyqemu` when the change touches the bindings). Read AGENTS.md,
 docs/devel/llm-usage.rst and the subsystem docs the change cites.
 
-Worktree: {absolute path}   Branch: {branch}
+Repository: {QEMU | pxdgen fork | both}
+Base: {commit}   Worktree: {absolute path}   Branch: {branch}
 Diff: {git diff command or patch path}
+For "both", give one Repository/Base/Worktree/Branch/Diff block per
+repository.
 Implementer roster: {default | heavy}
 Your emphasis: {correctness/lifetime/concurrency/security | build/tests/style/policy}
+
+Review read-only in this worktree/branch, using its own build/scratch
+tree; do not edit files, the index or the canonical checkout/fork.
 
 Review:
 1. Correctness and guest safety, including error paths.
@@ -29,7 +35,8 @@ Run:
 - the narrowest unit/qtest/tcg/functional/pytest command
 - the sanitizer run when the change is lifetime-sensitive
 
-Return the YAML verdict only. Severity: high blocks, med blocks, low
-never blocks alone. Do not approve a change you could not verify; put
-the gap in `blocked_on`.
+Return the YAML verdict only, naming the reviewed worktree, branch and
+diff. Severity: high blocks, med blocks, low never blocks alone. Do not
+approve a change you could not verify; record unrun checks as `skipped`
+in `verify`, and use `blocked_on` only with `status: blocked`.
 ```

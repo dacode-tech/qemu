@@ -49,7 +49,8 @@ Do not restructure upstream docs or add local harness notes there.
    orchestrator can open the store node.
 5. Check links and paths you touched. Do not claim a link works without
    checking it.
-6. Leave changes staged but uncommitted unless the prompt says
+6. Stay within the assigned worktree and file set when the prompt names
+   them. Leave changes staged but uncommitted unless the prompt says
    otherwise. The orchestrator commits.
 
 ## Hard constraints

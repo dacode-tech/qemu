@@ -42,8 +42,8 @@ orchestrator must consult them itself before making plan-level decisions.
    whether one exists.
 
 6. **Workflow knowledge** — for any recurring procedure (build gates,
-   worktrees, tracking, pyqemu analysis), read the matching article in
-   `.agents/knowledge/workflows/`.
+   worktrees and waves, tracking, pyqemu analysis), read the matching
+   article in `.agents/knowledge/workflows/`.
 
 7. **Pitfalls** — read the relevant sections of `.agents/pitfalls.md` and
    **ALL** entries in `.agents/pitfalls-live.md` matching the area.
@@ -77,7 +77,7 @@ Meson tree, or a second binding generator beside pxdgen.
 | Task tracking | the wired `todo-mcp_*` tools (convention: `.agents/knowledge/workflows/task-tracking.md`) | ad-hoc markdown checklists |
 | "What do I do next?" | `/todo-next` | guessing from the handover alone |
 | Harness adapters | `.agents/tools/agents-sync.py` | hand-editing `.opencode/` |
-| Worktree setup | the recipe in `.agents/knowledge/workflows/parallel-worktrees.md` | sharing a live build tree |
+| Worktrees and waves | independent tasks run concurrently as a wave of up to four implementer subagents, one worktree/branch per task per repository (`.agents/roles/_workspace.md`, `.agents/knowledge/workflows/parallel-worktrees.md`) | serializing independent tasks or sharing a live build tree/scratch |
 
 Find the configured build tree by looking for a directory containing
 `meson-info/`; do not assume `build/` exists or is current. Pipe long
@@ -193,6 +193,7 @@ learnings.
 | `.agents/roles/implementer_heavy.md` | Heavy worker standards |
 | `.agents/roles/reviewer.md` | Review checklist, verdict format, severity guide |
 | `.agents/roles/_qemu.md` | QEMU/Cython conventions, architecture, security |
+| `.agents/roles/_workspace.md` | Git worktrees and waves: one worktree per task per repository, up to four parallel implementer subagents, build/scratch isolation, reviewer read-only |
 | `.agents/knowledge/` | Workflows and patterns; index in `INDEX.md` |
 | `.agents/pitfalls.md` | Fixed lessons |
 | `.agents/pitfalls-live.md` | Adaptive, in-flight lessons |

@@ -19,7 +19,7 @@ knowledge/
 ├── patterns/                       # reusable QEMU/pyqemu code shapes
 └── workflows/
     ├── qemu-build-and-test.md      # build discovery, checkpatch, test entry points
-    ├── parallel-worktrees.md       # up to four implementer worktrees per wave
+    ├── parallel-worktrees.md       # per-task worktrees and waves (QEMU, fork)
     └── task-tracking.md            # store nodes, verify methods, handover recording, commit
 ```
 

@@ -10,7 +10,7 @@
 # ─── Template Versioning ───────────────────────────────────────────────
 version:
   template: "0.1"          # Inherited from the dacode agent-rules layout
-  custom: 3                # Local adjustment counter
+  custom: 4                # Local adjustment counter
 
 # ─── Project Identity ──────────────────────────────────────────────────
 project:
@@ -169,13 +169,15 @@ harness:
 # before the role body. `_common` must come first and be identical
 # everywhere — it is the cacheable prefix. `_search` is the code-search
 # policy. `_qemu` is the QEMU/Cython conventions layer for agents that
-# read, write or review code.
+# read, write or review code. `_workspace` is the shared git-worktree and
+# wave discipline layer for agents that orchestrate, implement, write or
+# review work (QEMU and external fork repositories alike).
 #
 # `permission` is merged LAST into the generated opencode front-matter.
 roles:
   orchestrator:
     agent: "qemu"
-    layers: [_common, _search, _qemu]
+    layers: [_common, _search, _qemu, _workspace]
     reasoning: max
     alias: deepseek
     mode: primary
@@ -188,39 +190,39 @@ roles:
       todowrite: deny
   implementer:
     agent: "qemu-implementer"
-    layers: [_common, _search, _qemu]
+    layers: [_common, _search, _qemu, _workspace]
     alias: deepseek
     mode: subagent
     purpose: "Produce code and tests for one scoped task in its own git worktree."
   implementer_heavy:
     agent: "qemu-implementer-heavy"
-    layers: [_common, _search, _qemu]
+    layers: [_common, _search, _qemu, _workspace]
     alias: opus
     mode: subagent
     purpose: "Opt-in heavy implementer for pxdgen, C/Python ABI, QOM/lifetime, concurrency, multi-instance and security-boundary work."
   md_writer:
     agent: "qemu-md-writer"
-    layers: [_common, _search, _qemu]
+    layers: [_common, _search, _qemu, _workspace]
     alias: deepseek
     mode: subagent
     purpose: "Write and maintain local harness documentation, knowledge notes and drafts."
   review_primary:
     agent: "qemu-reviewer-primary"
-    layers: [_common, _search, _qemu]
+    layers: [_common, _search, _qemu, _workspace]
     reasoning: max
     alias: deepseek
     mode: subagent
     purpose: "Deep correctness, lifecycle, concurrency, ABI and security review."
   review_secondary:
     agent: "qemu-reviewer-secondary"
-    layers: [_common, _search, _qemu]
+    layers: [_common, _search, _qemu, _workspace]
     reasoning: high
     alias: deepseek
     mode: subagent
     purpose: "Build, tests, style, scope, ABI compatibility and policy review."
   review_heavy_primary:
     agent: "qemu-reviewer-heavy-primary"
-    layers: [_common, _search, _qemu]
+    layers: [_common, _search, _qemu, _workspace]
     alias: opus
     mode: subagent
     purpose: "Opt-in Opus review paired with the DeepSeek secondary reviewer whenever the heavy implementer wrote the change."
@@ -353,10 +355,14 @@ subagent_report:
     - "If a field is empty, omit the key entirely rather than emitting []."
     - "Never include an LLM, model or tool name anywhere."
   schema: |
+    # For a two-repository task, give worktree, branch and diff once per
+    # repository (YAML list or mapping keyed by repository).
     status: ok | changes_requested | blocked | failed
     summary: <one line, <=100 chars>
-    worktree: <absolute path, implementers only>
-    branch: <branch name, implementers only>
+    worktree: <absolute path, implementers: assigned; reviewers: reviewed>
+    branch: <branch name, implementers and reviewers>
+    diff: <commit range, patch path, or `git diff --cached HEAD` for staged
+          work; reviewers name the diff when not the branch head>
     files:            # only files actually modified
       - path: hw/core/qdev.c
         change: <few words>

@@ -203,10 +203,14 @@ Reply with **YAML only**, at most 40 lines. No prose outside it.
 - Never include an LLM, model or tool name anywhere.
 
 ```yaml
+# For a two-repository task, give worktree, branch and diff once per
+# repository (YAML list or mapping keyed by repository).
 status: ok | changes_requested | blocked | failed
 summary: <one line, <=100 chars>
-worktree: <absolute path, implementers only>
-branch: <branch name, implementers only>
+worktree: <absolute path, implementers: assigned; reviewers: reviewed>
+branch: <branch name, implementers and reviewers>
+diff: <commit range, patch path, or `git diff --cached HEAD` for staged
+      work; reviewers name the diff when not the branch head>
 files:            # only files actually modified
   - path: hw/core/qdev.c
     change: <few words>

@@ -12,6 +12,7 @@ Local agent setup for this checkout. It is additive to QEMU's
 │   ├── _common.md              # shared preamble (cacheable prefix)
 │   ├── _search.md              # map → grep → ast-grep policy
 │   ├── _qemu.md                # QEMU/Cython conventions
+│   ├── _workspace.md           # git worktrees, waves, reviewer read-only rules
 │   ├── _delegation.opencode.md # agent names and roster rules
 │   ├── orchestrator.md         # primary agent
 │   ├── implementer.md          # default implementer
@@ -71,7 +72,10 @@ Selection rule: the orchestrator chooses the heavy roster for
 high-risk work or when the user asks. If `qemu-implementer-heavy` wrote
 the change, the review panel is `qemu-reviewer-heavy-primary` **and**
 `qemu-reviewer-secondary` — one Opus, one DeepSeek. Never substitute one
-family for the other silently.
+family for the other silently. Work that can be done in parallel runs in
+parallel: independent tasks go in one wave of up to four implementer
+subagents, each in its own worktree, and dependent work waits for the
+next wave.
 
 To switch a role's family, edit its `alias:` in
 `.agents/config/agent-rules.yaml` and re-sync. Provider mapping lives in

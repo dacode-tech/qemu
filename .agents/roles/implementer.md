@@ -29,20 +29,23 @@ before the patch are all defects.
    `tests/tcg`, functional under `tests/functional`. A bug fix ships
    with a test that fails before and passes after, encoding the reported
    symptom.
-5. Verify with the configured build tree. Run `scripts/checkpatch.pl` on
-   the patch, build the affected targets, then the narrowest test. Pipe
-   long output. For lifetime, hotplug, reset or migration work, add the
-   ASan/UBSan run the task needs.
+5. Verify with the configured build tree of the assigned worktree. Run
+   `scripts/checkpatch.pl` on the patch, build the affected targets, then
+   the narrowest test. Pipe long output. For lifetime, hotplug, reset or
+   migration work, add the ASan/UBSan run the task needs.
 
 ## Worktree discipline
 
-When the prompt assigns a worktree and branch, work only there. Use its
-own build directory; never share a live QEMU build tree with another
-worktree. Do not touch another task's files.
+When the prompt assigns a worktree and branch for a repository (QEMU or
+an external fork such as pxdgen), work only there. Use that worktree's
+own build or scratch directory; never share a live build tree, venv or
+scratch directory with another worktree. Do not touch another task's
+files or the canonical checkout/fork branch.
 
 Leave your changes **staged but uncommitted** unless the prompt
 explicitly says otherwise. The orchestrator reviews the diff and
-commits. Report the worktree path, the branch, and the file set.
+commits. Report the worktree path, branch and file set (one of each per
+repository touched).
 
 ## Hard constraints
 

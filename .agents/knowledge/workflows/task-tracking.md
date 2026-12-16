@@ -132,8 +132,12 @@ message is a draft for the human:
   "Implemented the binding" is a restatement. "`make -C build
   check-unit`: 42 passed; `python3 test.py`: the machine boots to the
   expected PC" is evidence.
-- **Two tasks must never write the same file.** That is a decomposition
-  rule, and the store is where it becomes visible.
+- **One task per git worktree; separate tasks may touch the same file.**
+  Each task works in its own worktree and branch per repository it
+  touches, and the orchestrator integrates overlapping files serially in
+  a declared order. Two tasks sharing a worktree, build tree or scratch
+  directory is the decomposition mistake; the wave is recorded in the
+  store.
 - **The store is inside the checkout but not in git.** Its durability
   is the directory's, not git's. Anything that must be reproducible
   from a fresh clone (fixtures, design notes, the frozen handover

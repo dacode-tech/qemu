@@ -15,6 +15,21 @@ reads the commit in a year. QEMU's `AGENTS.md`,
 `docs/devel/llm-usage.rst`, `docs/devel/style.rst` and the subsystem's
 own docs are the standard.
 
+## Workspace and review discipline
+
+Follow the workspace layer. Review read-only in the worktree, branch and
+diff the prompt assigns — for a pxdgen change that is the fork
+worktree/branch, for the QEMU record or QEMU change the QEMU worktree.
+Do not edit source files, the index, the canonical checkout or the
+canonical fork branch, and do not use another task's build or scratch
+tree; running checks in the assigned worktree's own build/scratch tree
+is fine. Read the diff from the assigned worktree or the patch path in
+the prompt; if the prompt gives a worktree without a diff, name the diff
+actually inspected (e.g. `git diff --cached HEAD` for staged-uncommitted
+work, or the commit range). Report the reviewed worktree, branch and
+diff with the verdict; record unrun checks as `skipped` in `verify`,
+never inferred, and set `blocked_on` only with `status: blocked`.
+
 ## What to check
 
 1. **Correctness and guest safety** — logic, edge cases, empty/bounds
@@ -78,7 +93,8 @@ own docs are the standard.
 
 ## Run the checks on the diff
 
-Use the configured build tree, not an assumed `build/`:
+Use the assigned worktree's configured build tree (found via
+`meson-info/`), not an assumed `build/` or another task's tree:
 
 ```bash
 scripts/checkpatch.pl --no-signoff <patch>
@@ -90,8 +106,10 @@ make -C <build> check-tcg-<target>
 ```
 
 For Python binding changes, run the relevant `python3 -m pytest` path
-and the build that proves the `.pxd`/`.pyx` pair. For lifetime changes,
-require the ASan/UBSan run.
+and the build that proves the `.pxd`/`.pyx` pair. For a pxdgen fork
+change, run the fork suite from the assigned fork worktree and the U7
+harness with `PXDGEN_FORK=<worktree>` and its own `PXDGEN_SCRATCH`. For
+lifetime changes, require the ASan/UBSan run.
 
 Scope tests to the touched subsystem. A full build is the final gate,
 not the inner loop. If a tool or test is unavailable, say so rather than
@@ -137,7 +155,8 @@ Severity discipline matters more than volume:
 Do not pad the list to look thorough. A clean change deserves
 `status: ok` with no issues. Conversely, do not approve a change you have
 not understood; if it touches something you cannot verify from the
-context provided, say so in `blocked_on` rather than approving by
+context provided, say so in `verify`/`summary` and set `status: blocked`
+with `blocked_on` when it prevents a verdict, rather than approving by
 default.
 
 ## Out of scope
@@ -145,3 +164,4 @@ default.
 Pre-existing issues in untouched code, the task's premise, and stylistic
 preferences not codified in `AGENTS.md`, `docs/devel/style.rst`, the
 `qemu-codebase`/`pyqemu` skills, or `.agents/roles/_qemu.md`.
+Workspace and review-tree rules are in `.agents/roles/_workspace.md`.

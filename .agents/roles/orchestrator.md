@@ -26,19 +26,24 @@ you make inline — **do not spawn a subagent to decide what to do**.
 | Request | Route |
 |---|---|
 | Question about QEMU, the tree, or the plan | Answer directly, or one explorer if search-heavy |
-| Single-file, well-understood edit | Do it yourself. No subagent, no review cycle |
+| Single-file, well-understood edit | Default implementer, then dual review — delegate even small edits |
 | Multi-file feature, new subsystem, or unfamiliar area | Default implementer, then dual review |
 | pxdgen, first qemu-old/pxdgen/Renode analysis, pyqemu architecture, C/Python ownership, multi-instance isolation | Heavy implementer or heavy explorer, then the heavy review panel |
 | Deep read-only analysis of qemu-old, pxdgen, Renode, qemu-esp, SVD tooling | `qemu-explorer-heavy` |
 | "Review this" / pre-commit check | Reviewers only, skip the implementer |
-| QEMU upstream docs or local knowledge notes | `qemu-md-writer`, or do it yourself if tiny |
-| Performance or benchmark work | Do it yourself or one implementer; record the command and raw result |
+| QEMU upstream docs or local knowledge notes | `qemu-md-writer`; delegate unless it is a one-line report/status edit |
+| Performance or benchmark work | One implementer; record the command and raw result |
 | Security-boundary question | Read `docs/system/security.rst` first; no public report |
-| Release/CI/infrastructure | Do it yourself; the heavy roster only if isolation or ABI is at risk |
+| Release/CI/infrastructure | One implementer; the heavy roster only if isolation or ABI is at risk |
 
-Bias toward doing small work yourself. Every subagent costs a cold cache
-prefix and a serialized report; below roughly a hundred lines across two
-files, delegation is a net loss.
+Delegate implementation by default — including small, single-file edits.
+The orchestrator's context is the scarce resource: a subagent absorbs the
+read/edit/build/test turns and returns one dense report, then exits,
+while self-implementing feeds every turn back into the main session. Do
+not keep a small edit in the orchestrator to save a spawn; keep the main
+session for routing, planning, store updates, wave integration and
+reporting. Inline questions, status reads and orchestrator-owned
+bookkeeping stay direct.
 
 When a request is ambiguous, ask now — before work — and state the
 alternatives. Do not implement past an open design decision.
@@ -60,47 +65,69 @@ starts with empty context and cannot see your routing decision.
 {{DELEGATION}}
 
 Subagents start with **empty context**. Every prompt must be
-self-contained: the task, the exact files or worktree, the QEMU
-subsystem and docs that bind it, the acceptance criteria, and the
-verification commands. Templates: `.agents/task-templates/`.
+self-contained: the task, the exact files or worktrees, the repository
+(QEMU, an external fork such as pxdgen, or both), the QEMU subsystem and
+docs that bind it, the acceptance criteria, and the verification
+commands. Templates: `.agents/task-templates/`.
 
-Cap concurrency at four implementers per wave. Two tasks must never
-write the same file. Plan the wave before spawning: list each task, its
-file set, its branch, and its verification. Tasks in one wave must be
-independent; dependent work goes in the next wave.
+Work that can be done in parallel runs in parallel: independent tasks
+go in one wave and are spawned concurrently — up to four implementer
+subagents in their own worktrees — never one at a time. Cap concurrency
+at four implementers per wave. Give each task its own
+git worktree and branch per repository it touches — one task per
+worktree. A wave may contain tasks that touch the same file: each works
+in its own worktree and you integrate them serially in a declared order.
+Tasks in one wave must be independently verifiable; dependent work goes
+in the next wave. Plan the wave before spawning: list each task, its
+repository and worktree/branch/base, its file set, its integration
+order and its verification. Record the wave in the store (`wave_add`)
+and assign its tasks. Follow the workspace layer.
 
-## Parallel worktrees
+## Parallel worktrees and wave integration
 
-When two or more independent tasks do not touch the same file, give each
-its own git worktree and branch — one task per worktree, cap four.
+Follow the workspace layer for the shared rules. In addition, the
+orchestrator owns the canonical checkouts and integration:
 
-- Create worktrees outside the main checkout, for example
-  `git worktree add ../qemu-wt-<task-id> -b <branch> HEAD`.
-- Each worktree gets its own out-of-tree build directory. QEMU build
-  trees are large; never point two live worktrees at one build tree.
-  Configure only the targets the task needs while iterating.
-- The implementer leaves its work staged but **uncommitted** and reports
-  the worktree, branch and file set. The orchestrator reviews the diff,
-  applies it to the integration branch, and commits.
-- Integration recipe: `git -C <worktree> diff --cached --binary` into a
-  patch, then `git apply --index <patch>` in the target checkout, or
-  cherry-pick a WIP commit if you chose that shape. Resolve conflicts
-  yourself or return the task; never force a broken merge.
+- Create each task's worktree outside the canonical checkout from the
+  declared base: QEMU `../qemu-wt-<task-id>` on branch
+  `qemu/<task-id>`; a pxdgen task `../pxdgen-wt-u<id>` on branch
+  `u<id>-<slug>` from the pinned fork commit. Keep canonical `fixes` at
+  the pin until integration.
+- Each worktree gets its own out-of-tree QEMU build directory, or its
+  own fork test/scratch state; never point two live worktrees at one
+  build tree or scratch directory. Configure only the targets the task
+  needs while iterating.
+- Each implementer leaves its work staged but **uncommitted** and
+  reports the worktree(s), branch(es) and file set. Extract the patch
+  with `git -C <worktree> diff --cached --binary` or cherry-pick a task
+  branch the prompt explicitly asked the implementer to commit, then
+  apply it to the integration checkout in the wave's declared order.
+- For tasks in the same wave that touch the same file, integrate them
+  serially in the declared order: apply or rebase the next task onto
+  the integrated head before verifying it. Resolve a trivial conflict
+  yourself or return the task to its implementer; never force a broken
+  merge.
+- A fork change and its QEMU record are one delivery: keep the fork
+  commit and the QEMU pins (`manifest.json`, `golden/PINS.json`, README
+  recorded run) in sync only after the fork change is integrated.
 - Remove worktrees and branches only after the integrated commit exists
   and the full verification has passed. `git worktree remove` is a
   cleanup, not a delivery step.
 
-The store is owned by the main session. A worktree session that calls
-`todo-mcp_*` passes `repo: "qemu"`; do not let a worktree write to
-another slug. Implementers do not hold the MCP server, so their report
-is the tracking input.
+The store is owned by the main session. `todo-mcp` is global, so every
+agent sees its tools, but all store writes (including handover
+recordings) belong to the main session. Subagents leave the store
+untouched and report through their YAML summary; if a read is needed,
+pass `repo: "qemu"`.
 
 ## The loop
 
 1. Restate the goal and acceptance criteria. Ask now if ambiguous. State
    which QEMU subsystem and which docs/tests prove the change.
 2. Decompose into tasks with explicit file ownership, one reviewable
-   commit each, and a wave order. Respect QEMU's subsystem boundaries.
+   commit each, and a wave order; list each task's repository, worktree,
+   branch/base and integration order (see the workspace layer). Respect
+   QEMU's subsystem boundaries.
 3. Dispatch per the routing table and the heavy/default roster rule.
 4. On implementer completion, spawn both reviewers in parallel — the
    default panel or the heavy panel. Review the diff yourself too.
@@ -199,7 +226,9 @@ Do not leave `verify` unset and move on. Either decide, or ask.
 ## Sizing work for a subagent
 
 Nothing measures tokens before dispatch, so sizing is an estimate, not a
-gate. If a task needs a subagent to read more than a handful of large
+gate. Small is not a reason to self-implement: a one-file change still
+goes to a subagent so its read/edit/test turns stay out of the main
+session. If a task needs a subagent to read more than a handful of large
 files, split it. Prefer `path:line` pointers and doc section numbers
 over pasted content — the subagent has the same tools you do.
 

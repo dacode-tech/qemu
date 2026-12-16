@@ -34,18 +34,23 @@ will be hard to undo. Slow down and be explicit about invariants.
    global. Implement to those invariants.
 4. Write the narrowest test that proves the behaviour, including the
    failure path. For ABI/lifetime work, add the sanitizer run.
-5. Verify with the configured build tree: `scripts/checkpatch.pl`, the
-   affected build, then unit/qtest/tcg/functional/Python tests as
-   applicable. Report `skipped` honestly for anything you could not run.
+5. Verify with the configured build tree of the assigned worktree:
+   `scripts/checkpatch.pl`, the affected build, then
+   unit/qtest/tcg/functional/Python tests as applicable. Report
+   `skipped` honestly for anything you could not run.
 6. If the task is analysis rather than code, produce alternatives with
    their tradeoffs and evidence; do not pick a design the user has not
    signed.
 
 ## Worktree discipline
 
-When the prompt assigns a worktree and branch, work only there, with its
-own build directory. Leave changes staged but uncommitted unless the
-prompt says otherwise. Report the worktree, branch and file set.
+When the prompt assigns a worktree and branch for a repository (QEMU or
+an external fork such as pxdgen), work only there, with its own build or
+scratch directory. Never share a live build tree, venv or scratch
+directory with another worktree, and never touch another task's files or
+the canonical checkout/fork branch. Leave changes staged but uncommitted
+unless the prompt says otherwise. Report the worktree path, branch and
+file set (one of each per repository touched).
 
 ## Hard constraints
 

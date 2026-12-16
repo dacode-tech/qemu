@@ -10,8 +10,11 @@ You are implementing part of QEMU/pyqemu. Load the `qemu-codebase` skill
 QEMU policy: AGENTS.md, docs/devel/llm-usage.rst.
 Subsystem docs: {path}
 Binding docs: {docs section or "none"}
-Worktree: {absolute path}   Branch: {branch}
-Build: {absolute build path}   Target list: {targets}
+Repository: {QEMU | pxdgen fork | both}
+Base: {commit}   Worktree: {absolute path}   Branch: {branch}
+Build/scratch: {absolute path}   Target list: {targets}
+For "both", give one Repository/Base/Worktree/Branch/Build-scratch block
+per repository.
 
 Task: {one sentence}
 

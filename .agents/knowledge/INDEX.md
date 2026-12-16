@@ -24,6 +24,7 @@
 | [`.agents/roles/_common.md`](../roles/_common.md) | Shared preamble: canary, reporting, QEMU policy, verification |
 | [`.agents/roles/_search.md`](../roles/_search.md) | Map → grep → ast-grep search policy |
 | [`.agents/roles/_qemu.md`](../roles/_qemu.md) | QEMU/Cython conventions, QOM/qdev/memory, concurrency, tests, commits |
+| [`.agents/roles/_workspace.md`](../roles/_workspace.md) | Git worktrees, waves, per-repository build/scratch, reviewer read-only discipline |
 | [`.agents/roles/orchestrator.md`](../roles/orchestrator.md) | Routing, waves, worktrees, review merge, escalation |
 | [`.agents/roles/implementer.md`](../roles/implementer.md) | Default implementer standards |
 | [`.agents/roles/implementer_heavy.md`](../roles/implementer_heavy.md) | Heavy implementer standards (pxdgen, ABI, lifetime) |
@@ -68,7 +69,7 @@
 | [`qemu-build-and-test`](workflows/qemu-build-and-test.md) | Find the build tree, checkpatch, scoped tests, sanitizers |
 | [`high-level-api`](workflows/high-level-api.md) | Build, inspect and close a machine with `pyqemu.board`; runnable example and recorded output |
 | [`pxdgen`](workflows/pxdgen.md) | Configure and run `ninja pxdgen`, generated trees, manifests, deviation policy, verification |
-| [`parallel-worktrees`](workflows/parallel-worktrees.md) | Up to four implementer worktrees per wave, integration, cleanup |
+| [`parallel-worktrees`](workflows/parallel-worktrees.md) | Per-task git worktrees for QEMU and fork waves, integration, cleanup |
 | [`task-tracking`](workflows/task-tracking.md) | Store nodes, verify/evidence, sweep, handover recording, local commit |
 
 ## Examples
