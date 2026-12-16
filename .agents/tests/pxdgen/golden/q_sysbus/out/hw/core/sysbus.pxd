@@ -48,7 +48,7 @@ cdef extern from "hw/core/sysbus.h":
     SysBusDeviceClass* SYS_BUS_DEVICE_CLASS(const void*)
     ctypedef struct SysBusDeviceClass:
         DeviceClass parent_class
-        char* (*explicit_ofw_unit_address)(SysBusDevice*)
+        char* (*explicit_ofw_unit_address)(const SysBusDevice*)
     ctypedef struct pxdgen_anon_SysBusDevice_0 "__typeof__(((SysBusDevice *)0)->mmio[0])":
         hwaddr addr
         MemoryRegion* memory
@@ -60,15 +60,15 @@ cdef extern from "hw/core/sysbus.h":
         uint32_t pio[32]
     ctypedef void FindSysbusDeviceFunc(SysBusDevice*, void*)
     void sysbus_init_mmio(SysBusDevice*, MemoryRegion*)
-    MemoryRegion* sysbus_mmio_get_region(SysBusDevice*, int)
+    MemoryRegion* sysbus_mmio_get_region(const SysBusDevice*, int)
     void sysbus_init_irq(SysBusDevice*, qemu_irq*)
     void sysbus_pass_irq(SysBusDevice*, SysBusDevice*)
     void sysbus_init_ioports(SysBusDevice*, uint32_t, uint32_t)
-    bint sysbus_has_irq(SysBusDevice*, int)
-    bint sysbus_has_mmio(SysBusDevice*, unsigned int)
+    bint sysbus_has_irq(const SysBusDevice*, int)
+    bint sysbus_has_mmio(const SysBusDevice*, unsigned int)
     void sysbus_connect_irq(SysBusDevice*, int, qemu_irq)
-    bint sysbus_is_irq_connected(SysBusDevice*, int)
-    qemu_irq sysbus_get_connected_irq(SysBusDevice*, int)
+    bint sysbus_is_irq_connected(const SysBusDevice*, int)
+    qemu_irq sysbus_get_connected_irq(const SysBusDevice*, int)
     void sysbus_mmio_map(SysBusDevice*, int, hwaddr)
     int sysbus_mmio_map_name(SysBusDevice*, const char*, hwaddr)
     void sysbus_mmio_map_overlap(SysBusDevice*, int, hwaddr, int)

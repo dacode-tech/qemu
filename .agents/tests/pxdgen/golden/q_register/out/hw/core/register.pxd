@@ -43,7 +43,7 @@ cdef extern from "hw/core/register.h":
     ctypedef struct RegisterInfo:
         void* data
         int data_size
-        RegisterAccessInfo* access
+        const RegisterAccessInfo* access
         void* opaque
     # ctypedef RegisterInfoArray RegisterInfoArray
     ctypedef RegisterInfoArray* RegisterInfoArray_autoptr
@@ -70,9 +70,9 @@ cdef extern from "hw/core/register.h":
     void register_init(RegisterInfo*)
     void register_write_memory(void*, hwaddr, uint64_t, unsigned int)
     uint64_t register_read_memory(void*, hwaddr, unsigned int)
-    RegisterInfoArray* register_init_block8(DeviceState*, RegisterAccessInfo*, int, RegisterInfo*, uint8_t*, MemoryRegionOps*, bint, uint64_t)
-    RegisterInfoArray* register_init_block32(DeviceState*, RegisterAccessInfo*, int, RegisterInfo*, uint32_t*, MemoryRegionOps*, bint, uint64_t)
-    RegisterInfoArray* register_init_block64(DeviceState*, RegisterAccessInfo*, int, RegisterInfo*, uint64_t*, MemoryRegionOps*, bint, uint64_t)
-    DeviceState* register_array_get_owner(RegisterInfoArray*)
+    RegisterInfoArray* register_init_block8(DeviceState*, const RegisterAccessInfo*, int, RegisterInfo*, uint8_t*, const MemoryRegionOps*, bint, uint64_t)
+    RegisterInfoArray* register_init_block32(DeviceState*, const RegisterAccessInfo*, int, RegisterInfo*, uint32_t*, const MemoryRegionOps*, bint, uint64_t)
+    RegisterInfoArray* register_init_block64(DeviceState*, const RegisterAccessInfo*, int, RegisterInfo*, uint64_t*, const MemoryRegionOps*, bint, uint64_t)
+    DeviceState* register_array_get_owner(const RegisterInfoArray*)
 
 

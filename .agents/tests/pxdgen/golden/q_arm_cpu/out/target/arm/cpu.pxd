@@ -1178,7 +1178,7 @@ cdef extern from "target/arm/cpu.h":
         pxdgen_anon_CPUArchState_10 pmsav8
         pxdgen_anon_CPUArchState_11 sau
         NVICState* nvic
-        arm_boot_info* boot_info
+        const arm_boot_info* boot_info
         void* gicv3state
         pxdgen_anon_CPUArchState_12 gicv5
     ctypedef CPUArchState CPUARMState
@@ -1317,7 +1317,7 @@ cdef extern from "target/arm/cpu.h":
     # ctypedef ARMCPUInfo ARMCPUInfo
     ctypedef struct ARMCPUClass:
         CPUClass parent_class
-        ARMCPUInfo* info
+        const ARMCPUInfo* info
         DeviceRealize parent_realize
         ResettablePhases parent_phases
     uint8_t get_dczid_bs(ARMCPU*)
@@ -1332,7 +1332,7 @@ cdef extern from "target/arm/cpu.h":
     unsigned int gt_cntfrq_period_ns(ARMCPU*)
     void gt_rme_post_el_change(ARMCPU*, void*)
     uint64_t arm_build_mp_affinity(int, uint8_t)
-    extern VMStateDescription vmstate_arm_cpu
+    extern const VMStateDescription vmstate_arm_cpu
     void arm_cpu_do_interrupt(CPUState*)
     void arm_v7m_cpu_do_interrupt(CPUState*)
     ctypedef struct ARMGranuleProtectionConfig:
@@ -1362,7 +1362,7 @@ cdef extern from "target/arm/cpu.h":
     int sme_exception_el(CPUARMState*, int)
     uint32_t sve_vqm1_for_el_sm(CPUARMState*, int, bint)
     uint32_t sve_vqm1_for_el(CPUARMState*, int)
-    bint is_a64(CPUARMState*)
+    bint is_a64(const CPUARMState*)
     void pmu_op_start(CPUARMState*)
     void pmu_op_finish(CPUARMState*)
     void arm_pmu_timer_cb(void*)
@@ -1440,7 +1440,7 @@ cdef extern from "target/arm/cpu.h":
         ARM_FEATURE_BACKCOMPAT_CNTFRQ = 37
         ARM_FEATURE_NEON_TRAPS = 38
         ARM_FEATURE_D32DIS = 39
-    int arm_feature(CPUARMState*, int)
+    int arm_feature(const CPUARMState*, int)
     void arm_cpu_finalize_features(ARMCPU*, Error**)
     ARMSecuritySpace arm_security_space_below_el3(CPUARMState*)
     bint arm_is_secure_below_el3(CPUARMState*)
@@ -1469,7 +1469,7 @@ cdef extern from "target/arm/cpu.h":
     ARMMMUIdx arm_space_to_phys(ARMSecuritySpace)
     ARMSecuritySpace arm_phys_to_space(ARMMMUIdx)
     bint arm_v7m_csselr_razwi(ARMCPU*)
-    bint arm_sctlr_b(CPUARMState*)
+    bint arm_sctlr_b(const CPUARMState*)
     uint64_t arm_sctlr(CPUARMState*, int)
     int sve_vq(CPUARMState*)
     int sme_vq(CPUARMState*)
@@ -1482,6 +1482,6 @@ cdef extern from "target/arm/cpu.h":
     uint64_t* aa32_vfp_dreg(CPUARMState*, unsigned int)
     uint64_t* aa32_vfp_qreg(CPUARMState*, unsigned int)
     uint64_t* aa64_vfp_qreg(CPUARMState*, unsigned int)
-    extern uint64_t pred_esz_masks[5]
+    extern const uint64_t pred_esz_masks[5]
 
 

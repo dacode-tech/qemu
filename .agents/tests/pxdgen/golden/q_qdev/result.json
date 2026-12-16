@@ -62,7 +62,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/qdev.pxd": "c979c80eed86f3ad103a6ad8f4330a0c2979ec9b4d7827b141d3f07f853880fc"
+  "hw/core/qdev.pxd": "bb94a0bc8e0b777ec01a43dc0754c96440f7742faa918d2bdfb7c2be11c34ee7"
  },
  "rc": 0,
  "stdout": "",

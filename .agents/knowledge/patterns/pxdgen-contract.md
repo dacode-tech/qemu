@@ -273,6 +273,30 @@ acceptance criterion.
   member path still strips one `[0]` per level. **Met** (`qemu:U165`,
   fork `b39f28e`; fork test `test_array_dims`; no U7 golden has a 2-D
   array).
+- Type qualifiers are kept in Cython-parseable spellings: a pointer's
+  own const/volatile (`int* const`, `void (*const f)(int)`), a
+  record/typedef pointee or array element (`const S*`, `volatile
+  S[3]`, `const gchar *` -> `const gchar*`, `qemu:U98`), and
+  `convert_dialect` no longer strips `volatile`. A parameter's own
+  top-level `volatile` is not part of the function type (C11 6.7.6.3)
+  and is dropped. A pointer to an array nests as C writes it (`int
+  (*p)[3]`, not `int[3]*`). A volatile-qualified pointer (`int
+  *volatile`, `void (*volatile)(int)`, a typedef of one) has no Cython
+  declarator spelling: it is emitted live through a generated
+  module-level helper ctypedef (`ctypedef int* pxdgen_volatile_ptr_0`,
+  first-use order, name collision checked) and declared `volatile
+  pxdgen_volatile_ptr_0`, with a stderr warning `[PxdGen] warning:
+  volatile-qualified pointer type ... declared as 'volatile
+  pxdgen_volatile_ptr_0' through a helper ctypedef in ...` once per
+  helper per written header (user decision 2026-12-16: map, do not
+  reject). A volatile pointer to an anonymous record uses the D31
+  cname and a helper inside a named record; at file scope the record
+  has no C name, so the pointer stays live without `volatile` in
+  Cython and a `volatile qualifier dropped` warning is printed once
+  per dropped type. Only live declarations create helpers or warnings;
+  comment-only extern blocks get `pass`. **Met** (`qemu:U200`, fork
+  `7805b22`; fork test `test_fnptr_variadic_qualifiers`; U7 goldens
+  add const and `...` in 18 fixtures, s08 F9 closed).
 - Tagged enums and unions, function-pointer typedefs, function-pointer
   fields and parameters render correctly. **Met** on the probes.
 - Parameter names may be dropped; this is acceptable for `cdef extern`.
@@ -370,8 +394,11 @@ acceptance criterion.
 
 ### 5. Functions and variadics
 
-- A variadic function keeps `...` regardless of the trailing attribute
-  form. **Violated** for parenthesised `G_GNUC_PRINTF`.
+- A variadic function and a variadic function-pointer type keep `...`
+  regardless of the trailing attribute form, including a parenthesised
+  `G_GNUC_PRINTF` (`qemu:U200`, fork `7805b22`; fork test
+  `test_fnptr_variadic_qualifiers`; U7 `s08_variadic_attr` F9 closed,
+  `q_qom_object`/`q_qapi_error`/`q_cpu` gain `...`). **Met.**
 - `static inline` functions, macro-expanded helpers (`OBJECT_DECLARE_*`,
   `REGISTER_ARRAY`, autoptr functions) are emitted as ordinary
   prototypes. Whether that is wanted is an open choice (g), not a
@@ -413,6 +440,15 @@ acceptance criterion.
   rejected atomic typedef are commented out with it; Cython has no
   atomic type and a plain `T` mapping would drop the atomicity.
   Non-atomic output is unchanged; no current QEMU header uses `_Atomic`.
+- Volatile-qualified pointers are mapped, not rejected (`qemu:U200`,
+  fork `7805b22`, user decision 2026-12-16): Cython has no `int*
+  volatile` declarator, so a module-level helper ctypedef
+  (`ctypedef ... pxdgen_volatile_ptr_N`) is generated and the
+  declaration is `volatile` on it, with a `[PxdGen] warning:` on stderr
+  naming the helper and header (see contract 3). A file-scope
+  anonymous-record pointee has no C name for a helper, so its volatile
+  pointer stays live without `volatile` and warns once per dropped
+  type. No current QEMU header uses the shape.
 - The 128-bit mapping is a declaration-layer mapping only. Cython's
   usual arithmetic conversions treat the typedef as `long long`: an
   `Int128 x` mixed with an unsigned 64-bit operand (`x + <uint64_t>y`)

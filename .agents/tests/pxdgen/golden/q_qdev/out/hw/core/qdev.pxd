@@ -95,7 +95,7 @@ cdef extern from "hw/core/qdev.h":
         unsigned long categories[1]
         const char* fw_name
         const char* desc
-        Property* props_
+        const Property* props_
         uint16_t props_count_
         bint user_creatable
         bint hotpluggable
@@ -103,7 +103,7 @@ cdef extern from "hw/core/qdev.h":
         DeviceRealize realize
         DeviceUnrealize unrealize
         DeviceSyncConfig sync_config
-        VMStateDescription* vmsd
+        const VMStateDescription* vmsd
         const char* bus_type
     # ctypedef NamedGPIOList NamedGPIOList
     ctypedef struct pxdgen_anon_NamedGPIOList_0 "__typeof__(((NamedGPIOList *)0)->node)":
@@ -161,7 +161,7 @@ cdef extern from "hw/core/qdev.h":
     ctypedef struct DeviceListener:
         void (*realize)(DeviceListener*, DeviceState*)
         void (*unrealize)(DeviceListener*, DeviceState*)
-        bint (*hide_device)(DeviceListener*, QDict*, bint, Error**)
+        bint (*hide_device)(DeviceListener*, const QDict*, bint, Error**)
         pxdgen_anon_DeviceListener_0 link
     BusState* BUS(const void*)
     BusClass* BUS_GET_CLASS(const void*)
@@ -197,7 +197,7 @@ cdef extern from "hw/core/qdev.h":
         Object obj
         DeviceState* parent
         char* name
-        HotplugHandler* hotplug_handler
+        const HotplugHandler* hotplug_handler
         int max_index
         bint realized
         bint full
@@ -207,19 +207,19 @@ cdef extern from "hw/core/qdev.h":
         ResettableState reset
     DeviceState* qdev_new(const char*)
     DeviceState* qdev_try_new(const char*)
-    bint qdev_is_realized(DeviceState*)
+    bint qdev_is_realized(const DeviceState*)
     bint qdev_realize(DeviceState*, BusState*, Error**)
     bint qdev_realize_and_unref(DeviceState*, BusState*, Error**)
     void qdev_unrealize(DeviceState*)
     void qdev_set_legacy_instance_id(DeviceState*, int, int)
-    HotplugHandler* qdev_get_bus_hotplug_handler(DeviceState*)
-    HotplugHandler* qdev_get_machine_hotplug_handler(DeviceState*)
+    const HotplugHandler* qdev_get_bus_hotplug_handler(DeviceState*)
+    const HotplugHandler* qdev_get_machine_hotplug_handler(DeviceState*)
     bint qdev_hotplug_allowed(DeviceState*, BusState*, Error**)
     bint qdev_hotunplug_allowed(DeviceState*, Error**)
-    HotplugHandler* qdev_get_hotplug_handler(DeviceState*)
+    const HotplugHandler* qdev_get_hotplug_handler(DeviceState*)
     void qdev_unplug(DeviceState*, Error**)
     int qdev_sync_config(DeviceState*, Error**)
-    void qdev_simple_device_unplug_cb(HotplugHandler*, DeviceState*, Error**)
+    void qdev_simple_device_unplug_cb(const HotplugHandler*, DeviceState*, Error**)
     bint qdev_machine_creation_done(Error**)
     bint qdev_machine_modified()
     void qdev_add_unplug_blocker(DeviceState*, Error*)
@@ -233,7 +233,7 @@ cdef extern from "hw/core/qdev.h":
     qemu_irq qdev_get_gpio_in_named(DeviceState*, const char*, int)
     void qdev_connect_gpio_out(DeviceState*, int, qemu_irq)
     void qdev_connect_gpio_out_named(DeviceState*, const char*, int, qemu_irq)
-    qemu_irq qdev_get_gpio_out_connector(DeviceState*, const char*, int)
+    qemu_irq qdev_get_gpio_out_connector(const DeviceState*, const char*, int)
     qemu_irq qdev_intercept_gpio_out(DeviceState*, qemu_irq, const char*, int)
     BusState* qdev_get_child_bus(DeviceState*, const char*)
     void qdev_init_gpio_in(DeviceState*, qemu_irq_handler, int)
@@ -242,7 +242,7 @@ cdef extern from "hw/core/qdev.h":
     void qdev_init_gpio_in_named_with_opaque(DeviceState*, qemu_irq_handler, void*, const char*, int)
     void qdev_init_gpio_in_named(DeviceState*, qemu_irq_handler, const char*, int)
     void qdev_pass_gpios(DeviceState*, DeviceState*, const char*)
-    BusState* qdev_get_parent_bus(DeviceState*)
+    BusState* qdev_get_parent_bus(const DeviceState*)
     DeviceState* qdev_find_recursive(BusState*, const char*)
     ctypedef int qbus_walkerfn(BusState*, void*)
     ctypedef int qdev_walkerfn(DeviceState*, void*)
@@ -259,11 +259,11 @@ cdef extern from "hw/core/qdev.h":
     BusState* sysbus_get_default()
     char* qdev_get_fw_dev_path(DeviceState*)
     char* qdev_get_own_fw_dev_path_from_handler(BusState*, DeviceState*)
-    void device_class_set_props_n(DeviceClass*, Property*, size_t)
+    void device_class_set_props_n(DeviceClass*, const Property*, size_t)
     void device_class_set_parent_realize(DeviceClass*, DeviceRealize, DeviceRealize*)
     void device_class_set_legacy_reset(DeviceClass*, DeviceReset)
     void device_class_set_parent_unrealize(DeviceClass*, DeviceUnrealize, DeviceUnrealize*)
-    VMStateDescription* qdev_get_vmsd(DeviceState*)
+    const VMStateDescription* qdev_get_vmsd(DeviceState*)
     const char* qdev_fw_name(DeviceState*)
     void qdev_assert_realized_properly()
     Object* qdev_get_machine()
@@ -279,7 +279,7 @@ cdef extern from "hw/core/qdev.h":
     void qbus_mark_full(BusState*)
     void device_listener_register(DeviceListener*)
     void device_listener_unregister(DeviceListener*)
-    bint qdev_should_hide_device(QDict*, bint, Error**)
+    bint qdev_should_hide_device(const QDict*, bint, Error**)
     cdef enum MachineInitPhase:
         PHASE_NO_MACHINE = 0
         PHASE_MACHINE_CREATED = 1

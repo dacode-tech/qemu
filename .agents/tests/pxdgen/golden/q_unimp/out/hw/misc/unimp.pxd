@@ -46,7 +46,7 @@ cdef extern from "hw/misc/unimp.h":
         uint64_t size
         int priority
     # ctypedef UnimplementedDeviceConfig UnimplementedDeviceConfig
-    void create_unimplemented_devices(Object*, MemoryRegion*, UnimplementedDeviceConfig*)
+    void create_unimplemented_devices(Object*, MemoryRegion*, const UnimplementedDeviceConfig*)
     void create_unimplemented_device(const char*, hwaddr, hwaddr)
 
 

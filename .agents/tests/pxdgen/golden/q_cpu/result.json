@@ -54,7 +54,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/cpu.pxd": "24dd78e851396717a34b46aaf5c6c6abec4154b6d78bb3516acbacb860f86823"
+  "hw/core/cpu.pxd": "694ed3c5af9a9740219bb859015dfc7042cc9008c42ce67ee8fe4a4624b44fad"
  },
  "rc": 0,
  "stdout": "",

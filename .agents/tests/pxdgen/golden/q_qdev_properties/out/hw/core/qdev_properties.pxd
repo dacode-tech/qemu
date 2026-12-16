@@ -52,12 +52,12 @@ cdef extern from "hw/core/qdev-properties.h":
         uint64_t u
     ctypedef struct Property:
         const char* name
-        PropertyInfo* info
+        const PropertyInfo* info
         ptrdiff_t offset
         const char* link_type
         uint64_t bitmask
         pxdgen_anon_Property_0 defval
-        PropertyInfo* arrayinfo
+        const PropertyInfo* arrayinfo
         int arrayoffset
         int arrayfieldsize
         uint8_t bitnr
@@ -65,11 +65,11 @@ cdef extern from "hw/core/qdev-properties.h":
     ctypedef struct PropertyInfo:
         const char* _type "type"
         const char* description
-        QAPITypeInfo* qapi_type
+        const QAPITypeInfo* qapi_type
         bint realized_set_allowed
-        char* (*print)(Object*, Property*)
-        void (*set_default_value)(ObjectProperty*, Property*)
-        ObjectProperty* (*create)(ObjectClass*, const char*, Property*)
+        char* (*print)(Object*, const Property*)
+        void (*set_default_value)(ObjectProperty*, const Property*)
+        ObjectProperty* (*create)(ObjectClass*, const char*, const Property*)
         ObjectPropertyAccessor* get
         ObjectPropertyAccessor* set
         ObjectPropertyRelease* release
@@ -77,24 +77,24 @@ cdef extern from "hw/core/qdev-properties.h":
         uint64_t on_bits
         uint64_t auto_bits
     # ctypedef OnOffAutoBit64 OnOffAutoBit64
-    extern PropertyInfo qdev_prop_bit
-    extern PropertyInfo qdev_prop_bit64
-    extern PropertyInfo qdev_prop_on_off_auto_bit64
-    extern PropertyInfo qdev_prop_bool
-    extern PropertyInfo qdev_prop_uint8
-    extern PropertyInfo qdev_prop_uint16
-    extern PropertyInfo qdev_prop_uint32
-    extern PropertyInfo qdev_prop_usize
-    extern PropertyInfo qdev_prop_int32
-    extern PropertyInfo qdev_prop_uint64
-    extern PropertyInfo qdev_prop_uint64_checkmask
-    extern PropertyInfo qdev_prop_int64
-    extern PropertyInfo qdev_prop_size
-    extern PropertyInfo qdev_prop_string
-    extern PropertyInfo qdev_prop_on_off_auto
-    extern PropertyInfo qdev_prop_size32
-    extern PropertyInfo qdev_prop_array
-    extern PropertyInfo qdev_prop_link
+    extern const PropertyInfo qdev_prop_bit
+    extern const PropertyInfo qdev_prop_bit64
+    extern const PropertyInfo qdev_prop_on_off_auto_bit64
+    extern const PropertyInfo qdev_prop_bool
+    extern const PropertyInfo qdev_prop_uint8
+    extern const PropertyInfo qdev_prop_uint16
+    extern const PropertyInfo qdev_prop_uint32
+    extern const PropertyInfo qdev_prop_usize
+    extern const PropertyInfo qdev_prop_int32
+    extern const PropertyInfo qdev_prop_uint64
+    extern const PropertyInfo qdev_prop_uint64_checkmask
+    extern const PropertyInfo qdev_prop_int64
+    extern const PropertyInfo qdev_prop_size
+    extern const PropertyInfo qdev_prop_string
+    extern const PropertyInfo qdev_prop_on_off_auto
+    extern const PropertyInfo qdev_prop_size32
+    extern const PropertyInfo qdev_prop_array
+    extern const PropertyInfo qdev_prop_link
     bint qdev_prop_set_drive_err(DeviceState*, const char*, BlockBackend*, Error**)
     void qdev_prop_set_bit(DeviceState*, const char*, bint)
     void qdev_prop_set_uint8(DeviceState*, const char*, uint8_t)
@@ -106,19 +106,19 @@ cdef extern from "hw/core/qdev-properties.h":
     void qdev_prop_set_chr(DeviceState*, const char*, Chardev*)
     void qdev_prop_set_netdev(DeviceState*, const char*, NetClientState*)
     void qdev_prop_set_drive(DeviceState*, const char*, BlockBackend*)
-    void qdev_prop_set_macaddr(DeviceState*, const char*, uint8_t*)
+    void qdev_prop_set_macaddr(DeviceState*, const char*, const uint8_t*)
     void qdev_prop_set_enum(DeviceState*, const char*, int)
     void qdev_prop_set_array(DeviceState*, const char*, QList*)
     void qlist_append_link(QList*, Object*)
-    void* object_field_prop_ptr(Object*, Property*)
+    void* object_field_prop_ptr(Object*, const Property*)
     void qdev_prop_register_global(GlobalProperty*)
-    GlobalProperty* qdev_find_global_prop(Object*, const char*)
+    const GlobalProperty* qdev_find_global_prop(Object*, const char*)
     int qdev_prop_check_globals()
     void qdev_prop_set_globals(DeviceState*)
     void error_set_from_qdev_prop_error(Error**, int, Object*, const char*, const char*)
-    void qdev_property_add_static(DeviceState*, Property*)
+    void qdev_property_add_static(DeviceState*, const Property*)
     void qdev_alias_all_properties(DeviceState*, Object*)
     void qdev_prop_set_after_realize(DeviceState*, const char*, Error**)
-    void qdev_prop_allow_set_link_before_realize(Object*, const char*, Object*, Error**)
+    void qdev_prop_allow_set_link_before_realize(const Object*, const char*, Object*, Error**)
 
 

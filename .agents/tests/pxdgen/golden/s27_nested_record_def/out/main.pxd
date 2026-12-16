@@ -13,6 +13,6 @@ cdef extern from "main.h":
         unsigned int reset_fpsid
     # ctypedef S27CPU S27CPU
     # ctypedef S27Inner S27Inner
-    int s27_get(S27CPU*, S27ISARegs*, S27Inner*)
+    int s27_get(S27CPU*, const S27ISARegs*, S27Inner*)
 
 

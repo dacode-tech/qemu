@@ -57,7 +57,7 @@ cdef extern from "qom/object.h":
         char* name
         char* _type "type"
         char* description
-        QAPITypeInfo* qapi_type
+        const QAPITypeInfo* qapi_type
         ObjectPropertyAccessor* get
         ObjectPropertyAccessor* set
         ObjectPropertyResolve* resolve
@@ -95,7 +95,7 @@ cdef extern from "qom/object.h":
         void (*class_base_init)(ObjectClass*, const void*)
         const void* class_data
         bint (*is_available)()
-        InterfaceInfo* interfaces
+        const InterfaceInfo* interfaces
     ctypedef struct InterfaceInfo:
         const char* _type "type"
     ctypedef struct InterfaceClass:
@@ -105,24 +105,24 @@ cdef extern from "qom/object.h":
     Object* object_new(const char*)
     Object* object_new_with_props(const char*, Object*, const char*, Error**, ...)
     Object* object_new_with_propv(const char*, Object*, const char*, va_list, Error**)
-    Object* object_new_with_props_from_qdict(const char*, Object*, const char*, QDict*, Visitor*, Error**)
+    Object* object_new_with_props_from_qdict(const char*, Object*, const char*, const QDict*, Visitor*, Error**)
     Object* object_new_with_props_parentless(const char*, Error**, ...)
     Object* object_new_with_propv_parentless(const char*, va_list, Error**)
-    Object* object_new_with_props_from_qdict_parentless(const char*, QDict*, Visitor*, Error**)
-    bint object_set_props(Object*, Error**)
+    Object* object_new_with_props_from_qdict_parentless(const char*, const QDict*, Visitor*, Error**)
+    bint object_set_props(Object*, Error**, ...)
     bint object_set_propv(Object*, va_list, Error**)
-    bint object_set_props_from_qdict(Object*, QDict*, Visitor*, Error**)
-    bint object_set_props_from_keyval(Object*, QDict*, bint, Error**)
+    bint object_set_props_from_qdict(Object*, const QDict*, Visitor*, Error**)
+    bint object_set_props_from_keyval(Object*, const QDict*, bint, Error**)
     void object_initialize(void*, size_t, const char*)
-    bint object_initialize_child_with_props(Object*, const char*, void*, size_t, const char*, Error**)
+    bint object_initialize_child_with_props(Object*, const char*, void*, size_t, const char*, Error**, ...)
     bint object_initialize_child_with_propsv(Object*, const char*, void*, size_t, const char*, Error**, va_list)
     void object_initialize_child_internal(Object*, const char*, void*, size_t, const char*)
     Object* object_dynamic_cast(Object*, const char*)
     Object* object_dynamic_cast_assert(Object*, const char*, const char*, int, const char*)
     ObjectClass* object_get_class(Object*)
-    const char* object_get_typename(Object*)
-    Type type_register_static(TypeInfo*)
-    void type_register_static_array(TypeInfo*, int)
+    const char* object_get_typename(const Object*)
+    Type type_register_static(const TypeInfo*)
+    void type_register_static_array(const TypeInfo*, int)
     bint type_print_class_properties(const char*)
     ObjectClass* object_class_dynamic_cast_assert(ObjectClass*, const char*, const char*, int, const char*)
     ObjectClass* object_class_dynamic_cast(ObjectClass*, const char*)
@@ -137,10 +137,10 @@ cdef extern from "qom/object.h":
     GSList* object_class_get_list_sorted(const char*, bint)
     Object* object_ref(void*)
     void object_unref(void*)
-    ObjectProperty* object_property_try_add(Object*, const char*, const char*, QAPITypeInfo*, ObjectPropertyAccessor*, ObjectPropertyAccessor*, ObjectPropertyRelease*, void*, Error**)
-    ObjectProperty* object_property_add(Object*, const char*, const char*, QAPITypeInfo*, ObjectPropertyAccessor*, ObjectPropertyAccessor*, ObjectPropertyRelease*, void*)
+    ObjectProperty* object_property_try_add(Object*, const char*, const char*, const QAPITypeInfo*, ObjectPropertyAccessor*, ObjectPropertyAccessor*, ObjectPropertyRelease*, void*, Error**)
+    ObjectProperty* object_property_add(Object*, const char*, const char*, const QAPITypeInfo*, ObjectPropertyAccessor*, ObjectPropertyAccessor*, ObjectPropertyRelease*, void*)
     void object_property_del(Object*, const char*)
-    ObjectProperty* object_class_property_add(ObjectClass*, const char*, const char*, QAPITypeInfo*, ObjectPropertyAccessor*, ObjectPropertyAccessor*, ObjectPropertyRelease*, void*)
+    ObjectProperty* object_class_property_add(ObjectClass*, const char*, const char*, const QAPITypeInfo*, ObjectPropertyAccessor*, ObjectPropertyAccessor*, ObjectPropertyRelease*, void*)
     void object_property_set_default_bool(ObjectProperty*, bint)
     void object_property_set_default_str(ObjectProperty*, const char*)
     void object_property_set_default_list(ObjectProperty*)
@@ -169,7 +169,7 @@ cdef extern from "qom/object.h":
     int64_t object_property_get_int(Object*, const char*, Error**)
     bint object_property_set_uint(Object*, const char*, uint64_t, Error**)
     uint64_t object_property_get_uint(Object*, const char*, Error**)
-    int object_property_get_enum(Object*, const char*, QAPITypeInfo*, Error**)
+    int object_property_get_enum(Object*, const char*, const QAPITypeInfo*, Error**)
     bint object_property_set(Object*, const char*, Visitor*, Error**)
     bint object_property_parse(Object*, const char*, const char*, Error**)
     char* object_property_print(Object*, const char*, bint, Error**)
@@ -178,8 +178,8 @@ cdef extern from "qom/object.h":
     Object* object_get_container(const char*)
     Object* object_get_objects_root()
     Object* object_get_internal_root()
-    const char* object_get_canonical_path_component(Object*)
-    char* object_get_canonical_path(Object*)
+    const char* object_get_canonical_path_component(const Object*)
+    char* object_get_canonical_path(const Object*)
     Object* object_resolve_path(const char*, bint*)
     Object* object_resolve_path_type(const char*, const char*, bint*)
     Object* object_resolve_type_unambiguous(const char*, Error**)
@@ -192,34 +192,34 @@ cdef extern from "qom/object.h":
         OBJ_PROP_LINK_DIRECT = 2
         OBJ_PROP_LINK_CLASS = 4
     # ctypedef ObjectPropertyLinkFlags ObjectPropertyLinkFlags
-    void object_property_allow_set_link(Object*, const char*, Object*, Error**)
-    ObjectProperty* object_property_add_link(Object*, const char*, const char*, Object**, void (*)(Object*, const char*, Object*, Error**), ObjectPropertyLinkFlags)
-    ObjectProperty* object_class_property_add_link(ObjectClass*, const char*, const char*, ptrdiff_t, void (*)(Object*, const char*, Object*, Error**), ObjectPropertyLinkFlags)
+    void object_property_allow_set_link(const Object*, const char*, Object*, Error**)
+    ObjectProperty* object_property_add_link(Object*, const char*, const char*, Object**, void (*)(const Object*, const char*, Object*, Error**), ObjectPropertyLinkFlags)
+    ObjectProperty* object_class_property_add_link(ObjectClass*, const char*, const char*, ptrdiff_t, void (*)(const Object*, const char*, Object*, Error**), ObjectPropertyLinkFlags)
     Object* object_resolve_and_typecheck(const char*, const char*, const char*, Error**)
     ObjectProperty* object_property_add_str(Object*, const char*, char* (*)(Object*, Error**), void (*)(Object*, const char*, Error**))
     ObjectProperty* object_class_property_add_str(ObjectClass*, const char*, char* (*)(Object*, Error**), void (*)(Object*, const char*, Error**))
     ObjectProperty* object_property_add_bool(Object*, const char*, bint (*)(Object*, Error**), void (*)(Object*, bint, Error**))
     ObjectProperty* object_class_property_add_bool(ObjectClass*, const char*, bint (*)(Object*, Error**), void (*)(Object*, bint, Error**))
-    ObjectProperty* object_property_add_enum(Object*, const char*, const char*, QAPITypeInfo*, int (*)(Object*, Error**), void (*)(Object*, int, Error**))
-    ObjectProperty* object_class_property_add_enum(ObjectClass*, const char*, const char*, QAPITypeInfo*, int (*)(Object*, Error**), void (*)(Object*, int, Error**))
+    ObjectProperty* object_property_add_enum(Object*, const char*, const char*, const QAPITypeInfo*, int (*)(Object*, Error**), void (*)(Object*, int, Error**))
+    ObjectProperty* object_class_property_add_enum(ObjectClass*, const char*, const char*, const QAPITypeInfo*, int (*)(Object*, Error**), void (*)(Object*, int, Error**))
     ctypedef enum ObjectPropertyFlags:
         OBJ_PROP_FLAG_READ = 1
         OBJ_PROP_FLAG_WRITE = 2
         OBJ_PROP_FLAG_READWRITE = 3
     # ctypedef ObjectPropertyFlags ObjectPropertyFlags
     ObjectProperty* object_class_property_add_bool_ptr(ObjectClass*, const char*, ptrdiff_t, ObjectPropertyFlags)
-    ObjectProperty* object_property_add_uint8_ptr(Object*, const char*, uint8_t*, ObjectPropertyFlags)
+    ObjectProperty* object_property_add_uint8_ptr(Object*, const char*, const uint8_t*, ObjectPropertyFlags)
     ObjectProperty* object_class_property_add_uint8_ptr(ObjectClass*, const char*, ptrdiff_t, ObjectPropertyFlags)
-    ObjectProperty* object_class_static_property_add_uint8_ptr(ObjectClass*, const char*, uint8_t*, ObjectPropertyFlags)
-    ObjectProperty* object_property_add_uint16_ptr(Object*, const char*, uint16_t*, ObjectPropertyFlags)
+    ObjectProperty* object_class_static_property_add_uint8_ptr(ObjectClass*, const char*, const uint8_t*, ObjectPropertyFlags)
+    ObjectProperty* object_property_add_uint16_ptr(Object*, const char*, const uint16_t*, ObjectPropertyFlags)
     ObjectProperty* object_class_property_add_uint16_ptr(ObjectClass*, const char*, ptrdiff_t, ObjectPropertyFlags)
-    ObjectProperty* object_class_static_property_add_uint16_ptr(ObjectClass*, const char*, uint16_t*, ObjectPropertyFlags)
-    ObjectProperty* object_property_add_uint32_ptr(Object*, const char*, uint32_t*, ObjectPropertyFlags)
+    ObjectProperty* object_class_static_property_add_uint16_ptr(ObjectClass*, const char*, const uint16_t*, ObjectPropertyFlags)
+    ObjectProperty* object_property_add_uint32_ptr(Object*, const char*, const uint32_t*, ObjectPropertyFlags)
     ObjectProperty* object_class_property_add_uint32_ptr(ObjectClass*, const char*, ptrdiff_t, ObjectPropertyFlags)
-    ObjectProperty* object_class_static_property_add_uint32_ptr(ObjectClass*, const char*, uint32_t*, ObjectPropertyFlags)
-    ObjectProperty* object_property_add_uint64_ptr(Object*, const char*, uint64_t*, ObjectPropertyFlags)
+    ObjectProperty* object_class_static_property_add_uint32_ptr(ObjectClass*, const char*, const uint32_t*, ObjectPropertyFlags)
+    ObjectProperty* object_property_add_uint64_ptr(Object*, const char*, const uint64_t*, ObjectPropertyFlags)
     ObjectProperty* object_class_property_add_uint64_ptr(ObjectClass*, const char*, ptrdiff_t, ObjectPropertyFlags)
-    ObjectProperty* object_class_static_property_add_uint64_ptr(ObjectClass*, const char*, uint64_t*, ObjectPropertyFlags)
+    ObjectProperty* object_class_static_property_add_uint64_ptr(ObjectClass*, const char*, const uint64_t*, ObjectPropertyFlags)
     ctypedef enum ObjectPropertyAliasFlags:
         OBJ_PROP_ALIAS_CLASS = 1
     # ctypedef ObjectPropertyAliasFlags ObjectPropertyAliasFlags

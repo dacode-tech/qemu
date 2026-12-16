@@ -75,7 +75,7 @@ cdef extern from "qemu/main-loop.h":
     void main_loop_wait(int)
     AioContext* qemu_get_aio_context()
     void qemu_notify_event()
-    ctypedef void IOReadHandler(void*, uint8_t*, int)
+    ctypedef void IOReadHandler(void*, const uint8_t*, int)
     ctypedef int IOCanReadHandler(void*)
     void qemu_set_fd_handler(int, IOHandler*, IOHandler*, void*)
     void event_notifier_set_handler(EventNotifier*, EventNotifierHandler*)

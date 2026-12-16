@@ -109,7 +109,7 @@ cdef extern from "hw/core/boards.h":
     MachineClass* MACHINE_GET_CLASS(const void*)
     MachineClass* MACHINE_CLASS(const void*)
     extern MachineState* current_machine
-    const char* machine_default_cpu_type(MachineState*)
+    const char* machine_default_cpu_type(const MachineState*)
     const char* machine_class_default_cpu_type(MachineClass*)
     void machine_add_audiodev_property(MachineClass*)
     void machine_run_board_init(MachineState*, const char*, Error**)
@@ -119,17 +119,17 @@ cdef extern from "hw/core/boards.h":
     bint machine_mem_merge(MachineState*)
     bint machine_require_guest_memfd_private(MachineState*)
     HotpluggableCPUList* machine_query_hotpluggable_cpus(MachineState*)
-    void machine_set_cpu_numa_node(MachineState*, CpuInstanceProperties*, Error**)
-    void machine_parse_smp_config(MachineState*, SMPConfiguration*, Error**)
-    bint machine_parse_smp_cache(MachineState*, SmpCachePropertiesList*, Error**)
-    unsigned int machine_topo_get_cores_per_socket(MachineState*)
-    unsigned int machine_topo_get_threads_per_socket(MachineState*)
-    CpuTopologyLevel machine_get_cache_topo_level(MachineState*, CacheLevelAndType)
+    void machine_set_cpu_numa_node(MachineState*, const CpuInstanceProperties*, Error**)
+    void machine_parse_smp_config(MachineState*, const SMPConfiguration*, Error**)
+    bint machine_parse_smp_cache(MachineState*, const SmpCachePropertiesList*, Error**)
+    unsigned int machine_topo_get_cores_per_socket(const MachineState*)
+    unsigned int machine_topo_get_threads_per_socket(const MachineState*)
+    CpuTopologyLevel machine_get_cache_topo_level(const MachineState*, CacheLevelAndType)
     void machine_set_cache_topo_level(MachineState*, CacheLevelAndType, CpuTopologyLevel)
-    bint machine_check_smp_cache(MachineState*, Error**)
+    bint machine_check_smp_cache(const MachineState*, Error**)
     void machine_memory_devices_init(MachineState*, hwaddr, uint64_t)
-    bint machine_defines_cache_at_topo_level(MachineState*, CpuTopologyLevel)
-    bint machine_find_lowest_level_cache_at_topo_level(MachineState*, int*, CpuTopologyLevel)
+    bint machine_defines_cache_at_topo_level(const MachineState*, CpuTopologyLevel)
+    bint machine_find_lowest_level_cache_at_topo_level(const MachineState*, int*, CpuTopologyLevel)
     void machine_class_allow_dynamic_sysbus_dev(MachineClass*, const char*)
     bint device_type_is_dynamic_sysbus(MachineClass*, const char*)
     bint device_is_dynamic_sysbus(MachineClass*, DeviceState*)
@@ -168,7 +168,7 @@ cdef extern from "hw/core/boards.h":
         void (*wakeup)(MachineState*)
         int (*kvm_type)(MachineState*, const char*)
         int (*get_physical_address_range)(MachineState*, int, int)
-        bint (*get_kernel_irqchip_default)(MachineState*)
+        bint (*get_kernel_irqchip_default)(const MachineState*)
         BlockInterfaceType block_default_type
         int units_per_default_bus
         int max_cpus
@@ -195,9 +195,9 @@ cdef extern from "hw/core/boards.h":
         bint has_hotpluggable_cpus
         bint ignore_memory_transaction_failures
         int numa_mem_align_shift
-        const char** valid_cpu_types
-        GPtrArray* (*get_valid_cpu_types)(MachineState*)
-        const char* (*get_default_cpu_type)(MachineState*)
+        const char* const* valid_cpu_types
+        GPtrArray* (*get_valid_cpu_types)(const MachineState*)
+        const char* (*get_default_cpu_type)(const MachineState*)
         strList* allowed_dynamic_sysbus_devices
         bint auto_enable_numa_with_memhp
         bint auto_enable_numa_with_memdev
@@ -208,11 +208,11 @@ cdef extern from "hw/core/boards.h":
         bint cpu_cluster_has_numa_boundary
         SMPCompatProps smp_props
         const char* default_ram_id
-        HotplugHandler* (*get_hotplug_handler)(MachineState*, DeviceState*)
+        const HotplugHandler* (*get_hotplug_handler)(MachineState*, DeviceState*)
         bint (*hotplug_allowed)(MachineState*, DeviceState*, Error**)
         CpuInstanceProperties (*cpu_index_to_instance_props)(MachineState*, unsigned int)
-        CPUArchIdList* (*possible_cpu_arch_ids)(MachineState*)
-        int64_t (*get_default_cpu_node_id)(MachineState*, int)
+        const CPUArchIdList* (*possible_cpu_arch_ids)(MachineState*)
+        int64_t (*get_default_cpu_node_id)(const MachineState*, int)
         uint64_t smbios_memory_device_size
         bint (*create_default_memdev)(MachineState*, const char*, Error**)
     ctypedef struct DeviceMemoryState:
@@ -281,46 +281,46 @@ cdef extern from "hw/core/boards.h":
         bint new_accel_vmfd_on_reset
     void compat_props_add(GPtrArray*, GlobalProperty[], size_t)
     extern GlobalProperty hw_compat_11_1[]
-    extern size_t hw_compat_11_1_len
+    extern const size_t hw_compat_11_1_len
     extern GlobalProperty hw_compat_11_0[]
-    extern size_t hw_compat_11_0_len
+    extern const size_t hw_compat_11_0_len
     extern GlobalProperty hw_compat_10_2[]
-    extern size_t hw_compat_10_2_len
+    extern const size_t hw_compat_10_2_len
     extern GlobalProperty hw_compat_10_1[]
-    extern size_t hw_compat_10_1_len
+    extern const size_t hw_compat_10_1_len
     extern GlobalProperty hw_compat_10_0[]
-    extern size_t hw_compat_10_0_len
+    extern const size_t hw_compat_10_0_len
     extern GlobalProperty hw_compat_9_2[]
-    extern size_t hw_compat_9_2_len
+    extern const size_t hw_compat_9_2_len
     extern GlobalProperty hw_compat_9_1[]
-    extern size_t hw_compat_9_1_len
+    extern const size_t hw_compat_9_1_len
     extern GlobalProperty hw_compat_9_0[]
-    extern size_t hw_compat_9_0_len
+    extern const size_t hw_compat_9_0_len
     extern GlobalProperty hw_compat_8_2[]
-    extern size_t hw_compat_8_2_len
+    extern const size_t hw_compat_8_2_len
     extern GlobalProperty hw_compat_8_1[]
-    extern size_t hw_compat_8_1_len
+    extern const size_t hw_compat_8_1_len
     extern GlobalProperty hw_compat_8_0[]
-    extern size_t hw_compat_8_0_len
+    extern const size_t hw_compat_8_0_len
     extern GlobalProperty hw_compat_7_2[]
-    extern size_t hw_compat_7_2_len
+    extern const size_t hw_compat_7_2_len
     extern GlobalProperty hw_compat_7_1[]
-    extern size_t hw_compat_7_1_len
+    extern const size_t hw_compat_7_1_len
     extern GlobalProperty hw_compat_7_0[]
-    extern size_t hw_compat_7_0_len
+    extern const size_t hw_compat_7_0_len
     extern GlobalProperty hw_compat_6_2[]
-    extern size_t hw_compat_6_2_len
+    extern const size_t hw_compat_6_2_len
     extern GlobalProperty hw_compat_6_1[]
-    extern size_t hw_compat_6_1_len
+    extern const size_t hw_compat_6_1_len
     extern GlobalProperty hw_compat_6_0[]
-    extern size_t hw_compat_6_0_len
+    extern const size_t hw_compat_6_0_len
     extern GlobalProperty hw_compat_5_2[]
-    extern size_t hw_compat_5_2_len
+    extern const size_t hw_compat_5_2_len
     extern GlobalProperty hw_compat_5_1[]
-    extern size_t hw_compat_5_1_len
+    extern const size_t hw_compat_5_1_len
     extern GlobalProperty hw_compat_5_0[]
-    extern size_t hw_compat_5_0_len
+    extern const size_t hw_compat_5_0_len
     extern GlobalProperty hw_compat_4_2[]
-    extern size_t hw_compat_4_2_len
+    extern const size_t hw_compat_4_2_len
 
 

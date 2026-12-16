@@ -62,7 +62,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/clock.pxd": "a3698558b9731e244c8e66b0b49b55825c22cfce49e6616537cae452e97ea626"
+  "hw/core/clock.pxd": "de4882c240765ce85e10c7e47535c604d2bc1fc4a2d80efd843fd201848d7e8d"
  },
  "rc": 0,
  "stdout": "",

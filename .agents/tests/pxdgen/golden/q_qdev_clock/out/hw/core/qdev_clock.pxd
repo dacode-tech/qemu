@@ -25,6 +25,6 @@ cdef extern from "hw/core/qdev-clock.h":
         unsigned int callback_events
         size_t offset
     ctypedef ClockPortInitElem[] ClockPortInitArray
-    void qdev_init_clocks(DeviceState*, ClockPortInitArray)
+    void qdev_init_clocks(DeviceState*, const ClockPortInitArray)
 
 

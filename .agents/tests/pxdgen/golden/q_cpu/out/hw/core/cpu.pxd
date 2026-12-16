@@ -146,12 +146,12 @@ cdef extern from "hw/core/cpu.h":
         const char* (*gdb_arch_name)(CPUState*)
         const char* (*gdb_get_core_xml_file)(CPUState*)
         const char* (*exception_name)(int)
-        void (*disas_set_info)(CPUState*, disassemble_info*)
+        void (*disas_set_info)(const CPUState*, disassemble_info*)
         const char* deprecation_note
         AccelCPUClass* accel_cpu
-        SysemuCPUOps* sysemu_ops
-        TCGCPUOps* tcg_ops
-        SemihostingCPUOps* semi_ops
+        const SysemuCPUOps* sysemu_ops
+        const TCGCPUOps* tcg_ops
+        const SemihostingCPUOps* semi_ops
         int reset_dump_flags
         int gdb_num_core_regs
         bint gdb_stop_before_watchpoint
@@ -233,7 +233,7 @@ cdef extern from "hw/core/cpu.h":
         QTailQLink tqh_circ
     ctypedef struct CPUState:
         DeviceState parent_obj
-        CPUClass* cc
+        const CPUClass* cc
         int nr_threads
         QemuThread* thread
         int thread_id
@@ -302,14 +302,14 @@ cdef extern from "hw/core/cpu.h":
     # ctypedef CPUTailQ CPUTailQ
     extern CPUTailQ cpus_queue
     extern CPUState* current_cpu
-    bint cpu_paging_enabled(CPUState*)
+    bint cpu_paging_enabled(const CPUState*)
     bint cpu_get_memory_mapping(CPUState*, MemoryMappingList*, Error**)
     int cpu_write_elf64_note(WriteCoreDumpFunction, CPUState*, int, void*)
     int cpu_write_elf64_qemunote(WriteCoreDumpFunction, CPUState*, void*)
     int cpu_write_elf32_note(WriteCoreDumpFunction, CPUState*, int, void*)
     int cpu_write_elf32_qemunote(WriteCoreDumpFunction, CPUState*, void*)
-    int cpu_get_dump_info(CPUState*, ArchDumpInfo*, GuestPhysBlockList*)
-    ssize_t cpu_get_note_size(CPUState*, int, int, int)
+    int cpu_get_dump_info(const CPUState*, ArchDumpInfo*, const GuestPhysBlockList*)
+    ssize_t cpu_get_note_size(const CPUState*, int, int, int)
     int cpu_memory_rw_debug(CPUState*, vaddr, void*, size_t, bint)
     GuestPanicInformation* cpu_get_crash_info(CPUState*)
     cdef enum CPUDumpFlags:
@@ -336,17 +336,17 @@ cdef extern from "hw/core/cpu.h":
     const char* parse_cpu_option(const char*)
     bint qemu_cpu_is_self(CPUState*)
     void qemu_cpu_kick(CPUState*)
-    bint cpu_is_stopped(CPUState*)
+    bint cpu_is_stopped(const CPUState*)
     void do_run_on_cpu(CPUState*, run_on_cpu_func, run_on_cpu_data, QemuMutex*)
     void run_on_cpu(CPUState*, run_on_cpu_func, run_on_cpu_data)
     void async_run_on_cpu(CPUState*, run_on_cpu_func, run_on_cpu_data)
     void async_safe_run_on_cpu(CPUState*, run_on_cpu_func, run_on_cpu_data)
-    bint cpu_in_exclusive_context(CPUState*)
+    bint cpu_in_exclusive_context(const CPUState*)
     CPUState* qemu_get_cpu(int)
     bint cpu_exists(int64_t)
     CPUState* cpu_by_arch_id(int64_t)
     void cpu_interrupt(CPUState*, int)
-    bint cpu_test_interrupt(CPUState*, int)
+    bint cpu_test_interrupt(const CPUState*, int)
     void cpu_set_interrupt(CPUState*, int)
     void cpu_set_pc(CPUState*, vaddr)
     void cpu_reset_interrupt(CPUState*, int)
@@ -362,19 +362,19 @@ cdef extern from "hw/core/cpu.h":
     void end_exclusive()
     void qemu_init_vcpu(CPUState*)
     void cpu_single_step(CPUState*, unsigned int)
-    bint cpu_single_stepping(CPUState*)
+    bint cpu_single_stepping(const CPUState*)
     int cpu_breakpoint_insert(CPUState*, vaddr, int, CPUBreakpoint**)
     int cpu_breakpoint_remove(CPUState*, vaddr, int)
     void cpu_breakpoint_remove_by_ref(CPUState*, CPUBreakpoint*)
     void cpu_breakpoint_remove_all(CPUState*, int)
     bint cpu_breakpoint_test(CPUState*, vaddr, int)
     AddressSpace* cpu_get_address_space(CPUState*, int)
-    void cpu_abort(CPUState*, const char*)
+    void cpu_abort(CPUState*, const char*, ...)
     void qemu_process_cpu_events(CPUState*)
     bint cpu_common_realize(CPUState*, Error**)
     void cpu_common_unrealize(CPUState*)
     void cpu_exec_reset_hold(CPUState*)
-    extern VMStateDescription vmstate_cpu_common
+    extern const VMStateDescription vmstate_cpu_common
     cdef enum CacheType:
         DATA_CACHE = 0
         INSTRUCTION_CACHE = 1

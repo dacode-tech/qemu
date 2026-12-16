@@ -62,7 +62,7 @@
  "diagnostics": [],
  "exception": false,
  "files": {
-  "hw/core/qdev_clock.pxd": "8919e267200e53fbc6452426dd9092c8aa3a7bdd7fe5db5aef12fc1b45c4931a"
+  "hw/core/qdev_clock.pxd": "9a148c2f52cc268c999ef1022dc0404db94de5a4c1ff149af25ee90feaa69e2f"
  },
  "rc": 0,
  "stdout": "",

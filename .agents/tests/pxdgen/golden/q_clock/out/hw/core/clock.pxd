@@ -51,12 +51,12 @@ cdef extern from "hw/core/clock.h":
         Clock* source
         pxdgen_anon_Clock_0 children
         pxdgen_anon_Clock_1 sibling
-    extern VMStateDescription vmstate_clock
+    extern const VMStateDescription vmstate_clock
     void clock_setup_canonical_path(Clock*)
     Clock* clock_new(Object*, const char*)
     void clock_set_callback(Clock*, ClockCallback*, void*, unsigned int)
     void clock_set_source(Clock*, Clock*)
-    bint clock_has_source(Clock*)
+    bint clock_has_source(const Clock*)
     bint clock_set(Clock*, uint64_t)
     bint clock_set_hz(Clock*, unsigned int)
     bint clock_set_ns(Clock*, unsigned int)
@@ -64,11 +64,11 @@ cdef extern from "hw/core/clock.h":
     void clock_update(Clock*, uint64_t)
     void clock_update_hz(Clock*, unsigned int)
     void clock_update_ns(Clock*, unsigned int)
-    uint64_t clock_get(Clock*)
+    uint64_t clock_get(const Clock*)
     unsigned int clock_get_hz(Clock*)
-    uint64_t clock_ticks_to_ns(Clock*, uint64_t)
-    uint64_t clock_ns_to_ticks(Clock*, uint64_t)
-    bint clock_is_enabled(Clock*)
+    uint64_t clock_ticks_to_ns(const Clock*, uint64_t)
+    uint64_t clock_ns_to_ticks(const Clock*, uint64_t)
+    bint clock_is_enabled(const Clock*)
     char* clock_display_freq(Clock*)
     bint clock_set_mul_div(Clock*, uint32_t, uint32_t)
 
