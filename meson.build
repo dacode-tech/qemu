@@ -4884,8 +4884,34 @@ if have_pxdgen
                '+CONFIG_SOFTMMU', '+COMPILING_SYSTEM_VS_USER',
                '!CPU_DEFS_H', '!COMPILING_PER_TARGET'],
   }
+  # One "header=class[,flag]" line per header; blank lines and lines
+  # whose first non-blank character is # are ignored.  Like
+  # parse_manifest() in scripts/pxdgen-gen.py, reject an inline #, a
+  # line without exactly one =, an empty header and a header listed
+  # twice.
   pxdgen_manifest = files('scripts/pxdgen-headers.txt')
-  pxdgen_headers = keyval.load(pxdgen_manifest)
+  pxdgen_headers = {}
+  pxdgen_lineno = 0
+  foreach line : fs.read(pxdgen_manifest).split('\n')
+    pxdgen_lineno += 1
+    line = line.strip()
+    if line == '' or line.startswith('#')
+      continue
+    endif
+    where = 'scripts/pxdgen-headers.txt:' + pxdgen_lineno.to_string() + ': '
+    if line.contains('#')
+      error(where + 'inline comment')
+    endif
+    kv = line.split('=')
+    if kv.length() != 2 or kv[0].strip() == ''
+      error(where + 'expected header=class[,flag]')
+    endif
+    header = kv[0].strip()
+    if header in pxdgen_headers
+      error(where + 'duplicate header ' + header)
+    endif
+    pxdgen_headers += {header: kv[1].strip()}
+  endforeach
   # The base arches with a system_target header
   pxdgen_header_arches = []
   foreach header, value : pxdgen_headers

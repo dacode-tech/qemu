@@ -4,14 +4,15 @@
 # Local harness code (qemu:U80); not QEMU source and not pxdgen code.
 """The header=class[,flag] grammar of scripts/pxdgen-headers.txt.
 
-The manifest is parsed twice: at configure time by the keyval check in
-the top-level meson.build, and at build time by parse_manifest() and
-manifest_headers() in scripts/pxdgen-gen.py.  Every case here runs
-through both: the Python side imports the script, the Meson side runs
-'meson setup' on a scratch project whose meson.build is the pxdgen
-validation block cut verbatim from the top-level meson.build.  The
-manifests are synthetic (BASE plus the case lines, written to scratch);
-the real scripts/pxdgen-headers.txt is not read.
+The manifest is parsed twice: at configure time by the strict fs.read()
+parse and the validation foreach in the top-level meson.build, and at
+build time by parse_manifest() and manifest_headers() in
+scripts/pxdgen-gen.py.  Every case here runs through both: the Python
+side imports the script, the Meson side runs 'meson setup' on a scratch
+project whose meson.build is the pxdgen parse and validation block cut
+verbatim from the top-level meson.build.  The manifests are synthetic
+(BASE plus the case lines, written to scratch); the real
+scripts/pxdgen-headers.txt is not read.
 
 Compared per case: accept/reject on each side against the expectation;
 for a reject, the reason substring expected for that side (the reasons
@@ -20,9 +21,9 @@ target/ rule, so e.g. 'bogus,x,y' is an unknown class to Meson and a
 grammar error to Python); for an accept on both sides, the parsed
 (header, class, flag) entries must be equal.  A change to either parser
 that alters these outcomes fails here, so the parsers cannot drift
-silently.  The known divergences (a line without '=', an inline '#'
-comment, a duplicate header key) are pinned as such in DIVERGENT and
-test_duplicate_key.
+silently.  The strict grammar (qemu:U195) is pinned on both sides: a
+line without exactly one '=', an empty header, an inline '#' and a
+duplicate header key are rejected with the same reason.
 
 Run from the QEMU worktree root with the system python3:
 
@@ -69,6 +70,12 @@ CASES = [
     ('target,defines', ['target/arm/b.h=system_target,defines'], None),
     ('whitespace', ['include/a.h = system , defines '], None),
     ('comment line', ['# include/a.h=bogus', ''], None),
+    ('indented comment line', ['   # include/a.h=bogus'], None),
+    ('line without =', ['include/a.h'], 'expected header=class[,flag]'),
+    ('extra =', ['include/a.h=system=x'], 'expected header=class[,flag]'),
+    ('empty header', ['=system'], 'expected header=class[,flag]'),
+    ('trailing comment', ['include/a.h=system # note'], 'inline comment'),
+    ('inline # in class', ['include/a.h=sys#tem'], 'inline comment'),
     ('unknown class', ['include/a.h=bogus'], 'unknown class'),
     ('empty class', ['include/a.h='], 'unknown class'),
     ('unknown flag', ['include/a.h=system,macros'], 'unknown flag'),
@@ -86,18 +93,6 @@ CASES = [
      {'python': 'expected header=class[,flag]', 'meson': 'unknown class'}),
 ]
 
-# Known divergences: Meson's keyval.load() skips a line without '=' and
-# cuts a '#' comment anywhere in a line; parse_manifest() rejects the
-# first and keeps the second as part of the class.  The configure step
-# accepts both; 'ninja pxdgen' then fails in pxdgen-gen.py.  These cases
-# pin today's behaviour, so a fix to either parser shows up here.
-DIVERGENT = [
-    ('line without =', ['include/a.h'],
-     {'python': 'expected header=class[,flag]', 'meson': None}),
-    ('trailing comment', ['include/a.h=system # note'],
-     {'python': 'unknown class', 'meson': None}),
-]
-
 
 def load_gen():
     path = os.path.join(SRC, 'scripts', 'pxdgen-gen.py')
@@ -108,7 +103,11 @@ def load_gen():
 
 
 def meson_block():
-    """The pxdgen_classes dict through the manifest foreach, verbatim."""
+    """The pxdgen_classes dict through the validation foreach, verbatim.
+
+    It takes in the strict fs.read() parse of the manifest, which builds
+    pxdgen_headers before the validation foreach runs over it.
+    """
     with open(os.path.join(SRC, 'meson.build'), encoding='utf-8') as f:
         lines = f.read().split('\n')
     start = lines.index('  pxdgen_classes = {')
@@ -116,7 +115,8 @@ def meson_block():
     end = lines.index('  endforeach', loop)
     block = [l[2:] if l.startswith('  ') else l
              for l in lines[start:end + 1]]
-    if "pxdgen_headers = keyval.load(pxdgen_manifest)" not in block:
+    parse = block[:loop - start]
+    if not any('fs.read(pxdgen_manifest)' in l for l in parse):
         raise AssertionError('meson.build: pxdgen manifest block changed')
     classes = re.findall(r"^\s+'(\w+)': \[", '\n'.join(lines[start:loop]),
                          re.M)
@@ -204,13 +204,14 @@ class ManifestGrammar(unittest.TestCase):
                 line = line.split('#', 1)[0]
                 if '=' in line:
                     headers.add(line.split('=', 1)[0].strip())
+        headers.discard('')
         for h in headers:
             os.makedirs(os.path.join(d, os.path.dirname(h)), exist_ok=True)
             open(os.path.join(d, h), 'w').close()
         with open(os.path.join(d, 'meson.build'), 'w',
                   encoding='utf-8') as f:
             f.write("project('u80-manifest-grammar')\n"
-                    "keyval = import('keyval')\n" + self.block + ECHO)
+                    "fs = import('fs')\n" + self.block + ECHO)
         r = subprocess.run(self.meson + ['setup', os.path.join(d, 'build'),
                                          d],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -257,20 +258,11 @@ class ManifestGrammar(unittest.TestCase):
             self.check(name, lines, expect)
 
     def test_duplicate_key(self):
-        # Known divergence: keyval.load() keeps the last value of a
-        # repeated header, parse_manifest() keeps every line.  Both
-        # accept; pxdgen-gen.py then generates the header twice.
-        d, path = self.manifest(['include/a.h=common',
-                                 'include/a.h=system,defines'])
-        py = self.python(path)
-        ms = self.meson_setup(d, path)
-        self.assertEqual((py[0], ms[0]), ('ok', 'ok'), (py, ms))
-        self.assertEqual(py[1] - ms[1], {('include/a.h', 'common', '')})
-        self.assertEqual(ms[1] - py[1], set())
-
-    def test_known_divergences(self):
-        for name, lines, expect in DIVERGENT:
-            self.check(name, lines, expect)
+        # A repeated header is rejected on both sides, an identical
+        # repeat as well as one with another class.
+        for name, dup in (('duplicate key', 'include/a.h=system,defines'),
+                          ('identical duplicate', 'include/a.h=common')):
+            self.check(name, ['include/a.h=common', dup], 'duplicate header')
 
 
 if __name__ == '__main__':

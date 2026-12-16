@@ -38,12 +38,15 @@ python3 .agents/tests/pxdgen/run.py list       # fixtures and check names
 # regenerate goldens and profiles (refuses if the toolchain pins differ)
 python3 .agents/tests/pxdgen/run.py regen [-k ID]
 
-# manifest grammar (qemu:U80): synthetic header=class[,flag] manifests
-# written to scratch, parsed by pxdgen-gen.py (parse_manifest and
-# manifest_headers) and by the real meson.build validation block in a
-# scratch 'meson setup' (meson from the wheel in python/wheels/, or
-# $MESON); the real scripts/pxdgen-headers.txt is not read; about 5 s,
-# no pxdgen or build tree
+# manifest grammar (qemu:U80, strict since qemu:U195): synthetic
+# header=class[,flag] manifests written to scratch, parsed by
+# pxdgen-gen.py (parse_manifest and manifest_headers) and by the real
+# meson.build block (strict fs.read() parse, no keyval, plus the
+# validation foreach) in a scratch 'meson setup' (meson from the wheel
+# in python/wheels/, or $MESON); both sides must agree, including the
+# rejection of a no-'=' or extra-'=' line, an empty header, an inline
+# '#' and a duplicate header; the real scripts/pxdgen-headers.txt is
+# not read; about 7 s, no pxdgen or build tree
 python3 .agents/tests/pxdgen/test_manifest_grammar.py [-v]
 
 # pytest entry point (pytest is not installed in the pinned venv or system

@@ -80,8 +80,8 @@ and the driver entry point are open.
 
 ## Implementation (U9, committed at `9f31bdf8de`)
 
-Files: `meson_options.txt:64-69`, `meson.build:4845-5043` (block) and
-`:5043` (summary), `scripts/meson-buildoptions.sh` (regenerated),
+Files: `meson_options.txt:64-69`, `meson.build:4845-5066` (block) and
+`:5263` (summary), `scripts/meson-buildoptions.sh` (regenerated),
 `scripts/pxdgen-gen.py`, `scripts/pxdgen-headers.txt`, `MAINTAINERS`
 (both scripts under "Meson", next to `scripts/check_sparse.py`).
 
@@ -94,13 +94,17 @@ Files: `meson_options.txt:64-69`, `meson.build:4845-5043` (block) and
   **O** a `PATH`-only lookup failed `ninja pxdgen` after the manifest
   changed. The clang resource dir is `<libclang>/clang/*/include`
   (exactly one match or an error).
-- **Collection**: `scripts/pxdgen-headers.txt` (`header=class`, read
-  by `keyval.load`, so editing it reconfigures; each header is checked
-  with `files()`). Classes live in `pxdgen_classes` in `meson.build`:
-  anchor TU, `@<lib>.a.p/` output prefix and `+DEF`/`!DEF` signature;
-  `system_target` is added per base arch as
-  `target/<base_arch>/cpu.c` in `libsystem_<base_arch>.a.p/`. Headers under
-  `target/<arch>/` are generated only for targets of that arch.
+- **Collection**: `scripts/pxdgen-headers.txt` (`header=class[,flag]`,
+  read by a strict `fs.read()` parse since `qemu:U195` (U9 used
+  `keyval.load`), so editing it reconfigures; whole-line `#` comments
+  only, no inline `#`, exactly one `=`, a non-empty and unique header,
+  the same grammar as `parse_manifest()` in `scripts/pxdgen-gen.py`;
+  each header is checked with `files()`). Classes live in
+  `pxdgen_classes` in `meson.build`: anchor TU, `@<lib>.a.p/` output
+  prefix and `+DEF`/`!DEF` signature; `system_target` is added per base
+  arch as `target/<base_arch>/cpu.c` in `libsystem_<base_arch>.a.p/`.
+  Headers under `target/<arch>/` are generated only for targets of that
+  arch.
 - **Target** (U9 original, superseded by U158): one
   `custom_target('pxdgen-<target>')` per softmmu target, tree in
   `<build>/pxd/<target>/`, stamp `pxd-<target>.sha256`.

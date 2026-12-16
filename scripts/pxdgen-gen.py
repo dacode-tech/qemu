@@ -69,15 +69,30 @@ def error(msg):
 
 
 def parse_manifest(path):
+    """The (header, class, flag) lines of the manifest, in order.
+
+    The grammar is the one the pxdgen block of the top-level meson.build
+    checks at configure time: blank lines and lines starting with # are
+    ignored; an inline #, a line without exactly one =, an empty header
+    and a header listed twice are errors.
+    """
     headers = []
+    seen = set()
     with open(path, encoding='utf-8') as f:
         for n, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            if '=' not in line:
+            if '#' in line:
+                error(f'{path}:{n}: inline comment')
+            if line.count('=') != 1:
                 error(f'{path}:{n}: expected header=class[,flag]')
-            header, spec = (s.strip() for s in line.split('=', 1))
+            header, spec = (s.strip() for s in line.split('='))
+            if not header:
+                error(f'{path}:{n}: expected header=class[,flag]')
+            if header in seen:
+                error(f'{path}:{n}: duplicate header {header}')
+            seen.add(header)
             cls, *flag = (s.strip() for s in spec.split(','))
             if len(flag) > 1:
                 error(f'{path}:{n}: expected header=class[,flag]')

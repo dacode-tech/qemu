@@ -166,7 +166,17 @@ renames the tree into place; the stamp is written last.
 
 ## Manifests and the glib spec
 
-`scripts/pxdgen-headers.txt` is `header=class[,flag]`. The only flag is
+`scripts/pxdgen-headers.txt` is `header=class[,flag]`, one line per
+header. The grammar is strict (`qemu:U195`): blank lines and lines
+whose first non-blank character is `#` are ignored; an inline `#`, a
+line without exactly one `=`, an empty header and a header listed twice
+(even with the same value) are errors. Whitespace around the header,
+the value and the comma is accepted. Configure (the `fs.read()` parse
+in `meson.build`, not `keyval`) and the build (`parse_manifest()` in
+`scripts/pxdgen-gen.py`) reject the same lines; where a line breaks both
+a grammar rule and a class/flag rule the reported reason can differ.
+`.agents/tests/pxdgen/test_manifest_grammar.py` pins the agreement.
+The only flag is
 `defines`, which adds `pxdgen -f defines`; object-like constant macros
 become typed `const` declarations, and function-like, empty,
 non-constant and unsupported macros are dropped with a warning.
@@ -295,6 +305,7 @@ needed, an umbrella when the bindings start using more of glib. See
 | `class X: no entry matches` / `N entries match` | the anchor's compdb flags changed or are ambiguous; read the printed candidates and the class's `+`/`!` defines |
 | `pxdgen failed ... N clang errors` | any `[Clang] Error/Fatal` is fatal even at rc=0; the header's context is wrong (F4/F5 or a bad manifest line) |
 | `no header in scope ...` | a `--scope common`/`--scope target --arch A` run selects no manifest line; Meson only creates a target run for an arch with a `target/<arch>/` header |
+| `pxdgen-headers.txt:N: inline comment` / `expected header=class[,flag]` / `duplicate header H` | configure or `pxdgen-gen.py`: line N breaks the strict manifest grammar; move the comment to its own line, use exactly one `=` with a non-empty header, list each header once |
 | `only the headers under target/<arch>/ have the class system_target` | configure: a manifest line's path and class disagree; keep `system_target` exactly for `target/<arch>/` headers |
 | `pxdgen wrote nothing` | a header with no declarations; only library mode allows empty members; use a header that declares something or an `exclude` |
 | stamp changes on a no-op run | the fork pin changed, or a manifest/spec changed; the old F5 source-path cause is closed by U146; diff the stamp |
@@ -306,12 +317,11 @@ needed, an umbrella when the bindings start using more of glib. See
   (F9), F10/C++ templates (`qemu:U67`), the `const` drop (`qemu:U98`),
   the type-level recipe check (`qemu:U99`), the library-mode cimport
   closure and `bin/clang` derivation (`qemu:U100`), the depfile
-  (`qemu:U69`), the manifest grammar test (`qemu:U80`), the
-  pre-existing named anonymous-type field in a named record
-  (`qemu:U161`) and the U155/U156 test/cleanup notes (`qemu:U162`).
-  U92 (bare struct), U108 (referenced anonymous enum), U154 (C11
-  anonymous members) and U155/U156 (the hoisted anonymous-typed field
-  and the C++ silent drop) are closed. The U7 coverage gap for eight
+  (`qemu:U69`), the pre-existing named anonymous-type field in a named
+  record (`qemu:U161`) and the U155/U156 test/cleanup notes
+  (`qemu:U162`). U92 (bare struct), U108 (referenced anonymous enum),
+  U154 (C11 anonymous members) and U155/U156 (the hoisted
+  anonymous-typed field and the C++ silent drop) are closed. The U7 coverage gap for eight
   manifest headers is `qemu:U157`; the u97 expected-files debt is
   `qemu:U159`.
 - The old per-target stamp source-path dependence (F5) is closed by
