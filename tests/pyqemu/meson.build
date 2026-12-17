@@ -169,6 +169,21 @@ foreach target, info : pyqemu_import_tests
          suite: 'pyqemu')
   endif
 endforeach
+# The MemoryRegion bridge of Python peripherals (U27): the scenarios of
+# test_peripheral.py, run without pytest (the script's own runner), each
+# machine in a fresh child process.  The same Arm targets as above.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-peripheral-' + target, python,
+         args: [files('test_peripheral.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
 if pyqemu_import_tests.keys().length() > 1
   foreach first, info : pyqemu_import_tests
     foreach second, other : pyqemu_import_tests

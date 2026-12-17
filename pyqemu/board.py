@@ -77,6 +77,15 @@ parents and realizes it (a failed realize is fatal, D26),
 `Device.destroy` removes it again before machine-ready.  `Machine.sysbus`
 and `Device.bus` are the buses.  Device properties are written before
 realize only, checked before QEMU is called.
+
+Python peripherals (U27), inside ``build``: `Machine.add_peripheral`
+binds an instance of a `Peripheral` subclass (pyqemu.peripheral,
+re-exported here) to a ``pyqemu-peripheral`` sysbus device, attaches it
+and returns its `Device`; guest accesses to its `MMIORegion` regions
+call the instance's ``read``/``write``.  ``dev.mmio[n].map(addr,
+container=region)`` maps any sysbus MMIO region into a container
+`Region` instead of the system memory, and ``dev.mmio[n].unmap()``
+removes a mapping the wrapper made.
 """
 
 import importlib
@@ -94,6 +103,23 @@ import time
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .peripheral import (
+    MAX_REGIONS,
+    MEMTX_ACCESS_ERROR,
+    MEMTX_DECODE_ERROR,
+    MEMTX_ERROR,
+    MEMTX_OK,
+    AccessSize,
+    Attrs,
+    Endian,
+    MMIORegion,
+    Peripheral,
+    PeripheralAccessDenied,
+    PeripheralAccessError,
+    PeripheralBusError,
+    PeripheralDecodeError,
+    _regions,
+)
 from .process import (
     EXIT_WITH_PARENT,
     CommandError,
@@ -106,7 +132,13 @@ from .process import (
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
-           'SpawnedMachine')
+           'SpawnedMachine',
+           # Python peripherals (U27), from pyqemu.peripheral
+           'MAX_REGIONS', 'MEMTX_ACCESS_ERROR', 'MEMTX_DECODE_ERROR',
+           'MEMTX_ERROR', 'MEMTX_OK', 'AccessSize', 'Attrs', 'Endian',
+           'MMIORegion', 'Peripheral', 'PeripheralAccessDenied',
+           'PeripheralAccessError', 'PeripheralBusError',
+           'PeripheralDecodeError')
 
 _TARGET = re.compile(r'[a-z0-9_]+$')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
@@ -639,28 +671,57 @@ class MMIO:
         """The address in the system memory, None if not mapped."""
         return self._info()['addr']
 
-    def map(self, addr: int, priority: Optional[int] = None) -> None:
+    @property
+    def contained(self) -> bool:
+        """Whether the region is in any container (system memory too)."""
+        return self._info()['contained']
+
+    @property
+    def container(self) -> Optional[str]:
+        """The canonical QOM path of the region's container, or None."""
+        return self._info()['container']
+
+    def _check_phase(self, what: str) -> None:
+        m = self._device._machine
+        m._check_thread(what)
+        if m._phase not in ('hook', 'ready'):
+            raise RuntimeError(f'{what} needs a machine in its '
+                               f'construction hook or ready; it is '
+                               f'{m._phase}')
+
+    def map(self, addr: int, priority: Optional[int] = None,
+            container: Optional[Region] = None) -> None:
         """
-        Map the region at addr in the system memory, once the device is
-        realized (attached).  Without priority, ValueError for an overlap
-        with a mapped region (QEMU accepts one silently); with priority,
-        the region may overlap (sysbus_mmio_map_overlap()).  ValueError
-        if the region is mapped already.
+        Map the region at addr in the system memory, or at offset addr
+        in the container `Region` container, once the device is realized
+        (attached).  Without priority, ValueError for an overlap with a
+        mapped region of the same container (QEMU accepts one silently);
+        with priority, the region may overlap (sysbus_mmio_map_overlap()
+        or memory_region_add_subregion_overlap()).  ValueError if the
+        region is in a container already, if the container is an alias,
+        or if it does not fit in the container.  The system memory
+        (`Machine.memory`) as container is the same as None.  The
+        mapping is tracked: `unmap` and
+        `Device.destroy` remove it again.
         """
         dev = self._device
         m = dev._machine
         ext = m._ext
         handle = dev.handle
-        m._check_thread('MMIO.map()')
-        if m._phase not in ('hook', 'ready'):
-            raise RuntimeError(f'MMIO.map() needs a machine in its '
-                               f'construction hook or ready; it is '
-                               f'{m._phase}')
+        self._check_phase('MMIO.map()')
         if priority is not None and (isinstance(priority, bool) or
                                      not isinstance(priority, int)):
             raise TypeError('priority must be an int or None')
         if priority is not None and not -(1 << 31) <= priority < (1 << 31):
             raise ValueError(f'priority {priority} is out of range')
+        if container is not None and not isinstance(container, Region):
+            raise TypeError('container must be a Region or None')
+        cpath = None
+        if container is not None:
+            cpath = container.path
+            if isinstance(container, Memory) or \
+                    cpath == ext.system_memory_path():
+                cpath = None
         if not dev.realized:
             raise ValueError(f'{dev.type}: map the MMIO regions once the '
                              f'device is realized (Machine.attach)')
@@ -668,18 +729,72 @@ class MMIO:
         if info['mapped']:
             raise ValueError(f'{dev.type}: MMIO region {self.index} is '
                              f'mapped at {info["addr"]:#x} already')
+        if info['contained']:
+            raise ValueError(f'{dev.type}: MMIO region {self.index} is in '
+                             f'the container {info["container"]} already')
         _check_range(addr, info['size'])
-        if priority is None:
-            other = ext.memory_region_overlap(addr, info['size'])
-            if other is not None:
-                raise ValueError(f'{dev.type}: MMIO region {self.index} at '
-                                 f'{addr:#x}+{info["size"]:#x} overlaps the '
-                                 f'region {other or "(unnamed)"}; pass a '
-                                 f'priority to overlap it')
-            ext.sysbus_mmio_map(handle, self.index, addr)
+        if cpath is None:
+            if priority is None:
+                other = ext.memory_region_overlap(addr, info['size'])
+                if other is not None:
+                    raise ValueError(f'{dev.type}: MMIO region {self.index} '
+                                     f'at {addr:#x}+{info["size"]:#x} '
+                                     f'overlaps the region '
+                                     f'{other or "(unnamed)"}; pass a '
+                                     f'priority to overlap it')
+                ext.sysbus_mmio_map(handle, self.index, addr)
+            else:
+                ext.sysbus_mmio_map_overlap(handle, self.index, addr,
+                                            priority)
         else:
-            ext.sysbus_mmio_map_overlap(handle, self.index, addr, priority)
-        dev._mapped.add(self.index)
+            cinfo = ext.memory_region_info(cpath)
+            if cinfo['alias']:
+                raise ValueError(f'{dev.type}: the container {cpath} is an '
+                                 f'alias, whose subregions are not '
+                                 f'rendered')
+            csize = cinfo['size']
+            if addr + info['size'] > csize:
+                raise ValueError(f'{dev.type}: MMIO region {self.index} at '
+                                 f'{addr:#x}+{info["size"]:#x} does not fit '
+                                 f'in the container {cpath} '
+                                 f'(size {csize:#x})')
+            if priority is None:
+                other = ext.memory_region_overlap_in(cpath, addr,
+                                                     info['size'])
+                if other is not None:
+                    raise ValueError(f'{dev.type}: MMIO region {self.index} '
+                                     f'at {addr:#x}+{info["size"]:#x} '
+                                     f'overlaps the region '
+                                     f'{other or "(unnamed)"} in {cpath}; '
+                                     f'pass a priority to overlap it')
+            ext._mmio_map_in(handle, self.index, cpath, addr, priority)
+        dev._mapped[self.index] = cpath
+
+    def unmap(self) -> None:
+        """
+        Remove the mapping this wrapper made with `map` (the system
+        memory or a container, found again by its QOM path).  ValueError
+        if this wrapper did not map the region or the region is no
+        longer in that container.
+        """
+        dev = self._device
+        ext = dev._machine._ext
+        handle = dev.handle
+        self._check_phase('MMIO.unmap()')
+        if self.index not in dev._mapped:
+            raise ValueError(f'{dev.type}: MMIO region {self.index} was not '
+                             f'mapped by this wrapper')
+        cpath = dev._mapped[self.index]
+        # if the call raises, the mapping and its record both stay
+        if cpath is None:
+            done = ext._sysbus_mmio_unmap(handle, self.index)
+        else:
+            done = ext._mmio_unmap_in(handle, self.index, cpath)
+        # removed now, or not there any more: either way not ours
+        del dev._mapped[self.index]
+        if not done:
+            raise ValueError(f'{dev.type}: MMIO region {self.index} is no '
+                             f'longer in {cpath or "the system memory"}')
 
     def __repr__(self) -> str:
         return f'<MMIO {self.index} of {self._device!r}>'
@@ -783,8 +898,13 @@ class Device(_Wrapper):
 
     def _init(self, machine: 'Machine', handle: Any,
               view: bool = False) -> None:
-        # the MMIO regions this wrapper mapped; destroy() unmaps them
-        self._mapped: set = set()
+        # the MMIO regions this wrapper mapped, index: container path
+        # (None: the system memory, through sysbus); destroy() unmaps
+        # them, resolving the container by its path
+        self._mapped: Dict[int, Optional[str]] = {}
+        # Machine.add_peripheral: the Python peripheral and its binding
+        self._peripheral: Any = None
+        self._binding: Any = None
         # (line label, IRQ) of the input lines this wrapper handed out;
         # destroy() closes them
         self._lines: List[Any] = []
@@ -813,6 +933,16 @@ class Device(_Wrapper):
     def realized(self) -> bool:
         return self._machine._ext.object_property_get_bool(self.handle,
                                                            'realized')
+
+    @property
+    def peripheral(self) -> Any:
+        """
+        The Python peripheral of `Machine.add_peripheral`, on the wrapper
+        that call returned only; any other wrapper of the same device
+        (one from ``m.sysbus.devices``, say) reports None.
+        """
+        self.handle  # pylint: disable=pointless-statement
+        return self._peripheral
 
     @property
     def props(self) -> _DeviceProps:
@@ -886,9 +1016,11 @@ class Device(_Wrapper):
         machine (/machine/<name> or /machine/unattached: an embedded
         child belongs to its parent), that provides a bus (its devices
         would be unrealized with it), whose MMIO region is mapped by
-        another wrapper or in another container, or whose input line
-        another device's output, or a handle other than this wrapper's
-        lines, still references.
+        another wrapper or is in a container this wrapper did not map it
+        into, or whose input line another device's output, or a handle
+        other than this wrapper's lines, still references.  The
+        unrealize of a Python peripheral (`Machine.add_peripheral`)
+        releases the peripheral.
         """
         m = self._machine
         ext = m._ext
@@ -924,13 +1056,17 @@ class Device(_Wrapper):
         if sysbus:
             for n in range(ext.sysbus_mmio_count(handle)):
                 info = ext.sysbus_mmio_info(handle, n)
-                if info['mapped'] and n not in self._mapped:
+                mine = n in self._mapped
+                if info['mapped'] and not (mine and
+                                           self._mapped[n] is None):
                     raise RuntimeError(f'{self.type}: MMIO region {n} was '
                                        f'mapped by another wrapper')
-                if info['contained'] and not info['mapped']:
+                if info['contained'] and not info['mapped'] and \
+                        not (mine and self._mapped[n] is not None and
+                             self._mapped[n] == info['container']):
                     raise RuntimeError(f'{self.type}: MMIO region {n} is in '
-                                       f'a container this wrapper cannot '
-                                       f'unmap')
+                                       f'a container this wrapper did not '
+                                       f'map it into')
         # the checks passed: from here on, the device goes
         for _, ref in self._lines:
             line = ref()
@@ -938,14 +1074,19 @@ class Device(_Wrapper):
                 line.close()
         self._lines = []
         if sysbus:
-            for n in sorted(self._mapped):
-                ext._sysbus_mmio_unmap(handle, n)
-        self._mapped = set()
+            for n, cpath in sorted(self._mapped.items()):
+                if cpath is None:
+                    ext._sysbus_mmio_unmap(handle, n)
+                else:
+                    ext._mmio_unmap_in(handle, n, cpath)
+        self._mapped = {}
         ext._device_quiesce_clocks(handle)
         if self.realized:
             ext.qdev_unrealize(handle)
         ext.object_unparent(handle)
         m._construction._forget_child(handle)
+        self._peripheral = None
+        self._binding = None
         self.close()
 
     def __repr__(self) -> str:
@@ -1298,6 +1439,131 @@ class Machine:
         finally:
             if sysbus is not None:
                 ext.object_unref(sysbus)
+
+    def add_peripheral(self, peripheral: Peripheral,
+                       name: Optional[str] = None,
+                       base: Optional[int] = None,
+                       priority: Optional[int] = None,
+                       container: Optional[Region] = None) -> Device:
+        """
+        Host the Python peripheral (an instance of a `Peripheral`
+        subclass) in a new pyqemu-peripheral sysbus device: bind it,
+        attach the device as /machine/<name> (see `attach`), and return
+        the `Device`, whose ``mmio[n]`` are the peripheral's REGIONS in
+        order and whose ``peripheral`` is the instance.  base= maps
+        region 0 at base (with priority=, in container=) as
+        ``dev.mmio[0].map(base, priority, container)``; otherwise map
+        the regions through ``dev.mmio``.
+
+        Checked before QEMU is called: TypeError for a non-Peripheral or
+        bad REGIONS, ValueError for a class without its own reset(),
+        more than MAX_REGIONS (32) regions, duplicate region names, a
+        bad name, or base= without a region; the mapping's own checks
+        (range, overlap, alias container) and the name's (taken already)
+        run before the device is created.  If a later step fails anyway,
+        the device is removed again and the peripheral released before
+        the error is raised: no device is left, the name can be reused.
+        The device's realize cannot fail for a peripheral that passed
+        the checks; if it does, it is still a construction failure (D26,
+        see `attach`).
+
+        The device's binding holds the peripheral until the device is
+        unrealized (`Device.destroy`); after `close` it is kept until
+        the process exits, because qemu_cleanup() does not unrealize
+        devices (U229; the close-time release is U28's).
+        """
+        self._check_hook('add_peripheral()')
+        regions = _regions(peripheral)
+        if name is not None and (not isinstance(name, str) or
+                                 not _NAME.match(name)):
+            raise ValueError(f'invalid device name {name!r}')
+        if name is not None and name in self.props:
+            raise ValueError(f'the machine has a property {name!r} already')
+        if base is None:
+            if priority is not None or container is not None:
+                raise ValueError('priority= and container= go with base=')
+        else:
+            if not regions:
+                raise ValueError(f'{type(peripheral).__name__} has no '
+                                 f'region to map at base=')
+            self._check_peripheral_map(regions[0], base, priority,
+                                       container)
+        specs = [(r.name, r.size, r.endian.value, r.valid.min, r.valid.max,
+                  r.valid.unaligned, r.impl.min, r.impl.max,
+                  r.impl.unaligned) for r in regions]
+        dev = Device('pyqemu-peripheral')
+        try:
+            dev._binding = self._ext._peripheral_bind(
+                dev.handle, peripheral, specs, PeripheralAccessError, Attrs)
+        except BaseException:
+            dev.close()
+            raise
+        dev._peripheral = peripheral
+        try:
+            self.attach(dev, name=name)
+            if base is not None:
+                dev.mmio[0].map(base, priority, container)
+        except BaseException:
+            self._discard_peripheral(dev)
+            raise
+        return dev
+
+    def _discard_peripheral(self, dev: Device) -> None:
+        """
+        Remove the device of an add_peripheral() that failed after the
+        bind, keeping the caller's error: a realized device is destroyed
+        (its unrealize releases the binding), an unrealized one (attach
+        unparented it) is unbound and released.
+        """
+        try:
+            if not dev.closed:
+                if dev.realized:
+                    dev.destroy()
+                else:
+                    self._ext._peripheral_unbind(dev.handle)
+                    dev.close()
+        except BaseException:  # pylint: disable=broad-except
+            pass
+        dev._peripheral = None
+        dev._binding = None
+
+    def _check_peripheral_map(self, region: MMIORegion, base: Any,
+                              priority: Any, container: Any) -> None:
+        """MMIO.map()'s argument checks for base=, before the device."""
+        _check_range(base, region.size)
+        if priority is not None and (isinstance(priority, bool) or
+                                     not isinstance(priority, int)):
+            raise TypeError('priority must be an int or None')
+        if priority is not None and not -(1 << 31) <= priority < (1 << 31):
+            raise ValueError(f'priority {priority} is out of range')
+        if container is not None and not isinstance(container, Region):
+            raise TypeError('container must be a Region or None')
+        cpath = None
+        if container is not None and not isinstance(container, Memory):
+            cpath = container.path
+            if cpath == self._ext.system_memory_path():
+                cpath = None
+        if cpath is not None:
+            cinfo = self._ext.memory_region_info(cpath)
+            if cinfo['alias']:
+                raise ValueError(f'the container {cpath} is an alias, whose '
+                                 f'subregions are not rendered')
+            csize = cinfo['size']
+            if base + region.size > csize:
+                raise ValueError(f'region {region.name} at {base:#x}'
+                                 f'+{region.size:#x} does not fit in the '
+                                 f'container {cpath} (size {csize:#x})')
+        if priority is None:
+            if cpath is None:
+                other = self._ext.memory_region_overlap(base, region.size)
+            else:
+                other = self._ext.memory_region_overlap_in(cpath, base,
+                                                           region.size)
+            if other is not None:
+                raise ValueError(f'region {region.name} at {base:#x}'
+                                 f'+{region.size:#x} overlaps the region '
+                                 f'{other or "(unnamed)"}; pass a priority '
+                                 f'to overlap it')
 
     # Inspection
 

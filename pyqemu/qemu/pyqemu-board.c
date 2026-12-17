@@ -140,15 +140,15 @@ void pyqemu_board_error(Error **errp, const char *msg)
     error_setg(errp, "%s", msg);
 }
 
-bool pyqemu_board_overlap(uint64_t base, uint64_t size, const char **name)
+bool pyqemu_board_overlap_in(MemoryRegion *container, uint64_t base,
+                             uint64_t size, const char **name)
 {
-    MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *other;
     Int128 start = int128_make64(base);
     Int128 end = int128_add(start, int128_make64(size));
 
     assert(bql_locked());
-    QTAILQ_FOREACH(other, &sysmem->subregions, subregions_link) {
+    QTAILQ_FOREACH(other, &container->subregions, subregions_link) {
         Int128 ostart = int128_make64(other->addr);
         Int128 oend = int128_add(ostart, other->size);
 
@@ -160,6 +160,11 @@ bool pyqemu_board_overlap(uint64_t base, uint64_t size, const char **name)
     }
     *name = NULL;
     return false;
+}
+
+bool pyqemu_board_overlap(uint64_t base, uint64_t size, const char **name)
+{
+    return pyqemu_board_overlap_in(get_system_memory(), base, size, name);
 }
 
 MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,

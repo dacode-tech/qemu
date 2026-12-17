@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The MemoryRegion bridge of Python peripherals (U27): MMIORegion,
+# AccessSize, Endian and the typed access errors of pyqemu.peripheral
+# (re-exported by pyqemu.board), Machine.add_peripheral and the
+# pyqemu-peripheral device type, and the container mapping of
+# Device.mmio[n].map()/unmap() (.agents/knowledge/patterns/
+# python-peripheral-api.md sections 3, 6 and 10).
+#
+# Machine.local() initializes QEMU in its process, once, so every
+# machine scenario runs in a fresh child process that builds one
+# machine, reports JSON and exits; this process never imports the
+# extension.  The peripherals are in peripheral_build.py.
+#
+# Two ways to run it, with the build tree's pyvenv; on an ASan/UBSan
+# build, preload the runtime and set the halt options as
+# tests/pyqemu/meson.build does (the children inherit them):
+#
+#   LD_PRELOAD=$(cc -print-file-name=libasan.so) \
+#   ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+#   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+#   PYQEMU_PKGDIR=<build>/pyqemu \
+#       <build>/pyvenv/bin/python3 -m pytest tests/pyqemu/test_peripheral.py
+#
+# or without pytest, as the meson "pyqemu" suite does:
+#
+#   <build>/pyvenv/bin/python3 tests/pyqemu/test_peripheral.py \
+#       --pkgdir <build>/pyqemu [--module qemu._qemu_arm]
+#
+# Without PYQEMU_PKGDIR (or --pkgdir) the machine scenarios skip; a
+# non-Arm module skips them too (exit 77 without pytest).
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import traceback
+
+try:
+    import pytest
+except ImportError:  # the meson run
+    pytest = None
+
+PKGDIR = os.environ.get('PYQEMU_PKGDIR')
+MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRCROOT = os.path.dirname(os.path.dirname(TESTS))
+if SRCROOT not in sys.path:
+    sys.path.insert(0, SRCROOT)
+
+# pylint: disable=wrong-import-position
+from pyqemu import peripheral as pp  # noqa: E402  (pure Python)
+
+
+def _target():
+    return MODULE.split('_qemu_', 1)[-1]
+
+
+def _skip_reason():
+    if not PKGDIR:
+        return 'PYQEMU_PKGDIR (the <build>/pyqemu directory) is not set'
+    if _target() not in ('arm', 'aarch64'):
+        return 'the scenarios use an Arm CPU'
+    return None
+
+
+if pytest is not None:
+    machine = pytest.mark.skipif(_skip_reason() is not None,
+                                 reason=str(_skip_reason()))
+else:
+    def machine(fn):
+        fn.machine = True
+        return fn
+
+SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
+                     'runtime error:')
+
+PREAMBLE = r'''
+import json, sys, weakref
+import peripheral_build as pb
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+
+
+def outcome(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except BaseException as e:
+        return type(e).__name__
+    return 'ok'
+
+
+def read(m, addr, size):
+    try:
+        return m.memory.read(addr, size).hex()
+    except MemoryError:
+        raise
+    except Exception as e:
+        return [type(e).__name__, getattr(e, 'result', None)]
+
+
+def write(m, addr, data):
+    try:
+        m.memory.write(addr, data)
+        return 'ok'
+    except Exception as e:
+        return [type(e).__name__, getattr(e, 'result', None)]
+
+
+def peripherals(m):
+    return [d.path for d in m.sysbus.devices if d.type == 'pyqemu-peripheral']
+'''
+
+
+def child_env():
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return env
+
+
+def run_child(body):
+    proc = subprocess.run([sys.executable, '-c', PREAMBLE + body, _target()],
+                          env=child_env(), cwd=PKGDIR, check=False,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=180)
+    assert proc.returncode == 0, (
+        f'child exited with {proc.returncode}:\n{proc.stderr}')
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
+        f'a sanitizer reported an error:\n{proc.stderr}')
+    out = json.loads(proc.stdout.splitlines()[-1])
+    out['_stderr'] = proc.stderr
+    return out
+
+
+def raises(exc, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc:
+        return True
+    return False
+
+
+# --- Descriptors, in this process (pure Python) ----------------------------
+
+def test_descriptors():
+    r = pp.MMIORegion('regs', 0x10)
+    assert (r.endian, r.valid, r.impl, r.accepts) == (
+        pp.Endian.LITTLE, pp.AccessSize(1, 8, False),
+        pp.AccessSize(1, 8, False), None)
+    # access sizes
+    assert raises(ValueError, pp.AccessSize, 3, 4)
+    assert raises(ValueError, pp.AccessSize, 1, 16)
+    assert raises(ValueError, pp.AccessSize, 4, 2)
+    assert raises(TypeError, pp.AccessSize, True, 4)
+    assert raises(TypeError, pp.AccessSize, 1, 4, 1)
+    # names and sizes
+    assert raises(ValueError, pp.MMIORegion, '', 0x10)
+    assert raises(ValueError, pp.MMIORegion, 'a/b', 0x10)
+    assert raises(ValueError, pp.MMIORegion, 'r', 0)
+    assert raises(ValueError, pp.MMIORegion, 'r', (1 << 64) - 1)
+    assert raises(TypeError, pp.MMIORegion, 'r', 1.0)
+    # U232f: NATIVE is the legacy native endianness, refused
+    assert raises(ValueError, pp.MMIORegion, 'r', 0x10,
+                  endian=pp.Endian.NATIVE)
+    assert raises(TypeError, pp.MMIORegion, 'r', 0x10, endian=2)
+    assert pp.MMIORegion('r', 0x10, endian=pp.Endian.BIG).endian is \
+        pp.Endian.BIG
+    # memory_region_init_io() asserts impl.unaligned => valid.unaligned
+    assert raises(ValueError, pp.MMIORegion, 'r', 0x10,
+                  impl=pp.AccessSize(1, 8, True))
+    pp.MMIORegion('r', 0x10, valid=pp.AccessSize(1, 8, True),
+                  impl=pp.AccessSize(1, 8, True))
+    # a big-endian region cannot round up (negative shift in the core)
+    assert raises(ValueError, pp.MMIORegion, 'r', 0x10,
+                  endian=pp.Endian.BIG, valid=pp.AccessSize(1, 4),
+                  impl=pp.AccessSize(4, 4))
+    # U225: accepts is deferred
+    assert raises(ValueError, pp.MMIORegion, 'r', 0x10,
+                  accepts=lambda *a: True)
+    # the typed errors and their MemTxResult bits
+    assert (pp.PeripheralBusError.result, pp.PeripheralDecodeError.result,
+            pp.PeripheralAccessDenied.result,
+            pp.PeripheralAccessError.result) == (1, 2, 4, 1)
+    assert pp.PeripheralAccessError('x', result=6).result == 6
+    assert issubclass(pp.PeripheralDecodeError, pp.PeripheralAccessError)
+    # the region checks of add_peripheral, before QEMU (U231)
+    assert raises(TypeError, pp._regions, object())
+    assert raises(ValueError, pp._regions, NoReset())
+    assert raises(ValueError, pp._regions, Many(pp.MAX_REGIONS + 1))
+    assert len(pp._regions(Many(pp.MAX_REGIONS))) == 32
+    dup = Many(2)
+    dup.REGIONS = (pp.MMIORegion('a', 0x10), pp.MMIORegion('a', 0x10))
+    assert raises(ValueError, pp._regions, dup)
+    bad = Many(0)
+    bad.REGIONS = ('r',)
+    assert raises(TypeError, pp._regions, bad)
+
+
+class NoReset(pp.Peripheral):
+    REGIONS = (pp.MMIORegion('n', 0x10),)
+
+
+class Many(pp.Peripheral):
+    def __init__(self, count):
+        self.REGIONS = tuple(pp.MMIORegion(f'r{i}', 0x100)
+                             for i in range(count))
+
+    def reset(self, kind):
+        pass
+
+
+# --- Machine scenarios, each in a child process ----------------------------
+
+@machine
+def test_read_write_and_out_of_bounds():
+    # The stored verify of U27: read and write registers through a
+    # Python peripheral; an out-of-bounds access returns a typed error.
+    out = run_child(r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    regs = pb.Regs(start=0x1234)
+    dev = m.add_peripheral(regs, name='regs0', base=pb.BASE)
+    out['dev'] = [dev.path, dev.type, len(dev.mmio), dev.peripheral is regs]
+    out['mmio'] = [dev.mmio[0].mapped, dev.mmio[0].addr, dev.mmio[0].size]
+    out['read0'] = read(m, pb.BASE, 4)
+    out['write4'] = write(m, pb.BASE + 4, b'\x78\x56\x34\x12')
+    out['regs'] = list(regs.regs)
+    out['read4'] = read(m, pb.BASE + 4, 4)
+    # not a register: the model's own decode error
+    out['read_2'] = read(m, pb.BASE + 2, 2)
+    regs.calls.clear()
+    # out of bounds: the core rounds a 1-byte access at the last byte
+    # up to impl.min (4) at the same offset; the shim's bounds check
+    # refuses it without calling Python (MEMTX_DECODE_ERROR)
+    narrow = pb.Pattern(pb.pattern('narrow', valid=(1, 4), impl=(4, 4)))
+    ndev = m.add_peripheral(narrow, name='narrow0', base=pb.BASE + 0x1000)
+    out['oob_round'] = read(m, pb.BASE + 0x100f, 1)
+    out['in_round'] = read(m, pb.BASE + 0x100c, 1)
+    out['narrow_calls'] = narrow.calls
+    # straight to the region (no flat view): offsets past the end and
+    # an offset whose end wraps 2**64
+    wide = pb.Pattern(pb.pattern('wide', unaligned=True))
+    wdev = m.add_peripheral(wide, name='wide0')
+    ext = m._ext
+    out['disp_ok'] = ext._peripheral_dispatch(wdev.handle, 0, 0x8, 8, False)
+    out['disp_end'] = ext._peripheral_dispatch(wdev.handle, 0, 0xe, 4, False)
+    out['disp_past'] = ext._peripheral_dispatch(wdev.handle, 0, 0x10, 1,
+                                                True, 0xff)
+    out['disp_wrap'] = ext._peripheral_dispatch(wdev.handle, 0,
+                                                (1 << 64) - 4, 8, False)
+    out['disp_bad'] = [outcome(ext._peripheral_dispatch, wdev.handle, 1, 0,
+                               4, False),
+                       outcome(ext._peripheral_dispatch, wdev.handle, 0, 0,
+                               3, False)]
+    out['wide_calls'] = wide.calls
+    out['flags'] = ext._peripheral_flags(dev.handle)
+    out['regs_calls'] = list(regs.calls)
+
+
+m = Machine.local(target, build)
+# after machine-ready, the same path
+out['ready_read'] = read(m, pb.BASE + 4, 4)
+out['ready_unmapped'] = read(m, pb.BASE + 0x10, 4)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['dev'] == ['/machine/regs0', 'pyqemu-peripheral', 1, True]
+    assert out['mmio'] == [True, 0x4000_0000, 0x10]
+    assert out['read0'] == '34120000'
+    assert out['write4'] == 'ok'
+    assert out['regs'] == [0x1234, 0x12345678, 0, 0]
+    assert out['read4'] == '78563412'
+    assert out['read_2'] == ['MemoryAccessError', 2]
+    assert out['oob_round'] == ['MemoryAccessError', 2]
+    # rounded up to 4 bytes at 0xc; the low byte of the LE value
+    assert out['in_round'] == '50'
+    assert out['narrow_calls'] == [['r', 0, 0xc, 4]]
+    assert out['disp_ok'] == [0, 0x11223344 + 8]
+    assert out['disp_end'] == [2, 0]
+    assert out['disp_past'] == [2, 0xff]
+    assert out['disp_wrap'] == [2, 0]
+    assert out['disp_bad'] == ['QEMUError', 'QEMUError']
+    assert out['wide_calls'] == [['r', 0, 8, 8]]
+    assert out['flags'] == {'bound': True, 'regions': True, 'ready': True,
+                            'released': False}
+    assert out['regs_calls'] == []
+    assert out['ready_read'] == '78563412'
+    assert out['ready_unmapped'] == ['MemoryAccessError', 2]
+
+
+@machine
+def test_vcpu_access():
+    # A guest load and store reach the peripheral on the vCPU thread,
+    # with the BQL held and the GIL taken by the trampoline while run()
+    # released it; the guest then powers the machine off.
+    out = run_child(r'''
+import threading
+regs = pb.Regs(start=0xcafe)
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE, **{'psci-conduit': pb.PSCI_CONDUIT_HVC})
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, pb.VCPU_PROGRAM)
+    m.add_peripheral(regs, name='regs0', base=pb.BASE)
+
+
+m = Machine.local(target, build)
+out['status'] = m.run()
+out['calls'] = regs.calls
+out['regs'] = regs.regs
+out['vcpu_thread'] = (len(regs.threads) == 1 and
+                      threading.get_ident() not in regs.threads)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['status'] == 0
+    assert out['calls'] == [['r', 0, 0, 4], ['w', 0, 4, 4, 0xcafe]]
+    assert out['regs'] == [0xcafe, 0xcafe, 0, 0]
+    assert out['vcpu_thread'] is True
+
+
+@machine
+def test_split_round_and_valid_sizes():
+    out = run_child(r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    # valid 1..8, impl 1..4: an 8-byte access is split into two 4-byte
+    # callbacks, low half first (little-endian)
+    split = pb.Pattern(pb.pattern('split', valid=(1, 8), impl=(1, 4)))
+    m.add_peripheral(split, base=pb.BASE)
+    out['split_read'] = read(m, pb.BASE, 8)
+    out['split_write'] = write(m, pb.BASE, bytes(range(1, 9)))
+    out['split_calls'] = split.calls
+    # impl 4..4: a 1- or 2-byte access is rounded up to 4 bytes
+    rnd = pb.Pattern(pb.pattern('round', valid=(1, 8), impl=(4, 4)))
+    m.add_peripheral(rnd, base=pb.BASE + 0x1000)
+    out['round_read'] = read(m, pb.BASE + 0x1000, 2)
+    out['round_write'] = write(m, pb.BASE + 0x1004, b'\xab')
+    out['round_calls'] = rnd.calls
+    # valid 4..4: other sizes are decode errors of the core, unaligned
+    # accesses too; the model is not called
+    strict = pb.Pattern(pb.pattern('strict', valid=(4, 4), impl=(4, 4)))
+    m.add_peripheral(strict, base=pb.BASE + 0x2000)
+    out['strict_1'] = read(m, pb.BASE + 0x2000, 1)
+    out['strict_unaligned'] = read(m, pb.BASE + 0x2002, 4)
+    out['strict_4'] = read(m, pb.BASE + 0x2004, 4)
+    out['strict_calls'] = strict.calls
+    out['attrs'] = [strict.attrs[0].unspecified, strict.attrs[0].secure,
+                    type(strict.attrs[0]).__name__]
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['split_read'] == '4433221148332211'
+    assert out['split_write'] == 'ok'
+    assert out['split_calls'] == [['r', 0, 0, 4], ['r', 0, 4, 4],
+                                  ['w', 0, 0, 4, 0x04030201],
+                                  ['w', 0, 4, 4, 0x08070605]]
+    assert out['round_read'] == '4433'
+    assert out['round_write'] == 'ok'
+    assert out['round_calls'] == [['r', 0, 0, 4], ['w', 0, 4, 4, 0xab]]
+    assert out['strict_1'] == ['MemoryAccessError', 2]
+    assert out['strict_unaligned'] == ['MemoryAccessError', 2]
+    assert out['strict_4'] == '48332211'
+    assert out['strict_calls'] == [['r', 0, 4, 4]]
+    assert out['attrs'] == [True, False, 'Attrs']
+
+
+@machine
+def test_endianness():
+    out = run_child(r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    p = pb.Pattern(pb.pattern('le', valid=(4, 4), impl=(4, 4)),
+                   pb.pattern('be', endian=Endian.BIG, valid=(4, 4),
+                              impl=(4, 4)),
+                   pb.pattern('be2', endian=Endian.BIG, valid=(1, 8),
+                              impl=(1, 2)))
+    dev = m.add_peripheral(p, base=pb.BASE)
+    dev.mmio[1].map(pb.BASE + 0x100)
+    dev.mmio[2].map(pb.BASE + 0x200)
+    out['le'] = read(m, pb.BASE, 4)
+    out['be'] = read(m, pb.BASE + 0x100, 4)
+    out['le_w'] = write(m, pb.BASE, b'\x01\x02\x03\x04')
+    out['be_w'] = write(m, pb.BASE + 0x100, b'\x01\x02\x03\x04')
+    # a big-endian 4-byte access split into 2-byte halves: the high
+    # half is at the lower offset
+    p.calls.clear()
+    out['be_split'] = write(m, pb.BASE + 0x200, b'\x01\x02\x03\x04')
+    out['calls'] = p.calls
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['le'] == '44332211'
+    assert out['be'] == '11223344'
+    assert out['le_w'] == out['be_w'] == 'ok'
+    assert out['be_split'] == 'ok'
+    assert out['calls'] == [['w', 2, 0, 2, 0x0102], ['w', 2, 2, 2, 0x0304]]
+
+
+@machine
+def test_overlap_and_priority():
+    out = run_child(r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    m.add_peripheral(pb.Value(0xaaaaaaaa), name='low', base=pb.BASE)
+    # refused before the device exists
+    before = peripherals(m)
+    out['overlap_base'] = outcome(m.add_peripheral, pb.Value(1),
+                                  base=pb.BASE + 8)
+    out['no_new_device'] = peripherals(m) == before
+    high = m.add_peripheral(pb.Value(0xbbbbbbbb), name='high')
+    out['overlap_map'] = outcome(high.mmio[0].map, pb.BASE + 8)
+    high.mmio[0].map(pb.BASE + 8, priority=1)
+    out['low_only'] = read(m, pb.BASE, 4)
+    out['high_wins'] = read(m, pb.BASE + 8, 4)
+    out['high_tail'] = read(m, pb.BASE + 0x14, 4)
+    under = m.add_peripheral(pb.Value(0xcccccccc), name='under')
+    under.mmio[0].map(pb.BASE + 4, priority=-1)
+    out['under_loses'] = read(m, pb.BASE + 4, 4)
+    out['bad_priority'] = [outcome(under.mmio[0].map, 0, priority=1 << 31),
+                           outcome(under.mmio[0].map, 0, priority='1'),
+                           outcome(m.add_peripheral, pb.Value(1),
+                                   priority=1)]
+    out['peripherals'] = peripherals(m)
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['overlap_base'] == 'ValueError'
+    assert out['no_new_device'] is True
+    assert out['overlap_map'] == 'ValueError'
+    assert out['low_only'] == 'aaaaaaaa'
+    assert out['high_wins'] == 'bbbbbbbb'
+    assert out['high_tail'] == 'bbbbbbbb'
+    assert out['under_loses'] == 'aaaaaaaa'
+    assert out['bad_priority'] == ['ValueError', 'TypeError', 'ValueError']
+    assert out['peripherals'] == ['/machine/low', '/machine/high',
+                                  '/machine/under']
+
+
+@machine
+def test_errors_and_clamping():
+    out = run_child(r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    err = pb.Raising()
+    dev = m.add_peripheral(err, name='err', base=pb.BASE)
+    out['reads'] = [read(m, pb.BASE + 8 * n, 4)
+                    for n in range(len(pb.Raising.ACTIONS))]
+    out['writes'] = [write(m, pb.BASE + 8 * n, b'\0\0\0\0')
+                     for n in range(4)]
+    out['binding'] = [dev._binding.errors, dev._binding.last_error]
+    m.add_peripheral(pb.Split(), name='split', base=pb.BASE + 0x1000)
+    out['ored'] = read(m, pb.BASE + 0x1000, 8)
+    m.add_peripheral(pb.Default(), name='default', base=pb.BASE + 0x2000)
+    out['default'] = [read(m, pb.BASE + 0x2000, 4),
+                      write(m, pb.BASE + 0x2000, b'\0\0\0\0')]
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    err = ['MemoryAccessError', 1]
+    assert out['reads'] == [
+        '5a5a5a5a',                          # ok
+        err,                                 # PeripheralBusError
+        ['MemoryAccessError', 2],            # PeripheralDecodeError
+        ['MemoryAccessError', 4],            # PeripheralAccessDenied
+        err,                                 # result 0 -> MEMTX_ERROR
+        ['MemoryAccessError', 6],            # result 6 kept
+        err,                                 # result 99 -> MEMTX_ERROR
+        err,                                 # result 'x' -> MEMTX_ERROR
+        err,                                 # result True -> MEMTX_ERROR
+        err,                                 # ValueError
+        err,                                 # SystemExit (BaseException)
+        err,                                 # 'not an int'
+        err,                                 # None
+        err,                                 # True (a bool is not an int)
+        'ffffffff',                          # -1, masked
+        '00000000',                          # 1 << 70, masked
+    ]
+    assert out['writes'] == ['ok', err, ['MemoryAccessError', 2],
+                             ['MemoryAccessError', 4]]
+    # ValueError, SystemExit and the three bad return values of read()
+    assert out['binding'][0] == 5
+    assert out['binding'][1] == 'read: TypeError: read() returned bool, ' \
+                                'not an int'
+    assert out['_stderr'].count('pyqemu: peripheral Raising read: '
+                                'ValueError: model bug') == 1
+    assert out['ored'] == ['MemoryAccessError', 1 | 4]
+    assert out['default'] == [['MemoryAccessError', 2],
+                              ['MemoryAccessError', 2]]
+
+
+@machine
+def test_contained_mapping():
+    # U226: a mapping into a container is tracked, refused twice,
+    # unmapped by its container's path, and removed by destroy().
+    out = run_child(r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ram = m.add_ram('sram', 0x2000_0000, 0x1_0000)
+    m.memory.write(0x2000_0100, b'\xee' * 4)
+    p = pb.Value(0x12345678)
+    dev = m.add_peripheral(p, name='inram', base=0x100, container=ram)
+    mm = dev.mmio[0]
+    out['info'] = [mm.mapped, mm.addr, mm.contained, mm.container]
+    out['read'] = read(m, 0x2000_0100, 4)
+    out['remap'] = [outcome(mm.map, 0x200, container=ram),
+                    outcome(mm.map, pb.BASE)]
+    other = m.add_peripheral(pb.Value(0x99), name='other')
+    out['overlap_in'] = outcome(other.mmio[0].map, 0x108, container=ram)
+    out['too_big'] = outcome(other.mmio[0].map, 0xfff8, container=ram)
+    other.mmio[0].map(0x108, priority=2, container=ram)
+    out['other_wins'] = read(m, 0x2000_0108, 4)
+    other.mmio[0].unmap()
+    out['unmapped'] = [other.mmio[0].contained, read(m, 0x2000_0108, 4),
+                       outcome(other.mmio[0].unmap)]
+    # the system memory as container is the sysbus path
+    other.mmio[0].map(pb.BASE, container=m.memory)
+    out['sysmem'] = [other.mmio[0].mapped, other.mmio[0].addr]
+    other.mmio[0].unmap()
+    out['sysmem_unmapped'] = other.mmio[0].contained
+    # the region inside itself, and a mapping made behind the wrapper
+    ext = m._ext
+    own_region = other.path + '/v[0]'
+    out['cycle'] = outcome(ext._mmio_map_in, other.handle, 0, own_region, 0)
+    ext._mmio_map_in(other.handle, 0, ram.path, 0x400)
+    out['destroy_foreign'] = outcome(other.destroy)
+    ext._mmio_unmap_in(other.handle, 0, ram.path)
+    # a stock sysbus device in the container
+    uart = Device('pl011')
+    m.attach(uart, name='uart0')
+    uart.mmio[0].map(0x1000, container=ram)
+    out['uart'] = [uart.mmio[0].container, read(m, 0x2000_1fe0, 4)]
+    uart.destroy()
+    out['uart_gone'] = read(m, 0x2000_1fe0, 4)
+    # destroy unmaps the contained region and releases the peripheral
+    ref = weakref.ref(p)
+    del p
+    binding = dev._binding
+    dev.destroy()
+    out['destroyed'] = [ref() is None, binding.released,
+                        read(m, 0x2000_0100, 4)]
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['info'] == [False, None, True, '/machine/sram[0]']
+    assert out['read'] == '78563412'
+    assert out['remap'] == ['ValueError', 'ValueError']
+    assert out['overlap_in'] == 'ValueError'
+    assert out['too_big'] == 'ValueError'
+    assert out['other_wins'] == '99000000'
+    # the peripheral at 0x100 shows through again
+    assert out['unmapped'] == [False, '78563412', 'ValueError']
+    assert out['sysmem'] == [True, 0x4000_0000]
+    assert out['sysmem_unmapped'] is False
+    assert out['cycle'] == 'ValueError'
+    assert out['destroy_foreign'] == 'RuntimeError'
+    # PL011 PeriphID0 is 0x11
+    assert out['uart'] == ['/machine/sram[0]', '11000000']
+    assert out['uart_gone'] == '00000000'
+    assert out['destroyed'] == [True, True, 'eeeeeeee']
+
+
+@machine
+def test_add_peripheral_failure_cleanup():
+    # A failed add_peripheral() leaves no device, no binding holding the
+    # peripheral, and a reusable name: an alias container and a taken
+    # name are refused before the device is created; a failure after
+    # the bind (attach) or after the attach (map) removes the device.
+    out = run_child(r'''
+import gc
+
+
+def gone(ref):
+    gc.collect()
+    return ref() is None
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    flash = Device('cfi.pflash02', name='flash', width=4, mappings=2,
+                   **{'sector-length': 0x1000, 'num-blocks': 1})
+    m.attach(flash, name='flash')
+    alias = Region(m, flash.path + '/pflash-alias[0]')
+    out['alias'] = m._ext.memory_region_info(alias.path)['alias']
+    before = peripherals(m)
+    # alias container: refused before the device exists
+    p = pb.Value(1)
+    ref = weakref.ref(p)
+    out['alias_base'] = outcome(m.add_peripheral, p, name='p0', base=0,
+                                container=alias)
+    del p
+    out['alias_clean'] = [peripherals(m) == before, gone(ref)]
+    # the name is free
+    p0 = m.add_peripheral(pb.Value(2), name='p0', base=pb.BASE)
+    out['alias_map'] = outcome(p0.mmio[0].unmap)
+    out['alias_direct'] = outcome(p0.mmio[0].map, 0, container=alias)
+    # a taken name: refused before the device exists
+    before = peripherals(m)
+    p = pb.Value(3)
+    ref = weakref.ref(p)
+    out['dup_name'] = outcome(m.add_peripheral, p, name='p0')
+    out['dup_prop'] = outcome(m.add_peripheral, p, name='dump-guest-core')
+    del p
+    out['dup_clean'] = [peripherals(m) == before, gone(ref)]
+    # a failure after the bind, in attach: the never-realized device is
+    # unbound, so the peripheral is released
+    real_attach = Machine.attach
+
+    def failing_attach(self, dev, bus=None, name=None):
+        raise ValueError('injected attach failure')
+
+    Machine.attach = failing_attach
+    p = pb.Value(4)
+    ref = weakref.ref(p)
+    try:
+        out['attach_fail'] = outcome(m.add_peripheral, p, name='p1')
+    finally:
+        Machine.attach = real_attach
+    del p
+    out['attach_clean'] = [peripherals(m) == before, gone(ref)]
+    # a failure after the attach, in map: the device is destroyed
+    real_map = MMIO.map
+
+    def failing_map(self, *args, **kwargs):
+        raise RuntimeError('injected map failure')
+
+    MMIO.map = failing_map
+    p = pb.Value(5)
+    ref = weakref.ref(p)
+    try:
+        out['map_fail'] = outcome(m.add_peripheral, p, name='p1',
+                                  base=pb.BASE + 0x1000)
+    finally:
+        MMIO.map = real_map
+    del p
+    out['map_clean'] = [peripherals(m) == before, gone(ref),
+                        read(m, pb.BASE + 0x1000, 4)]
+    # the name and the address are free
+    p1 = m.add_peripheral(pb.Value(6), name='p1', base=pb.BASE + 0x1000)
+    out['reuse'] = [p1.path, read(m, pb.BASE + 0x1000, 4)]
+    out['raw_unbind'] = outcome(m._ext._peripheral_unbind, p1.handle)
+
+
+m = Machine.local(target, build)
+out['phase'] = m.phase
+m.close()
+print(json.dumps(out))
+''')
+    assert out['alias'] is True
+    assert out['alias_base'] == 'ValueError'
+    assert out['alias_clean'] == [True, True]
+    assert out['alias_map'] == 'ok'
+    assert out['alias_direct'] == 'ValueError'
+    assert out['dup_name'] == 'ValueError'
+    assert out['dup_prop'] == 'ValueError'
+    assert out['dup_clean'] == [True, True]
+    assert out['attach_fail'] == 'ValueError'
+    assert out['attach_clean'] == [True, True]
+    assert out['map_fail'] == 'RuntimeError'
+    assert out['map_clean'] == [True, True, ['MemoryAccessError', 2]]
+    assert out['reuse'] == ['/machine/p1', '06000000']
+    # a realized peripheral is released by its unrealize, not unbound
+    assert out['raw_unbind'] == 'QEMUError'
+    assert out['phase'] == 'ready'
+
+
+@machine
+def test_region_count_and_binding_rules():
+    # U231: more than 32 regions is refused before C; 32 work.  An
+    # unbound pyqemu-peripheral fails its realize (D26).
+    out = run_child(r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    before = peripherals(m)
+    out['too_many'] = outcome(m.add_peripheral, pb.Many(33))
+    out['no_reset'] = outcome(m.add_peripheral, pb.NoReset())
+    out['not_peripheral'] = outcome(m.add_peripheral, object())
+    out['base_no_region'] = outcome(m.add_peripheral, pb.Many(0), base=0)
+    out['bad_name'] = outcome(m.add_peripheral, pb.Many(1), name='a/b')
+    out['no_new_device'] = peripherals(m) == before
+    dev = m.add_peripheral(pb.Many(32), name='many')
+    out['many'] = [len(dev.mmio), dev.mmio[31].size]
+    dev.mmio[31].map(pb.BASE)
+    out['many_read'] = read(m, pb.BASE, 4)
+    ext = m._ext
+    out['bind_twice'] = outcome(ext._peripheral_bind, dev.handle, pb.Many(1),
+                                [], PeripheralAccessError, Attrs)
+    out['bind_other'] = outcome(ext._peripheral_bind, m.sysbus.handle,
+                                pb.Many(1), [], PeripheralAccessError, Attrs)
+    raw = Device('pyqemu-peripheral')
+    out['bind_native'] = outcome(ext._peripheral_bind, raw.handle,
+                                 pb.Many(1),
+                                 [('r', 16, 0, 1, 8, False, 1, 8, False)],
+                                 PeripheralAccessError, Attrs)
+    out['bind_33'] = outcome(ext._peripheral_bind, raw.handle, pb.Many(1),
+                             [('r', 16, 2, 1, 8, False, 1, 8, False)] * 33,
+                             PeripheralAccessError, Attrs)
+    out['bind_c_check'] = outcome(ext._peripheral_bind, raw.handle,
+                                  pb.Many(1),
+                                  [('r', 16, 2, 3, 8, False, 1, 8, False)],
+                                  PeripheralAccessError, Attrs)
+    out['raw_flags'] = ext._peripheral_flags(raw.handle)
+    try:
+        m.attach(raw, name='raw')
+        out['unbound'] = 'ok'
+    except Exception as e:
+        out['unbound'] = [type(e).__name__, str(e)]
+
+
+try:
+    Machine.local(target, build)
+    out['result'] = 'ok'
+except Exception as e:
+    out['result'] = [type(e).__name__, type(e.__cause__).__name__]
+print(json.dumps(out))
+''')
+    assert out['too_many'] == 'ValueError'
+    assert out['no_reset'] == 'ValueError'
+    assert out['not_peripheral'] == 'TypeError'
+    assert out['base_no_region'] == 'ValueError'
+    assert out['bad_name'] == 'ValueError'
+    assert out['no_new_device'] is True
+    assert out['many'] == [32, 0x100]
+    # Many.read returns the region index
+    assert out['many_read'] == '1f000000'
+    assert out['bind_twice'] == 'ValueError'
+    assert out['bind_other'] == 'TypeError'
+    assert out['bind_native'] == 'ValueError'
+    assert out['bind_33'] == 'ValueError'
+    assert out['bind_c_check'] == 'QEMUError'
+    assert out['raw_flags'] == {'bound': False, 'regions': False,
+                                'ready': False, 'released': False}
+    assert out['unbound'][0] == 'RealizeError'
+    assert 'no Python peripheral is bound' in out['unbound'][1]
+    assert out['result'] == ['ConstructionError', 'RealizeError']
+
+
+# --- Without pytest (the meson suite) --------------------------------------
+
+def main():
+    global PKGDIR, MODULE  # pylint: disable=global-statement
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pkgdir', default=PKGDIR)
+    parser.add_argument('--module', default=MODULE)
+    args = parser.parse_args()
+    PKGDIR, MODULE = args.pkgdir, args.module
+    reason = _skip_reason()
+    tests = [(name, fn) for name, fn in sorted(globals().items())
+             if name.startswith('test_') and callable(fn)]
+    failed = 0
+    ran = 0
+    for name, fn in tests:
+        if getattr(fn, 'machine', False) and reason:
+            print(f'SKIP {name}: {reason}')
+            continue
+        try:
+            fn()
+            ran += 1
+            print(f'PASS {name}')
+        except Exception:  # pylint: disable=broad-except
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+    if failed:
+        return 1
+    return 77 if reason else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

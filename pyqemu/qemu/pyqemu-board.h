@@ -58,6 +58,13 @@ void pyqemu_board_error(Error **errp, const char *msg);
 bool pyqemu_board_overlap(uint64_t base, uint64_t size, const char **name);
 
 /*
+ * pyqemu_board_overlap() for the subregions of @container instead of
+ * the system memory: [@base, @base + @size) is relative to @container.
+ */
+bool pyqemu_board_overlap_in(MemoryRegion *container, uint64_t base,
+                             uint64_t size, const char **name);
+
+/*
  * Allocate a RAM region of @size bytes named @name, owned by @ms, and
  * map it at @base in the system memory.  Only inside the machine's
  * init (the construction hook), with the BQL held.  The region is

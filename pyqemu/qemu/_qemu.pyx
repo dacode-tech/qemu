@@ -117,6 +117,16 @@ qdev_realize() that unparents it) loses the bus's reference through
 call_rcu(), so its reference count drops by one only once the RCU
 thread ran, which needs the BQL: while the caller keeps the BQL, the
 count stays one higher (_drain_call_rcu() waits for it, for tests).
+
+Python peripherals (U27), for pyqemu.board: _peripheral_bind() binds a
+Python object to an unrealized pyqemu-peripheral device (the fork's
+generic sysbus type, pyqemu-peripheral.c), whose realize initializes
+one MMIO region per spec; a guest access calls the object's read/write
+through the trampolines below, which catch every Python exception and
+return a MemTxResult.  _mmio_map_in()/_mmio_unmap_in() and
+memory_region_overlap_in() map a sysbus device's MMIO region into a
+container named by its canonical QOM path.  All need the BQL and a
+created machine.
 """
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
@@ -124,6 +134,7 @@ from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
 from libc.string cimport strcmp
 from cpython.mem cimport PyMem_Free, PyMem_Malloc
 from cpython.pystate cimport PyThreadState
+from cpython.ref cimport Py_DECREF, Py_INCREF
 
 from glib.gmem cimport g_free, g_malloc0
 from glib.gslist cimport (GSList, gconstpointer, gint, gpointer,
@@ -176,6 +187,58 @@ cdef extern from "pyqemu-board.h":
                                               uint64_t base, uint64_t size,
                                               Error **errp)
     memory.MemoryRegion *pyqemu_board_ram(MachineState *ms)
+    c_bool pyqemu_board_overlap_in(memory.MemoryRegion *container,
+                                   uint64_t base, uint64_t size,
+                                   const char **name)
+
+# The pyqemu-peripheral device type and its MemoryRegion bridge (U27),
+# from the shared core (pyqemu-peripheral.c).  hwaddr and MemTxResult
+# are uint64_t and uint32_t.
+cdef extern from "pyqemu-peripheral.h":
+    ctypedef struct PyqemuMemAttrs:
+        c_bool secure
+        unsigned space
+        c_bool user
+        c_bool memory
+        c_bool debug
+        unsigned requester_id
+        unsigned pid
+        unsigned address_type
+        c_bool unspecified
+    ctypedef struct PyqemuPeripheralOps:
+        uint32_t (*read)(void *opaque, unsigned region, uint64_t addr,
+                         unsigned size, const PyqemuMemAttrs *attrs,
+                         uint64_t *data) noexcept
+        uint32_t (*write)(void *opaque, unsigned region, uint64_t addr,
+                          uint64_t data, unsigned size,
+                          const PyqemuMemAttrs *attrs) noexcept
+        void (*release)(void *opaque) noexcept
+    ctypedef struct PyqemuRegionSpec:
+        const char *name
+        uint64_t size
+        int endianness
+        unsigned valid_min
+        unsigned valid_max
+        c_bool valid_unaligned
+        unsigned impl_min
+        unsigned impl_max
+        c_bool impl_unaligned
+    enum:
+        PYQEMU_PERIPHERAL_BOUND
+        PYQEMU_PERIPHERAL_REGIONS
+        PYQEMU_PERIPHERAL_READY
+        PYQEMU_PERIPHERAL_RELEASED
+    c_bool pyqemu_peripheral_bind(qdev.DeviceState *dev,
+                                  const PyqemuPeripheralOps *ops,
+                                  void *opaque,
+                                  const PyqemuRegionSpec *specs, unsigned n,
+                                  Error **errp)
+    c_bool pyqemu_peripheral_unbind(qdev.DeviceState *dev, Error **errp)
+    int pyqemu_peripheral_flags(qdev.DeviceState *dev)
+    c_bool pyqemu_peripheral_dispatch(qdev.DeviceState *dev, unsigned n,
+                                      uint64_t addr, unsigned size,
+                                      c_bool is_write, uint64_t *data,
+                                      uint32_t *result, Error **errp)
 
 # Hand-declared: the generated QAPI headers and glib's string functions
 # are not in the generated trees.
@@ -197,6 +260,14 @@ cdef extern from "exec/memattrs.h":
     memory.MemTxAttrs MEMTXATTRS_UNSPECIFIED
     enum:
         MEMTX_OK
+        MEMTX_ERROR
+        MEMTX_DECODE_ERROR
+        MEMTX_ACCESS_ERROR
+
+# Hand-declared: hw/core/sysbus.h's macro is not in the generated tree.
+cdef extern from "hw/core/sysbus.h":
+    enum:
+        QDEV_MAX_MMIO
 
 cdef extern from "glib.h":
     char *g_strdup(const char *s)
@@ -1191,7 +1262,9 @@ def sysbus_mmio_info(ObjectHandle dev not None, int n):
     """
     dev's MMIO region n: its size, whether sysbus mapped it in the
     system memory ("mapped") and at which address ("addr", None if it
-    is not), and whether it is in any container ("contained").
+    is not), whether it is in any container ("contained") and that
+    container's canonical QOM path ("container", None if it is in none
+    or the container has no path).
     """
     _check_bql('sysbus_mmio_info()')
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
@@ -1208,6 +1281,8 @@ def sysbus_mmio_info(ObjectHandle dev not None, int n):
         'mapped': mapped,
         'addr': mr.addr if mapped else None,
         'contained': mr.container != NULL,
+        'container': (None if mr.container == NULL
+                      else _region_path_or_none(mr.container)),
     }
 
 
@@ -1489,6 +1564,9 @@ def _run_main_loop():
     ts = PyEval_SaveThread()
     status = qemu_main_loop()
     PyEval_RestoreThread(ts)
+    # Known issue U224, U29's: vm_stop() runs with the GIL held and drops
+    # the BQL while it waits for the vCPUs, so a vCPU inside a Python
+    # peripheral callback (BQL held, waiting for the GIL) deadlocks it.
     runstate.vm_stop(<runstate.RunState>RUN_STATE_SHUTDOWN)
     return status
 
@@ -1501,6 +1579,17 @@ cdef memory.MemoryRegion *_region(str path) except NULL:
     if o == NULL:
         raise KeyError(f'no memory region at {path!r}')
     return <memory.MemoryRegion *>o
+
+
+cdef object _region_path_or_none(memory.MemoryRegion *mr):
+    """mr's canonical QOM path, or None if it is not in the QOM tree."""
+    cdef char *path = qom.object_get_canonical_path(<qom.Object *>mr)
+    if path == NULL:
+        return None
+    try:
+        return path.decode()
+    finally:
+        g_free(path)
 
 
 cdef str _region_path(memory.MemoryRegion *mr):
@@ -1536,8 +1625,9 @@ def memory_region_ref(str path):
 
 def memory_region_info(str path):
     """
-    The region at path: name, size, whether it is RAM, its address in
-    its container and the container's path (None if it is not mapped).
+    The region at path: name, size, whether it is RAM, whether it is an
+    alias, its address in its container and the container's path (None
+    if it is not mapped).
     """
     _check_bql('memory_region_info()')
     cdef memory.MemoryRegion *mr = _region(path)
@@ -1545,6 +1635,7 @@ def memory_region_info(str path):
         'name': memory.memory_region_name(mr).decode(),
         'size': memory.memory_region_size(mr),
         'ram': mr.ram,
+        'alias': mr.alias != NULL,
         'addr': mr.addr,
         'container': (None if mr.container == NULL
                       else _region_path(mr.container)),
@@ -1565,6 +1656,86 @@ def memory_region_overlap(uint64_t base, uint64_t size):
     if not pyqemu_board_overlap(base, size, &name):
         return None
     return '' if name == NULL else name.decode()
+
+
+def memory_region_overlap_in(str container, uint64_t base, uint64_t size):
+    """
+    memory_region_overlap() inside the region at the canonical QOM path
+    container (base is relative to it): None, or the name of the first
+    enabled subregion that overlaps [base, base + size).
+    """
+    _check_machine('memory_region_overlap_in()')
+    if size == 0 or base + size - 1 < base:
+        raise ValueError(f'empty or wrapping range {base:#x}+{size:#x}')
+    cdef memory.MemoryRegion *c = _region(container)
+    cdef const char *name = NULL
+    if not pyqemu_board_overlap_in(c, base, size, &name):
+        return None
+    return '' if name == NULL else name.decode()
+
+
+def _mmio_map_in(ObjectHandle dev not None, int n, str container,
+                 uint64_t addr, priority=None):
+    """
+    Add dev's MMIO region n to the region at the canonical QOM path
+    container at offset addr (memory_region_add_subregion(), or
+    _overlap() with priority).  ValueError if the region is in a
+    container already (memory_region_add_subregion() asserts that), the
+    container is the system memory (sysbus_mmio_map() is the path for
+    it), an alias (whose subregions are not rendered) or inside the
+    region itself.
+    """
+    _check_machine('_mmio_map_in()')
+    cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
+    cdef memory.MemoryRegion *mr
+    cdef memory.MemoryRegion *c
+    cdef memory.MemoryRegion *up
+    cdef int prio = 0
+    if n < 0 or not sysbus.sysbus_has_mmio(s, n):
+        raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
+    if priority is not None:
+        prio = priority
+    mr = <memory.MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    if mr.container != NULL:
+        raise ValueError(f'MMIO region {n} of {object_get_typename(dev)} '
+                         f'is in a container already')
+    c = _region(container)
+    if c == <memory.MemoryRegion *>address_spaces.get_system_memory():
+        raise ValueError('the container is the system memory; use '
+                         'sysbus_mmio_map()')
+    if c.alias != NULL:
+        raise ValueError(f'the container {container} is an alias')
+    up = c
+    while up != NULL:
+        if up == mr:
+            raise ValueError(f'the container {container} is inside MMIO '
+                             f'region {n} of {object_get_typename(dev)}')
+        up = up.container
+    if priority is None:
+        memory.memory_region_add_subregion(c, addr, mr)
+    else:
+        memory.memory_region_add_subregion_overlap(c, addr, mr, prio)
+
+
+def _mmio_unmap_in(ObjectHandle dev not None, int n, str container):
+    """
+    Remove dev's MMIO region n from the region at the canonical QOM path
+    container, if it is in it (memory_region_del_subregion()); whether
+    it was.  A container that no longer resolves contains nothing.
+    """
+    _check_machine('_mmio_unmap_in()')
+    cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
+    cdef memory.MemoryRegion *mr
+    cdef qom.Object *o
+    if n < 0 or not sysbus.sysbus_has_mmio(s, n):
+        raise IndexError(f'{object_get_typename(dev)} has no MMIO region {n}')
+    mr = <memory.MemoryRegion *>sysbus.sysbus_mmio_get_region(s, n)
+    o = qom.object_resolve_path_type(container.encode(), TYPE_MEMORY_REGION,
+                                     NULL)
+    if o == NULL or mr.container != <memory.MemoryRegion *>o:
+        return False
+    memory.memory_region_del_subregion(<memory.MemoryRegion *>o, mr)
+    return True
 
 
 cdef MachineState *_get_board(ObjectHandle machine) except NULL:
@@ -1637,6 +1808,283 @@ def address_space_write(uint64_t addr, data):
     return memory.address_space_write(
         <memory.AddressSpace *>&address_spaces.address_space_memory,
         addr, MEMTXATTRS_UNSPECIFIED, p, size)
+
+
+# --- Python peripherals: the MemoryRegion bridge (U27) --------------------
+#
+# The callback table of the pyqemu-peripheral device type (pyqemu-
+# peripheral.c), which has no CPython call itself (D11): this is the
+# only place where a Python exception of a peripheral callback is
+# caught.  The device holds one reference to a _PeripheralBinding,
+# given by _peripheral_bind() and dropped by _pp_release_cb() exactly
+# once, from the device's unrealize; the binding holds the Python
+# peripheral.  _peripheral_unbind() drops it for a device that was never
+# realized.  A binding still held when the device is finalized is leaked,
+# not released (U27; the finalize release is U28's, U228), and so is the
+# binding of a peripheral still realized at close(): qemu_cleanup() does
+# not unrealize devices (U229, U28).
+#
+# The trampolines run with the BQL held, which the shim checks before it
+# calls them: on the thread that built the machine, which holds the GIL
+# already ("with gil" re-enters), or on a vCPU thread while run()
+# released it (lock order BQL, GIL).  They never call QEMU.  The bodies
+# are methods: Cython's code for a try statement in a "with gil"
+# function shadows a local (-Wshadow).
+
+cdef object _UINT64_MASK = (1 << 64) - 1
+
+
+cdef inline uint64_t _size_mask(unsigned size) noexcept nogil:
+    """The mask of a size-byte value, size 1 to 8 (the shim's sizes)."""
+    return (<uint64_t>-1) >> (64 - 8 * size)
+
+
+cdef class _PeripheralBinding:
+    """
+    The binding of one Python peripheral to its pyqemu-peripheral device
+    (private; pyqemu.board's Machine.add_peripheral makes it).  .errors
+    counts the callbacks that failed with an exception other than the
+    peripheral's access error class, .last_error describes the latest;
+    the first is also written to stderr.  .released is set when the
+    device dropped its reference (unrealize); the peripheral is then no
+    longer called or held.
+    """
+    cdef object _impl
+    cdef object _access_error
+    cdef object _attrs
+    cdef readonly int errors
+    cdef readonly object last_error
+    cdef readonly bint released
+
+    def __init__(self):
+        raise TypeError('_PeripheralBinding comes from _peripheral_bind()')
+
+    cdef object _make_attrs(self, const PyqemuMemAttrs *a):
+        return self._attrs(secure=a.secure, space=a.space, user=a.user,
+                           memory=a.memory, debug=a.debug,
+                           requester_id=a.requester_id, pid=a.pid,
+                           address_type=a.address_type,
+                           unspecified=a.unspecified)
+
+    cdef uint32_t _read(self, unsigned region, uint64_t addr, unsigned size,
+                        const PyqemuMemAttrs *a, uint64_t *data) noexcept:
+        try:
+            value = self._impl.read(region, addr, size, self._make_attrs(a))
+            # conversion and masking inside the try: a value that is not
+            # an int must not turn into MEMTX_OK (U232a)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f'read() returned {type(value).__name__}, '
+                                f'not an int')
+            data[0] = (<uint64_t>(value & _UINT64_MASK)) & _size_mask(size)
+            return MEMTX_OK
+        except BaseException as e:
+            return self._failed(e, 'read')
+
+    cdef uint32_t _write(self, unsigned region, uint64_t addr, uint64_t data,
+                         unsigned size, const PyqemuMemAttrs *a) noexcept:
+        try:
+            self._impl.write(region, addr, data, size, self._make_attrs(a))
+            return MEMTX_OK
+        except BaseException as e:
+            return self._failed(e, 'write')
+
+    cdef uint32_t _failed(self, object exc, str where) noexcept:
+        """
+        The MemTxResult of a callback that raised exc: the result of an
+        access error, if it is one of the MEMTX_* bit sets 1..7, else
+        MEMTX_ERROR (U232a); another exception is MEMTX_ERROR, counted
+        and recorded, the first one also written to stderr.
+        """
+        cdef object result
+        try:
+            if isinstance(exc, self._access_error):
+                result = getattr(exc, 'result', None)
+                if (isinstance(result, int) and
+                        not isinstance(result, bool) and
+                        1 <= result <= 7):
+                    return result
+                return MEMTX_ERROR
+            self.errors += 1
+            self.last_error = f'{where}: {type(exc).__name__}: {exc}'
+            if self.errors == 1:
+                sys.stderr.write(f'pyqemu: peripheral '
+                                 f'{type(self._impl).__name__} '
+                                 f'{self.last_error} (MEMTX_ERROR; '
+                                 f'further errors are counted only)\n')
+        except BaseException:
+            pass
+        return MEMTX_ERROR
+
+
+cdef uint32_t _pp_read_cb(void *opaque, unsigned region, uint64_t addr,
+                          unsigned size, const PyqemuMemAttrs *attrs,
+                          uint64_t *data) noexcept with gil:
+    return (<_PeripheralBinding>opaque)._read(region, addr, size, attrs,
+                                              data)
+
+
+cdef uint32_t _pp_write_cb(void *opaque, unsigned region, uint64_t addr,
+                           uint64_t data, unsigned size,
+                           const PyqemuMemAttrs *attrs) noexcept with gil:
+    return (<_PeripheralBinding>opaque)._write(region, addr, data, size,
+                                               attrs)
+
+
+cdef void _pp_release_cb(void *opaque) noexcept with gil:
+    """Drop the device's reference to the binding, and its peripheral."""
+    cdef _PeripheralBinding b = <_PeripheralBinding>opaque
+    b.released = True
+    b._impl = None
+    Py_DECREF(b)
+
+
+# Immutable after the import: one table for every peripheral.
+cdef PyqemuPeripheralOps _pp_ops
+_pp_ops.read = _pp_read_cb
+_pp_ops.write = _pp_write_cb
+_pp_ops.release = _pp_release_cb
+
+# enum device_endian (system/memory.h); the legacy native value is refused
+_ENDIANNESS = {1: 'big', 2: 'little'}
+
+
+def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
+                     attrs):
+    """
+    Bind the Python peripheral impl to the unrealized pyqemu-peripheral
+    dev, before it is realized; the binding (a new _PeripheralBinding).
+    specs are its MMIO regions, each (name, size, endianness, valid_min,
+    valid_max, valid_unaligned, impl_min, impl_max, impl_unaligned),
+    endianness 1 (big) or 2 (little), sizes 1, 2, 4 or 8.  A callback
+    exception that is an access_error instance returns its .result (a
+    MemTxResult, kept if it is 1..7); attrs(secure=..., space=..., ...)
+    makes the attributes object passed to impl.read/impl.write.
+    TypeError, ValueError or OverflowError for a bad argument; QEMUError
+    if the shim refuses.
+    """
+    _check_machine('_peripheral_bind()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef PyqemuRegionSpec *cspecs
+    cdef _PeripheralBinding binding
+    cdef Error *err = NULL
+    cdef bytes bname
+    cdef Py_ssize_t i, n
+    if pyqemu_peripheral_flags(d) < 0:
+        raise TypeError(f'dev must be a pyqemu-peripheral, not '
+                        f'{object_get_typename(dev)}')
+    if d.realized:
+        raise ValueError('dev is realized already')
+    if pyqemu_peripheral_flags(d) & PYQEMU_PERIPHERAL_BOUND:
+        raise ValueError('dev is bound already')
+    if not (isinstance(access_error, type) and
+            issubclass(access_error, BaseException)):
+        raise TypeError('access_error must be an exception class')
+    if not callable(attrs):
+        raise TypeError('attrs must be callable')
+    # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
+    checked = []
+    for spec in specs:
+        checked.append(tuple(spec))
+    specs = checked
+    n = len(specs)
+    if n > QDEV_MAX_MMIO:
+        raise ValueError(f'{n} MMIO regions; at most {QDEV_MAX_MMIO}')
+    names = []
+    for spec in specs:
+        if len(spec) != 9:
+            raise ValueError('a region spec has 9 fields')
+        if not isinstance(spec[0], str) or not spec[0]:
+            raise ValueError('a region needs a name')
+        if spec[2] not in _ENDIANNESS:
+            raise ValueError(f'region {spec[0]}: endianness {spec[2]!r} is '
+                             f'not 1 (big) or 2 (little)')
+        names.append(spec[0].encode())
+    cspecs = <PyqemuRegionSpec *>PyMem_Malloc(
+        (n if n else 1) * sizeof(PyqemuRegionSpec))
+    if cspecs == NULL:
+        raise MemoryError()
+    try:
+        for i in range(n):
+            spec = specs[i]
+            bname = names[i]
+            cspecs[i].name = bname
+            cspecs[i].size = spec[1]
+            cspecs[i].endianness = spec[2]
+            cspecs[i].valid_min = spec[3]
+            cspecs[i].valid_max = spec[4]
+            cspecs[i].valid_unaligned = bool(spec[5])
+            cspecs[i].impl_min = spec[6]
+            cspecs[i].impl_max = spec[7]
+            cspecs[i].impl_unaligned = bool(spec[8])
+        binding = _PeripheralBinding.__new__(_PeripheralBinding)
+        binding._impl = impl
+        binding._access_error = access_error
+        binding._attrs = attrs
+        binding.last_error = None
+        # the device's reference, dropped by _pp_release_cb()
+        Py_INCREF(binding)
+        if not pyqemu_peripheral_bind(d, &_pp_ops, <void *>binding, cspecs,
+                                      n, &err):
+            Py_DECREF(binding)
+            _raise_error(err)
+        return binding
+    finally:
+        PyMem_Free(cspecs)
+
+
+def _peripheral_unbind(ObjectHandle dev not None):
+    """
+    Release the binding of the pyqemu-peripheral dev, which was never
+    realized (a failed add_peripheral), now instead of leaking it at
+    finalize; nothing if it holds none.  QEMUError for a realized one
+    (its unrealize releases), TypeError for another device.
+    """
+    _check_bql('_peripheral_unbind()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef Error *err = NULL
+    if pyqemu_peripheral_flags(d) < 0:
+        raise TypeError(f'{object_get_typename(dev)} is not a '
+                        f'pyqemu-peripheral')
+    if not pyqemu_peripheral_unbind(d, &err):
+        _raise_error(err)
+
+
+def _peripheral_flags(ObjectHandle dev not None):
+    """
+    The bridge state of the pyqemu-peripheral dev: bound, regions
+    (initialized), ready (realized, accesses reach Python), released.
+    """
+    _check_bql('_peripheral_flags()')
+    cdef int flags = pyqemu_peripheral_flags(_get_device(dev))
+    if flags < 0:
+        raise TypeError(f'{object_get_typename(dev)} is not a '
+                        f'pyqemu-peripheral')
+    return {
+        'bound': bool(flags & PYQEMU_PERIPHERAL_BOUND),
+        'regions': bool(flags & PYQEMU_PERIPHERAL_REGIONS),
+        'ready': bool(flags & PYQEMU_PERIPHERAL_READY),
+        'released': bool(flags & PYQEMU_PERIPHERAL_RELEASED),
+    }
+
+
+def _peripheral_dispatch(ObjectHandle dev not None, unsigned int n,
+                         uint64_t addr, unsigned int size, bint is_write,
+                         uint64_t value=0):
+    """
+    For tests: one access of size bytes at offset addr of region n of
+    the realized pyqemu-peripheral dev, dispatched to the region itself
+    (memory_region_dispatch_read/write(), unspecified attributes), so an
+    offset outside the region reaches the shim's bounds check.
+    (MemTxResult, value): the value read, or the value written.
+    """
+    _check_machine('_peripheral_dispatch()')
+    cdef uint64_t data = value
+    cdef uint32_t result = MEMTX_OK
+    cdef Error *err = NULL
+    if not pyqemu_peripheral_dispatch(_get_device(dev), n, addr, size,
+                                      is_write, &data, &result, &err):
+        _raise_error(err)
+    return result, data
 
 
 # --- The pyqemu-board construction driver (U16, private) ------------------
