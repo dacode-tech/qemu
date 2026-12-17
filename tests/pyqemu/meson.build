@@ -198,4 +198,12 @@ if 'qemu-system-arm' in emulators
        depends: emulators['qemu-system-arm'],
        suite: 'pyqemu',
        timeout: 180)
+  # Two-machine isolation (U35): PIDs, fds, runstate, virtual clocks and
+  # guest state of two such machines do not cross.
+  test('pyqemu-isolation-arm', python,
+       args: [files('test_isolation.py'),
+              '--binary', emulators['qemu-system-arm'].full_path()],
+       depends: emulators['qemu-system-arm'],
+       suite: 'pyqemu',
+       timeout: 120)
 endif
