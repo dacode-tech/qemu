@@ -403,6 +403,10 @@ acceptance criterion.
   result declarator is variadic: `void (*getk2())(int, ...)` stays
   `void (*getk2())(int, ...)`, not `getk2(...)` (`qemu:U198`, fork
   `99072c8`; fork test `test_complex_fnptr`). **Met.**
+- A function declared through a function typedef keeps its prototype
+  and `...`: `typedef int vfn_t(int, ...); vfn_t td_v;` emits
+  `int td_v(int, ...)`, not `int td_v()` (`qemu:U210`, fork
+  `3417a70`; fork test `test_typedef_fn`). **Met.**
 - `static inline` functions, macro-expanded helpers (`OBJECT_DECLARE_*`,
   `REGISTER_ARRAY`, autoptr functions) are emitted as ordinary
   prototypes. Whether that is wanted is an open choice (g), not a
