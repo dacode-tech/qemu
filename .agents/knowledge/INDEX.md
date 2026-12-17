@@ -61,6 +61,7 @@
 | [`renode-model`](patterns/renode-model.md) | machine definitions, SVD and Python peripheral reference |
 | [`qemu-esp-wifi-bt`](patterns/qemu-esp-wifi-bt.md) | Espressif Wi-Fi/Bluetooth and host bridging reference |
 | [`qemu-global-state`](patterns/qemu-global-state.md) | U31 mutable globals on the machine path, TI/PT split, isolation |
+| [`interconnect-protocol`](patterns/interconnect-protocol.md) | U36 D6 R2 link protocol: layers, frame and protobuf schema sketch, handshake, ports, time-sync mechanism, topology, failure, security |
 
 ## Workflows
 

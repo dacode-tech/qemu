@@ -173,6 +173,24 @@ per-simulator adapters behind the link abstraction.
 On sign-off: U36 defines the link abstraction and wire protocol; U37
 local link; U38 remote network link; U39 external emulator/Verilog
 bridge; U40 tests and fault injection.
+R2 amendment (user, 2026-12-17, after qemu:U213): the peer-neutral
+wire contract is normative; QEMU's transport primitives are one
+binding, and foreign emulators implementing the contract are
+first-class peers. Variant (b)+(d): a transport-agnostic `Link` API in
+pyqemu as the reference binding, a versioned language-neutral wire
+contract, and adapters (QEMU, direct Python emulator, later
+per-simulator). Encoding P1: a protobuf schema is the normative message
+schema over the minimal frame (`u32 LE` frame length, `u16 LE` header
+length, header, payload) on pluggable transports (loopback, socketpair,
+Unix socket, TCP/TLS, pipe/stdio; QEMU chardev is one binding); gRPC is
+deferred to qemu:U215. Typed port channels (mmio, mem, gpio, irq, uart,
+can, eth) and a CLAIM/GRANT/WAITING time mechanism with the coordinator
+as time master; U45/D5 keep the policy. Topology v0 is a coordinator
+star with relayed data. QEMU-side endpoint: G3 first per D21; U37
+proves the protocol with two Python stub peers first. U101 is decoupled
+to async QMP control; the link does not replace QMP lifecycle control.
+The concrete contract is in
+`.agents/knowledge/patterns/interconnect-protocol.md`.
 
 ## D7 — Wi-Fi/Bluetooth model and host bridging
 Store: qemu:D7
@@ -502,6 +520,18 @@ U162's pointer/three-level/parent-only shapes into that test, updates
 affected U7 goldens (`q_arm_cpu` and any other hit), updates
 `manifest.json` pins and the U7 README pin row, and runs the fork
 suite, full U7 and `ninja pxdgen`. Heavy roster and heavy review.
+
+## D33 — Protobuf runtime/codegen for the D6 P1 link protocol
+Store: qemu:D33
+Signed: 2026-12-17, user
+Resolution: Option 1. Approve the Python `protobuf` runtime plus
+`protoc` codegen for the pyqemu coordinator and tooling. The normative
+`.proto` file comes from the D6 R2 wire contract
+(`.agents/knowledge/patterns/interconnect-protocol.md`); generated
+modules are build outputs and are never hand-edited. The dependency is
+scoped to the pyqemu Python environment, not the QEMU C build.
+On sign-off: U37 records the dependency and its setup, and the note's
+open protobuf-runtime choice is closed by this decision.
 
 Format for a signed decision:
 
