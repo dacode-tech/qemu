@@ -4,10 +4,10 @@ Store: `qemu:U26` · Epic: E6 · Wave W14 · Decisions: D4 (signed
 2026-12-07), D11, D1, D9, D17, D21, D18/D20/D23/D26 · Status: design
 note; section 9 recommendations accepted by the user 2026-12-17
 subject to heavy validation (`qemu:U221`), with findings `U224`-`U233`
-folded into section 10; `qemu:U27` (MemoryRegion bridge) is
-implemented (section 10 implementation notes); `U28`
-(realize/reset/unrealize), `U29` (error and GIL boundary) and `U30`
-(example and test) have no implementation yet.
+folded into section 10; `qemu:U27` (MemoryRegion bridge), `U28`
+(realize/reset/unrealize) and `U29` (error and GIL boundary) are
+implemented (section 10 implementation notes); `U30` (example and
+test) remains design.
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -30,8 +30,9 @@ the heavy validation findings folded into this note.
 `.agents/decisions.md`. **Proposed** bullets are this note's design;
 section 10 records the 2026-12-17 Q1-Q7 resolutions and the heavy
 validation findings `U224`-`U233`, which are folded into the body.
-The U27 MMIO bridge and its tests are implemented (section 10
-implementation notes); the rest of this note is design only.
+The U27 MMIO bridge, the U28 lifecycle and the U29 error/GIL boundary
+and their tests are implemented (section 10 implementation notes); the
+rest of this note is design only.
 
 ## 1. Decision baseline and relation to the high-level API
 
@@ -1225,6 +1226,93 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
   (`accepts`), the callback re-entry guard (U29), U30's example and cost
   baseline.
 
+### U29 implementation notes (2026-12-18)
+
+`qemu:U29` implements the error and GIL boundary in
+`pyqemu/qemu/_qemu.pyx`, `pyqemu/qemu/pyqemu-peripheral.c/.h`,
+`pyqemu/peripheral.py` and `pyqemu/board.py`; tests are
+`tests/pyqemu/test_peripheral.py` (20 scenarios, five new).
+
+- **Trampoline boundary.** `_pp_read_cb`/`_pp_write_cb`/`_pp_realize_cb`/
+  `_pp_reset_cb`/`_pp_unrealize_cb` check `bql_locked()` before entering
+  Python: read/write return `MEMTX_ACCESS_ERROR`, realize fails with
+  `Error **`, reset/unrealize skip Python and teardown still proceeds
+  (`pyqemu/qemu/_qemu.pyx:2090-2142`; the shim checks too, at
+  `pyqemu/qemu/pyqemu-peripheral.c:153,175,548`). The bodies
+  (`_PeripheralBinding._read/_write/_realize/_reset/_unrealize`,
+  `pyqemu/qemu/_qemu.pyx:1988-2036`) catch `BaseException`, so no
+  traceback unwinds through C. `PeripheralAccessError.result` is clamped
+  to bits 1..7, 0 or another value -> `MEMTX_ERROR`
+  (`pyqemu/qemu/_qemu.pyx:2058-2083`); a non-int read is `MEMTX_ERROR`
+  (`pyqemu/qemu/_qemu.pyx:1990-2000`). No Python error path calls
+  `error_fatal`/`error_abort`/`abort`/`exit`.
+- **Callback re-entry guard.** `pyqemu_pp_depth` is a `__thread unsigned`
+  counter (`pyqemu/qemu/_qemu.pyx:291-297`), incremented/decremented
+  around each trampoline body (`pyqemu/qemu/_qemu.pyx:2096-2142`);
+  `_in_peripheral_callback()` exposes it
+  (`pyqemu/qemu/_qemu.pyx:2404-2411`). `pyqemu.board` checks it through
+  `Machine._check_callback()` (`pyqemu/board.py:1227-1239`) at entry of
+  `run()` (`:1721`), `close()` (`:1739`), `_teardown()` (`:1755`),
+  `_check_thread()` (`:1748`) and `_Wrapper.close()` (`:320`), before
+  any state mutation or C call; `Machine._ext` (`:1215-1225`) is the
+  per-use backstop. Refused calls raise `RuntimeError` and change
+  nothing (tested); pure Python attributes stay usable. The private
+  low-level extension and `SpawnedMachine` (QMP I/O,
+  `pyqemu/board.py:1831`) are not guarded.
+- **U224.** `_run_main_loop()` releases the GIL before `vm_start()` and
+  retakes it after `vm_stop()` (not before), covering the whole window
+  vCPUs may run (`pyqemu/qemu/_qemu.pyx:1629-1644`). Verified with the
+  test reproducer: the old order deadlocked 3/3 runs, the fixed order
+  passed 5/5 (and 20/20 later).
+- **U240.** `_pp_release_cb` drops the binding immediately only on a
+  thread already holding the GIL
+  (`pyqemu_py_tstate() != NULL and PyGILState_Check()`), else defers
+  with `Py_AddPendingCall(_pp_release_with_gil, opaque)`
+  (`pyqemu/qemu/_qemu.pyx:2145-2174`); `_drain_call_rcu(_hold_gil=...)`
+  calls `Py_MakePendingCalls()` so tests observe the drop
+  (`pyqemu/qemu/_qemu.pyx:1469-1492`). The lock-order proof is in
+  `pyqemu/qemu/_qemu.pyx:1915-1948`: the U224 fix alone is insufficient
+  because the main thread does wait for the BQL while holding the GIL in
+  QEMU calls that drop it; with the deferred release, outside `run()`
+  no thread holds the BQL while waiting for the GIL, and inside `run()`
+  the main thread holds no GIL. Caveats: `Py_AddPendingCall` runs on
+  the interpreter's main thread with the GIL but not the BQL; a machine
+  built on a non-main thread is not handled (documented at
+  `pyqemu/qemu/_qemu.pyx:1940-1948`; `Machine.local` unchanged); a full
+  pending-call queue leaks the binding rather than waiting for the GIL
+  (`pyqemu/qemu/_qemu.pyx:2152-2153`); stale interpreter/QEMU cleanup
+  leaks as before (`pyqemu/qemu/_qemu.pyx:2158-2159`).
+  `_drain_call_rcu(_hold_gil=True)` is a test-only inversion reproducer;
+  `_peripheral_dispatch_without_bql()`
+  (`pyqemu/qemu/_qemu.pyx:2365-2401`) plus
+  `pyqemu_peripheral_dispatch(..., without_bql, ...)`
+  (`pyqemu/qemu/pyqemu-peripheral.h:159`;
+  `pyqemu/qemu/pyqemu-peripheral.c:395-442`) is a test-only off-BQL
+  helper in the fork-only header/Cython.
+- **Tests.** `tests/pyqemu/test_peripheral.py` now has 20 scenarios (was
+  15); added `test_reentrant_access_and_callback_guard` (`:1184`),
+  `test_off_bql_access_and_realize_guard` (`:1291`),
+  `test_vm_stop_with_vcpu_in_callback` (`:1345`),
+  `test_refused_calls_change_nothing` (`:1408`) and
+  `test_rcu_finalize_with_gil_held` (`:1478`).
+  `tests/pyqemu/peripheral_build.py` adds `Probe`/`Count` and
+  `SPIN_PROGRAM` (`:33,263,301`). Re-entrant access (direct or flat
+  view) and off-BQL access both yield `MEMTX_ACCESS_ERROR` without
+  Python entry; a Python raise in realize gives
+  `RealizeError`/`ConstructionError`; wrapper calls inside callbacks
+  raise `RuntimeError` with no state change; the U224/U240 reproducers
+  are included.
+- **U233/U30.** Each callback now adds one `bql_locked()` call and a
+  thread-local increment/decrement; U30's D4 callback-cost baseline
+  should include that.
+- **Still open/untouched:** U230 (IRQ path, user choice), U225
+  (`accepts` deferred), D32; new low follow-ups: the main-thread
+  assumption above, the guard covering `pyqemu.board` only (raw
+  low-level extension and `SpawnedMachine` unguarded), and the
+  pre-existing stale `_qemu.pyx` module docstring
+  (`pyqemu/qemu/_qemu.pyx:77-81`) / `_Construction` P2 comment
+  (`pyqemu/qemu/_qemu.pyx:2487-2490`) about the GIL.
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are
@@ -1288,13 +1376,20 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
   or build changes). The note was checked for path existence, line
   citations and internal links against this worktree;
   `git diff --cached --check` is clean.
-- The U27 MMIO bridge and the U28 lifecycle exist
-  (`pyqemu/peripheral.py`, `pyqemu/qemu/pyqemu-peripheral.c/.h`,
+- The U27 MMIO bridge, the U28 lifecycle and the U29 error/GIL boundary
+  exist (`pyqemu/peripheral.py`, `pyqemu/qemu/pyqemu-peripheral.c/.h`,
   `pyqemu/qemu/_qemu.pyx`, `pyqemu/board.py`) and
-  `tests/pyqemu/test_peripheral.py` (15 scenarios under ASan/UBSan and
+  `tests/pyqemu/test_peripheral.py` (20 scenarios under ASan/UBSan and
   the meson `pyqemu` suite) covers them, except the unrealize after a
-  failure later in `device_set_realized()`; the remaining Proposed
-  statements for U29-U30 are design, not a test result.
+  failure later in `device_set_realized()`. The code commit
+  `37477fedec` reported `scripts/checkpatch.pl --no-signoff` 0 errors /
+  0 warnings, `ninja pyqemu-arm-softmmu qemu-system-arm` rc=0, ASan/UBSan
+  pytest 20 passed, and meson `--suite pyqemu` 10 OK / 0 fail / 1 skip
+  (`pyqemu-link`, no protobuf runtime). U224/U240 were reproduced by
+  the tests' old-order/forced-synchronous checks as reported. The
+  remaining Proposed statements for U30 are design, not a test result.
+- Known skipped gates: no unit/qtest/functional/TCG run; the pre-patch
+  base was not built.
 
 ## References
 
