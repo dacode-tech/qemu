@@ -25,3 +25,19 @@ pyvenv_functests_group = custom_target(
         'functests',
     ],
 )
+
+# The protobuf runtime of the pyqemu link (D33).  Opt in with "meson
+# compile pyvenv_pyqemu_group": nothing depends on it, so neither the
+# build nor "make check" installs it; like functests it may fetch from
+# PyPI unless a system package satisfies the group.
+pyvenv_pyqemu_group = custom_target(
+    'pyvenv_pyqemu_group',
+    output: 'pyqemu.group',
+    input: pyvenv_common_deps,
+    command: ensuregroup_cmd + [
+        '--online',
+        '--dir', pyvenv_wheel_dir,
+        '@INPUT0@',
+        'pyqemu',
+    ],
+)

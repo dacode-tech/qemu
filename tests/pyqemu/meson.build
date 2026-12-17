@@ -207,3 +207,19 @@ if 'qemu-system-arm' in emulators
        suite: 'pyqemu',
        timeout: 120)
 endif
+
+# The local instance link (U37, D6 R2): two Python stub peers and the
+# pyqemu.link coordinator over socketpair and loopback transports.  Pure
+# Python, no extension and no emulator; needs protoc for the schema
+# module.  The protobuf runtime (D33) is not installed by the test: it
+# runs when the venv already has it (a system package, or "meson compile
+# pyvenv_pyqemu_group", which may use PyPI) and exits 77 (skip)
+# otherwise, so "make check" never fetches anything.
+if pyqemu_protoc.found()
+  test('pyqemu-link', python,
+       args: [files('test_link.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 60)
+endif

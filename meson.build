@@ -5111,6 +5111,9 @@ pyqemu_extensions = {}
 if have_pyqemu
   subdir('pyqemu/qemu')
 endif
+# The schema module of the pure-Python pyqemu link (D33); it needs only
+# protoc, not have_pyqemu.
+subdir('pyqemu/link')
 # The pyqemu tests: the extension smoke test needs have_pyqemu; the
 # pure-Python subprocess coordinator test needs only an emulator.
 if get_option('tests').allowed() and host_os != 'emscripten'

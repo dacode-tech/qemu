@@ -9,8 +9,10 @@ single-shot per process, so it must only ever be loaded inside a machine
 subprocess.
 
 Each machine runs in its own process (D1); see `pyqemu.process`.  The
-API is provisional: ports and links (E8, D6) and machine definitions
-(E5, D18-D20) are not part of it yet.
+link protocol between instances (E8, D6 R2) is the subpackage
+`pyqemu.link`; it is imported explicitly and needs the protobuf runtime
+(D33).  The API is provisional: machine definitions (E5, D18-D20) are
+not part of it yet.
 """
 
 from .process import (

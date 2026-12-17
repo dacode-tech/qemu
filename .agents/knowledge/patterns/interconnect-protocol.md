@@ -2,9 +2,15 @@
 
 Store: `qemu:U36` · Epic: E8 · Decisions: D6 (R2 amendment, signed
 2026-12-17), D1 (subprocess isolation), D5 (sync semantics), D9
-(reference trees), D21 (G3 first) · Input: `qemu:U213` (read-only
-variant comparison, user-reviewed) · Status: design signed; nothing in
-this note is implemented, built or run.
+(reference trees), D21 (G3 first), D33 (protobuf runtime) · Input:
+`qemu:U213` (read-only variant comparison, user-reviewed) · Status:
+design signed. U37 implements the first slice in `pyqemu/link/` with
+the normative schema `pyqemu/link/link.proto`: framing, schema,
+handshake, the mmio/mem/gpio/irq/stream ports, PING/PONG, BYE, the
+coordinator relay and the section 10 rules for deadlines, seq and
+framing faults. Not implemented: heartbeat, reconnect, the time
+mechanism and the non-local transports (see "U37 implementation
+record" and "Open choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -83,9 +89,10 @@ frame_len = 2 + hdr_len + len(payload)      (bytes after the u32)
 
 ## 3. Message schema sketch (input for U37's `.proto`)
 
-The normative `.proto` file lands with U37. Generated code from it is a
-build output and is never hand-edited (the D10 rule for generated
-trees). Field numbers and names below are a sketch; U37 fixes them.
+The normative `.proto` file is `pyqemu/link/link.proto` (U37); where it
+differs from this sketch, the file wins (the differences are listed in
+the U37 implementation record). Generated code from it is a build
+output and is never hand-edited (the D10 rule for generated trees).
 
 ```proto
 syntax = "proto3";
@@ -408,23 +415,139 @@ fixed here.
 | U45/U47 | only the time mechanism is fixed (section 6); U47 adds the C virtual-clock hook |
 | U215 | optional gRPC binding over the same schema, later, with approval |
 
+## U37 implementation record
+
+**Schema fixed by U37** (`pyqemu/link/link.proto`, package
+`pyqemu.link.v1`, major 1 minor 0):
+
+- Field numbers and the `Envelope` layout are the sketch's: common
+  fields 1-6, body `oneof` arms 16-39; `deadline_ms` stays in the
+  `Envelope` (field 6) and is the time left to answer. The coordinator
+  forwards a request's `deadline_ms` unchanged (0 becomes its own
+  default) and keeps the relayed entry until then; it does not subtract
+  its own queueing time.
+- Enum values carry a per-enum prefix because proto3 enum values share
+  the package scope: `MSG_*`, `ERR_*`, `PEER_*`, `PORT_*`, `DIR_*`
+  (e.g. `MSG_HELLO`, `PEER_QEMU`, `DIR_IN`). `Hello.id` is
+  `Hello.peer_id`.
+- Error taxonomy review: two codes are added, `ERR_MALFORMED = 9` (the
+  frame decoded but the message is invalid: type/body mismatch, field
+  out of range, payload on a type without one, handshake order) and
+  `ERR_UNSUPPORTED = 10` (type unknown or not negotiated, operation
+  does not fit the port's kind or direction, or the target serves no
+  such operation). `ERR_INTERNAL` keeps "peer bug on a valid message";
+  an unknown request type is therefore `ERR_UNSUPPORTED`, not
+  `ERR_INTERNAL` as section 4 says. REFUSE uses `ERR_VERSION`,
+  `ERR_AUTH`, `ERR_MALFORMED` (handshake order, empty peer id, empty or
+  repeated port names), `ERR_BUSY` (peer id in use) and `ERR_CLOSED`
+  (the coordinator is closing). A code outside v1 travels as its
+  number (proto3 enums are open; the Python API spells it `ERR_<n>`);
+  an unknown code name to be sent becomes `ERR_INTERNAL`. `ERROR.detail`
+  and `REFUSE.reason` are cut to 1024 bytes.
+- Frame cap review: 256 KiB kept. Added rule: every payload is
+  1..131072 bytes (128 KiB: `MAX_MEM_CHUNK` for `MEM_READ_REQ.len` and
+  the `MEM_WRITE_REQ` payload, `MAX_STREAM_CHUNK` for `STREAM_DATA`),
+  else `ERR_MALFORMED` (a request) or dropped (an event). With the
+  bounded strings, the half-cap margin guarantees that a relay's
+  rewrite of `seq`, `corr_id` and `port` can never push a valid frame
+  over the cap. `PeerLink.mem_read`/`mem_write` and UART `stream_send`
+  split larger transfers; a CAN/Ethernet frame keeps its boundary and
+  must fit. MMIO `size` is 1, 2, 4 or 8 and a write `value` must fit
+  it.
+- A response must have the type the request expects (or be ERROR).
+  The coordinator answers a wrong-typed relayed response with
+  `ERR_MALFORMED` to the requester; `PeerLink` raises `MalformedError`
+  for one it receives.
+- Refinements of section 4/5 rules: an event (GPIO_LEVEL, IRQ,
+  STREAM_DATA, RESET, time messages) never draws an ERROR — an invalid
+  or unroutable event is dropped and counted, including one for an
+  unbound port id; requests get `ERR_UNKNOWN_PORT` as section 4 says. A
+  line index at or over the port's width is dropped. PING is a request
+  (non-zero `corr_id`), PONG echoes `corr_id` and nonce, and PING is
+  accepted before WELCOME on both sides.
+- Capabilities served: `port.mmio`, `port.mem`, `port.gpio`,
+  `port.irq`, `port.stream` (UART/CAN/ETH), all version 1. A declared
+  port binds only if its kind's capability is in the intersection and
+  the composition links it. `time.lockstep` and `route.direct` stay
+  reserved; CLAIM/GRANT/WAITING/CLOCK are in the schema and dropped by
+  this implementation.
+
+**Relay (section 7) as implemented** (`pyqemu/link/coordinator.py`):
+the composition is `Coordinator.connect(peer_a, port_a, peer_b,
+port_b)`, point-to-point, declared before either peer attaches. Linked
+ports bind when kind and width match and the directions allow traffic
+one way. A relayed request gets a fresh `corr_id` of the target
+session and the request's deadline; the coordinator answers a request
+it cannot route with `ERR_UNKNOWN_PORT`, `ERR_UNSUPPORTED` or
+`ERR_CLOSED` (linked peer not attached, its WELCOME not yet sent, or
+DOWN before answering), and with `ERR_INTERNAL` if a frame cannot be
+sent on toward the target. A failure to deliver to the target never
+takes the requester's session DOWN. The originator's `vtime_ns` is
+kept on relayed frames.
+
+**API and threading** (`pyqemu/link/`): synchronous, one reader thread
+per session; handlers run on it and must not issue a request on the
+same link (`LinkError` instead of a deadlock); a handler's
+`RemoteError` subclass answers with its code, a `LinkDown` (another
+session's, e.g. of a nested request) answers `ERR_CLOSED`, and any
+other exception is caught at the link boundary and answered
+`ERR_INTERNAL`; only this session's own transport failure takes it
+DOWN. A frame this side cannot send (over a cap) is counted and logged,
+not a reason to go DOWN. WELCOME is checked: same major, minor not
+above the HELLO's, capabilities a subset of the offer, bindings of
+declared ports with unique non-zero ids. Auth
+scheme `none` is accepted only on private transports (socketpair,
+loopback); `token` compares a coordinator secret.
+
+**Protobuf setup (D33 work order):**
+
+- Runtime: the `[pyqemu]` group of `pythondeps.toml`, `protobuf`
+  accepted `>=5.29.0`, installed `7.37.0`. It is opt-in: `meson
+  compile pyvenv_pyqemu_group` (`pyvenv/meson.build`) installs it into
+  the build venv, from PyPI unless a system package satisfies the
+  group. Nothing depends on that target, so configure, the build and
+  `make check` never fetch it; the link test skips (77) without the
+  runtime and runs whenever the venv has it.
+- Codegen: `pyqemu/link/meson.build` runs `protoc` (>= 3.20, optional)
+  into `<build>/pyqemu/link/link_pb2.py` (`meson compile
+  pyqemu-link-schema`, not built by default). Outside meson: `protoc
+  -I <src> --python_out=<gendir> <src>/pyqemu/link/link.proto`.
+  `pyqemu.link.load_schema(<gendir>)` or `PYQEMU_LINK_GENDIR` loads it.
+- The runtime must be at least as new as the protoc release that
+  generated the module. On Python 3.14.4 with protoc 3.21.12 output the
+  link test passes under runtime 7.37.0, 6.33.6 and 5.29.6; 4.21.12,
+  4.25.9 and 5.26.1 fail to import the module (`TypeError: Metaclasses
+  with custom tp_new are not supported`), hence the `>=5.29.0` floor.
+
+**Test:** `tests/pyqemu/test_link.py`, meson test `pyqemu-link` (suite
+`pyqemu`): two stub peers through the coordinator over socketpair and
+loopback — handshake, mmio, mem (multi-chunk), gpio, irq, uart, CAN,
+Ethernet, stream chunking and the near-cap relay case, ERROR paths
+(bus error, handler exceptions including another link's `LinkDown`,
+codes outside v1, malformed, unknown port, wrong kind, deadline/late
+response, relay send failure), PING, BYE — plus refusals (version,
+auth, busy), minor/capability negotiation, a counterpart absent, DOWN
+mid-request or not yet WELCOMEd, a wrong-typed response (relayed and
+direct), PING before HELLO/WELCOME, WELCOME validation, framing faults
+(no ERROR sent) and seq duplicate/gap. It skips (77) only without the
+protobuf runtime, `qemu.qmp`, or (standalone, no `--gendir`) protoc.
+
 ## Open choices / unverified
 
-- The final `.proto`: field numbers, names, the `Envelope` layout and
-  the `deadline_ms` placement are fixed by U37.
-- The 256 KiB frame cap and the error taxonomy (e.g. whether a
-  `malformed`/`unsupported` code is needed beside `internal`) get a
-  review in U37.
-- Protobuf runtime: `pythondeps.toml` has no protobuf entry (`grep -n
-  -i proto pythondeps.toml python/setup.cfg`, no hit). `qemu:D33`
-  (signed 2026-12-17) approves the Python `protobuf` runtime plus
-  `protoc` codegen for the pyqemu coordinator/tooling (option 1),
-  scoped to the pyqemu Python environment, not the QEMU C build;
-  generated modules come from the normative `.proto` and are never
-  hand-edited. U37 records the dependency and its setup. The
-  hand-written codec precedent remains at
-  `$E/docs/guides/HOST-INTERFACES.md:143-144` only as a rejected
-  alternative.
+- Not implemented by U37: heartbeat, reconnect, Unix/TCP/TLS/pipe
+  transports (U38); the conformance suite and fault-injection transport
+  (U40); the time mechanism (U45/U47); any QEMU endpoint (G3/E6).
+- The relay applies no backpressure: a session's reader thread writes
+  the relayed frame to the other session's socket itself, so readers
+  blocked on each other's full socket buffers can deadlock in a cycle
+  (A's reader waits on B's socket while B's reader waits on A's).
+  Loopback buffers are unbounded instead. The relay table is unbounded
+  too: an entry lives until its answer or its deadline (a `u32` of
+  milliseconds), so a mute target can pin many entries. For U38/U40.
+- A frame with `seq` 0 (unset) is treated as a duplicate and dropped.
+- Importing `pyqemu.link` imports the `pyqemu` package, whose
+  `__init__` imports `pyqemu.process` and so `qemu.qmp`; a link-only
+  user needs `qemu.qmp` installed. Not changed in U37.
 - TLS and authorization details (certificate layout, authz policy
   format, token lifetime) are U38.
 - The `route.direct` token design is not drafted.
@@ -435,8 +558,10 @@ fixed here.
   "socket|protobuf|link_|chardev"` over its `qemu.pyx`, `test.py`,
   `test.pyx`, `setup.py` and `meson.build` finds only a `chardev`
   library name (`setup.py:91`).
-- Nothing was built, run or tested for this note; the sources were only
-  read and searched. The U213 comparison was a read-only analysis.
+- Sections 1-14 were written before any code (U36; the U213 comparison
+  was a read-only analysis). What U37 built and tested is in the U37
+  implementation record; anything else in this note is still design
+  only.
 
 ## References
 

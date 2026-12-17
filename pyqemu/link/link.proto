@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// pyqemu link protocol, wire contract version 1 (D6 R2, P1).
+//
+// This file is the normative message schema of the link between
+// simulation instances.  The framing around it, the handshake, the
+// message semantics and the failure rules are in
+// .agents/knowledge/patterns/interconnect-protocol.md; every peer
+// implements both, whatever its language.
+//
+// Frame: [u32 LE frame_len][u16 LE hdr_len][Envelope: hdr_len bytes]
+//        [payload], frame_len = 2 + hdr_len + len(payload) <= 262144.
+// Only MSG_MEM_READ_RSP, MSG_MEM_WRITE_REQ and MSG_STREAM_DATA carry a
+// payload; bulk data is never protobuf-encoded.
+//
+// Generated code is a build output (pyqemu/link/meson.build runs
+// protoc); it is never hand-edited or checked in (D10 rule, D33).
+//
+// Compatibility: within major version 1 a change may only add fields,
+// enum values or capability-gated message types; it never renumbers,
+// renames the wire meaning of, or removes an existing field.  Enum
+// values carry a per-enum prefix because proto3 enum values share the
+// package scope.
+
+syntax = "proto3";
+
+package pyqemu.link.v1;
+
+enum MsgType {
+  MSG_UNSPECIFIED = 0;
+  // session (section 4); no response, BYE closes
+  MSG_HELLO = 1;
+  MSG_WELCOME = 2;
+  MSG_REFUSE = 3;
+  MSG_BYE = 4;
+  MSG_PORTS = 5;
+  // mmio port: request/response by corr_id
+  MSG_MMIO_READ_REQ = 10;
+  MSG_MMIO_READ_RSP = 11;
+  MSG_MMIO_WRITE_REQ = 12;
+  MSG_MMIO_WRITE_RSP = 13;
+  // mem port: request/response by corr_id
+  MSG_MEM_READ_REQ = 14;
+  MSG_MEM_READ_RSP = 15;       // + payload
+  MSG_MEM_WRITE_REQ = 16;      // + payload
+  MSG_MEM_WRITE_RSP = 17;
+  // line and stream ports: events, no response
+  MSG_GPIO_LEVEL = 20;
+  MSG_IRQ = 21;
+  MSG_STREAM_DATA = 22;        // + payload
+  // time mechanism (section 6); capability time.lockstep
+  MSG_CLAIM = 30;
+  MSG_GRANT = 31;
+  MSG_WAITING = 32;
+  MSG_CLOCK = 33;
+  // lifecycle notice, liveness and errors
+  MSG_RESET = 40;
+  MSG_PING = 41;               // request; MSG_PONG answers it
+  MSG_PONG = 42;
+  MSG_ERROR = 43;              // answers a request by corr_id
+}
+
+enum ErrorCode {
+  ERR_UNSPECIFIED = 0;
+  ERR_VERSION = 1;       // major mismatch (REFUSE)
+  ERR_AUTH = 2;          // credential missing or rejected (REFUSE)
+  ERR_UNKNOWN_PORT = 3;  // port id not bound in this session
+  ERR_BUS_ERROR = 4;     // the target device faulted the access
+  ERR_TIMEOUT = 5;       // request deadline expired
+  ERR_BUSY = 6;          // peer cannot take the request now; peer id in
+                         // use (REFUSE)
+  ERR_CLOSED = 7;        // session or counterpart session closing or
+                         // gone; request not served
+  ERR_INTERNAL = 8;      // peer bug; the message was valid
+  ERR_MALFORMED = 9;     // the frame decoded but the message is invalid:
+                         // type/body mismatch, field out of range,
+                         // payload on a type without one, handshake
+                         // order (REFUSE)
+  ERR_UNSUPPORTED = 10;  // message type unknown or not negotiated, the
+                         // operation does not fit the port's kind or
+                         // direction, or the target serves no such
+                         // operation
+}
+
+enum PeerKind {
+  PEER_UNSPECIFIED = 0;
+  PEER_COORDINATOR = 1;
+  PEER_QEMU = 2;
+  PEER_PYTHON = 3;
+  PEER_FOREIGN = 4;
+}
+
+enum PortKind {
+  PORT_UNSPECIFIED = 0;
+  PORT_MMIO = 1;         // capability port.mmio
+  PORT_MEM = 2;          // capability port.mem
+  PORT_GPIO = 3;         // capability port.gpio
+  PORT_IRQ_LINE = 4;     // capability port.irq
+  PORT_UART = 5;         // capability port.stream
+  PORT_CAN = 6;          // capability port.stream
+  PORT_ETH = 7;          // capability port.stream
+}
+
+enum Direction {
+  DIR_UNSPECIFIED = 0;
+  DIR_IN = 1;            // target of requests, sink of events
+  DIR_OUT = 2;           // initiator of requests, source of events
+  DIR_INOUT = 3;
+}
+
+// The frame header: common fields plus the typed body.
+message Envelope {
+  MsgType type = 1;          // must name the body arm that is set
+  uint64 seq = 2;            // per direction, from 1, +1 per frame
+  uint64 corr_id = 3;        // request: its id (non-zero); RSP/ERROR:
+                             // the request's; events: 0
+  uint32 port = 4;           // bound port id; 0 = the session
+  uint64 vtime_ns = 5;       // the originating peer's virtual time at
+                             // send; a relay keeps it
+  uint32 deadline_ms = 6;    // requests only: the time left to answer;
+                             // 0 = the receiver's link default
+  oneof body {
+    Hello hello = 16;
+    Welcome welcome = 17;
+    Refuse refuse = 18;
+    Bye bye = 19;
+    Ports ports = 20;
+    MmioReadReq mmio_read_req = 21;
+    MmioReadRsp mmio_read_rsp = 22;
+    MmioWriteReq mmio_write_req = 23;
+    MmioWriteRsp mmio_write_rsp = 24;
+    MemReadReq mem_read_req = 25;
+    MemReadRsp mem_read_rsp = 26;
+    MemWriteReq mem_write_req = 27;
+    MemWriteRsp mem_write_rsp = 28;
+    GpioLevel gpio_level = 29;
+    Irq irq = 30;
+    StreamData stream = 31;
+    Claim claim = 32;
+    Grant grant = 33;
+    Waiting waiting = 34;
+    Clock clock = 35;
+    Reset reset = 36;
+    Ping ping = 37;
+    Pong pong = 38;
+    Error error = 39;
+  }
+}
+
+message Capability {
+  string name = 1;           // e.g. "port.mem", "time.lockstep"
+  uint32 version = 2;
+}
+
+message Auth {
+  string scheme = 1;         // "none" or "token"
+  bytes credential = 2;
+}
+
+message Hello {
+  uint32 major = 1;
+  uint32 minor = 2;
+  PeerKind peer_kind = 3;
+  string peer_id = 4;        // the peer's name in the composition
+  Auth auth = 5;
+  repeated Capability caps = 6;
+}
+
+message PortDecl {
+  string name = 1;
+  PortKind kind = 2;
+  Direction dir = 3;
+  uint32 width = 4;          // lines (gpio, irq); 0 otherwise
+}
+
+message PortBinding {
+  string name = 1;
+  PortKind kind = 2;
+  uint32 id = 3;             // non-zero, used in Envelope.port
+}
+
+message Ports {
+  repeated PortDecl decls = 1;
+}
+
+message Welcome {
+  uint32 major = 1;
+  uint32 minor = 2;          // min of the two sides
+  repeated Capability caps = 3;      // the intersection
+  repeated PortBinding ports = 4;
+  uint64 quantum_ns = 5;     // reserved for the U45 policy; 0
+  string session_id = 6;
+}
+
+message Refuse {
+  ErrorCode code = 1;
+  string reason = 2;
+}
+
+message Bye {
+  string reason = 1;
+}
+
+message MmioReadReq {
+  uint64 addr = 1;
+  uint32 size = 2;           // 1, 2, 4 or 8
+}
+
+message MmioReadRsp {
+  uint64 value = 1;
+}
+
+message MmioWriteReq {
+  uint64 addr = 1;
+  uint32 size = 2;           // 1, 2, 4 or 8
+  uint64 value = 3;          // < 2^(8*size)
+}
+
+message MmioWriteRsp {}
+
+message MemReadReq {
+  uint64 addr = 1;
+  uint32 len = 2;            // 1 .. 131072
+}
+
+message MemReadRsp {}        // + payload of the requested length
+
+message MemWriteReq {
+  uint64 addr = 1;           // + payload of 1 .. 131072 bytes
+}
+
+message MemWriteRsp {}
+
+message GpioLevel {
+  uint32 line = 1;           // < the port's width
+  bool level = 2;
+}
+
+message Irq {
+  uint32 line = 1;           // < the port's width
+  bool level = 2;
+}
+
+message StreamData {}        // + payload of 1 .. 131072 bytes; CAN/ETH:
+                             // one frame per message
+
+message Claim {}
+
+message Grant {
+  uint64 advance_ns = 1;
+}
+
+message Waiting {
+  uint64 vtime_ns = 1;
+}
+
+message Clock {
+  uint64 events_late = 1;
+  uint64 max_lateness_ns = 2;
+  uint64 events_dropped = 3;
+}
+
+message Reset {
+  string reason = 1;
+}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Pong {
+  uint64 nonce = 1;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string detail = 2;
+}
