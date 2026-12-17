@@ -5,8 +5,11 @@
 # AccessSize, Endian and the typed access errors of pyqemu.peripheral
 # (re-exported by pyqemu.board), Machine.add_peripheral and the
 # pyqemu-peripheral device type, and the container mapping of
-# Device.mmio[n].map()/unmap() (.agents/knowledge/patterns/
-# python-peripheral-api.md sections 3, 6 and 10).
+# Device.mmio[n].map()/unmap(); and their qdev lifecycle (U28): realize,
+# reset with ResetType, unrealize through Device.destroy and
+# Machine.close, a failed realize (D26), the finalize release, the
+# unmigratable vmsd (.agents/knowledge/patterns/python-peripheral-api.md
+# sections 3, 4, 6 and 10).
 #
 # Machine.local() initializes QEMU in its process, once, so every
 # machine scenario runs in a fresh child process that builds one
@@ -198,6 +201,12 @@ def test_descriptors():
     bad = Many(0)
     bad.REGIONS = ('r',)
     assert raises(TypeError, pp._regions, bad)
+    # U28: the reset kinds, QEMU's ResetType values
+    assert [(k.name, k.value) for k in pp.ResetType] == [
+        ('COLD', 0), ('SNAPSHOT_LOAD', 1), ('WAKEUP', 2),
+        ('S390_CPU_INITIAL', 3), ('S390_CPU_NORMAL', 4)]
+    # realize and unrealize default to doing nothing
+    assert Many(0).realize() is None and Many(0).unrealize() is None
 
 
 class NoReset(pp.Peripheral):
@@ -262,7 +271,8 @@ def build(m):
 
 
 m = Machine.local(target, build)
-# after machine-ready, the same path
+# after machine-ready, the same path; the machine-ready reset (U28)
+# reset the registers
 out['ready_read'] = read(m, pb.BASE + 4, 4)
 out['ready_unmapped'] = read(m, pb.BASE + 0x10, 4)
 m.close()
@@ -288,7 +298,7 @@ print(json.dumps(out))
     assert out['flags'] == {'bound': True, 'regions': True, 'ready': True,
                             'released': False}
     assert out['regs_calls'] == []
-    assert out['ready_read'] == '78563412'
+    assert out['ready_read'] == '00000000'
     assert out['ready_unmapped'] == ['MemoryAccessError', 2]
 
 
@@ -753,6 +763,405 @@ print(json.dumps(out))
     assert out['unbound'][0] == 'RealizeError'
     assert 'no Python peripheral is bound' in out['unbound'][1]
     assert out['result'] == ['ConstructionError', 'RealizeError']
+
+
+@machine
+def test_realize_reset_and_close():
+    # U28: realize() once before any access, reset(kind) with the mapped
+    # ResetType (an unknown type is COLD), a raising reset() logged and
+    # dropped, hotpluggable false, savevm blocked (U227), and close()
+    # calling unrealize() of every realized peripheral and releasing it
+    # (U229), a raising unrealize() and a dropped Device wrapper too.
+    out = run_child(r'''
+import gc
+log = []
+refs = {}
+bindings = {}
+kept = []
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ext = m._ext
+    out['blocked_before'] = ext._savevm_blocked()
+    p1 = pb.Life(log, 1)
+    refs[1] = weakref.ref(p1)
+    dev = m.add_peripheral(p1, name='life1', base=pb.BASE)
+    del p1
+    bindings[1] = dev._binding
+    # a wrapper kept past close(): it must not keep the peripheral
+    kept.append(dev)
+    out['after_add'] = list(log)
+    out['read'] = read(m, pb.BASE, 4)
+    out['hotpluggable'] = dev.props['hotpluggable']
+    out['blocked'] = ext._savevm_blocked()
+    out['flags'] = ext._peripheral_flags(dev.handle)
+    del log[:]
+    write(m, pb.BASE, b'\x05\0\0\0')
+    dev.reset()
+    out['after_reset'] = read(m, pb.BASE, 4)
+    for n in (0, 1, 2, 3, 4, 5, 99, -1):
+        ext._peripheral_reset(dev.handle, n)
+    out['resets'] = list(log)
+    # a second instance, whose reset() raises: written to stderr and
+    # dropped; the other resets go on
+    p2 = pb.Life(log, 2, fail=('reset',))
+    refs[2] = weakref.ref(p2)
+    dev2 = m.add_peripheral(p2, name='life2', base=pb.BASE + 0x1000)
+    del p2
+    bindings[2] = dev2._binding
+    write(m, pb.BASE + 0x1000, b'\x07\0\0\0')
+    del log[:]
+    m.sysbus.reset()
+    out['bus_reset'] = sorted(log)
+    out['bad_reset'] = [read(m, pb.BASE + 0x1000, 4), bindings[2].errors,
+                        bindings[2].last_error]
+    # a third, whose unrealize() raises; its Device wrapper is dropped
+    p3 = pb.Life(log, 3, fail=('unrealize',))
+    refs[3] = weakref.ref(p3)
+    dev3 = m.add_peripheral(p3, name='life3')
+    bindings[3] = dev3._binding
+    del p3, dev3
+    del log[:]
+
+
+m = Machine.local(target, build)
+# the machine-ready reset
+out['ready_log'] = sorted(log)
+del log[:]
+m.reset()
+out['machine_reset'] = sorted(log)
+del log[:]
+m.close()
+gc.collect()
+out['close_log'] = sorted(log)
+out['closed'] = [m._construction._peripherals_closed,
+                 [bindings[n].released for n in (1, 2, 3)],
+                 [refs[n]() is None for n in (1, 2, 3)]]
+out['kept'] = [kept[0].closed, kept[0]._peripheral is None,
+               kept[0]._binding is None, outcome(lambda: kept[0].peripheral)]
+print(json.dumps(out))
+''')
+    cold = ['reset', 'COLD']
+    assert out['blocked_before'] is None
+    assert out['after_add'] == [[1, 'realize']]
+    assert out['read'] == '01000000'
+    assert out['hotpluggable'] is False
+    assert out['blocked'].startswith('State blocked by non-migratable '
+                                     'device')
+    assert out['flags'] == {'bound': True, 'regions': True, 'ready': True,
+                            'released': False}
+    assert out['after_reset'] == '01000000'
+    assert out['resets'] == [[1] + cold] + [
+        [1, 'reset', k] for k in ('COLD', 'SNAPSHOT_LOAD', 'WAKEUP',
+                                  'S390_CPU_INITIAL', 'S390_CPU_NORMAL',
+                                  'COLD', 'COLD', 'COLD')]
+    assert out['bus_reset'] == [[1] + cold, [2] + cold]
+    # the raising reset left the written value
+    assert out['bad_reset'] == ['07000000', 1,
+                                'reset: ValueError: injected reset failure 2']
+    assert out['ready_log'] == [[1] + cold, [2] + cold, [3] + cold]
+    assert out['machine_reset'] == out['ready_log']
+    assert out['close_log'] == [[1, 'unrealize'], [2, 'unrealize'],
+                                [3, 'unrealize']]
+    assert out['closed'] == [3, [True] * 3, [True] * 3]
+    assert out['kept'] == [True, True, True, 'ValueError']
+    assert ('pyqemu: peripheral Life.reset() raised ValueError: injected '
+            'reset failure 2') in out['_stderr']
+    assert ('pyqemu: peripheral Life.unrealize() raised KeyError: '
+            "'injected unrealize failure 3'") in out['_stderr']
+
+
+@machine
+def test_destroy_rerealize_and_second_instance():
+    # U28: Device.destroy() calls unrealize() once and releases the
+    # peripheral; the regions no longer reach Python; a realize after an
+    # unrealize is refused (U232c); unbinding an unrealized device is
+    # not an error (U238); a second instance takes the name and address.
+    out = run_child(r'''
+import gc
+log = []
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ext = m._ext
+    p = pb.Life(log, 1)
+    ref = weakref.ref(p)
+    dev = m.add_peripheral(p, name='life', base=pb.BASE)
+    del p
+    binding = dev._binding
+    handle = ext.object_ref(dev.handle)
+    dev.destroy()
+    gc.collect()
+    out['destroyed'] = [list(log), binding.released, ref() is None,
+                        read(m, pb.BASE, 4), ext._peripheral_flags(handle),
+                        ext._savevm_blocked()]
+    out['dispatch'] = ext._peripheral_dispatch(handle, 0, 0, 4, False)
+    out['unbind'] = outcome(ext._peripheral_unbind, handle)
+    try:
+        ext.object_property_set_bool(handle, 'realized', True)
+        out['rerealize'] = 'ok'
+    except Exception as e:
+        out['rerealize'] = [type(e).__name__, str(e)]
+    out['log_after'] = list(log)
+    ext.object_unref(handle)
+    # a second instance, same name and address
+    del log[:]
+    dev2 = m.add_peripheral(pb.Life(log, 2), name='life', base=pb.BASE)
+    out['second'] = [dev2.path, read(m, pb.BASE, 4)]
+    # unrealize -> realize of the second, through QOM
+    ext.qdev_unrealize(dev2.handle)
+    out['unrealized'] = [list(log), dev2._binding.released,
+                         read(m, pb.BASE, 4), dev2.mmio[0].mapped]
+    try:
+        ext.object_property_set_bool(dev2.handle, 'realized', True)
+        out['rerealize2'] = 'ok'
+    except Exception as e:
+        out['rerealize2'] = [type(e).__name__, str(e)]
+    dev2.destroy()
+    out['log2'] = list(log)
+    # unrealize() re-entering the release (an unbind from inside it):
+    # a no-op, the device's release still runs exactly once
+    del log[:]
+    holder = []
+    p3 = pb.Life(log, 3, on_unrealize=lambda: holder.append(
+        outcome(ext._peripheral_unbind, holder[0])))
+    ref3 = weakref.ref(p3)
+    dev3 = m.add_peripheral(p3, name='life3')
+    del p3
+    binding3 = dev3._binding
+    holder.append(ext.object_ref(dev3.handle))
+    dev3.destroy()
+    gc.collect()
+    out['reentrant'] = [holder[1:], list(log), binding3.released,
+                        ref3() is None, binding3.errors]
+    ext.object_unref(holder[0])
+    out['peripherals'] = peripherals(m)
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['destroyed'] == [[[1, 'realize'], [1, 'unrealize']], True, True,
+                                ['MemoryAccessError', 2],
+                                {'bound': True, 'regions': True,
+                                 'ready': False, 'released': True}, None]
+    # straight to the region: a decode error, Python is not called
+    assert out['dispatch'] == [2, 0]
+    assert out['unbind'] == 'ok'
+    assert out['rerealize'][0] == 'QEMUError'
+    assert 'was released' in out['rerealize'][1]
+    assert out['log_after'] == [[1, 'realize'], [1, 'unrealize']]
+    assert out['second'] == ['/machine/life', '02000000']
+    assert out['unrealized'] == [[[2, 'realize'], [2, 'unrealize']], True,
+                                 ['MemoryAccessError', 2], False]
+    assert out['rerealize2'][0] == 'QEMUError'
+    assert 'was released' in out['rerealize2'][1]
+    assert out['log2'] == [[2, 'realize'], [2, 'unrealize']]
+    assert out['reentrant'] == [['ok'], [[3, 'realize'], [3, 'unrealize']],
+                                True, True, 0]
+    assert out['peripherals'] == []
+
+
+@machine
+def test_failed_realize():
+    # U28/D26: a raising realize() fails the device's realize: RealizeError
+    # at add_peripheral() naming the exception, no device left, the
+    # binding released, no unrealize(); Machine.local raises
+    # ConstructionError and never runs.  A raw binding whose realize
+    # failed is not realized again (regions initialized, U232c), and its
+    # finalize, on the RCU thread, releases it (U228).
+    out = run_child(r'''
+import gc
+log = []
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ext = m._ext
+    before = peripherals(m)
+    flags = []
+    real_unbind = ext._peripheral_unbind
+
+    def spy_unbind(h):
+        real_unbind(h)
+        flags.append(ext._peripheral_flags(h))
+
+    ext._peripheral_unbind = spy_unbind
+    try:
+        m.add_peripheral(pb.Life(log, 1, fail=('realize',)), name='bad',
+                         base=pb.BASE)
+        out['add'] = 'ok'
+    except Exception as e:
+        out['add'] = [type(e).__name__, str(e), e.typename, e.path]
+    finally:
+        ext._peripheral_unbind = real_unbind
+    out['clean'] = [peripherals(m) == before, flags, list(log),
+                    read(m, pb.BASE, 4), 'bad' in m.props, m.phase]
+    # a raw binding
+    del log[:]
+    p = pb.Life(log, 2, fail=('realize',))
+    ref = weakref.ref(p)
+    raw = Device('pyqemu-peripheral')
+    binding = ext._peripheral_bind(raw.handle, p, pb.life_specs(),
+                                   PeripheralAccessError, Attrs,
+                                   reset_type=ResetType)
+    del p
+    out['raw_attach'] = outcome(m.attach, raw)
+    out['raw_flags'] = ext._peripheral_flags(raw.handle)
+    try:
+        ext.object_property_set_bool(raw.handle, 'realized', True)
+        out['raw_again'] = 'ok'
+    except Exception as e:
+        out['raw_again'] = [type(e).__name__, str(e)]
+    out['raw_log'] = list(log)
+    # the last reference is the bus's, dropped through call_rcu(): the
+    # finalize runs on the RCU thread and releases the binding there
+    raw.close()
+    gc.collect()
+    out['before_rcu'] = [binding.released, ref() is None]
+    ext._drain_call_rcu()
+    gc.collect()
+    out['after_rcu'] = [binding.released, ref() is None]
+
+
+try:
+    m = Machine.local(target, build)
+    out['result'] = 'ok'
+    m.run()
+    out['ran'] = True
+except Exception as e:
+    out['result'] = [type(e).__name__, type(e.__cause__).__name__,
+                     str(e.__cause__)]
+print(json.dumps(out))
+''')
+    msg = 'Life.realize() raised RuntimeError: injected realize failure 1'
+    assert out['add'][0] == 'RealizeError'
+    assert msg in out['add'][1]
+    assert out['add'][2:] == ['pyqemu-peripheral', '/machine/bad']
+    assert out['clean'] == [True,
+                            [{'bound': True, 'regions': True, 'ready': False,
+                              'released': True}],
+                            [[1, 'realize']], ['MemoryAccessError', 2], False,
+                            'hook']
+    assert out['raw_attach'] == 'RealizeError'
+    assert out['raw_flags'] == {'bound': True, 'regions': True,
+                                'ready': False, 'released': False}
+    assert out['raw_again'][0] == 'QEMUError'
+    assert 'initialized already' in out['raw_again'][1]
+    assert out['raw_log'] == [[2, 'realize']]
+    assert out['before_rcu'] == [False, False]
+    assert out['after_rcu'] == [True, True]
+    assert out['result'][:2] == ['ConstructionError', 'RealizeError']
+    assert msg in out['result'][2]
+    assert 'ran' not in out
+    assert 'pyqemu: peripheral ' + msg in out['_stderr']
+
+
+@machine
+def test_failed_construction_close():
+    # U229 on a failed construction (D26): a peripheral realized before
+    # the failure stays in the QOM tree; the teardown of Machine.local
+    # (close) calls its unrealize() and releases it; the one whose
+    # realize failed gets no unrealize().
+    out = run_child(r'''
+import gc
+log = []
+refs = {}
+bindings = {}
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    p1 = pb.Life(log, 1)
+    refs[1] = weakref.ref(p1)
+    dev = m.add_peripheral(p1, name='life1', base=pb.BASE)
+    bindings[1] = dev._binding
+    del p1, dev
+    p2 = pb.Life(log, 2, fail=('realize',))
+    refs[2] = weakref.ref(p2)
+    out['add2'] = outcome(m.add_peripheral, p2, name='life2')
+    del p2
+    out['in_hook'] = list(log)
+    # build returns normally: the poison alone fails the construction
+
+
+try:
+    Machine.local(target, build)
+    out['result'] = 'ok'
+except Exception as e:
+    out['result'] = [type(e).__name__, type(e.__cause__).__name__]
+    del e
+gc.collect()
+out['after'] = [list(log), bindings[1].released, refs[1]() is None]
+print(json.dumps(out))
+''')
+    assert out['add2'] == 'RealizeError'
+    assert out['in_hook'] == [[1, 'realize'], [2, 'realize']]
+    assert out['result'] == ['ConstructionError', 'RealizeError']
+    # the machine still reaches machine-ready after a failed hook (the
+    # hook's error is taken afterwards, D28), so its reset reaches the
+    # realized peripheral (not 2, whose realize failed); then one
+    # unrealize() for it at close, none for 2
+    assert out['after'] == [[[1, 'realize'], [2, 'realize'],
+                             [1, 'reset', 'COLD'], [1, 'unrealize']],
+                            True, True]
+
+
+@machine
+def test_discard_cleanup_error():
+    # U237: a failed cleanup after an add_peripheral() error is written
+    # to stderr and noted on that error, which is raised unchanged; the
+    # device's finalize still releases the peripheral.
+    out = run_child(r'''
+import gc
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ext = m._ext
+    before = peripherals(m)
+    real_attach = Machine.attach
+    real_unbind = ext._peripheral_unbind
+
+    def failing_attach(self, dev, bus=None, name=None):
+        raise ValueError('injected attach failure')
+
+    def failing_unbind(handle):
+        raise RuntimeError('injected unbind failure')
+
+    Machine.attach = failing_attach
+    ext._peripheral_unbind = failing_unbind
+    p = pb.Value(1)
+    ref = weakref.ref(p)
+    try:
+        m.add_peripheral(p, name='p1')
+        out['error'] = 'ok'
+    except ValueError as e:
+        out['error'] = [str(e), list(getattr(e, '__notes__', []))]
+    finally:
+        Machine.attach = real_attach
+        ext._peripheral_unbind = real_unbind
+    del p
+    gc.collect()
+    out['clean'] = [peripherals(m) == before, ref() is None]
+    out['reuse'] = m.add_peripheral(pb.Value(2), name='p1').path
+
+
+m = Machine.local(target, build)
+out['phase'] = m.phase
+m.close()
+print(json.dumps(out))
+''')
+    note = ('pyqemu: add_peripheral() cleanup after ValueError failed: '
+            'unbind: RuntimeError: injected unbind failure')
+    assert out['error'] == ['injected attach failure', [note]]
+    assert note in out['_stderr']
+    assert out['clean'] == [True, True]
+    assert out['reuse'] == '/machine/p1'
+    assert out['phase'] == 'ready'
 
 
 # --- Without pytest (the meson suite) --------------------------------------

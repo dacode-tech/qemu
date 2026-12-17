@@ -118,15 +118,16 @@ call_rcu(), so its reference count drops by one only once the RCU
 thread ran, which needs the BQL: while the caller keeps the BQL, the
 count stays one higher (_drain_call_rcu() waits for it, for tests).
 
-Python peripherals (U27), for pyqemu.board: _peripheral_bind() binds a
-Python object to an unrealized pyqemu-peripheral device (the fork's
-generic sysbus type, pyqemu-peripheral.c), whose realize initializes
-one MMIO region per spec; a guest access calls the object's read/write
-through the trampolines below, which catch every Python exception and
-return a MemTxResult.  _mmio_map_in()/_mmio_unmap_in() and
-memory_region_overlap_in() map a sysbus device's MMIO region into a
-container named by its canonical QOM path.  All need the BQL and a
-created machine.
+Python peripherals (U27, U28), for pyqemu.board: _peripheral_bind()
+binds a Python object to an unrealized pyqemu-peripheral device (the
+fork's generic sysbus type, pyqemu-peripheral.c), whose realize
+initializes one MMIO region per spec and calls the object's realize();
+a guest access calls its read/write, the device's reset its reset(kind)
+and the device's unrealize its unrealize(), through the trampolines
+below, which catch every Python exception and return a C value.
+_mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
+sysbus device's MMIO region into a container named by its canonical QOM
+path.  All need the BQL and a created machine.
 """
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
@@ -212,6 +213,9 @@ cdef extern from "pyqemu-peripheral.h":
         uint32_t (*write)(void *opaque, unsigned region, uint64_t addr,
                           uint64_t data, unsigned size,
                           const PyqemuMemAttrs *attrs) noexcept
+        c_bool (*realize)(void *opaque, Error **errp) noexcept
+        void (*reset)(void *opaque, unsigned kind) noexcept
+        void (*unrealize)(void *opaque) noexcept
         void (*release)(void *opaque) noexcept
     ctypedef struct PyqemuRegionSpec:
         const char *name
@@ -234,11 +238,15 @@ cdef extern from "pyqemu-peripheral.h":
                                   const PyqemuRegionSpec *specs, unsigned n,
                                   Error **errp)
     c_bool pyqemu_peripheral_unbind(qdev.DeviceState *dev, Error **errp)
+    unsigned pyqemu_peripheral_close_all()
     int pyqemu_peripheral_flags(qdev.DeviceState *dev)
     c_bool pyqemu_peripheral_dispatch(qdev.DeviceState *dev, unsigned n,
                                       uint64_t addr, unsigned size,
                                       c_bool is_write, uint64_t *data,
                                       uint32_t *result, Error **errp)
+    c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
+                                   Error **errp)
+    c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
 
 # Hand-declared: the generated QAPI headers and glib's string functions
 # are not in the generated trees.
@@ -248,6 +256,18 @@ cdef extern from "pyqemu-peripheral.h":
 cdef extern from "Python.h":
     PyThreadState *PyEval_SaveThread()
     void PyEval_RestoreThread(PyThreadState *tstate)
+    int Py_IsInitialized() nogil
+# Py_IsFinalizing() is public from Python 3.13 on, _Py_IsFinalizing()
+# before; both may be called without the GIL.
+cdef extern from *:
+    """
+    #if PY_VERSION_HEX >= 0x030D0000
+    #define pyqemu_py_finalizing() Py_IsFinalizing()
+    #else
+    #define pyqemu_py_finalizing() _Py_IsFinalizing()
+    #endif
+    """
+    int pyqemu_py_finalizing() nogil
 # The values of the QAPI enums RunState and ShutdownCause, which the
 # generated tree declares opaque (qapi-types-run-state.h is generated).
 cdef extern from "qapi/qapi-types-run-state.h":
@@ -1817,19 +1837,23 @@ def address_space_write(uint64_t addr, data):
 # only place where a Python exception of a peripheral callback is
 # caught.  The device holds one reference to a _PeripheralBinding,
 # given by _peripheral_bind() and dropped by _pp_release_cb() exactly
-# once, from the device's unrealize; the binding holds the Python
-# peripheral.  _peripheral_unbind() drops it for a device that was never
-# realized.  A binding still held when the device is finalized is leaked,
-# not released (U27; the finalize release is U28's, U228), and so is the
-# binding of a peripheral still realized at close(): qemu_cleanup() does
-# not unrealize devices (U229, U28).
+# once: from the device's unrealize (after the peripheral's
+# unrealize()), from _peripheral_unbind() for a device that is not
+# realized (a failed add_peripheral), from _Construction.close() right
+# before qemu_cleanup(), which neither unrealizes nor finalizes devices
+# (pyqemu_peripheral_close_all(), U229: the peripheral's unrealize() runs
+# there), or from the device's finalize.  The binding holds the Python
+# peripheral.
 #
-# The trampolines run with the BQL held, which the shim checks before it
-# calls them: on the thread that built the machine, which holds the GIL
-# already ("with gil" re-enters), or on a vCPU thread while run()
-# released it (lock order BQL, GIL).  They never call QEMU.  The bodies
-# are methods: Cython's code for a try statement in a "with gil"
-# function shadows a local (-Wshadow).
+# The trampolines other than release run with the BQL held, which the
+# shim checks before it calls them: on the thread that built the
+# machine, which holds the GIL already ("with gil" re-enters), or on a
+# vCPU or main-loop thread while run() released it (lock order BQL,
+# GIL).  They never call QEMU.  Release may come from a finalize on the
+# RCU thread (BQL held, U228): it takes the GIL itself, and does nothing
+# (the binding is leaked) once the interpreter is finalizing or QEMU was
+# cleaned up.  The bodies are methods: Cython's code for a try
+# statement in a "with gil" function shadows a local (-Wshadow).
 
 cdef object _UINT64_MASK = (1 << 64) - 1
 
@@ -1845,13 +1869,16 @@ cdef class _PeripheralBinding:
     (private; pyqemu.board's Machine.add_peripheral makes it).  .errors
     counts the callbacks that failed with an exception other than the
     peripheral's access error class, .last_error describes the latest;
-    the first is also written to stderr.  .released is set when the
-    device dropped its reference (unrealize); the peripheral is then no
-    longer called or held.
+    the first access error and every realize, reset or unrealize error
+    are also written to stderr.  .released is set when the device
+    dropped its reference (unrealize, unbind, close, finalize); the
+    peripheral is then no longer called or held.
     """
     cdef object _impl
     cdef object _access_error
     cdef object _attrs
+    cdef object _reset_type
+    cdef str _name
     cdef readonly int errors
     cdef readonly object last_error
     cdef readonly bint released
@@ -1887,6 +1914,54 @@ cdef class _PeripheralBinding:
             return MEMTX_OK
         except BaseException as e:
             return self._failed(e, 'write')
+
+    cdef c_bool _realize(self, Error **errp) noexcept:
+        try:
+            if self._impl is None:
+                raise RuntimeError('the peripheral was released')
+            self._impl.realize()
+            return True
+        except BaseException as e:
+            self._lifecycle_failed(e, 'realize', errp)
+        return False
+
+    cdef void _reset(self, unsigned kind) noexcept:
+        try:
+            if self._impl is None:
+                return
+            if self._reset_type is None:
+                self._impl.reset(kind)
+            else:
+                self._impl.reset(self._reset_type(kind))
+        except BaseException as e:
+            self._lifecycle_failed(e, 'reset', NULL)
+
+    cdef void _unrealize(self) noexcept:
+        try:
+            if self._impl is not None:
+                self._impl.unrealize()
+        except BaseException as e:
+            self._lifecycle_failed(e, 'unrealize', NULL)
+
+    cdef void _lifecycle_failed(self, object exc, str where,
+                                Error **errp) noexcept:
+        """
+        Record that the peripheral's realize, reset or unrealize raised
+        exc: counted, recorded, written to stderr; for realize also the
+        message of *errp, which fails the device's realize.  Raises
+        nothing (a failure here still sets *errp).
+        """
+        cdef bytes msg = b'the Python peripheral raised in its callback'
+        try:
+            self.errors += 1
+            self.last_error = f'{where}: {type(exc).__name__}: {exc}'
+            text = f'{self._name}.{where}() raised {type(exc).__name__}: {exc}'
+            msg = text.encode(errors='replace')
+            sys.stderr.write(f'pyqemu: peripheral {text}\n')
+        except BaseException:
+            pass
+        if errp != NULL:
+            pyqemu_board_error(errp, msg)
 
     cdef uint32_t _failed(self, object exc, str where) noexcept:
         """
@@ -1930,11 +2005,37 @@ cdef uint32_t _pp_write_cb(void *opaque, unsigned region, uint64_t addr,
                                                attrs)
 
 
-cdef void _pp_release_cb(void *opaque) noexcept with gil:
-    """Drop the device's reference to the binding, and its peripheral."""
+cdef c_bool _pp_realize_cb(void *opaque, Error **errp) noexcept with gil:
+    return (<_PeripheralBinding>opaque)._realize(errp)
+
+
+cdef void _pp_reset_cb(void *opaque, unsigned kind) noexcept with gil:
+    (<_PeripheralBinding>opaque)._reset(kind)
+
+
+cdef void _pp_unrealize_cb(void *opaque) noexcept with gil:
+    (<_PeripheralBinding>opaque)._unrealize()
+
+
+cdef void _pp_release_cb(void *opaque) noexcept nogil:
+    """
+    Drop the device's reference to the binding, and its peripheral, with
+    the GIL taken here: the caller may be a finalize on the RCU thread,
+    which holds the BQL but not the GIL (U228).  Once the interpreter is
+    finalizing (or gone), or QEMU was cleaned up, the GIL is not taken
+    and the reference is leaked instead (U228): a thread that is not the
+    finalizing one must not take it then.
+    """
+    if _cleaned_up or not Py_IsInitialized() or pyqemu_py_finalizing():
+        return
+    _pp_release_with_gil(opaque)
+
+
+cdef void _pp_release_with_gil(void *opaque) noexcept with gil:
     cdef _PeripheralBinding b = <_PeripheralBinding>opaque
     b.released = True
     b._impl = None
+    b._reset_type = None
     Py_DECREF(b)
 
 
@@ -1942,6 +2043,9 @@ cdef void _pp_release_cb(void *opaque) noexcept with gil:
 cdef PyqemuPeripheralOps _pp_ops
 _pp_ops.read = _pp_read_cb
 _pp_ops.write = _pp_write_cb
+_pp_ops.realize = _pp_realize_cb
+_pp_ops.reset = _pp_reset_cb
+_pp_ops.unrealize = _pp_unrealize_cb
 _pp_ops.release = _pp_release_cb
 
 # enum device_endian (system/memory.h); the legacy native value is refused
@@ -1949,7 +2053,7 @@ _ENDIANNESS = {1: 'big', 2: 'little'}
 
 
 def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
-                     attrs):
+                     attrs, reset_type=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -1958,9 +2062,13 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     endianness 1 (big) or 2 (little), sizes 1, 2, 4 or 8.  A callback
     exception that is an access_error instance returns its .result (a
     MemTxResult, kept if it is 1..7); attrs(secure=..., space=..., ...)
-    makes the attributes object passed to impl.read/impl.write.
-    TypeError, ValueError or OverflowError for a bad argument; QEMUError
-    if the shim refuses.
+    makes the attributes object passed to impl.read/impl.write.  The
+    device's realize calls impl.realize(), its reset impl.reset(kind),
+    kind being reset_type(n) for the reset kind n (0 cold, 1 snapshot
+    load, 2 wakeup, 3 s390 CPU initial, 4 s390 CPU normal; an unknown
+    QEMU reset type is cold) or n itself if reset_type is None, and its
+    unrealize impl.unrealize().  TypeError, ValueError or OverflowError
+    for a bad argument; QEMUError if the shim refuses.
     """
     _check_machine('_peripheral_bind()')
     cdef qdev.DeviceState *d = _get_device(dev)
@@ -1981,6 +2089,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         raise TypeError('access_error must be an exception class')
     if not callable(attrs):
         raise TypeError('attrs must be callable')
+    if reset_type is not None and not callable(reset_type):
+        raise TypeError('reset_type must be callable or None')
     # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
     checked = []
     for spec in specs:
@@ -2020,6 +2130,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding._impl = impl
         binding._access_error = access_error
         binding._attrs = attrs
+        binding._reset_type = reset_type
+        binding._name = type(impl).__name__
         binding.last_error = None
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)
@@ -2034,10 +2146,12 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
 
 def _peripheral_unbind(ObjectHandle dev not None):
     """
-    Release the binding of the pyqemu-peripheral dev, which was never
-    realized (a failed add_peripheral), now instead of leaking it at
-    finalize; nothing if it holds none.  QEMUError for a realized one
-    (its unrealize releases), TypeError for another device.
+    Release the binding of the pyqemu-peripheral dev, which is not
+    realized (a failed add_peripheral: before, at or after its realize),
+    now instead of at finalize; nothing if it holds none any more (never
+    bound, or released by its unrealize already).  QEMUError for a
+    device that is realized (its unrealize releases), TypeError for
+    another device.
     """
     _check_bql('_peripheral_unbind()')
     cdef qdev.DeviceState *d = _get_device(dev)
@@ -2065,6 +2179,31 @@ def _peripheral_flags(ObjectHandle dev not None):
         'ready': bool(flags & PYQEMU_PERIPHERAL_READY),
         'released': bool(flags & PYQEMU_PERIPHERAL_RELEASED),
     }
+
+
+def _peripheral_reset(ObjectHandle dev not None, int reset_type):
+    """
+    For tests: resettable_reset() of the realized pyqemu-peripheral dev
+    with the QEMU ResetType value reset_type, any int (an unknown one
+    reaches the peripheral as cold).
+    """
+    _check_machine('_peripheral_reset()')
+    _check_not_failed('_peripheral_reset()')
+    cdef Error *err = NULL
+    if not pyqemu_peripheral_reset(_get_device(dev), reset_type, &err):
+        _raise_error(err)
+
+
+def _savevm_blocked():
+    """
+    For tests: QEMU's reason why savevm and migration are blocked by a
+    registered vmsd (qemu_savevm_state_blocked()), or None.
+    """
+    _check_machine('_savevm_blocked()')
+    cdef Error *err = NULL
+    if pyqemu_peripheral_savevm_blocked(&err):
+        return _take_error(err)
+    return None
 
 
 def _peripheral_dispatch(ObjectHandle dev not None, unsigned int n,
@@ -2186,9 +2325,11 @@ cdef class _Construction:
       one (Q4=F2).  After any failure past qemu_init(), run() and the
       machine, bus and device resets raise RuntimeError: the machine may
       be machine-ready but half-built.
-    - P8, close(): release the construction's references and call
-      qemu_cleanup() once.  QEMU cannot destroy a machine; the process
-      cannot construct another one after it.
+    - P8, close(): release the construction's references, retire every
+      Python peripheral in the QOM tree (its unrealize(), then the
+      release of its binding; U229) and call qemu_cleanup() once.
+      QEMU cannot destroy a machine; the process cannot construct
+      another one after it.
 
     One machine per process: construct() raises RuntimeError once a
     machine exists (QEMU's phase, no new global).  qemu_init() exits the
@@ -2226,6 +2367,7 @@ cdef class _Construction:
     cdef bint _configured
     cdef object _preconfig
     cdef object _poison_exc
+    cdef readonly unsigned _peripherals_closed
 
     def __cinit__(self):
         self._build = None
@@ -2371,6 +2513,10 @@ cdef class _Construction:
         if self._machine is not None and not self._machine.released:
             object_unref(self._machine)
         self._state = _CLOSED
+        # U229: qemu_cleanup() neither unrealizes nor finalizes devices;
+        # retire the Python peripherals (their unrealize(), then the
+        # release of the binding) while Python may still be called
+        self._peripherals_closed = pyqemu_peripheral_close_all()
         # the post-cleanup guard: every handle still held is leaked
         _cleaned_up = True
         qemu_cleanup(0)

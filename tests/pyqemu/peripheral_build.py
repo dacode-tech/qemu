@@ -40,12 +40,14 @@ class Regs(Peripheral):
                           impl=AccessSize(1, 4)),)
 
     def __init__(self, start=0):
+        self.start = start
         self.regs = [start, 0, 0, 0]
         self.calls = []
         self.threads = set()
 
     def reset(self, kind):
-        self.regs = [0, 0, 0, 0]
+        # register 0 resets to start
+        self.regs = [self.start, 0, 0, 0]
 
     def read(self, region, offset, size, attrs):
         self.calls.append(['r', region, offset, size])
@@ -202,3 +204,60 @@ class Many(Peripheral):
 
     def read(self, region, offset, size, attrs):
         return region
+
+
+class Life(Peripheral):
+    """
+    The lifecycle (U28): realize, reset and unrealize are appended to
+    log (a list the test keeps, so it outlives the instance) as
+    [tag, callback(, reset kind name)].  The callbacks named in fail
+    raise.  A read returns the value, which realize and reset set to
+    tag; a write sets it.  A failing realize rolls its change back
+    before it raises.  on_unrealize, if given, is called inside
+    unrealize (a re-entry test).
+    """
+
+    REGIONS = (MMIORegion('life', 0x10, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+
+    def __init__(self, log, tag=0, fail=(), on_unrealize=None):
+        self.log = log
+        self.tag = tag
+        self.fail = set(fail)
+        self.value = None
+        self.on_unrealize = on_unrealize
+
+    def realize(self):
+        self.log.append([self.tag, 'realize'])
+        self.value = self.tag
+        if 'realize' in self.fail:
+            self.value = None
+            raise RuntimeError(f'injected realize failure {self.tag}')
+
+    def reset(self, kind):
+        self.log.append([self.tag, 'reset', kind.name])
+        if 'reset' in self.fail:
+            raise ValueError(f'injected reset failure {self.tag}')
+        self.value = self.tag
+
+    def unrealize(self):
+        self.log.append([self.tag, 'unrealize'])
+        if self.on_unrealize is not None:
+            self.on_unrealize()
+        if 'unrealize' in self.fail:
+            raise KeyError(f'injected unrealize failure {self.tag}')
+
+    def read(self, region, offset, size, attrs):
+        if self.value is None:
+            raise PeripheralBusError('not realized')
+        return self.value
+
+    def write(self, region, offset, value, size, attrs):
+        self.value = value
+
+
+def life_specs():
+    """The _peripheral_bind() specs of Life.REGIONS (raw binding tests)."""
+    return [(r.name, r.size, r.endian.value, r.valid.min, r.valid.max,
+             r.valid.unaligned, r.impl.min, r.impl.max, r.impl.unaligned)
+            for r in Life.REGIONS]

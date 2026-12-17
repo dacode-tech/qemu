@@ -1,13 +1,13 @@
 /*
- * The pyqemu-peripheral device type: the MemoryRegion bridge of a
- * Python peripheral (U27)
+ * The pyqemu-peripheral device type: the MemoryRegion bridge (U27) and
+ * the qdev lifecycle (U28) of a Python peripheral
  *
  * Fork-only, private to the Python extensions: the type lives in the
  * shared core libpyqemu-core.so next to pyqemu-board.c.  This file has
  * no CPython call: the callback table is implemented by the hand-written
  * Cython wrapper (_qemu.pyx, D11), which owns the Python object's
  * lifetime and converts every Python exception into a C value.  See
- * .agents/knowledge/patterns/python-peripheral-api.md sections 2-3.
+ * .agents/knowledge/patterns/python-peripheral-api.md sections 2-4.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -34,15 +34,38 @@ typedef struct PyqemuMemAttrs {
     bool unspecified;
 } PyqemuMemAttrs;
 
+/* The reset kinds passed to PyqemuPeripheralOps.reset (enum ResetType). */
+#define PYQEMU_RESET_COLD              0
+#define PYQEMU_RESET_SNAPSHOT_LOAD     1
+#define PYQEMU_RESET_WAKEUP            2
+#define PYQEMU_RESET_S390_CPU_INITIAL  3
+#define PYQEMU_RESET_S390_CPU_NORMAL   4
+
 /*
  * The callback table of a bound peripheral; @opaque is the binding
- * handle given to pyqemu_peripheral_bind().  read and write run with
- * the BQL held (the shim refuses without it) and return a MemTxResult;
- * the shim keeps only the MEMTX_* bits and masks a read value to
- * @size bytes.  release drops the binding, exactly once, from the
- * device's unrealize; it is never called from finalize (U27: a binding
- * still held at finalize is leaked, see pyqemu-peripheral.c).  None of
- * them may call QEMU.
+ * handle given to pyqemu_peripheral_bind().  Every entry except release
+ * runs with the BQL held (the shim refuses without it, and calls none
+ * of them without it); none of them may call QEMU.
+ *
+ * - read/write return a MemTxResult; the shim keeps only the MEMTX_*
+ *   bits and masks a read value to @size bytes.  Only called between a
+ *   successful realize and the unrealize.
+ * - realize is called once, at the end of the device's realize, after
+ *   the regions are initialized; false with @errp set fails the
+ *   device's realize, and QEMU then calls no unrealize: the callee
+ *   leaves its own state rolled back.
+ * - reset is called from the resettable hold phase of a realized device
+ *   with a PYQEMU_RESET_* kind (an unknown ResetType is COLD); it has
+ *   no error channel.
+ * - unrealize is called once, from the device's unrealize or the
+ *   close-time pyqemu_peripheral_close_all(), only if realize
+ *   succeeded; no error channel.
+ * - release drops the binding, exactly once: from the unrealize (after
+ *   the unrealize callback), pyqemu_peripheral_unbind(),
+ *   pyqemu_peripheral_close_all(), or the device's instance_finalize.
+ *   Finalize can run on the RCU thread with the BQL held and without
+ *   the caller's interpreter state (U228): release must take what it
+ *   needs itself and be a no-op when it no longer can.
  */
 typedef struct PyqemuPeripheralOps {
     MemTxResult (*read)(void *opaque, unsigned region, hwaddr addr,
@@ -51,6 +74,9 @@ typedef struct PyqemuPeripheralOps {
     MemTxResult (*write)(void *opaque, unsigned region, hwaddr addr,
                          uint64_t data, unsigned size,
                          const PyqemuMemAttrs *attrs);
+    bool (*realize)(void *opaque, Error **errp);
+    void (*reset)(void *opaque, unsigned kind);
+    void (*unrealize)(void *opaque);
     void (*release)(void *opaque);
 } PyqemuPeripheralOps;
 
@@ -88,14 +114,27 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
                             unsigned n, Error **errp);
 
 /*
- * Release the binding of the bound pyqemu-peripheral @dev that was never
- * realized (Machine.add_peripheral failed before or at its realize), with
- * the BQL held: ops->release(opaque) runs now, once, instead of leaking at
- * finalize; the device can no longer be realized.  True if there was
- * nothing to release; false with @errp set for a realized device (its
- * unrealize releases) or one that is not a pyqemu-peripheral.
+ * Release the binding of the pyqemu-peripheral @dev that is not realized
+ * (Machine.add_peripheral failed before, at or after its realize), with
+ * the BQL held: ops->release(opaque) runs now, once, instead of at
+ * finalize; the device can no longer be realized.  True if it released
+ * the binding or there was none left to release (never bound, or
+ * released already by an unrealize, an unbind or the close); false with
+ * @errp set for a device that is realized now (its unrealize releases)
+ * or one that is not a pyqemu-peripheral.
  */
 bool pyqemu_peripheral_unbind(DeviceState *dev, Error **errp);
+
+/*
+ * At Machine.close(), right before qemu_cleanup(), which neither
+ * unrealizes nor finalizes devices (U229): retire every pyqemu-peripheral
+ * in the QOM tree, with the BQL held.  A retired peripheral no longer
+ * reaches its callbacks (MMIO is a decode error, reset does nothing),
+ * gets its unrealize callback if its realize succeeded, and has its
+ * binding released; the devices stay realized in QEMU.  The number of
+ * bindings released.
+ */
+unsigned pyqemu_peripheral_close_all(void);
 
 /* The PYQEMU_PERIPHERAL_* state of @dev, or -1 if it is not one. */
 int pyqemu_peripheral_flags(DeviceState *dev);
@@ -112,5 +151,19 @@ bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
                                 unsigned size, bool is_write,
                                 uint64_t *data, MemTxResult *result,
                                 Error **errp);
+
+/*
+ * For tests: resettable_reset() of the realized pyqemu-peripheral @dev
+ * with the reset type @type, which may be any value (an unknown one is
+ * passed to the reset callback as COLD).  BQL held.
+ */
+bool pyqemu_peripheral_reset(DeviceState *dev, int type, Error **errp);
+
+/*
+ * For tests: qemu_savevm_state_blocked(), whether a registered vmsd
+ * blocks savevm and migration (the pyqemu-peripheral's does, U227);
+ * true with @errp set to QEMU's reason.  BQL held.
+ */
+bool pyqemu_peripheral_savevm_blocked(Error **errp);
 
 #endif /* PYQEMU_PERIPHERAL_H */

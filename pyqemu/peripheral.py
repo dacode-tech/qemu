@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-pyqemu.peripheral: the Python side of a Python peripheral (U27).
+pyqemu.peripheral: the Python side of a Python peripheral (U27, U28).
 
 The descriptors and error classes of a peripheral implemented in Python
 and hosted by the fork's generic ``pyqemu-peripheral`` sysbus device
@@ -25,10 +25,28 @@ the access (a vCPU thread or the thread that built the machine): they
 must be short, touch only the peripheral's own state and never call
 QEMU or the `pyqemu.board` wrappers.
 
-Scope of U27: the MMIO bridge.  The ``realize``/``reset``/``unrealize``
-callbacks of the lifecycle are U28's; ``reset`` is a required override
-already (it is not called yet).  ``accepts`` (valid.accepts) is
-deferred: it can be reached without the BQL (U225).
+The lifecycle (U28), with the same threading and no-QEMU rules:
+
+- ``realize()`` is called once, when the device is realized (inside
+  `Machine.add_peripheral`), after its regions exist and before any
+  access.  If it raises, the device's realize fails (a `RealizeError`,
+  and inside the construction hook a construction failure, D26) and
+  ``unrealize()`` is *not* called: ``realize()`` must leave the
+  instance as it found it (or unusable) when it raises.
+- ``reset(kind)`` is called on every reset of the realized device (the
+  machine's, `Device.reset`), with a `ResetType`; it restores the
+  model's reset values.  It is a required override.  An exception is
+  written to stderr and dropped: the reset goes on.
+- ``unrealize()`` is called once if ``realize()`` succeeded: when the
+  device is destroyed (`Device.destroy`), or at `Machine.close`, which
+  retires every peripheral before ``qemu_cleanup()`` (QEMU itself never
+  unrealizes devices at exit).  Accesses no longer reach the instance
+  afterwards; an exception is written to stderr and dropped.  Then the
+  device drops its reference to the instance.
+
+The device is not migratable: savevm and migration of a machine with a
+Python peripheral fail (no Python state is serialized).  ``accepts``
+(valid.accepts) is deferred: it can be reached without the BQL (U225).
 """
 
 import enum
@@ -40,7 +58,7 @@ __all__ = ('MEMTX_OK', 'MEMTX_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ACCESS_ERROR', 'MAX_REGIONS', 'AccessSize', 'Attrs',
            'Endian', 'MMIORegion', 'Peripheral', 'PeripheralAccessDenied',
            'PeripheralAccessError', 'PeripheralBusError',
-           'PeripheralDecodeError')
+           'PeripheralDecodeError', 'ResetType')
 
 # include/exec/memattrs.h
 MEMTX_OK = 0
@@ -98,6 +116,20 @@ class Endian(enum.Enum):
     NATIVE = 0
     BIG = 1
     LITTLE = 2
+
+
+class ResetType(enum.Enum):
+    """
+    The kind of a reset (QEMU's ResetType, docs/devel/reset.rst), the
+    argument of `Peripheral.reset`.  A reset type QEMU adds later and
+    this enum does not know is passed as ``COLD``.
+    """
+
+    COLD = 0
+    SNAPSHOT_LOAD = 1
+    WAKEUP = 2
+    S390_CPU_INITIAL = 3
+    S390_CPU_NORMAL = 4
 
 
 def _check_int(what: str, value: Any) -> None:
@@ -211,14 +243,21 @@ class Peripheral:
     The base class of a Python peripheral; see the module docstring.
     A subclass sets ``REGIONS`` (at most `MAX_REGIONS`) and overrides
     ``reset`` and the accessors it implements: the default ``read`` and
-    ``write`` raise `PeripheralDecodeError`.
+    ``write`` raise `PeripheralDecodeError`; the default ``realize`` and
+    ``unrealize`` do nothing.
     """
 
     REGIONS: tuple = ()
 
-    def reset(self, kind: Any) -> None:
-        """Required override: restore the reset values (called by U28)."""
+    def realize(self) -> None:
+        """Called once when the device is realized; rollback-safe."""
+
+    def reset(self, kind: ResetType) -> None:
+        """Required override: restore the reset values."""
         raise NotImplementedError('a Peripheral subclass implements reset()')
+
+    def unrealize(self) -> None:
+        """Called once at the end, if realize() succeeded."""
 
     def read(self, region: int, offset: int, size: int,
              attrs: Attrs) -> int:

@@ -1,6 +1,6 @@
 /*
- * The pyqemu-peripheral device type: the MemoryRegion bridge of a
- * Python peripheral (U27)
+ * The pyqemu-peripheral device type: the MemoryRegion bridge (U27) and
+ * the qdev lifecycle (U28) of a Python peripheral
  *
  * One generic sysbus device type, registered once with the shared core;
  * the Python class identity lives in the binding of each instance, not
@@ -9,6 +9,8 @@
  * the device's region array, which outlives the MemoryRegion: the
  * regions are QOM children of the device, finalized by
  * object_property_del_all() before instance_finalize frees the array.
+ * All state is per instance; the class only saves the parent's reset
+ * phases, once, in class_init.
  *
  * Only read_with_attrs/write_with_attrs are installed (read/write stay
  * NULL), so every callback sees the MemTxAttrs and can fail with a
@@ -17,18 +19,28 @@
  * re-entrancy guard of the memory core stays enabled and lockless I/O
  * is never enabled, so every callback runs with the BQL held.
  *
- * Lifecycle scope of U27: bind (before realize), realize (initialize and
- * register the regions; refused when unbound or already initialized)
- * and unrealize (unmap, stop dispatching, release the binding once);
- * pyqemu_peripheral_unbind() releases the binding of a device that was
- * never realized (a failed Machine.add_peripheral).
- * The Python realize/reset/unrealize callbacks, the unmigratable vmsd,
- * hotpluggable=false and the finalize-time release belong to U28: a
- * binding still held at finalize is leaked here, never released,
- * because finalize can run on the RCU thread without the GIL (U228),
- * and qemu_cleanup() neither unrealizes nor finalizes devices, so every
- * peripheral still realized at Machine.close() keeps its binding until
- * the process exits (U229; U28 decides the close-time unbind).
+ * Lifecycle (python-peripheral-api.md section 4):
+ * - bind, before realize: the callback table and the binding handle.
+ * - realize: refused when unbound, released, or the regions are
+ *   initialized already (a direct Device("pyqemu-peripheral"), or a
+ *   realize after an unrealize, U232c); initializes and registers the
+ *   regions, then calls ops->realize.  If that fails, QEMU calls no
+ *   unrealize: realize_ok stays false, the regions stay initialized (so
+ *   the device is never realized again) and the binding is released by
+ *   pyqemu_peripheral_unbind() or at finalize.
+ * - reset: a resettable hold phase chained after the parent's; calls
+ *   ops->reset only while realize_ok (no IRQ is driven, U230).
+ * - unrealize (also after a failure later in device_set_realized()):
+ *   stop dispatching, unmap the regions, ops->unrealize if realize had
+ *   succeeded, release the binding once.
+ * - close: qemu_cleanup() neither unrealizes nor finalizes devices, so
+ *   Machine.close() retires every peripheral first
+ *   (pyqemu_peripheral_close_all(), U229).
+ * - finalize: frees the region array and releases a binding still held;
+ *   it may run on the RCU thread (U228), so ops->release copes with that.
+ * The vmsd is unmigratable, so savevm and migration fail instead of
+ * silently skipping the Python state (U227); the type is not
+ * hotpluggable (U232b).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -38,12 +50,15 @@
 #include "qemu/main-loop.h"
 #include "qom/object.h"
 #include "hw/core/qdev.h"
+#include "hw/core/resettable.h"
 #include "hw/core/sysbus.h"
 #include "exec/memop.h"
+#include "migration/vmstate.h"
+#include "migration/savevm.h"
 #include "system/memory.h"
 #include "pyqemu-peripheral.h"
 
-OBJECT_DECLARE_SIMPLE_TYPE(PyqemuPeripheral, PYQEMU_PERIPHERAL)
+OBJECT_DECLARE_TYPE(PyqemuPeripheral, PyqemuPeripheralClass, PYQEMU_PERIPHERAL)
 
 #define PP_MEMTX_BITS (MEMTX_ERROR | MEMTX_DECODE_ERROR | MEMTX_ACCESS_ERROR)
 
@@ -56,6 +71,13 @@ typedef struct PyqemuRegion {
     uint64_t size;
     unsigned index;
 } PyqemuRegion;
+
+struct PyqemuPeripheralClass {
+    SysBusDeviceClass parent_class;
+
+    /* set once in class_init */
+    ResettablePhases parent_phases;
+};
 
 struct PyqemuPeripheral {
     SysBusDevice parent_obj;
@@ -70,7 +92,7 @@ struct PyqemuPeripheral {
     int mmio_base;
     /* the regions are initialized and registered (realize ran) */
     bool regions_init;
-    /* realized and not unrealized: accesses reach the callbacks */
+    /* ops->realize succeeded, not retired since: callbacks are reached */
     bool realize_ok;
     /* ops->release() ran */
     bool released;
@@ -221,7 +243,8 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
         error_setg(errp, "the peripheral is realized or bound already");
         return false;
     }
-    if (!ops || !ops->read || !ops->write || !ops->release || !opaque) {
+    if (!ops || !ops->read || !ops->write || !ops->realize || !ops->reset ||
+        !ops->unrealize || !ops->release || !opaque) {
         error_setg(errp, "incomplete peripheral callback table");
         return false;
     }
@@ -261,28 +284,97 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
     return true;
 }
 
+/*
+ * Release the binding of @p, once: ops->unrealize first when
+ * @unrealize (realize had succeeded), then ops->release.  The caller
+ * cleared realize_ok, so no callback is reached any more.  Idempotent,
+ * and re-entrant: released is set and the opaque taken before any
+ * callback runs, so a release reached from inside ops->unrealize is a
+ * no-op and ops->release runs exactly once, here.
+ */
+static void pp_release(PyqemuPeripheral *p, bool unrealize)
+{
+    const PyqemuPeripheralOps *ops = p->ops;
+    void *opaque = p->cb_opaque;
+
+    assert(!p->realize_ok);
+    if (!p->bound || p->released) {
+        return;
+    }
+    p->released = true;
+    p->cb_opaque = NULL;
+    if (unrealize) {
+        ops->unrealize(opaque);
+    }
+    ops->release(opaque);
+}
+
+/* Stop the callbacks of @p, unrealize it if it was ready, release it. */
+static void pp_retire(PyqemuPeripheral *p)
+{
+    bool was_ready = p->realize_ok;
+
+    p->realize_ok = false;
+    pp_release(p, was_ready);
+}
+
 bool pyqemu_peripheral_unbind(DeviceState *dev, Error **errp)
 {
-    PyqemuPeripheral *p;
-
     assert(bql_locked());
     if (!object_dynamic_cast(OBJECT(dev), TYPE_PYQEMU_PERIPHERAL)) {
         error_setg(errp, "%s is not a " TYPE_PYQEMU_PERIPHERAL,
                    object_get_typename(OBJECT(dev)));
         return false;
     }
-    p = PYQEMU_PERIPHERAL(dev);
-    if (dev->realized || p->regions_init) {
-        error_setg(errp, "the peripheral was realized; its unrealize "
+    if (dev->realized) {
+        error_setg(errp, "the peripheral is realized; its unrealize "
                    "releases the binding");
         return false;
     }
-    if (p->bound && !p->released) {
-        p->released = true;
-        p->ops->release(p->cb_opaque);
-        p->cb_opaque = NULL;
-    }
+    /*
+     * Not realized: never realized, its realize failed (realize_ok is
+     * false then), or unrealized already, which released the binding
+     * (released is set, nothing is left to do).
+     */
+    pp_retire(PYQEMU_PERIPHERAL(dev));
     return true;
+}
+
+/* Collect a referenced pointer to every peripheral; no callback runs. */
+static int pp_collect_one(Object *obj, void *opaque)
+{
+    GPtrArray *found = opaque;
+
+    if (object_dynamic_cast(obj, TYPE_PYQEMU_PERIPHERAL)) {
+        g_ptr_array_add(found, object_ref(obj));
+    }
+    return 0;
+}
+
+unsigned pyqemu_peripheral_close_all(void)
+{
+    g_autoptr(GPtrArray) found = g_ptr_array_new();
+    unsigned count = 0;
+    guint i;
+
+    assert(bql_locked());
+    /*
+     * Two passes: the walk calls no Python, so the tree cannot change
+     * under it; the callbacks then run on the snapshot, where a Python
+     * finalizer that changes the tree cannot break the iteration, and
+     * the references keep each peripheral alive until it is retired.
+     */
+    object_child_foreach_recursive(object_get_root(), pp_collect_one, found);
+    for (i = 0; i < found->len; i++) {
+        PyqemuPeripheral *p = PYQEMU_PERIPHERAL(g_ptr_array_index(found, i));
+
+        if (p->bound && !p->released) {
+            count++;
+        }
+        pp_retire(p);
+        object_unref(OBJECT(p));
+    }
+    return count;
 }
 
 int pyqemu_peripheral_flags(DeviceState *dev)
@@ -339,12 +431,19 @@ static void pp_realize(DeviceState *dev, Error **errp)
 {
     PyqemuPeripheral *p = PYQEMU_PERIPHERAL(dev);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    Error *local_err = NULL;
     unsigned i;
 
     assert(bql_locked());
-    if (!p->bound || p->released) {
+    if (!p->bound) {
         error_setg(errp, "no Python peripheral is bound to this "
                    TYPE_PYQEMU_PERIPHERAL " (use Machine.add_peripheral())");
+        return;
+    }
+    if (p->released) {
+        error_setg(errp, "the Python peripheral of this "
+                   TYPE_PYQEMU_PERIPHERAL " was released (unrealized, "
+                   "unbound or closed); it is not realized again");
         return;
     }
     if (p->regions_init) {
@@ -366,6 +465,18 @@ static void pp_realize(DeviceState *dev, Error **errp)
         sysbus_init_mmio(sbd, &r->mr);
     }
     p->regions_init = true;
+    /*
+     * No unrealize follows a failure here (hw/core/qdev.c): realize_ok
+     * stays false, so nothing reaches the peripheral, and the regions
+     * stay initialized, so the device is not realized again.
+     */
+    if (!p->ops->realize(p->cb_opaque, &local_err)) {
+        if (!local_err) {
+            error_setg(&local_err, "the Python peripheral's realize failed");
+        }
+        error_propagate(errp, local_err);
+        return;
+    }
     p->realize_ok = true;
 }
 
@@ -373,6 +484,7 @@ static void pp_unrealize(DeviceState *dev)
 {
     PyqemuPeripheral *p = PYQEMU_PERIPHERAL(dev);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    bool was_ready = p->realize_ok;
     unsigned i;
 
     assert(bql_locked());
@@ -389,11 +501,62 @@ static void pp_unrealize(DeviceState *dev)
             }
         }
     }
-    if (p->bound && !p->released) {
-        p->released = true;
-        p->ops->release(p->cb_opaque);
-        p->cb_opaque = NULL;
+    pp_release(p, was_ready);
+}
+
+/* enum ResetType to PYQEMU_RESET_*: an unknown type is cold */
+static unsigned pp_reset_kind(ResetType type)
+{
+    switch (type) {
+    case RESET_TYPE_SNAPSHOT_LOAD:
+        return PYQEMU_RESET_SNAPSHOT_LOAD;
+    case RESET_TYPE_WAKEUP:
+        return PYQEMU_RESET_WAKEUP;
+    case RESET_TYPE_S390_CPU_INITIAL:
+        return PYQEMU_RESET_S390_CPU_INITIAL;
+    case RESET_TYPE_S390_CPU_NORMAL:
+        return PYQEMU_RESET_S390_CPU_NORMAL;
+    case RESET_TYPE_COLD:
+    default:
+        return PYQEMU_RESET_COLD;
     }
+}
+
+static void pp_reset_hold(Object *obj, ResetType type)
+{
+    PyqemuPeripheralClass *ppc = PYQEMU_PERIPHERAL_GET_CLASS(obj);
+    PyqemuPeripheral *p = PYQEMU_PERIPHERAL(obj);
+
+    if (ppc->parent_phases.hold) {
+        ppc->parent_phases.hold(obj, type);
+    }
+    /* reset needs the BQL (docs/devel/reset.rst); D4: no Python without */
+    if (!bql_locked() || !p->realize_ok || !p->bound || p->released) {
+        return;
+    }
+    p->ops->reset(p->cb_opaque, pp_reset_kind(type));
+}
+
+bool pyqemu_peripheral_reset(DeviceState *dev, int type, Error **errp)
+{
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(dev), TYPE_PYQEMU_PERIPHERAL)) {
+        error_setg(errp, "%s is not a " TYPE_PYQEMU_PERIPHERAL,
+                   object_get_typename(OBJECT(dev)));
+        return false;
+    }
+    if (!dev->realized) {
+        error_setg(errp, "the peripheral is not realized");
+        return false;
+    }
+    resettable_reset(OBJECT(dev), (ResetType)type);
+    return true;
+}
+
+bool pyqemu_peripheral_savevm_blocked(Error **errp)
+{
+    assert(bql_locked());
+    return qemu_savevm_state_blocked(errp);
 }
 
 static void pp_finalize(Object *obj)
@@ -403,25 +566,47 @@ static void pp_finalize(Object *obj)
 
     /*
      * The regions, QOM children of the device, were finalized before
-     * (object_property_del_all()).  A binding still held is leaked:
-     * finalize may run on the RCU thread without the GIL (U228); the
-     * release from here is U28's.
+     * (object_property_del_all()).  A binding still held (a device that
+     * was bound but never realized and never unbound) is released here;
+     * this may be the RCU thread, with the BQL but not the binding's
+     * interpreter state, which ops->release takes itself (U228).
      */
+    p->realize_ok = false;
+    pp_release(p, false);
     for (i = 0; i < p->nregions; i++) {
         g_free(p->regions[i].name);
     }
     g_free(p->regions);
+    p->regions = NULL;
+    p->nregions = 0;
 }
+
+/*
+ * No Python state is serialized (python-peripheral-api.md, Q7): a device
+ * without a vmsd would be skipped silently by savevm and migration, an
+ * unmigratable one makes them fail (U227).
+ */
+static const VMStateDescription pp_vmstate = {
+    .name = TYPE_PYQEMU_PERIPHERAL,
+    .unmigratable = 1,
+};
 
 static void pp_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
+    PyqemuPeripheralClass *ppc = PYQEMU_PERIPHERAL_CLASS(oc);
 
     dc->desc = "MMIO bridge of a Python peripheral (pyqemu)";
     dc->realize = pp_realize;
     dc->unrealize = pp_unrealize;
+    dc->vmsd = &pp_vmstate;
+    /* construction-time only (U232b): TYPE_DEVICE defaults to true */
+    dc->hotpluggable = false;
     /* the generic shim is created through Machine.add_peripheral only */
     dc->user_creatable = false;
+    resettable_class_set_parent_phases(rc, NULL, pp_reset_hold, NULL,
+                                       &ppc->parent_phases);
 }
 
 static const TypeInfo pp_info = {
@@ -429,6 +614,7 @@ static const TypeInfo pp_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(PyqemuPeripheral),
     .instance_finalize = pp_finalize,
+    .class_size = sizeof(PyqemuPeripheralClass),
     .class_init = pp_class_init,
 };
 

@@ -78,11 +78,13 @@ parents and realizes it (a failed realize is fatal, D26),
 and `Device.bus` are the buses.  Device properties are written before
 realize only, checked before QEMU is called.
 
-Python peripherals (U27), inside ``build``: `Machine.add_peripheral`
+Python peripherals (U27, U28), inside ``build``: `Machine.add_peripheral`
 binds an instance of a `Peripheral` subclass (pyqemu.peripheral,
 re-exported here) to a ``pyqemu-peripheral`` sysbus device, attaches it
-and returns its `Device`; guest accesses to its `MMIORegion` regions
-call the instance's ``read``/``write``.  ``dev.mmio[n].map(addr,
+and returns its `Device`; the device's realize calls the instance's
+``realize``, guest accesses to its `MMIORegion` regions its
+``read``/``write``, resets its ``reset``, and `Device.destroy` or
+`Machine.close` its ``unrealize``.  ``dev.mmio[n].map(addr,
 container=region)`` maps any sysbus MMIO region into a container
 `Region` instead of the system memory, and ``dev.mmio[n].unmap()``
 removes a mapping the wrapper made.
@@ -118,6 +120,7 @@ from .peripheral import (
     PeripheralAccessError,
     PeripheralBusError,
     PeripheralDecodeError,
+    ResetType,
     _regions,
 )
 from .process import (
@@ -138,7 +141,7 @@ __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'MEMTX_ERROR', 'MEMTX_OK', 'AccessSize', 'Attrs', 'Endian',
            'MMIORegion', 'Peripheral', 'PeripheralAccessDenied',
            'PeripheralAccessError', 'PeripheralBusError',
-           'PeripheralDecodeError')
+           'PeripheralDecodeError', 'ResetType')
 
 _TARGET = re.compile(r'[a-z0-9_]+$')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
@@ -1020,7 +1023,8 @@ class Device(_Wrapper):
         into, or whose input line another device's output, or a handle
         other than this wrapper's lines, still references.  The
         unrealize of a Python peripheral (`Machine.add_peripheral`)
-        releases the peripheral.
+        calls its ``unrealize()`` once and releases it; its regions no
+        longer reach it.
         """
         m = self._machine
         ext = m._ext
@@ -1085,9 +1089,18 @@ class Device(_Wrapper):
             ext.qdev_unrealize(handle)
         ext.object_unparent(handle)
         m._construction._forget_child(handle)
+        self.close()
+
+    def close(self) -> None:
+        """
+        Drop the wrapper's reference; idempotent.  The wrapper also lets
+        go of the Python peripheral and its binding: a wrapper kept past
+        `Machine.close` does not keep them alive (the device's own
+        reference is released by its unrealize, the close or finalize).
+        """
+        super().close()
         self._peripheral = None
         self._binding = None
-        self.close()
 
     def __repr__(self) -> str:
         if self.closed:
@@ -1463,14 +1476,20 @@ class Machine:
         run before the device is created.  If a later step fails anyway,
         the device is removed again and the peripheral released before
         the error is raised: no device is left, the name can be reused.
-        The device's realize cannot fail for a peripheral that passed
-        the checks; if it does, it is still a construction failure (D26,
-        see `attach`).
+        The device's realize calls the peripheral's ``realize()``; if
+        that raises, the device's realize fails, which is a construction
+        failure (D26, see `attach`): RealizeError here (its message
+        names the peripheral's exception), the device removed and the
+        peripheral released, its ``unrealize()`` not called, and
+        Machine.local raises ConstructionError; the machine never runs.
 
         The device's binding holds the peripheral until the device is
-        unrealized (`Device.destroy`); after `close` it is kept until
-        the process exits, because qemu_cleanup() does not unrealize
-        devices (U229; the close-time release is U28's).
+        unrealized (`Device.destroy`, which calls its ``unrealize()``)
+        or the machine closes: `close` calls ``unrealize()`` of every
+        peripheral still realized and releases them before
+        qemu_cleanup(), which does not unrealize devices (U229).  A
+        cleanup failure after an add_peripheral() error is written to
+        stderr and noted on that error, which is raised unchanged.
         """
         self._check_hook('add_peripheral()')
         regions = _regions(peripheral)
@@ -1494,7 +1513,8 @@ class Machine:
         dev = Device('pyqemu-peripheral')
         try:
             dev._binding = self._ext._peripheral_bind(
-                dev.handle, peripheral, specs, PeripheralAccessError, Attrs)
+                dev.handle, peripheral, specs, PeripheralAccessError, Attrs,
+                reset_type=ResetType)
         except BaseException:
             dev.close()
             raise
@@ -1503,29 +1523,56 @@ class Machine:
             self.attach(dev, name=name)
             if base is not None:
                 dev.mmio[0].map(base, priority, container)
-        except BaseException:
-            self._discard_peripheral(dev)
+        except BaseException as exc:
+            self._discard_peripheral(dev, exc)
             raise
         return dev
 
-    def _discard_peripheral(self, dev: Device) -> None:
+    def _discard_peripheral(self, dev: Device, exc: BaseException) -> None:
         """
         Remove the device of an add_peripheral() that failed after the
-        bind, keeping the caller's error: a realized device is destroyed
-        (its unrealize releases the binding), an unrealized one (attach
-        unparented it) is unbound and released.
+        bind with exc, which the caller raises unchanged: a realized
+        device is destroyed (its unrealize calls the peripheral's
+        unrealize() and releases the binding), one that is not realized
+        (attach unparented it; its realize may have failed) is unbound
+        and its wrapper closed (if the unbind failed, the device's
+        finalize releases the binding).  A cleanup failure is not
+        raised: it is written to stderr and added to exc as a note
+        (U237).
         """
-        try:
-            if not dev.closed:
-                if dev.realized:
-                    dev.destroy()
-                else:
-                    self._ext._peripheral_unbind(dev.handle)
-                    dev.close()
-        except BaseException:  # pylint: disable=broad-except
-            pass
+        failures: List[str] = []
+
+        def attempt(what: str, fn: Callable[[], None]) -> None:
+            try:
+                fn()
+            except BaseException as cleanup:  # pylint: disable=broad-except
+                failures.append(f'{what}: {type(cleanup).__name__}: '
+                                f'{cleanup}')
+
+        if not dev.closed:
+            realized = False
+            try:
+                realized = dev.realized
+            except BaseException as cleanup:  # pylint: disable=broad-except
+                failures.append(f'realized: {type(cleanup).__name__}: '
+                                f'{cleanup}')
+            if realized:
+                attempt('destroy', dev.destroy)
+            else:
+                attempt('unbind',
+                        lambda: self._ext._peripheral_unbind(dev.handle))
+                attempt('close', dev.close)
         dev._peripheral = None
         dev._binding = None
+        for failure in failures:
+            note = (f'pyqemu: add_peripheral() cleanup after '
+                    f'{type(exc).__name__} failed: {failure}')
+            try:
+                sys.stderr.write(note + '\n')
+                if hasattr(exc, 'add_note'):
+                    exc.add_note(note)
+            except BaseException:  # pylint: disable=broad-except
+                pass
 
     def _check_peripheral_map(self, region: MMIORegion, base: Any,
                               priority: Any, container: Any) -> None:
