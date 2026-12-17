@@ -399,6 +399,10 @@ acceptance criterion.
   `G_GNUC_PRINTF` (`qemu:U200`, fork `7805b22`; fork test
   `test_fnptr_variadic_qualifiers`; U7 `s08_variadic_attr` F9 closed,
   `q_qom_object`/`q_qapi_error`/`q_cpu` gain `...`). **Met.**
+- A no-prototype function has no `...` of its own even when its
+  result declarator is variadic: `void (*getk2())(int, ...)` stays
+  `void (*getk2())(int, ...)`, not `getk2(...)` (`qemu:U198`, fork
+  `99072c8`; fork test `test_complex_fnptr`). **Met.**
 - `static inline` functions, macro-expanded helpers (`OBJECT_DECLARE_*`,
   `REGISTER_ARRAY`, autoptr functions) are emitted as ordinary
   prototypes. Whether that is wanted is an open choice (g), not a
