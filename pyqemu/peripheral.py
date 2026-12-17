@@ -22,8 +22,15 @@ an int, is ``MEMTX_ERROR`` too; no exception reaches QEMU.
 
 Callbacks run with QEMU's BQL and the GIL held, on the thread that made
 the access (a vCPU thread or the thread that built the machine): they
-must be short, touch only the peripheral's own state and never call
-QEMU or the `pyqemu.board` wrappers.
+must be short, touch only the peripheral's own state and pure Python
+helpers, and never call QEMU or the `pyqemu.board` wrappers: inside a
+callback every `Machine`, `Device`, `Memory`, `Region`, `Clock` or `Bus`
+call that would reach QEMU raises RuntimeError before it does (U29), and
+the callback's exception then follows the rules above and below.  QEMU
+itself refuses a second access to the same device from inside one of
+its callbacks (MEMTX_ACCESS_ERROR, the memory core's re-entrancy
+guard), and an access from a thread without the BQL
+(MEMTX_ACCESS_ERROR), without calling Python.
 
 The lifecycle (U28), with the same threading and no-QEMU rules:
 

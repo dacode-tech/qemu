@@ -87,7 +87,9 @@ and returns its `Device`; the device's realize calls the instance's
 `Machine.close` its ``unrealize``.  ``dev.mmio[n].map(addr,
 container=region)`` maps any sysbus MMIO region into a container
 `Region` instead of the system memory, and ``dev.mmio[n].unmap()``
-removes a mapping the wrapper made.
+removes a mapping the wrapper made.  Inside a peripheral callback, every
+call of this module that would reach QEMU raises RuntimeError first
+(U29).
 """
 
 import importlib
@@ -314,6 +316,8 @@ class _Wrapper:
 
     def close(self) -> None:
         """Drop the wrapper's reference; idempotent."""
+        # before anything changes: inside a callback the wrapper stays
+        self._machine._check_callback()
         handle, self._handle = self._handle, None
         if handle is not None and not handle.released:
             self._machine._ext.object_unref(handle)
@@ -1199,7 +1203,7 @@ class Machine:
     def __init__(self, _token: object = None):
         if _token is not _LOCAL_TOKEN:
             raise TypeError('use Machine.local() or Machine.spawn()')
-        self._ext: Any = None
+        self._ext_module: Any = None
         self._construction: Any = None
         self._handle: Any = None
         self._wrappers: List['weakref.ref[_Wrapper]'] = []
@@ -1207,6 +1211,36 @@ class Machine:
         self._ncpus = 0
         self._ran = False
         self._thread = threading.get_ident()
+
+    @property
+    def _ext(self) -> Any:
+        """
+        The low-level extension, through which every wrapper of this
+        module reaches QEMU; RuntimeError, before any C call, inside a
+        Python peripheral callback on this thread (U29: a callback must
+        not call QEMU or the wrappers; python-peripheral-api.md section
+        5).  Pure Python attributes stay usable there.
+        """
+        self._check_callback()
+        return self._ext_module
+
+    def _check_callback(self) -> None:
+        """
+        RuntimeError inside a Python peripheral callback on this thread
+        (U29).  `_ext` checks it on every use, as a backstop; a method
+        that changes Python state before it reaches `_ext` (run, close,
+        _teardown, `_Wrapper.close`) calls it first, so a refused call
+        changes nothing.
+        """
+        ext = self._ext_module
+        if ext is not None and ext._in_peripheral_callback():
+            raise RuntimeError('a Python peripheral callback (realize, '
+                               'reset, read, write, unrealize) must not '
+                               'call QEMU or the pyqemu.board wrappers')
+
+    @_ext.setter
+    def _ext(self, ext: Any) -> None:
+        self._ext_module = ext
 
     # Construction (P0-P5)
 
@@ -1684,6 +1718,7 @@ class Machine:
         (run state "shutdown").  Once per machine (Q7: interactive
         control is a spawned machine's QMP).
         """
+        self._check_callback()
         self._check_ready('run()')
         self._check_thread('run()')
         if self._ran:
@@ -1701,6 +1736,7 @@ class Machine:
         handle still held raises RuntimeError on use (its reference is
         leaked, never dropped).
         """
+        self._check_callback()
         if self._phase == 'closed':
             return
         self._check_thread('close()')
@@ -1709,12 +1745,14 @@ class Machine:
         self._teardown()
 
     def _check_thread(self, what: str) -> None:
+        self._check_callback()
         if threading.get_ident() != self._thread:
             raise RuntimeError(f'{what} runs on the thread that built the '
                                f'machine (it holds the BQL)')
 
     def _teardown(self) -> None:
         global _live  # pylint: disable=global-statement
+        self._check_callback()
         if _live is not None and _live() is self:
             _live = None
         for ref in reversed(self._wrappers):

@@ -65,7 +65,13 @@ typedef struct PyqemuMemAttrs {
  *   pyqemu_peripheral_close_all(), or the device's instance_finalize.
  *   Finalize can run on the RCU thread with the BQL held and without
  *   the caller's interpreter state (U228): release must take what it
- *   needs itself and be a no-op when it no longer can.
+ *   needs itself and be a no-op when it no longer can, and it must not
+ *   wait for a lock that a thread waiting for the BQL may hold (the
+ *   GIL, U240): a thread that does not hold the GIL defers the drop.
+ *
+ * Lock order: the BQL, then the GIL.  read/write/realize/reset/
+ * unrealize take the GIL under the BQL; a thread that holds the GIL
+ * never waits for the BQL while a peripheral callback can run.
  */
 typedef struct PyqemuPeripheralOps {
     MemTxResult (*read)(void *opaque, unsigned region, hwaddr addr,
@@ -146,11 +152,14 @@ int pyqemu_peripheral_flags(DeviceState *dev);
  * bypassing the flat view, so that an offset outside the region
  * reaches the shim's own bounds check.  *@result is the MemTxResult;
  * false with @errp set for a bad device, region or size.  BQL held.
+ * With @without_bql the BQL is released around the access itself and
+ * retaken (U239: the shim refuses it, MEMTX_ACCESS_ERROR, without
+ * calling Python); the caller must not hold the GIL then.
  */
 bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
                                 unsigned size, bool is_write,
                                 uint64_t *data, MemTxResult *result,
-                                Error **errp);
+                                bool without_bql, Error **errp);
 
 /*
  * For tests: resettable_reset() of the realized pyqemu-peripheral @dev

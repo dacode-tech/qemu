@@ -9,7 +9,10 @@
 # reset with ResetType, unrealize through Device.destroy and
 # Machine.close, a failed realize (D26), the finalize release, the
 # unmigratable vmsd (.agents/knowledge/patterns/python-peripheral-api.md
-# sections 3, 4, 6 and 10).
+# sections 3, 4, 6 and 10); and the error/GIL boundary (U29): wrapper
+# calls refused inside a callback, a re-entrant and an off-BQL access
+# refused without Python (U239), vm_stop() with a vCPU in a callback
+# (U224).
 #
 # Machine.local() initializes QEMU in its process, once, so every
 # machine scenario runs in a fresh child process that builds one
@@ -125,11 +128,11 @@ def child_env():
     return env
 
 
-def run_child(body):
+def run_child(body, timeout=180):
     proc = subprocess.run([sys.executable, '-c', PREAMBLE + body, _target()],
                           env=child_env(), cwd=PKGDIR, check=False,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, timeout=180)
+                          text=True, timeout=timeout)
     assert proc.returncode == 0, (
         f'child exited with {proc.returncode}:\n{proc.stderr}')
     assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
@@ -1162,6 +1165,359 @@ print(json.dumps(out))
     assert out['clean'] == [True, True]
     assert out['reuse'] == '/machine/p1'
     assert out['phase'] == 'ready'
+
+
+CALLBACK_GUARD = r'''
+MSG = 'a Python peripheral callback'
+
+
+def err(fn, *args):
+    try:
+        fn(*args)
+    except BaseException as e:
+        return [type(e).__name__, MSG in str(e)]
+    return 'ok'
+'''
+
+
+@machine
+def test_reentrant_access_and_callback_guard():
+    # U239/U29: inside a Python read, a second access to the same device
+    # (straight to its region, or through the flat view) is refused by
+    # QEMU's per-device re-entrancy guard with MEMTX_ACCESS_ERROR and
+    # never reaches Python; another device's callback does run, nested.
+    # Every pyqemu.board call that would reach QEMU raises RuntimeError
+    # before it does, in read, reset and unrealize; pure Python stays
+    # usable; the mark is cleared on every return, a raise included.
+    out = run_child(CALLBACK_GUARD + r'''
+seen = {}
+holder = {}
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ext = m._ext
+    other = pb.Probe()
+    odev = m.add_peripheral(other, name='other', base=pb.BASE + 0x1000)
+
+    def on_read(p, offset):
+        if offset == 0xc:
+            raise ValueError('a model bug')
+        if offset != 0:
+            return None
+        dev = holder['dev']
+        h = dev.handle
+        seen['marked'] = ext._in_peripheral_callback()
+        seen['same'] = [list(ext._peripheral_dispatch(h, 0, 4, 4, False)),
+                        list(ext._peripheral_dispatch(h, 0, 8, 4, True, 7)),
+                        ext.address_space_read(pb.BASE + 4, 4)[0]]
+        seen['other'] = list(ext._peripheral_dispatch(odev.handle, 0, 4, 4,
+                                                      False))
+        seen['wrappers'] = [err(lambda: m.memory.read(pb.BASE + 4, 4)),
+                            err(lambda: m.memory),
+                            err(lambda: m.sysbus),
+                            err(lambda: dev.path),
+                            err(lambda: dev.mmio[0].mapped),
+                            err(dev.reset),
+                            err(Device, 'pl011'),
+                            err(Region, m, '/machine/other'),
+                            err(m.add_ram, 'r', 0x5000_0000, 0x1000),
+                            err(lambda: other_dev_type(odev))]
+        seen['nobql'] = err(ext._peripheral_dispatch_without_bql, h, 0, 0,
+                            4, False)
+        seen['pure'] = [m.phase, dev.closed, dev.peripheral is p,
+                        MMIORegion('x', 4).size, ResetType(0).name]
+        return 0x1234
+
+    def other_dev_type(d):
+        return d.type
+
+    p = pb.Probe({'read': on_read,
+                  'reset': lambda p: m.memory.read(pb.BASE, 4),
+                  'unrealize': lambda p: holder['dev'].path})
+    dev = m.add_peripheral(p, name='probe', base=pb.BASE)
+    holder['dev'] = dev
+    del p.calls[:], other.calls[:]
+    out['outside'] = ext._in_peripheral_callback()
+    out['read'] = read(m, pb.BASE, 4)
+    out['seen'] = seen
+    out['calls'] = [list(p.calls), list(other.calls)]
+    # the mark is gone: the wrappers work again, also after a raise
+    out['after'] = [ext._in_peripheral_callback(), read(m, pb.BASE + 4, 4)]
+    out['raised'] = read(m, pb.BASE + 0xc, 4)
+    out['after_raise'] = [ext._in_peripheral_callback(),
+                          read(m, pb.BASE + 8, 4)]
+    # reset and unrealize: the refused call is logged and dropped, the
+    # reset and the teardown go on
+    binding = dev._binding
+    del p.calls[:]
+    dev.reset()
+    dev.destroy()
+    out['lifecycle'] = [list(p.calls), binding.errors, binding.released,
+                        read(m, pb.BASE, 4), ext._in_peripheral_callback()]
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    refused = ['RuntimeError', True]
+    assert out['outside'] is False
+    assert out['read'] == '34120000'
+    seen = out['seen']
+    assert seen['marked'] is True
+    # MEMTX_ACCESS_ERROR, nothing read; the write is not stored either
+    assert seen['same'] == [[4, 0], [4, 7], 4]
+    assert seen['other'] == [0, 0x600d0004]
+    assert seen['wrappers'] == [refused] * 10
+    # the private test helper refuses a callback's call itself
+    assert seen['nobql'] == refused
+    assert seen['pure'] == ['hook', False, True, 4, 'COLD']
+    # Python saw the outer read only; the other device its nested read
+    assert out['calls'] == [[['read', 0]], [['read', 4]]]
+    assert out['after'] == [False, '04000d60']
+    assert out['raised'] == ['MemoryAccessError', 1]
+    assert out['after_raise'] == [False, '08000d60']
+    assert out['lifecycle'] == [[['reset'], ['unrealize']], 3, True,
+                                ['MemoryAccessError', 2], False]
+    assert 'Blocked re-entrant IO on MemoryRegion: probe' in out['_stderr']
+    assert ('pyqemu: peripheral Probe.reset() raised RuntimeError: a '
+            'Python peripheral callback') in out['_stderr']
+    assert ('pyqemu: peripheral Probe.unrealize() raised RuntimeError: a '
+            'Python peripheral callback') in out['_stderr']
+
+
+@machine
+def test_off_bql_access_and_realize_guard():
+    # U239: an access made without the BQL is refused by the shim with
+    # MEMTX_ACCESS_ERROR and never reaches Python; the BQL is back
+    # afterwards.  U29: a realize() that calls a wrapper fails the
+    # device's realize with a QEMU error naming the RuntimeError
+    # (RealizeError, then ConstructionError, D26), not a crash.
+    out = run_child(CALLBACK_GUARD + r'''
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ext = m._ext
+    p = pb.Probe()
+    dev = m.add_peripheral(p, name='probe', base=pb.BASE)
+    del p.calls[:]
+    out['nobql'] = [
+        list(ext._peripheral_dispatch_without_bql(dev.handle, 0, 0, 4,
+                                                  False)),
+        list(ext._peripheral_dispatch_without_bql(dev.handle, 0, 4, 4, True,
+                                                  0x55))]
+    out['nobql_calls'] = list(p.calls)
+    out['nobql_bad'] = outcome(ext._peripheral_dispatch_without_bql,
+                               dev.handle, 1, 0, 4, False)
+    # the BQL is held again (the helper asserts it)
+    out['locked'] = list(ext._peripheral_dispatch(dev.handle, 0, 0, 4,
+                                                  False))
+    out['calls'] = list(p.calls)
+    bad = pb.Probe({'realize': lambda p: m.memory.read(pb.BASE, 4)})
+    try:
+        m.add_peripheral(bad, name='bad')
+        out['realize'] = 'ok'
+    except Exception as e:
+        out['realize'] = [type(e).__name__, str(e)]
+    out['after'] = [ext._in_peripheral_callback(), read(m, pb.BASE, 4)]
+
+
+try:
+    Machine.local(target, build)
+    out['result'] = 'ok'
+except Exception as e:
+    out['result'] = [type(e).__name__, type(e.__cause__).__name__]
+print(json.dumps(out))
+''')
+    assert out['nobql'] == [[4, 0], [4, 0x55]]
+    assert out['nobql_calls'] == []
+    assert out['nobql_bad'] == 'QEMUError'
+    assert out['locked'] == [0, 0x600d0000]
+    assert out['calls'] == [['read', 0]]
+    assert out['realize'][0] == 'RealizeError'
+    assert ('Probe.realize() raised RuntimeError: a Python peripheral '
+            'callback') in out['realize'][1]
+    assert out['after'] == [False, '00000d60']
+    assert out['result'] == ['ConstructionError', 'RealizeError']
+
+
+@machine
+def test_vm_stop_with_vcpu_in_callback():
+    # U224: the guest reads the peripheral in a tight loop, so its vCPU
+    # holds the BQL and takes the GIL all the time; a shutdown request
+    # (QEMU's SIGTERM handler) ends the main loop with the vCPU running,
+    # and vm_stop() must pause it: with the GIL held there it waits for
+    # the vCPU while the vCPU waits for the GIL.  Inside the vCPU's read
+    # the wrappers are refused too; another thread is never marked.
+    out = run_child(CALLBACK_GUARD + r'''
+import os
+import signal
+import threading
+import time
+probe = {}
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, pb.SPIN_PROGRAM)
+    m.add_peripheral(count, name='count0', base=pb.BASE)
+
+
+count = pb.Count(probe=lambda c: probe.update(
+    marked=m._ext_module._in_peripheral_callback(),
+    memory=err(lambda: m.memory.read(0, 4))))
+m = Machine.local(target, build)
+ext = m._ext
+marks = []
+
+
+def stop():
+    # the mark is sampled before the count is looked at, so there is
+    # one sample even if the guest got there before this thread ran
+    deadline = time.monotonic() + 30
+    while True:
+        marks.append(ext._in_peripheral_callback())
+        if count.reads >= 1000 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+threading.Thread(target=stop, daemon=True).start()
+out['status'] = m.run()
+out['reads'] = count.reads >= 1000
+out['vcpu'] = (len(count.threads) == 1 and
+               threading.get_ident() not in count.threads)
+out['probe'] = probe
+out['marks'] = [bool(marks), any(marks)]
+out['phase'] = [m.phase, ext.runstate_is_running()]
+m.close()
+print(json.dumps(out))
+''', timeout=90)
+    assert out['status'] == 0
+    assert out['reads'] is True
+    assert out['vcpu'] is True
+    assert out['probe'] == {'marked': True, 'memory': ['RuntimeError', True]}
+    assert out['marks'] == [True, False]
+    assert out['phase'] == ['ready', False]
+    assert 'terminating on signal 15' in out['_stderr']
+
+
+@machine
+def test_refused_calls_change_nothing():
+    # U29: inside a callback, run(), close() (also through the context
+    # manager), _teardown() and the wrappers' close() raise RuntimeError
+    # before they change anything: afterwards the machine is still
+    # ready, not marked as run and still the live one, every wrapper
+    # keeps its handle and its reference; the machine then runs and
+    # closes normally.
+    out = run_child(CALLBACK_GUARD + r'''
+import pyqemu.board as board
+armed = []
+tried = {}
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE, **{'psci-conduit': pb.PSCI_CONDUIT_HVC})
+    holder['ram'] = m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, pb.VCPU_PROGRAM)
+    holder['dev'] = m.add_peripheral(probe, name='probe', base=pb.BASE)
+
+
+def on_read(p, offset):
+    if not armed:
+        return 0xcafe
+    bus, ram, dev = holder['bus'], holder['ram'], holder['dev']
+    tried['calls'] = [err(m.run), err(m.close),
+                      err(m.__exit__, None, None, None), err(m._teardown),
+                      err(bus.close), err(ram.close), err(dev.close),
+                      err(bus.__exit__, None, None, None), err(m.reset)]
+    return 0
+
+
+holder = {}
+probe = pb.Probe({'read': on_read})
+m = Machine.local(target, build)
+ext = m._ext
+holder['bus'] = m.sysbus
+bus, ram, dev = holder['bus'], holder['ram'], holder['dev']
+refs = [ext._refcount(bus.handle), ext._refcount(dev.handle)]
+wrappers = len([w for w in m._wrappers if w() is not None])
+armed.append(True)
+out['read'] = read(m, pb.BASE, 4)
+del armed[:]
+out['tried'] = tried
+out['state'] = [m.phase, m._ran, board._live() is m, m.handle.released,
+                len([w for w in m._wrappers if w() is not None]) == wrappers,
+                [bus.closed, ram.closed, dev.closed],
+                [ext._refcount(bus.handle), ext._refcount(dev.handle)] ==
+                refs,
+                dev.peripheral is probe, dev._binding.released,
+                ram.path, bus.name]
+del probe.calls[:]
+out['status'] = m.run()
+out['guest'] = list(probe.calls)
+m.close()
+out['closed'] = [m.phase, bus.closed, dev.closed, ram.closed]
+print(json.dumps(out))
+''', timeout=90)
+    refused = ['RuntimeError', True]
+    assert out['read'] == '00000000'
+    assert out['tried'] == {'calls': [refused] * 9}
+    assert out['state'] == ['ready', False, True, False, True,
+                            [False, False, False], True, True, False,
+                            '/machine/sram[0]', 'main-system-bus']
+    # the guest's load and store reach the peripheral
+    assert out['status'] == 0
+    assert out['guest'] == [['read', 0], ['write', 4, 0xcafe]]
+    assert out['closed'] == ['closed', True, True, True]
+
+
+@machine
+def test_rcu_finalize_with_gil_held():
+    # U240: a binding still held at finalize is released on the RCU
+    # thread, which holds the BQL.  Here the thread that built the
+    # machine keeps the GIL while it drops the BQL and waits for that
+    # thread (_drain_call_rcu(_hold_gil=True)), as it does in QEMU calls
+    # that drop the BQL (qemu_init_vcpu()): the release must not wait
+    # for the GIL there, it is a pending call run afterwards.
+    out = run_child(r'''
+import gc
+log = []
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    ext = m._ext
+    p = pb.Life(log, 1, fail=('realize',))
+    ref = weakref.ref(p)
+    raw = Device('pyqemu-peripheral')
+    binding = ext._peripheral_bind(raw.handle, p, pb.life_specs(),
+                                   PeripheralAccessError, Attrs,
+                                   reset_type=ResetType)
+    del p
+    out['attach'] = outcome(m.attach, raw)
+    # the last reference is the bus's, dropped through call_rcu()
+    raw.close()
+    gc.collect()
+    out['before'] = [binding.released, ref() is None]
+    ext._drain_call_rcu(True)
+    gc.collect()
+    out['after'] = [binding.released, ref() is None, list(log)]
+
+
+try:
+    Machine.local(target, build)
+    out['result'] = 'ok'
+except Exception as e:
+    out['result'] = [type(e).__name__, type(e.__cause__).__name__]
+print(json.dumps(out))
+''', timeout=90)
+    assert out['attach'] == 'RealizeError'
+    assert out['before'] == [False, False]
+    assert out['after'] == [True, True, [[1, 'realize']]]
+    assert out['result'] == ['ConstructionError', 'RealizeError']
 
 
 # --- Without pytest (the meson suite) --------------------------------------

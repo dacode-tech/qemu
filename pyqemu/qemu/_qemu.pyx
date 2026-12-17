@@ -124,7 +124,11 @@ fork's generic sysbus type, pyqemu-peripheral.c), whose realize
 initializes one MMIO region per spec and calls the object's realize();
 a guest access calls its read/write, the device's reset its reset(kind)
 and the device's unrealize its unrealize(), through the trampolines
-below, which catch every Python exception and return a C value.
+below, which catch every Python exception and return a C value, enter
+Python with the BQL held only, and mark the thread for the callback's
+duration (_in_peripheral_callback(), which pyqemu.board checks before
+every call: U29).  _peripheral_dispatch(), _peripheral_reset() and
+_peripheral_dispatch_without_bql() are test-only helpers.
 _mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
 sysbus device's MMIO region into a container named by its canonical QOM
 path.  All need the BQL and a created machine.
@@ -243,7 +247,8 @@ cdef extern from "pyqemu-peripheral.h":
     c_bool pyqemu_peripheral_dispatch(qdev.DeviceState *dev, unsigned n,
                                       uint64_t addr, unsigned size,
                                       c_bool is_write, uint64_t *data,
-                                      uint32_t *result, Error **errp)
+                                      uint32_t *result, c_bool without_bql,
+                                      Error **errp)
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
     c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
@@ -257,17 +262,45 @@ cdef extern from "Python.h":
     PyThreadState *PyEval_SaveThread()
     void PyEval_RestoreThread(PyThreadState *tstate)
     int Py_IsInitialized() nogil
+    # both may be called from any thread, without the GIL (U240)
+    int PyGILState_Check() nogil
+    int Py_AddPendingCall(int (*func)(void *) noexcept, void *arg) nogil
+    int Py_MakePendingCalls() except -1
 # Py_IsFinalizing() is public from Python 3.13 on, _Py_IsFinalizing()
-# before; both may be called without the GIL.
+# before; both may be called without the GIL.  So may
+# PyThreadState_GetUnchecked() (3.13), _PyThreadState_UncheckedGet()
+# before: the thread state attached to this thread, which holds the GIL
+# if there is one.
+#
+# pyqemu_pp_depth is the number of Python peripheral callbacks
+# (realize, reset, read, write, unrealize) running on this thread: the
+# wrapper-level in_callback flag of python-peripheral-api.md section 5,
+# read by pyqemu.board before every call it makes (U29).  Thread-local,
+# so a callback on a vCPU thread never marks another thread, and per
+# process like the machine (D1); a depth, not a flag, because a callback
+# may reach another peripheral's callback through the private low level.
 cdef extern from *:
     """
     #if PY_VERSION_HEX >= 0x030D0000
     #define pyqemu_py_finalizing() Py_IsFinalizing()
+    #define pyqemu_py_tstate() PyThreadState_GetUnchecked()
     #else
     #define pyqemu_py_finalizing() _Py_IsFinalizing()
+    #define pyqemu_py_tstate() _PyThreadState_UncheckedGet()
     #endif
+    static __thread unsigned pyqemu_pp_depth;
+    static inline void pyqemu_pp_enter(void) { pyqemu_pp_depth++; }
+    static inline void pyqemu_pp_leave(void) { pyqemu_pp_depth--; }
+    static inline unsigned pyqemu_pp_in_callback(void)
+    {
+        return pyqemu_pp_depth;
+    }
     """
     int pyqemu_py_finalizing() nogil
+    void *pyqemu_py_tstate() nogil
+    void pyqemu_pp_enter() nogil
+    void pyqemu_pp_leave() nogil
+    unsigned pyqemu_pp_in_callback() nogil
 # The values of the QAPI enums RunState and ShutdownCause, which the
 # generated tree declares opaque (qapi-types-run-state.h is generated).
 cdef extern from "qapi/qapi-types-run-state.h":
@@ -1433,19 +1466,30 @@ def clock_set_hz(ObjectHandle clk not None, unsigned int hz):
         clock.clock_propagate(c)
 
 
-def _drain_call_rcu():
+def _drain_call_rcu(bint _hold_gil=False):
     """
     Wait until the pending RCU callbacks ran (drain_call_rcu(), as
     qmp_device_add() does after a failure): for example the reference a
     bus drops, through call_rcu(), on a device that left it.  The call
     releases and retakes the BQL, so the GIL is released around it (lock
-    order BQL, GIL).  For tests.
+    order BQL, GIL).  A Python peripheral finalized there has its
+    binding dropped through a pending call (U240), run here before the
+    call returns.  For tests; _hold_gil=True keeps the GIL while the
+    BQL is dropped, the inversion of U240 that the release must survive
+    (the RCU callbacks must take neither the GIL nor anything else this
+    thread holds).
     """
-    cdef PyThreadState *ts
+    cdef PyThreadState *ts = NULL
     _check_bql('_drain_call_rcu()')
-    ts = PyEval_SaveThread()
+    if pyqemu_pp_in_callback():
+        raise RuntimeError('_drain_call_rcu() inside a Python peripheral '
+                           'callback')
+    if not _hold_gil:
+        ts = PyEval_SaveThread()
     drain_call_rcu()
-    PyEval_RestoreThread(ts)
+    if not _hold_gil:
+        PyEval_RestoreThread(ts)
+    Py_MakePendingCalls()
 
 
 # --- CPUs, memory and the run state (U17) ---------------------------------
@@ -1565,8 +1609,9 @@ def _run_main_loop():
     P7: start the VM and run the main loop until a shutdown request,
     then stop the VM (run state "shutdown") and return the main loop's
     exit status.  The caller holds the BQL (the main loop releases and
-    retakes it around its waits); the GIL is released for the loop, so
-    threads that hold the BQL may take the GIL (lock order BQL, GIL).
+    retakes it around its waits); the GIL is released from vm_start()
+    to the end of vm_stop(), the whole time a vCPU may run guest code,
+    so threads that hold the BQL may take the GIL (lock order BQL, GIL).
     Once per machine: a VM in the shutdown state is not started again.
     """
     cdef int status
@@ -1576,18 +1621,26 @@ def _run_main_loop():
         raise RuntimeError('run(): the VM is running')
     if runstate.runstate_check(<runstate.RunState>RUN_STATE_SHUTDOWN):
         raise RuntimeError('run(): the VM was shut down')
-    runstate.vm_start()
-    # The GIL is released by hand: the generated declaration of
-    # qemu_main_loop() is not "nogil" (pxdgen does not emit it), and a
-    # second declaration of the same C function is what this avoids.
-    # Nothing between the two calls touches a Python object.
+    # The GIL is released by hand: the generated declarations are not
+    # "nogil" (pxdgen does not emit it), and a second declaration of the
+    # same C functions is what this avoids.  Nothing between the two
+    # calls touches a Python object.
+    #
+    # Lock order BQL, then GIL (U224): a vCPU in a Python peripheral's
+    # read/write holds the BQL and takes the GIL.  So the GIL is
+    # released before vm_start() resumes the vCPUs and retaken only
+    # after vm_stop() has paused them: on a shutdown the main loop
+    # returns with the vCPUs still running (system/runstate.c), and
+    # vm_stop() -> pause_all_vcpus() drops the BQL in qemu_cond_wait()
+    # until every vCPU paused (system/cpus.c); holding the GIL there
+    # would deadlock against a vCPU that took the BQL in that window and
+    # waits for the GIL.  A reset or a peripheral callback that the main
+    # loop runs on this thread takes the GIL itself, under the BQL.
     ts = PyEval_SaveThread()
+    runstate.vm_start()
     status = qemu_main_loop()
-    PyEval_RestoreThread(ts)
-    # Known issue U224, U29's: vm_stop() runs with the GIL held and drops
-    # the BQL while it waits for the vCPUs, so a vCPU inside a Python
-    # peripheral callback (BQL held, waiting for the GIL) deadlocks it.
     runstate.vm_stop(<runstate.RunState>RUN_STATE_SHUTDOWN)
+    PyEval_RestoreThread(ts)
     return status
 
 
@@ -1846,14 +1899,53 @@ def address_space_write(uint64_t addr, data):
 # peripheral.
 #
 # The trampolines other than release run with the BQL held, which the
-# shim checks before it calls them: on the thread that built the
-# machine, which holds the GIL already ("with gil" re-enters), or on a
-# vCPU or main-loop thread while run() released it (lock order BQL,
-# GIL).  They never call QEMU.  Release may come from a finalize on the
-# RCU thread (BQL held, U228): it takes the GIL itself, and does nothing
-# (the binding is leaked) once the interpreter is finalizing or QEMU was
-# cleaned up.  The bodies are methods: Cython's code for a try
-# statement in a "with gil" function shadows a local (-Wshadow).
+# shim checks before it calls them (and each trampoline again, U29: off
+# the BQL it returns MEMTX_ACCESS_ERROR, fails the realize or skips
+# the reset/unrealize, without calling Python): on the thread that built
+# the machine, which holds the GIL already ("with gil" re-enters), or on
+# a vCPU or main-loop thread while run() released it (lock order BQL,
+# GIL).  They never call QEMU; while one runs, pyqemu_pp_depth marks the
+# thread, and pyqemu.board refuses every wrapper call with RuntimeError
+# before it reaches C (_in_peripheral_callback()).  Every exception is
+# caught in the method bodies (BaseException) and turned into a C value,
+# so the depth is always restored and no traceback unwinds through C.
+# The bodies are methods: Cython's code for a try statement in a
+# "with gil" function shadows a local (-Wshadow).
+#
+# Release (U228, U240) may come from a finalize on the RCU thread, which
+# holds the BQL but not the GIL.  It never waits for the GIL there: a
+# thread that holds the BQL and waits for the GIL deadlocks against any
+# thread that holds the GIL and waits for the BQL, and the main thread
+# does wait for the BQL with the GIL held in QEMU calls that drop it
+# (qemu_init_vcpu() under Machine.add_cpu(), for one).  So release drops
+# the reference at once only on a thread that holds the GIL already
+# (unrealize, unbind, close: no wait), and otherwise hands it to
+# Py_AddPendingCall(), which takes no lock a BQL waiter holds; the main
+# thread runs it at its next pending-call check.  The only threads that
+# then take the GIL under the BQL are the ones running a callback above:
+# the thread of a lifecycle operation, which is the main thread (it
+# holds the GIL already, or run() released it), and a vCPU, which runs
+# guest accesses only between vm_start() and the end of vm_stop(), the
+# window run() spends with the GIL released (U224).  Outside run() the
+# main thread is the only thread that holds the GIL while it waits for
+# the BQL, and no other thread waits for the GIL while holding the BQL
+# then; inside run() the main thread holds no GIL.  Hence no cycle.
+# Once the interpreter is finalizing or QEMU was cleaned up, release
+# does nothing (the binding is leaked).
+#
+# Assumption (U240): CPython runs a pending call on the interpreter's
+# main thread, at a pending-call check, with the GIL but not
+# necessarily the BQL.  The drop only clears the binding and drops
+# Python references (no QEMU call), so it needs neither the BQL nor the
+# machine's thread.  Above, "the main thread" is the thread that built
+# the machine; the proof holds for any building thread, because the
+# pending call never waits for the BQL.  Machine.local() on another
+# thread is not changed here, but then the drop runs on the
+# interpreter's main thread, without the BQL, possibly while the
+# building thread holds it (a peripheral's __del__ runs there under the
+# same no-QEMU rule), and _drain_call_rcu() on the building thread no
+# longer runs it before it returns (Py_MakePendingCalls() is a no-op
+# off the main thread).
 
 cdef object _UINT64_MASK = (1 << 64) - 1
 
@@ -1991,52 +2083,95 @@ cdef class _PeripheralBinding:
         return MEMTX_ERROR
 
 
+# The trampolines.  Each checks the BQL before it enters Python (D4; the
+# shim checked it already, this is the boundary's own guarantee) and
+# brackets the body, which raises nothing, with the callback depth.
+
 cdef uint32_t _pp_read_cb(void *opaque, unsigned region, uint64_t addr,
                           unsigned size, const PyqemuMemAttrs *attrs,
                           uint64_t *data) noexcept with gil:
-    return (<_PeripheralBinding>opaque)._read(region, addr, size, attrs,
-                                              data)
+    cdef uint32_t res
+    if not main_loop.bql_locked():
+        return MEMTX_ACCESS_ERROR
+    pyqemu_pp_enter()
+    res = (<_PeripheralBinding>opaque)._read(region, addr, size, attrs,
+                                             data)
+    pyqemu_pp_leave()
+    return res
 
 
 cdef uint32_t _pp_write_cb(void *opaque, unsigned region, uint64_t addr,
                            uint64_t data, unsigned size,
                            const PyqemuMemAttrs *attrs) noexcept with gil:
-    return (<_PeripheralBinding>opaque)._write(region, addr, data, size,
-                                               attrs)
+    cdef uint32_t res
+    if not main_loop.bql_locked():
+        return MEMTX_ACCESS_ERROR
+    pyqemu_pp_enter()
+    res = (<_PeripheralBinding>opaque)._write(region, addr, data, size,
+                                              attrs)
+    pyqemu_pp_leave()
+    return res
 
 
 cdef c_bool _pp_realize_cb(void *opaque, Error **errp) noexcept with gil:
-    return (<_PeripheralBinding>opaque)._realize(errp)
+    cdef c_bool ok
+    if not main_loop.bql_locked():
+        pyqemu_board_error(errp, b'the Python peripheral is realized with '
+                                 b'the BQL held only')
+        return False
+    pyqemu_pp_enter()
+    ok = (<_PeripheralBinding>opaque)._realize(errp)
+    pyqemu_pp_leave()
+    return ok
 
 
 cdef void _pp_reset_cb(void *opaque, unsigned kind) noexcept with gil:
+    if not main_loop.bql_locked():
+        return
+    pyqemu_pp_enter()
     (<_PeripheralBinding>opaque)._reset(kind)
+    pyqemu_pp_leave()
 
 
 cdef void _pp_unrealize_cb(void *opaque) noexcept with gil:
+    # teardown goes on without Python (the binding is still released)
+    if not main_loop.bql_locked():
+        return
+    pyqemu_pp_enter()
     (<_PeripheralBinding>opaque)._unrealize()
+    pyqemu_pp_leave()
 
 
 cdef void _pp_release_cb(void *opaque) noexcept nogil:
     """
-    Drop the device's reference to the binding, and its peripheral, with
-    the GIL taken here: the caller may be a finalize on the RCU thread,
-    which holds the BQL but not the GIL (U228).  Once the interpreter is
-    finalizing (or gone), or QEMU was cleaned up, the GIL is not taken
-    and the reference is leaked instead (U228): a thread that is not the
-    finalizing one must not take it then.
+    Drop the device's reference to the binding, and its peripheral.  On
+    a thread that holds the GIL (the unrealize, unbind or close of the
+    thread that built the machine), now.  On any other thread (a
+    finalize on the RCU thread, which holds the BQL but not the GIL,
+    U228), the GIL is never waited for (U240, the proof is above): the
+    drop is a pending call that the main thread runs; if CPython's queue
+    is full the reference is leaked.  Once the interpreter is finalizing
+    (or gone), or QEMU was cleaned up, nothing is done and the reference
+    is leaked (U228): a thread that is not the finalizing one must not
+    take the GIL then.
     """
     if _cleaned_up or not Py_IsInitialized() or pyqemu_py_finalizing():
         return
-    _pp_release_with_gil(opaque)
+    if pyqemu_py_tstate() != NULL and PyGILState_Check():
+        # "with gil" re-enters: this thread holds the GIL, no wait
+        _pp_release_with_gil(opaque)
+    else:
+        Py_AddPendingCall(_pp_release_with_gil, opaque)
 
 
-cdef void _pp_release_with_gil(void *opaque) noexcept with gil:
+cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
+    """The drop itself, with the GIL; 0 (a pending call that succeeded)."""
     cdef _PeripheralBinding b = <_PeripheralBinding>opaque
     b.released = True
     b._impl = None
     b._reset_type = None
     Py_DECREF(b)
+    return 0
 
 
 # Immutable after the import: one table for every peripheral.
@@ -2221,9 +2356,59 @@ def _peripheral_dispatch(ObjectHandle dev not None, unsigned int n,
     cdef uint32_t result = MEMTX_OK
     cdef Error *err = NULL
     if not pyqemu_peripheral_dispatch(_get_device(dev), n, addr, size,
-                                      is_write, &data, &result, &err):
+                                      is_write, &data, &result, False,
+                                      &err):
         _raise_error(err)
     return result, data
+
+
+def _peripheral_dispatch_without_bql(ObjectHandle dev not None,
+                                     unsigned int n, uint64_t addr,
+                                     unsigned int size, bint is_write,
+                                     uint64_t value=0):
+    """
+    Test only (U239): _peripheral_dispatch() with the BQL released around
+    the access itself, as an access from a thread without the BQL would
+    be; the shim refuses it (MEMTX_ACCESS_ERROR) without calling Python.
+    The GIL is released around the call because this thread retakes the
+    BQL inside it, and a thread that waits for the BQL must not hold the
+    GIL (lock order BQL, GIL).  No other thread takes the GIL in the
+    window: the RCU thread, which may take the BQL there, defers its
+    release without the GIL (U240), and no vCPU runs guest code.
+    Not for a VM that runs: called by the thread that built the machine,
+    which holds the BQL, between the construction and run().
+    """
+    _check_machine('_peripheral_dispatch_without_bql()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef uint64_t data = value
+    cdef uint32_t result = MEMTX_OK
+    cdef Error *err = NULL
+    cdef c_bool ok
+    cdef PyThreadState *ts
+    if runstate.runstate_is_running():
+        raise RuntimeError('_peripheral_dispatch_without_bql() needs a '
+                           'stopped VM')
+    if pyqemu_pp_in_callback():
+        raise RuntimeError('_peripheral_dispatch_without_bql() inside a '
+                           'Python peripheral callback')
+    # dev's handle keeps the device alive while the BQL is released
+    ts = PyEval_SaveThread()
+    ok = pyqemu_peripheral_dispatch(d, n, addr, size, is_write, &data,
+                                    &result, True, &err)
+    PyEval_RestoreThread(ts)
+    if not ok:
+        _raise_error(err)
+    return result, data
+
+
+def _in_peripheral_callback():
+    """
+    Whether a Python peripheral callback (realize, reset, read, write,
+    unrealize) runs on this thread: pyqemu.board then refuses every
+    wrapper call with RuntimeError before it reaches C (U29).  Needs
+    neither the BQL nor a machine.
+    """
+    return pyqemu_pp_in_callback() != 0
 
 
 # --- The pyqemu-board construction driver (U16, private) ------------------

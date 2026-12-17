@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Python peripherals for tests/pyqemu/test_peripheral.py (U27).  The
+# Python peripherals for tests/pyqemu/test_peripheral.py (U27-U29).  The
 # test's child processes import this module inside the pyqemu-board
 # construction hook; it imports pyqemu.board (pure Python) and never an
 # extension itself.
@@ -28,6 +28,10 @@ PSCI_CONDUIT_HVC = 2
 VCPU_PROGRAM = struct.pack('<8I', 0xe3001000, 0xe3441000, 0xe5912000,
                            0xe5812004, 0xe3000008, 0xe3480400, 0xe1400070,
                            0xeafffffe)
+# U224/U29: r1 = BASE, then "ldr r2, [r1]" and "b" back to it forever:
+# the vCPU is inside or entering a peripheral read whenever it runs.
+SPIN_PROGRAM = struct.pack('<4I', 0xe3001000, 0xe3441000, 0xe5912000,
+                           0xeafffffd)
 
 
 class Regs(Peripheral):
@@ -254,6 +258,69 @@ class Life(Peripheral):
 
     def write(self, region, offset, value, size, attrs):
         self.value = value
+
+
+class Probe(Peripheral):
+    """
+    The callback boundary (U29, U239): one region of four 32-bit
+    registers.  Every callback appends [callback, *args] to calls, then
+    runs probes[callback](self, *args) if the test set one; whatever it
+    raises fails the callback.  A read returns the probe's value, or
+    0x600d0000 + offset if it returns None.
+    """
+
+    REGIONS = (MMIORegion('probe', 0x10, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+
+    def __init__(self, probes=None):
+        self.probes = dict(probes or {})
+        self.calls = []
+
+    def _probe(self, name, *args):
+        self.calls.append([name, *args])
+        fn = self.probes.get(name)
+        return None if fn is None else fn(self, *args)
+
+    def realize(self):
+        self._probe('realize')
+
+    def reset(self, kind):
+        self._probe('reset')
+
+    def unrealize(self):
+        self._probe('unrealize')
+
+    def read(self, region, offset, size, attrs):
+        value = self._probe('read', offset)
+        return 0x600d0000 + offset if value is None else value
+
+    def write(self, region, offset, value, size, attrs):
+        self._probe('write', offset, value)
+
+
+class Count(Peripheral):
+    """
+    Counts its reads (SPIN_PROGRAM's target) and the threads they ran
+    on; probe(self), if set, runs inside the first read.
+    """
+
+    REGIONS = (MMIORegion('count', 0x10, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+
+    def __init__(self, probe=None):
+        self.reads = 0
+        self.threads = set()
+        self.probe = probe
+
+    def reset(self, kind):
+        pass
+
+    def read(self, region, offset, size, attrs):
+        self.reads += 1
+        self.threads.add(threading.get_ident())
+        if self.reads == 1 and self.probe is not None:
+            self.probe(self)
+        return self.reads
 
 
 def life_specs():

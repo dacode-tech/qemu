@@ -37,7 +37,8 @@
  *   Machine.close() retires every peripheral first
  *   (pyqemu_peripheral_close_all(), U229).
  * - finalize: frees the region array and releases a binding still held;
- *   it may run on the RCU thread (U228), so ops->release copes with that.
+ *   it may run on the RCU thread (U228), so ops->release copes with that
+ *   and never waits for the GIL there (U240).
  * The vmsd is unmigratable, so savevm and migration fail instead of
  * silently skipping the Python state (U227); the type is not
  * hotpluggable (U232b).
@@ -394,7 +395,7 @@ int pyqemu_peripheral_flags(DeviceState *dev)
 bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
                                 unsigned size, bool is_write,
                                 uint64_t *data, MemTxResult *result,
-                                Error **errp)
+                                bool without_bql, Error **errp)
 {
     PyqemuPeripheral *p;
     MemoryRegion *mr;
@@ -415,6 +416,16 @@ bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
         return false;
     }
     mr = &p->regions[n].mr;
+    /*
+     * Test only (U239): the access runs on this thread without the BQL,
+     * as an access from a thread that does not hold it would; pp_read()
+     * and pp_write() refuse it without calling Python.  The caller has
+     * released the GIL (the lock order is BQL, then GIL), and holds a
+     * reference on @dev, so the device outlives the unlocked window.
+     */
+    if (without_bql) {
+        bql_unlock();
+    }
     if (is_write) {
         *result = memory_region_dispatch_write(mr, addr, *data,
                                                size_memop(size),
@@ -423,6 +434,9 @@ bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
         *result = memory_region_dispatch_read(mr, addr, data,
                                               size_memop(size),
                                               MEMTXATTRS_UNSPECIFIED);
+    }
+    if (without_bql) {
+        bql_lock();
     }
     return true;
 }
