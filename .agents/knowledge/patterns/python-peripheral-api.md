@@ -4,9 +4,10 @@ Store: `qemu:U26` · Epic: E6 · Wave W14 · Decisions: D4 (signed
 2026-12-07), D11, D1, D9, D17, D21, D18/D20/D23/D26 · Status: design
 note; section 9 recommendations accepted by the user 2026-12-17
 subject to heavy validation (`qemu:U221`), with findings `U224`-`U233`
-folded into section 10; no implementation yet. Downstream: `qemu:U27`
-(MemoryRegion bridge), `U28` (realize/reset/unrealize), `U29` (error
-and GIL boundary), `U30` (example and test).
+folded into section 10; `qemu:U27` (MemoryRegion bridge) is
+implemented (section 10 implementation notes); `U28`
+(realize/reset/unrealize), `U29` (error and GIL boundary) and `U30`
+(example and test) have no implementation yet.
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -29,7 +30,8 @@ the heavy validation findings folded into this note.
 `.agents/decisions.md`. **Proposed** bullets are this note's design;
 section 10 records the 2026-12-17 Q1-Q7 resolutions and the heavy
 validation findings `U224`-`U233`, which are folded into the body.
-Nothing in this note was compiled or run.
+The U27 MMIO bridge and its tests are implemented (section 10
+implementation notes); the rest of this note is design only.
 
 ## 1. Decision baseline and relation to the high-level API
 
@@ -1078,6 +1080,41 @@ destroy) are sound; R1/R4, R5 and R7 were amended.
   `PyThreadState` per callback; U30's D4 callback-cost baseline must
   measure it (sections 5 and 8).
 
+### U27 implementation notes (2026-12-17)
+
+`qemu:U27` implements the MMIO bridge slice in `pyqemu/peripheral.py`,
+`pyqemu/qemu/pyqemu-peripheral.c/.h`, `pyqemu/qemu/_qemu.pyx` and
+`pyqemu/board.py`; tests are `tests/pyqemu/test_peripheral.py` (10
+scenarios, also meson `pyqemu-peripheral-<target>`).
+
+- `accepts` is deferred: `valid.accepts` is not installed and
+  `MMIORegion(accepts=...)` raises `ValueError`
+  (`pyqemu/peripheral.py:188-191`; U225).
+- `Endian.NATIVE` is refused and `Endian.LITTLE` is the default
+  (`pyqemu/peripheral.py:174-177`). A `BIG` region additionally needs
+  `impl.min <= valid.min` (`pyqemu/peripheral.py:185-187`,
+  `pyqemu/qemu/pyqemu-peripheral.c:198-201`): QEMU's
+  `access_with_adjusted_size()` computes the big-endian shift as
+  `(size - access_size - i) * 8`, which is negative when
+  `access_size > size`, and every access has size >= `valid.min`.
+- The core may round a legal access up to `impl.min`; if that crosses
+  the region end the shim's bounds check returns `MEMTX_DECODE_ERROR`
+  (for example a 1-byte access in the last word when `impl.min=4`,
+  `valid.min=1`). Choose `impl.min` or the region size accordingly
+  (`pyqemu/qemu/pyqemu-peripheral.c:111-116`).
+- `MMIO.map(container=...)` tracks contained mappings by container
+  path, `unmap()` resolves the container by path, and `destroy()` only
+  unmaps mappings this wrapper made; alias containers and the system
+  memory are refused (`pyqemu/board.py:692-795,1007-1091`; U226).
+  `add_peripheral()` pre-validates name, region specs, the 32-region
+  cap and the `base=` mapping, and cleans up a failed bind/attach/map
+  (`pyqemu/board.py:1443-1565`).
+- Still U28/U29/U30: Python realize/reset/unrealize callbacks,
+  resettable hold, unmigratable vmsd, `hotpluggable=false`,
+  finalize-time release (U228), close-time unbind (U229), `vm_stop` GIL
+  release (U224), the IRQ path (U230), the callback re-entry guard and
+  a direct test of the `!bql_locked()` refusal.
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are
@@ -1114,9 +1151,11 @@ destroy) are sound; R1/R4, R5 and R7 were amended.
   validate the region count in Python before C.
 - A device with no `VMStateDescription` is silently skipped by
   migration; register an unmigratable vmsd (`migration/savevm.c:1324`).
-- Container-mapped regions need `contained` tracking and container
-  resolution by path; `MMIO.map()` currently checks only `mapped`
-  (`pyqemu/board.py:667`; `system/memory.c:2523`).
+- Container-mapped regions are tracked by the wrapper (`contained`,
+  container resolved by path); `MMIO.map()` refuses an already-contained
+  region (`memory_region_add_subregion()` asserts it,
+  `system/memory.c:2523`) and alias containers
+  (`pyqemu/board.py:692-795`).
 - Do not use `memory_region_enable_lockless_io()` in v0: it breaks the
   BQL serialization that makes callbacks safe and introduces cross-thread
   concurrency with the GIL (`include/system/memory.h:2031-2039`).
@@ -1135,9 +1174,13 @@ destroy) are sound; R1/R4, R5 and R7 were amended.
   or build changes). The note was checked for path existence, line
   citations and internal links against this worktree;
   `git diff --cached --check` is clean.
-- No Python peripheral exists yet; every statement in sections 1-6
-  labelled Proposed is design, not a test result; section 10's
-  resolutions and validation findings are documentation, not a run.
+- The U27 MMIO bridge exists (`pyqemu/peripheral.py`,
+  `pyqemu/qemu/pyqemu-peripheral.c/.h`, `pyqemu/qemu/_qemu.pyx`,
+  `pyqemu/board.py`) and `tests/pyqemu/test_peripheral.py` (10
+  scenarios under ASan/UBSan and the meson `pyqemu` suite) covers it;
+  the remaining Proposed statements for U28-U30 are design, not a test
+  result; section 10's other validation findings are documentation,
+  not a run.
 
 ## References
 
