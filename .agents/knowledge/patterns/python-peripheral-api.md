@@ -501,7 +501,8 @@ class MMIORegion:
   TODO at `:1182`): after `Machine.close()` Python `unrealize()` never
   runs and a still-bound shim leaks its `PyObject *`. U28/U29 must
   either document this lifetime rule or add a close-time unbind that
-  releases the Python ref (and record which).
+  releases the Python ref (and record which). U28 added the close-time
+  unbind (`pyqemu_peripheral_close_all()`; section 10, U28 notes).
 - A second **machine** still requires a second process (D1, D23;
   `.agents/decisions.md:128-142`; `binding-boundary.md:121-142`); the
   extension's single-shot guards remain. In-process single-machine is
@@ -1115,6 +1116,115 @@ scenarios, also meson `pyqemu-peripheral-<target>`).
   release (U224), the IRQ path (U230), the callback re-entry guard and
   a direct test of the `!bql_locked()` refusal.
 
+### U28 implementation notes (2026-12-17)
+
+`qemu:U28` implements the lifecycle in `pyqemu/qemu/pyqemu-peripheral.c/.h`,
+`pyqemu/qemu/_qemu.pyx`, `pyqemu/peripheral.py` and `pyqemu/board.py`;
+tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
+`test_realize_reset_and_close`, `test_destroy_rerealize_and_second_instance`,
+`test_failed_realize`, `test_failed_construction_close`,
+`test_discard_cleanup_error`).
+
+- **Callback table.** `PyqemuPeripheralOps` gains `realize(opaque,
+  Error **)`, `reset(opaque, kind)` and `unrealize(opaque)`; bind
+  refuses a table without them. The Cython trampolines are
+  `noexcept with gil` and catch `BaseException`; a realize raise becomes
+  `Error **` through `pyqemu_board_error` with the message
+  `<Class>.realize() raised <Exc>: <msg>` (`pyqemu/qemu/_qemu.pyx:1918-1964`).
+  Realize, reset and unrealize errors are counted on the binding and
+  each is written to stderr (access errors stay once per binding).
+- **Realize** (`pyqemu/qemu/pyqemu-peripheral.c:430-481`) refuses
+  `!bound`, released (distinct message: a realize after an unrealize,
+  unbind or close) and already-initialized regions; it initializes the
+  regions, then calls Python `realize()`. On a raise it returns the
+  error with `realize_ok` false and the regions left initialized, so the
+  device is never realized again and QEMU calls no unrealize. Inside
+  the hook this stays D26: `attach()` poisons and unparents, then
+  `_discard_peripheral()` unbinds (the binding is released, Python
+  `unrealize()` is not called), and `Machine.local` raises
+  `ConstructionError`. Unbind is now allowed on a device whose realize
+  failed (regions initialized, not realized).
+- **Reset** is `phases.hold` installed with
+  `resettable_class_set_parent_phases()` and the parent hold chained
+  (`PyqemuPeripheralClass.parent_phases`, set once in class init;
+  `pyqemu/qemu/pyqemu-peripheral.c:507-538,608`). `ResetType` maps to
+  `pyqemu.peripheral.ResetType` (`COLD`=0 .. `S390_CPU_NORMAL`=4); an
+  unknown QEMU type is `COLD` (`pp_reset_kind()`). Python `reset()` runs
+  only while `realize_ok` and with the BQL; a raise is logged and
+  dropped. No IRQ is driven (U230 stays open). The machine-ready reset
+  of `qdev_machine_creation_done()` (`hw/core/machine.c:1787`) now calls
+  every peripheral's `reset(COLD)` during construction, after `build`;
+  it also runs when the hook failed (the hook's error is taken after
+  machine-ready, D28), reaching every peripheral whose realize
+  succeeded (`test_failed_construction_close`).
+- **Unrealize** clears `realize_ok`, unmaps defensively, calls Python
+  `unrealize()` only if realize had succeeded, then releases the binding
+  once (`pp_release()`, `pyqemu/qemu/pyqemu-peripheral.c:287-319,483-505`).
+  `pp_release()` is re-entrant: it sets `released` and takes the opaque
+  before calling Python `unrealize()`, so a release reached from inside
+  it (an unbind, say) is a no-op and `ops->release` runs once, with the
+  saved opaque (re-entrant unbind tested in
+  `test_destroy_rerealize_and_second_instance`).
+  A failure after `DeviceClass.realize` in `device_set_realized()` takes
+  the same path; that path is not covered by a test (no failure after
+  realize can be injected without QEMU changes).
+- **Finalize** releases a binding still held (bound, never realized or
+  realize failed, never unbound). The release trampoline is `nogil`: it
+  returns without touching Python (the binding leaks) once QEMU was
+  cleaned up, `Py_IsInitialized()` is false or the interpreter is
+  finalizing (`Py_IsFinalizing()`, `_Py_IsFinalizing()` before 3.13),
+  and otherwise takes the GIL itself (`pyqemu/qemu/_qemu.pyx:2020-2039`;
+  U228). `test_failed_realize` drives a finalize on the RCU thread
+  (`_drain_call_rcu()` drops the bus's reference) and sees the binding
+  released there.
+- **U229: close-time unbind, implemented.** `_Construction.close()`
+  calls `pyqemu_peripheral_close_all()` right before `qemu_cleanup()`
+  (`pyqemu/qemu/_qemu.pyx:2514-2519`,
+  `pyqemu/qemu/pyqemu-peripheral.c:343-378`): it walks the whole QOM
+  tree from the root without calling Python, collecting an
+  `object_ref`'d snapshot of every `pyqemu-peripheral`; then each one in
+  the snapshot stops dispatching, gets Python `unrealize()` if its
+  realize succeeded, has its binding released, and is unreferenced. A
+  Python finalizer run by the release cannot change the tree under the
+  walk. The devices stay realized in QEMU (no qdev
+  unrealize at close: `qemu_cleanup()` keeps its own order). It runs on
+  every teardown path, including a failed construction (tested:
+  `test_failed_construction_close`), and it does not depend on the
+  `Device` wrapper still existing. `Device.close()` drops the wrapper's
+  `_peripheral`/`_binding`, so a wrapper kept past `Machine.close()`
+  does not keep the instance alive (tested in
+  `test_realize_reset_and_close`). Chosen over
+  "document only" because the leak is otherwise per peripheral and the
+  Python `unrealize()` contract would silently not hold at the normal
+  end of a machine. A peripheral that is not in the QOM tree (unparented
+  and still referenced elsewhere) is released at finalize instead; a
+  process that exits without `Machine.close()` leaks the binding.
+- **U227/U232b.** `dc->vmsd` is a static
+  `VMStateDescription{.unmigratable = 1}` and `dc->hotpluggable = false`
+  (`pyqemu/qemu/pyqemu-peripheral.c:589-606`). The test helper
+  `_savevm_blocked()` (`qemu_savevm_state_blocked()`) reports
+  "State blocked by non-migratable device ..." while a peripheral is
+  realized and `None` after its unrealize.
+- **U238.** `pyqemu_peripheral_unbind()` errors only for a device that
+  is realized now; a device unrealized already (binding released) or
+  never bound is "nothing to release" (true).
+- **U237.** `_discard_peripheral(dev, exc)` attempts destroy, or unbind
+  then close, separately; each failure is written to stderr and added
+  to the original exception with `add_note()`; the original is raised
+  unchanged. If the unbind fails, closing the wrapper lets the device's
+  finalize release the binding (`pyqemu/board.py:1531-1575`).
+- **U231** stays at `add_peripheral` (`_regions()`), and the shim's own
+  `QDEV_MAX_MMIO` check stays in bind and realize.
+- **Test helpers** (private, for tests): `_peripheral_reset(dev, type)`
+  (`resettable_reset()` with any `ResetType` value) and
+  `_savevm_blocked()` (`pyqemu/qemu/_qemu.pyx:2184-2206`).
+- **Deviation:** the reset enum is named `ResetType` (QEMU's name, as
+  U28's scope says), not the sketch's `ResetKind`; `Peripheral.realize()`
+  and `unrealize()` default to doing nothing.
+- Still open: U230 (IRQ path), U224 (`vm_stop()` with the GIL), U225
+  (`accepts`), the callback re-entry guard (U29), U30's example and cost
+  baseline.
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are
@@ -1142,8 +1252,12 @@ scenarios, also meson `pyqemu-peripheral-<target>`).
   never call Python without the GIL, and make the release path a no-op
   after cleanup/interpreter finalization.
 - `qemu_cleanup()` does not unrealize or finalize devices
-  (`system/runstate.c:1138-1183`); a still-bound peripheral leaks its
-  Python reference at `Machine.close()` unless unbound.
+  (`system/runstate.c:1138-1183`); `_Construction.close()` therefore
+  retires every peripheral (`pyqemu_peripheral_close_all()`, U28) before
+  it, while Python can still be called.
+- The machine-ready reset calls every peripheral's `reset(COLD)` after
+  `build` returns: state set in `build` that `reset()` does not restore
+  to it is lost before the machine runs.
 - QEMU's re-entrancy guard is per device (`mr->dev`), not per region;
   do not set `disable_reentrancy_guard`
   (`include/system/memory.h:605-606`).
@@ -1174,13 +1288,13 @@ scenarios, also meson `pyqemu-peripheral-<target>`).
   or build changes). The note was checked for path existence, line
   citations and internal links against this worktree;
   `git diff --cached --check` is clean.
-- The U27 MMIO bridge exists (`pyqemu/peripheral.py`,
-  `pyqemu/qemu/pyqemu-peripheral.c/.h`, `pyqemu/qemu/_qemu.pyx`,
-  `pyqemu/board.py`) and `tests/pyqemu/test_peripheral.py` (10
-  scenarios under ASan/UBSan and the meson `pyqemu` suite) covers it;
-  the remaining Proposed statements for U28-U30 are design, not a test
-  result; section 10's other validation findings are documentation,
-  not a run.
+- The U27 MMIO bridge and the U28 lifecycle exist
+  (`pyqemu/peripheral.py`, `pyqemu/qemu/pyqemu-peripheral.c/.h`,
+  `pyqemu/qemu/_qemu.pyx`, `pyqemu/board.py`) and
+  `tests/pyqemu/test_peripheral.py` (15 scenarios under ASan/UBSan and
+  the meson `pyqemu` suite) covers them, except the unrealize after a
+  failure later in `device_set_realized()`; the remaining Proposed
+  statements for U29-U30 are design, not a test result.
 
 ## References
 
