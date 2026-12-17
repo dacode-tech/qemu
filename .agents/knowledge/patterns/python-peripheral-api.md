@@ -2,9 +2,11 @@
 
 Store: `qemu:U26` · Epic: E6 · Wave W14 · Decisions: D4 (signed
 2026-12-07), D11, D1, D9, D17, D21, D18/D20/D23/D26 · Status: design
-note for user review; no implementation until reviewed. Downstream:
-`qemu:U27` (MemoryRegion bridge), `U28` (realize/reset/unrealize),
-`U29` (error and GIL boundary), `U30` (example and test).
+note; section 9 recommendations accepted by the user 2026-12-17
+subject to heavy validation (`qemu:U221`), with findings `U224`-`U233`
+folded into section 10; no implementation yet. Downstream: `qemu:U27`
+(MemoryRegion bridge), `U28` (realize/reset/unrealize), `U29` (error
+and GIL boundary), `U30` (example and test).
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -18,13 +20,15 @@ Before `qemu:U27`-`U30` write the Python peripheral shim, its
 MemoryRegion bridge, lifecycle hooks, error/GIL boundary or example.
 It fixes the API and lifecycle contract those units share. It does not
 re-open a signed decision; section 9 lists the choices D4/D11 leave to
-user review.
+user review, and section 10 records their 2026-12-17 resolutions and
+the heavy validation findings folded into this note.
 
 ## Status convention
 
 **Validated** bullets cite a source line or a signed decision in
-`.agents/decisions.md`. **Proposed** bullets are the design this note
-asks the user to review; they are not implemented or measured yet.
+`.agents/decisions.md`. **Proposed** bullets are this note's design;
+section 10 records the 2026-12-17 Q1-Q7 resolutions and the heavy
+validation findings `U224`-`U233`, which are folded into the body.
 Nothing in this note was compiled or run.
 
 ## 1. Decision baseline and relation to the high-level API
@@ -35,7 +39,7 @@ Nothing in this note was compiled or run.
   iothread; free-threaded CPython and Cython `nogil` are an orthogonal
   later evaluation (`qemu:U76`), not a dependency; the wrapper layer
   owns lifetime and error conversion and no Python exception crosses a
-  C callback (`.agents/decisions.md:144-154`). User direction confirmed
+  C callback (`.agents/decisions.md:144-157`). User direction confirmed
   2026-12-17: start with the recommended model and only add an iothread
   if measurement shows benefit.
 - D11: generated `.pxd` stays raw; lifetime, `Error **` conversion, GIL
@@ -43,19 +47,19 @@ Nothing in this note was compiled or run.
   wrapper (`.agents/decisions.md:80-89`; `binding-boundary.md:218-230`).
 - D21: in-process Python peripherals (G3) provide the first external
   ports; U26/U27 implement the API and MemoryRegion bridge
-  (`.agents/decisions.md:349-357`). The D6 link's typed ports include
+  (`.agents/decisions.md:355-363`). The D6 link's typed ports include
   `mmio`, `mem`, `gpio` and `irq`
   (`interconnect-protocol.md:128-135,232-238`); its QEMU endpoint is a
   Python peripheral (`interconnect-protocol.md:300-323`).
 - D18: IR/DTS/SVD are construction-time only; the only Python on the
   runtime path is a Python peripheral (E6) and connector/medium
-  communication (E8) (`.agents/decisions.md:312-323`;
+  communication (E8) (`.agents/decisions.md:318-329`;
   `pyqemu-adoption-plan.md:214-224`).
 - D9: Renode is a behavioural reference only; no code is copied
-  (`.agents/decisions.md:218-230`; `renode-model.md:235-241`).
+  (`.agents/decisions.md:224-236`; `renode-model.md:235-241`).
 - D1/D17/D23: one machine per process; per-target extension over a
   shared target-independent core; QOM's type table is process-global
-  (`.agents/decisions.md:128-142,294-310,369-385`;
+  (`.agents/decisions.md:128-142,300-316,375-391`;
   `multi-instance-isolation.md:13-17`; `binding-boundary.md:48-101,121-153`).
 - The high-level API already owns `Machine`, `Device`, `Bus`, `Clock`,
   `Memory`/`Region`, the M1 construction hook and the error classes;
@@ -130,8 +134,11 @@ Nothing in this note was compiled or run.
      region specs are valid (non-empty names, `size > 0` and
      non-wrapping, `impl.unaligned` only with `valid.unaligned` because
      `memory_region_init_io` asserts that at `system/memory.c:1517`,
-     callback overrides present); name and map range are checked like
-     `add_ram`/`MMIO.map` (`pyqemu/board.py:440-465,642-682,1196-1215`).
+     callback overrides present; at most 32 regions because
+     `sysbus_init_mmio` asserts `num_mmio < QDEV_MAX_MMIO` (32),
+     `hw/core/sysbus.c:186`, `include/hw/core/sysbus.h:10`); name and
+     map range are checked like `add_ram`/`MMIO.map`
+     (`pyqemu/board.py:440-465,642-682,1196-1215`).
   2. Create the shim with the existing `qdev_new("pyqemu-peripheral")`
      path (`Device` owns the creation ref).
   3. Bind the Python instance and its callback vtable to the C shim
@@ -169,11 +176,12 @@ Nothing in this note was compiled or run.
 - **Proposed v0:** Python configuration is passed to the Python
   constructor / `PyPeripheral` options, not injected as QOM properties.
   `dev.props` exposes only the standard `TYPE_DEVICE`/sysbus properties.
-  Adding Python-backed QOM properties is open question Q4: if needed,
-  prefer read-only properties added in `realize` with
+  Adding Python-backed QOM properties was question Q2, now resolved
+  (section 10: no QOM properties beyond `TYPE_DEVICE` in v0). If ever
+  needed, prefer read-only properties added in `realize` with
   `object_property_try_add()` and a guarded getter trampoline; writable
   properties need a per-property safety proof like D27
-  (`.agents/decisions.md:442-455`). Per-class QOM types with
+  (`.agents/decisions.md:448-461`). Per-class QOM types with
   `device_class_set_props` (`include/hw/core/qdev.h:913-946`) are not
   proposed for v0.
 
@@ -199,7 +207,15 @@ Nothing in this note was compiled or run.
     after the Python `unrealize` callback returns; if the device is
     never realized (or realize fails before the callback succeeds), it
     is released in `instance_finalize` instead. A `released` flag makes
-    this idempotent.
+    this idempotent. `instance_finalize` can run on the RCU thread with
+    the BQL held and no GIL (`util/rcu.c:309`): the release path must
+    take the GIL (`with gil`), must be a no-op after cleanup or
+    interpreter finalization, and must never call Python without the
+    GIL (section 10, U228). `qemu_cleanup()` does not unrealize or
+    finalize devices (`system/runstate.c:1138-1183`, TODO at `:1182`),
+    so after `Machine.close()` Python `unrealize()` never runs and a
+    still-bound `PyObject *` leaks unless U28/U29 adds a close-time
+    unbind (section 10, U229).
   - The device's `MemoryRegion`s are initialized with
     `memory_region_init_io(mr, OBJECT(dev), ops, opaque, name, size)`
     (`include/system/memory.h:1090-1109`; `system/memory.c:1513-1520`),
@@ -229,7 +245,7 @@ class AccessSize:
     unaligned: bool = False
 
 class Endian(Enum):
-    NATIVE = 0       # DEVICE_NATIVE_ENDIAN
+    NATIVE = 0       # legacy DEVICE_NATIVE_ENDIAN (not on opt-out targets)
     BIG = 1          # DEVICE_BIG_ENDIAN
     LITTLE = 2       # DEVICE_LITTLE_ENDIAN
 
@@ -237,7 +253,7 @@ class Endian(Enum):
 class MMIORegion:
     name: str
     size: int
-    endian: Endian = Endian.NATIVE
+    endian: Endian = Endian.LITTLE   # prefer explicit; NATIVE is legacy
     valid: AccessSize = AccessSize()
     impl: AccessSize = AccessSize()
     container: Optional[Region] = None   # None = system memory
@@ -267,6 +283,11 @@ class MMIORegion:
   (`include/system/memory.h:30-35,316`); the core converts between
   guest access endianness and the region's endianness before/after the
   callback (`system/memory.c:361-375,562-571,1428,1476`).
+  `DEVICE_NATIVE_ENDIAN` is a legacy API some targets opt out of
+  (`include/system/memory.h:30-36`;
+  `configs/targets/riscv64-linux-user.mak:11`): `Endian.NATIVE` cannot
+  be relied on uniformly, so U27 prefers explicit `Endian.LITTLE` or
+  requires `endian` (section 10, U232f).
 - `valid.accepts` is an optional callback that rejects a transaction
   (`include/system/memory.h:328-335`; `system/memory.c:1349-1356`).
 - Mapping: `memory_region_add_subregion()` / `_overlap()` add a region
@@ -291,17 +312,25 @@ class MMIORegion:
   `PeripheralAccessError` carrying a `MemTxResult` (section 6). An
   optional `accepts` is installed as the `MemoryRegionOps.valid.accepts`
   trampoline with the same GIL/error barrier; returning false maps to
-  the core's decode-error path.
+  the core's decode-error path. `valid.accepts` is reachable without
+  the BQL through `address_space_access_valid()` ->
+  `memory_region_access_valid()` (`system/physmem.c:3681-3712`;
+  `system/memory.c:1349-1356`): U27 defers `accepts` or, if kept,
+  refuses `false` without calling Python when `!bql_locked()` (section
+  10, Q4/U225).
 - Each region owns a `MemoryRegionOps` copy and a per-region opaque
   context in the device allocation because endianness, `valid`, `impl`
   and the callback table differ per region; `memory_region_init_io`
   stores the pointer for the region's lifetime
   (`system/memory.c:1504-1520`), so the ops must outlive the
   `MemoryRegion`.
-- Defaults recommended for review: `valid = AccessSize(1, 8, False)`
-  and `impl = AccessSize(1, 8, False)`. A model that handles only
-  1/2/4-byte registers sets `valid.max=4` or `impl.max=4`; the core
-  will split accesses accordingly (`docs/devel/memory.rst:355-361`).
+- Defaults resolved (section 10, Q4): `valid = AccessSize(1, 8,
+  False)` and `impl = AccessSize(1, 8, False)`. Max 8 is a valid access
+  size (`system/memory.c:1371`, `accel/tcg/cputlb.c:1906`,
+  `system/physmem.c:3215-3239`); the core's zero-field default is 4
+  (`system/memory.c:542-544`). A model that handles only 1/2/4-byte
+  registers sets `valid.max=4` or `impl.max=4`; the core will split
+  accesses accordingly (`docs/devel/memory.rst:355-361`).
   `impl.max=0` is not used as a default because QEMU then assumes a
   4-byte maximum (`system/memory.c:542-544`).
 - Mapping follows the existing wrapper rule: without an explicit
@@ -312,9 +341,16 @@ class MMIORegion:
   `system/memory.c:2540-2547`). `container=None` uses the system
   memory/sysbus path; a non-`None` `Region` container uses
   `memory_region_add_subregion()`/`_overlap()` and
-  `memory_region_del_subregion()` directly. The wrapper records each
-  mapping it made so `Device.destroy()` can unmap it
-  (`pyqemu/board.py:786-787,940-943`).
+  `memory_region_del_subregion()` directly. The wrapper must track
+  every mapping it made, including a contained mapping: today
+  `MMIO.map()` checks only `info['mapped']` (`pyqemu/board.py:667`)
+  while `_sysbus_mmio_info()` reports both `mapped` (sysmem) and
+  `contained` (`pyqemu/qemu/_qemu.pyx:1203-1210`); mapping an already
+  contained region would hit `assert(!subregion->container)`
+  (`system/memory.c:2523`), and `Device.destroy()` refuses contained
+  regions (`pyqemu/board.py:926-933`). U27/U28 extend the wrapper and
+  destroy/unmap to track contained mappings and resolve the container
+  by path when unmapping (`pyqemu/board.py:786-787,940-943`).
 - Ownership: guest-accessible backing storage is Python-owned (the
   model's fields/bytearray); the shim does not create a RAM region or a
   C buffer in v0. A `memory_region_init_io()` region has no host RAM
@@ -325,10 +361,13 @@ class MMIORegion:
   boundaries, but the shim also checks `offset <= size` and
   `access_size <= size - offset` with no overflow before calling
   Python; a violation returns `MEMTX_DECODE_ERROR`. QEMU's re-entrancy
-  guard returns `MEMTX_ACCESS_ERROR` on re-entrant IO to the same
-  device unless disabled (`system/memory.c:546-557`;
-  `include/hw/core/qdev.h:291-295`); the Python shim must not set
-  `disable_reentrancy_guard`.
+  guard is per device (`mr->dev`), not per region, and returns
+  `MEMTX_ACCESS_ERROR` on re-entrant IO to the same device unless
+  disabled (`system/memory.c:546-557`; the
+  `disable_reentrancy_guard` flag is at `include/system/memory.h:605-606`;
+  device guard state is at `include/hw/core/qdev.h:291-295`); the
+  Python shim must not set `disable_reentrancy_guard` (section 10,
+  U232d).
 
 ## 4. Lifecycle
 
@@ -339,10 +378,10 @@ class MMIORegion:
 | bind | `add_peripheral` before `qdev_realize` | held / held | no Python call in `instance_init`; Cython INCREFs the instance and stores the callback table |
 | realize | shim `DeviceClass.realize` | held / held | initialize region MRs, `sysbus_init_mmio`, then `Peripheral.realize()`; a raise sets `Error **`, returns false, and does **not** get a QEMU `unrealize` call (`hw/core/qdev.c:528-533,643-644`) |
 | map | after realize, in `add_peripheral` or `Device.mmio[n].map` | held / held | not mapped before realization; overlap validated first |
-| MMIO | memory core dispatch | BQL held by core; GIL taken at boundary | `read`/`write`/`accepts` |
-| reset | resettable `phases.hold` | held / held | `reset(kind)` restores model reset state |
+| MMIO | memory core dispatch | BQL held by core for `read`/`write`; GIL taken at boundary | `read`/`write`; `accepts` is also reachable off-BQL (`system/physmem.c:3681-3712`), deferred or guarded (section 10, Q4/U225) |
+| reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state (no IRQ drive unless U230 chooses an IRQ helper) |
 | unrealize | shim `DeviceClass.unrealize` or `device_unparent` | held / held | unmap/disable regions, `Peripheral.unrealize()`, release the Python ref exactly once |
-| finalize | QOM finalization | held / held | free shim arrays/regions; release the Python ref if never realized |
+| finalize | QOM finalization (may run on the RCU thread) | held / no GIL (`util/rcu.c:309`) | free shim arrays/regions; Python ref release is `with gil` and a no-op after cleanup/interpreter finalization (U228) |
 
 ### Realize and partial-realize failure
 
@@ -351,6 +390,12 @@ class MMIORegion:
   (region allocation and `sysbus_init_mmio`) are owned by the device and
   freed at finalize if realize fails; no region is mapped before
   realize, so a failure has no guest-visible mapping to undo.
+- `DeviceClass.realize` must fail (non-variadic `Error **`) when the
+  shim is `!bound` or its regions are already initialized — direct
+  `Device("pyqemu-peripheral")` creation or an unrealize -> realize
+  sequence must not double-initialize (`hw/core/qdev.c:528`; section
+  10, U232c). The `phases.hold` reset callback likewise checks
+  `realize_ok` before calling Python.
 - Python `realize()` must be atomic: because QEMU does not call
   `unrealize` after a failed `DeviceClass.realize`, the Python method
   itself must leave instance state rolled back (or unusable) on an
@@ -362,7 +407,7 @@ class MMIORegion:
 - Inside the M1 construction hook, a Python peripheral realize failure
   is D26: `RealizeError` at the call, construction poisoned, device
   unparented, `Machine.local` raises `ConstructionError`, machine never
-  runs (`.agents/decisions.md:426-440`; `high-level-api.md:451-468`;
+  runs (`.agents/decisions.md:432-446`; `high-level-api.md:451-468`;
   `pyqemu/board.py:1286-1297`). A mapping/overlap validation error
   should be raised before realize where possible to stay recoverable.
 
@@ -386,8 +431,13 @@ class MMIORegion:
   parent phases; `include/hw/core/resettable.h:225-236`;
   `docs/devel/reset.rst:219-228`) and does not use the deprecated
   `DeviceClass.legacy_reset` (`include/hw/core/qdev.h:973-985`). One
-  Python `reset(kind)` callback is called in hold, where it may both
-  restore local state and drive outputs/IRQ reset levels. `ResetType` is
+  Python `reset(kind)` callback is called in hold, where it restores
+  local state. Driving outputs/IRQ reset levels conflicts with the
+  no-QEMU-calls rule (section 5): validation U230 leaves an explicit
+  U28/U30 choice — either define the allowed IRQ path as a Cython
+  `qemu_set_irq` helper marked `noexcept with gil` (plus shim
+  `sysbus_init_irq` outputs) or drop `irq_out` from v0; the example
+  below omits `irq_out` until chosen (section 10, U230). `ResetType` is
   mapped to a Python enum (`COLD`, `SNAPSHOT_LOAD`, `WAKEUP`,
   `S390_CPU_INITIAL`, `S390_CPU_NORMAL`); an unknown value maps to
   `COLD`. Reset never frees the Python object, regions or handles
@@ -397,6 +447,16 @@ class MMIORegion:
   values the model documents as power-on/reset values. A reset
   exception has no `Error **` channel: log it, clear it, and continue
   (section 6).
+
+### Migration/snapshot (resolved Q7)
+
+- A device with no `VMStateDescription` is silently skipped by
+  savevm/migration; QEMU only blocks when a registered vmsd has
+  `.unmigratable` (`migration/savevm.c:1324`; precedent
+  `hw/ufs/ufs-sysbus.c:59`). The shim therefore sets its
+  `DeviceClass.vmsd` to a static `VMStateDescription` with
+  `.unmigratable = 1` so `qemu_savevm_state_blocked()` fails loudly.
+  Python state is not serialized in v0 (section 10, Q7/U227).
 
 ### Read/write
 
@@ -428,10 +488,18 @@ class MMIORegion:
   (exceptions logged, not returned), then releases the Python reference.
   All later MMIO entries return `MEMTX_DECODE_ERROR` without touching
   Python. If the device was never realized, finalize performs the
-  release. `Device.destroy()` before machine-ready then allows a second
+  release; the release path takes the GIL with `with gil` and is a
+  no-op after cleanup/interpreter finalization (section 10, U228).
+  `Device.destroy()` before machine-ready then allows a second
   Python peripheral instance in the same machine: state is per-instance,
   the QOM type is registered once and not mutated, and no module-global
   singleton is used.
+- **Validated close limit (U229):** `qemu_cleanup()` has a TODO and does
+  not unrealize or finalize devices (`system/runstate.c:1138-1183`,
+  TODO at `:1182`): after `Machine.close()` Python `unrealize()` never
+  runs and a still-bound shim leaks its `PyObject *`. U28/U29 must
+  either document this lifetime rule or add a close-time unbind that
+  releases the Python ref (and record which).
 - A second **machine** still requires a second process (D1, D23;
   `.agents/decisions.md:128-142`; `binding-boundary.md:121-142`); the
   extension's single-shot guards remain. In-process single-machine is
@@ -453,12 +521,24 @@ class MMIORegion:
   took it (`system/physmem.c:3242-3255,3293-3319,3389-3414`). The docs
   state that IO memory is protected by the BQL, and a region that does
   not use the BQL does its own locking
-  (`docs/devel/multi-thread-tcg.rst:225-236`). Thus an MMIO callback
-  runs on the thread that performed the access — which may be a vCPU
-  thread or the main-loop thread — with the BQL held.
+  (`docs/devel/multi-thread-tcg.rst:225-236`). Thus an MMIO read/write
+  callback runs on the thread that performed the access — which may be
+  a vCPU thread or the main-loop thread — with the BQL held.
+  `valid.accepts` is the exception: `address_space_access_valid()` and
+  `memory_region_access_valid()` can call it without the BQL
+  (`system/physmem.c:3681-3712`; `system/memory.c:1349-1356`; section
+  10, U225).
 - `Machine.run()` releases the GIL around `qemu_main_loop()` so threads
   holding the BQL can take the GIL; the lock order is BQL then GIL
   (`pyqemu/qemu/_qemu.pyx:1468-1492`; `high-level-api.md:225-227`).
+  Finding U224 (high): `_run_main_loop()` currently restores the GIL
+  before calling `vm_stop()` (`pyqemu/qemu/_qemu.pyx:1491-1492`). On
+  poweroff the main loop returns with vCPUs running
+  (`system/runstate.c:1030-1042`); `vm_stop()` -> `pause_all_vcpus()`
+  drops the BQL in `qemu_cond_wait()` (`system/cpus.c:600-601`) while
+  the GIL is held, and a vCPU in an MMIO callback holds the BQL and
+  waits for the GIL: deadlock. U29 must call `vm_stop()` with the GIL
+  released and prove the lock order.
   The `pyqemu-board` construction hook already uses
   `noexcept with gil` and catches `BaseException`
   (`pyqemu/qemu/_qemu.pyx:1692-1701,2002-2036`; `high-level-api.md:339-345`).
@@ -472,14 +552,19 @@ class MMIORegion:
 
 - No Python callback thread and no `IOThread` in v0. The Python
   peripheral relies on QEMU's BQL-serialized execution: **every callback
-  entry asserts the BQL is held and acquires the GIL for the duration of
-  the Python call**, then releases the GIL before returning to QEMU.
-  This covers realize/unrealize/reset (lifecycle thread holding the BQL)
-  and read/write/accepts (accessing thread holding the BQL).
-- This is the recommended reading of D4's "main-loop-only": callbacks
-  run inline in QEMU's main-loop/BQL serialized world, with no iothread
-  and no BQL-free region. Literal thread affinity (only the thread that
-  runs `qemu_main_loop`) is **open question Q1**: `system/physmem.c`
+  entry that enters Python asserts the BQL is held and acquires the GIL
+  for the duration of the Python call**, then releases the GIL before
+  returning to QEMU. This covers realize/unrealize/reset (lifecycle
+  thread holding the BQL) and read/write (accessing thread holding the
+  BQL). `valid.accepts` is the exception reachable off-BQL (section 10,
+  Q4/U225): deferred from U27, or if kept it refuses `false` without
+  calling Python when `!bql_locked()`.
+- This is the recommended reading of D4's "main-loop-only", resolved
+  (section 10, Q1): callbacks run inline in QEMU's main-loop/BQL
+  serialized world, with no iothread and no BQL-free region; the
+  `accepts` exception above applies. Literal thread affinity (only the
+  thread that runs `qemu_main_loop`) was the alternative:
+  `system/physmem.c`
   invokes MMIO callbacks on the accessing vCPU thread under the BQL, so
   a literal rule requires marshalling those accesses to the main loop
   (bottom half/eventfd plus a vCPU wait and BQL handoff) — a new design
@@ -488,20 +573,24 @@ class MMIORegion:
   relayed MMIO read from a Python peripheral blocks the vCPU for one
   round trip and that G3 I/O integration with the main loop is decided
   in E6/U37.
-- Because the BQL is held across every callback, Python callbacks for
-  all peripherals are mutually serialized and serialized against
-  reset/unrealize in v0; the shim must not enable `lockless_io`
-  (`include/system/memory.h:2031-2039`). If callbacks are entered from
-  a thread where QEMU does not hold the BQL, the shim refuses: log/return
-  `MEMTX_ACCESS_ERROR` (or set an `Error **` for realize) and do not call
-  Python.
+- Because the BQL is held across every callback that enters Python,
+  Python callbacks for all peripherals are mutually serialized and
+  serialized against reset/unrealize in v0; the shim must not enable
+  `lockless_io` (`include/system/memory.h:2031-2039`). If callbacks are
+  entered from a thread where QEMU does not hold the BQL, the shim
+  refuses without Python: log/return `MEMTX_ACCESS_ERROR` (or set an
+  `Error **` for realize); for `accepts` return `false` when
+  `!bql_locked()`.
 - GIL mechanics: use `PyGILState_Ensure`/`PyGILState_Release` in C, or
   Cython `cdef ... noexcept with gil` trampolines (paired release on
   every path; `pyqemu/qemu/_qemu.pyx:1692-1701`). Acquisition is
   re-entrant when QEMU calls back on a thread already holding the GIL
   (for example `m.memory.read` during construction/tests, or the
-  construction hook). Never take the BQL while holding the GIL in a
-  callback path; the order is always BQL then GIL
+  construction hook). Finding U233: a `noexcept with gil` trampoline
+  (`pyqemu/qemu/_qemu.pyx:1692`) on a vCPU thread creates/destroys a
+  `PyThreadState` per callback; U30's D4 callback-cost baseline must
+  measure that cost (section 8). Never take the BQL while holding the
+  GIL in a callback path; the order is always BQL then GIL
   (`high-level-api.md:225-227`). Do not release the GIL around QEMU
   calls from inside a callback; there are no QEMU calls allowed inside a
   callback (below).
@@ -526,15 +615,19 @@ class MMIORegion:
   Python may touch only the peripheral's own instance state and pure
   Python helpers. It must not:
   - call QEMU/QOM/memory APIs, or the high-level `Machine`, `Device`,
-    `Memory`, `Region`, `Clock` or `Bus` wrappers;
+    `Memory`, `Region`, `Clock` or `Bus` wrappers (except an explicitly
+    defined allowed IRQ helper if U230 takes the `qemu_set_irq`
+    option);
   - create, realize, unmap, destroy or reset any device or region;
   - block on I/O, locks, threads, `time.sleep` or wait for the main loop;
     or call another QEMU entry point.
 - The wrapper enforces this with a thread-local / binding-level
   `in_callback` flag (a high-level call from inside a callback raises
-  `RuntimeError` before touching C). QEMU's own device re-entrancy guard
-  independently rejects re-entrant IO on the same region with
-  `MEMTX_ACCESS_ERROR` (`system/memory.c:546-557`).
+  `RuntimeError` before touching C). QEMU's own re-entrancy guard is
+  per device (`mr->dev`, not per region) and rejects re-entrant IO to
+  the same device with `MEMTX_ACCESS_ERROR` (`system/memory.c:546-557`;
+  flag `include/system/memory.h:605-606`; guard state
+  `include/hw/core/qdev.h:291-295`; section 10, U232d).
 - Callbacks are short: they hold the BQL and the GIL, so a long callback
   stalls vCPUs and the main loop and blocks other Python callbacks. A
   peripheral that needs a long computation, blocking I/O or another
@@ -543,8 +636,11 @@ class MMIORegion:
 
 ### Moving to an iothread later
 
-- D4 requires measurement before any iothread. If measurement in U30
-  shows callback cost matters, the later step needs:
+- D4 requires measurement before any iothread. U30's baseline must
+  include the cost of `noexcept with gil` on a vCPU thread creating and
+  destroying a `PyThreadState` per callback (U233;
+  `pyqemu/qemu/_qemu.pyx:1692`). If measurement in U30 shows callback
+  cost matters, the later step needs:
   1. an `IOThread`/`AioContext` to own Python callback execution, with
      the memory core dispatching requests to it (notifier/BH) or the
      region marked lockless with its own locking
@@ -585,7 +681,7 @@ class MMIORegion:
 |---|---|
 | Python config -> QEMU | `ValueError`/`TypeError`/`KeyError` before C (bad region name/size/alignment/overlap, bad callback, bad property); never reach a C assert such as `memory_region_init_io`'s `impl.unaligned` check (`system/memory.c:1517`) |
 | QEMU `Error **` -> Python | existing `QEMUError`/`RealizeError` conversion; a shim realize failure becomes `RealizeError`, then D26 `ConstructionError` if inside the hook (`high-level-api.md:231-253,451-468`) |
-| Python `realize` raise -> QEMU | catch `BaseException`, turn it into a non-variadic error message on `Error **` (the `pyqemu_board_error` pattern, `pyqemu/qemu/_qemu.pyx:399-410`), return false; no exception crosses C |
+| Python `realize` raise -> QEMU | catch `BaseException`, turn it into a non-variadic error message on `Error **` (the `pyqemu_board_error` pattern, `pyqemu/qemu/pyqemu-board.c:138`, called at `pyqemu/qemu/_qemu.pyx:2035`), return false; no exception crosses C |
 | Python `read`/`write`/`accepts` -> QEMU | catch `PeripheralAccessError` subclasses and return their `MemTxResult` bits; any other `BaseException` returns `MEMTX_ERROR` and logs a once-per-device diagnostic; clear `PyErr`; no abort/exit |
 | Python `reset`/`unrealize` -> QEMU | these QEMU callbacks have no `Error **` return (`include/hw/core/qdev.h:94-96`; `hw/core/qdev.c:594-621`); catch, log and clear; teardown still proceeds; never abort |
 | guest input -> Python | offset, size, data and `Attrs` are untrusted; core enforces `valid` sizes/alignment and converts rejected accesses to `MEMTX_DECODE_ERROR` (`system/memory.c:1343-1383,1408-1430,1458-1502`); shim adds overflow-safe bounds checks and returns `MEMTX_DECODE_ERROR`; returned read values are masked to `size` bytes |
@@ -606,7 +702,11 @@ class PeripheralAccessDenied(PeripheralAccessError):
     result = 0x4  # MEMTX_ACCESS_ERROR
 ```
 
-Base `Peripheral.read`/`write` default to raising
+The trampoline clamps `PeripheralAccessError.result` to the known
+`MemTxResult` bits 1..7 (0 or any other value -> `MEMTX_ERROR`), and
+does conversion/masking inside the `try` so a non-int return cannot
+silently yield `MEMTX_OK` in a `noexcept with gil` function (section
+10, U232a). Base `Peripheral.read`/`write` default to raising
 `PeripheralDecodeError` so an unimplemented region is a decode error,
 not silent success. The Python-side `MemoryAccessError` remains for
 `Memory.read`/`Memory.write` raising when `address_space_*` returns a
@@ -675,7 +775,9 @@ def build(m):
     # or: dev = m.add_peripheral(PyPeripheral(Counter, start=7),
     #                           name="counter0")
     #     dev.mmio[0].map(0x4000_1000, priority=0)
-    dev.irq_out[0].connect(other.gpio_in(0))
+    # irq_out is omitted in v0 pending the U230 IRQ-path choice:
+    # the shim never calls sysbus_init_irq and callbacks may not call
+    # QEMU; either add a qemu_set_irq helper or keep irq_out out of v0.
 ```
 
 `Attrs` mirrors the `MemTxAttrs` fields (`secure`, `space`, `user`,
@@ -732,7 +834,8 @@ struct PyqemuPeripheral {
     bool released;
 };
 
-/* Callback entry: QEMU memory core holds the BQL (physmem.c). */
+/* Callback entry: read/write hold the BQL (physmem.c); accepts does not
+ * necessarily (U225). */
 static MemTxResult pp_read_with_attrs(void *opaque, hwaddr addr,
                                       uint64_t *data, unsigned size,
                                       MemTxAttrs attrs)
@@ -746,7 +849,8 @@ static MemTxResult pp_read_with_attrs(void *opaque, hwaddr addr,
     }
     return p->ops->read(p->cb_opaque, r->index, addr, size, attrs, data);
 }
-/* pp_write_with_attrs, pp_accepts: same shape. */
+/* pp_write_with_attrs: same shape.  pp_accepts must not call Python when
+ * !bql_locked(): return false without entering Python (U225). */
 ```
 
 Cython trampoline (the only place a Python exception is caught):
@@ -757,16 +861,23 @@ cdef MemTxResult _pp_read_cb(void *opaque, unsigned region, hwaddr addr,
                              uint64_t *data) noexcept with gil:
     cdef _PeripheralBinding b = <_PeripheralBinding>...  # real code:
     # binding handle is a refcounted Cython object; see note below
+    cdef int result
     try:
         value = b.impl.read(region, addr, size, _attrs(attrs))
+        data[0] = value & ((1 << (size * 8)) - 1)
     except PeripheralAccessError as e:
-        return e.result
+        result = e.result
+        return result if 1 <= result <= 7 else 0x1
     except BaseException:
         b.record_callback_error("read")   # log once, no C unwind
         return 0x1                         # MEMTX_ERROR
-    data[0] = value & ((1 << (size * 8)) - 1)
     return 0                               # MEMTX_OK
 ```
+
+Masking and conversion are inside the `try`; `PeripheralAccessError.result`
+is clamped to 1..7, with 0/out-of-range mapped to `MEMTX_ERROR`, because
+a non-int return in a `noexcept with gil` function would otherwise
+return `MEMTX_OK` (section 10, U232a).
 
 The binding is not a bare pointer cast: the Cython wrapper owns one
 reference to the Python instance and publishes a **refcounted binding**
@@ -778,62 +889,194 @@ return `MemTxResult`. `with gil` pairs with Cython's GIL release on
 every return path. The shim's `DeviceClass.realize` asserts
 `bql_locked()`, allocates the region array, calls `memory_region_init_io`
 for each region and `sysbus_init_mmio`, then calls
-`p->ops->realize`; its `unrealize` marks `realize_ok = false`, calls
-`ops->unrealize` if it had succeeded, and releases the binding. Its
-class init installs the `ResettableClass` hold phase
-(`resettable_class_set_parent_phases`) and leaves `user_creatable`
-false for the generic shim unless a concrete use is designed.
+`p->ops->realize`; `realize` rejects `!p->bound` or already-initialized
+regions (section 10, U232c; `hw/core/qdev.c:528`). Its `unrealize`
+marks `realize_ok = false`, calls `ops->unrealize` if it had succeeded,
+and releases the binding (`with gil`; no-op after cleanup/interpreter
+finalization, U228). Its class init installs the `ResettableClass`
+hold phase (`resettable_class_set_parent_phases`), sets
+`dc->hotpluggable = false` explicitly (`TYPE_DEVICE` defaults true,
+`hw/core/qdev.c:775`; an after-ready add sets `hotplugged`,
+`hw/core/qdev.c:667-670`), assigns the unmigratable vmsd (Q7/U227),
+and leaves `user_creatable` false for the generic shim unless a
+concrete use is designed.
 
 ## 8. Mapping to downstream tasks
 
 | Unit | Implements | Stated by this note |
 |---|---|---|
-| U27 | MemoryRegion bridge: `MMIORegion`/`AccessSize`/`Endian` validation, `MemoryRegionOps` with attrs variants, `valid`/`impl`, endianness, bounds checks, typed `MemTxResult`, system-memory and container mapping/unmapping, priority/overlap | sections 3 and 6; test split/rounding, endianness, overlap, decode/access errors, bounds |
-| U28 | shim type (`pyqemu-peripheral`), bind/release, realize, resettable `hold` reset, unrealize/destroy/finalize, D26 rollback, second-instance survival | sections 2 and 4 |
-| U29 | Cython trampolines, `with gil`/GIL pairing, `BaseException` barrier both directions, typed errors, BQL assertion, callback re-entry guard, no `error_fatal`/`error_abort` | sections 5 and 6 |
-| U30 | runnable example and tests: counter-like peripheral in `Machine.local` hook; read/write/reset/destroy, error injection, second instance, ASan/UBSan run, callback-cost baseline for D4 | sections 4, 5 and 7 |
+| U27 | MemoryRegion bridge: `MMIORegion`/`AccessSize`/`Endian` validation, `MemoryRegionOps` with attrs variants, `valid`/`impl`, endianness (explicit `LITTLE`/required; legacy `NATIVE` opt-out), bounds checks, typed/clamped `MemTxResult`, `accepts` deferred or guarded off-BQL, system-memory and container mapping/unmapping with `contained` tracking, container resolved by path, priority/overlap | sections 3, 6 and 10; test split/rounding, endianness, overlap, decode/access errors, bounds, off-BQL `accepts` guard, contained unmap |
+| U28 | shim type (`pyqemu-peripheral`), bind/release, realize (reject `!bound`/already-initialized), resettable `hold` reset (check `realize_ok`), unmigratable vmsd, explicit `hotpluggable=false`, unrealize/destroy/finalize, finalize release `with gil`/post-cleanup no-op, close-time unbind decision (U229), D26 rollback, second-instance survival, max-32 region check | sections 2, 4 and 10 |
+| U29 | Cython trampolines, `with gil`/GIL pairing, `BaseException` barrier both directions, typed/clamped errors, BQL assertion, callback re-entry guard, `vm_stop` with GIL released (U224), `accepts` guard/off-BQL rule, IRQ helper or `irq_out` v0 choice (U230), no `error_fatal`/`error_abort` | sections 5, 6 and 10 |
+| U30 | runnable example and tests: counter-like peripheral in `Machine.local` hook (no `irq_out` until U230), read/write/reset/destroy, error injection/clamping, second instance, ASan/UBSan run, callback-cost baseline for D4 including `noexcept with gil` `PyThreadState` cost (U233) | sections 4, 5, 7 and 10 |
 
 U27 and U28 share the shim/region structs; U29 defines the trampoline
 boundary both use; U30 is the first integration and measurement gate.
-No code lands before this note is reviewed.
+The note was reviewed on 2026-12-17; U27-U30 implement the resolved
+constraints in section 10.
 
-## 9. Open questions for user review
+## 9. Open questions for user review (resolved 2026-12-17)
 
-These are choices D4/D11 do not settle; the recommended option is
-shown, not silently chosen.
+These are choices D4/D11 do not settle. The user reviewed them on
+2026-12-17 and took the seven recommendations as recommended, subject
+to heavy validation; the Q1-Q7 resolutions and findings `U224`-`U233`
+are in section 10. The options below remain as rationale and are marked
+resolved.
 
 1. **D4 "main-loop-only" meaning.** Recommended: BQL-inline callbacks
-   on whichever thread entered the memory core (always with the BQL
-   held), no iothread, no BQL-free region. If the user means the literal
-   main-loop thread only, a vCPU-to-main-loop MMIO marshal must be
-   designed and measured before U27; state that requirement in D4's
-   record.
+   on whichever thread entered the memory core (with the BQL held,
+   except `accepts` below), no iothread, no BQL-free region. If the
+   user means the literal main-loop thread only, a vCPU-to-main-loop
+   MMIO marshal must be designed and measured before U27; state that
+   requirement in D4's record. Resolved (section 10): BQL-inline
+   callbacks on the accessing thread with the BQL held, no iothread,
+   no BQL-free region; accepts is the exception (U225).
 2. **QOM property surface.** Recommended v0: none beyond standard
    `TYPE_DEVICE` properties; configuration via Python constructor.
    Confirm whether U30 or QMP/QOM tooling needs read-only properties
-   added in realize, or a later per-class type.
+   added in realize, or a later per-class type. Resolved (section 10):
+   no QOM properties beyond `TYPE_DEVICE`; R2 is sound.
 3. **Callback shape and typed errors.** Recommended: attrs-only
    `read(region, offset, size, attrs) -> int` /
    `write(region, offset, value, size, attrs)` with
    `PeripheralAccessError` subclasses carrying `MemTxResult`; no
    separate convenience `.read`/`.write` pair in v0. Confirm names and
    whether returning `(value, MemTxResult)` is preferred to raising.
+   Resolved (section 10): attrs-only callbacks and typed
+   `PeripheralAccessError` carrying `MemTxResult` bits; R3 as API is
+   sound.
 4. **`valid.accepts` and size defaults.** Recommended defaults
    `valid`/`impl` min 1, max 8, `unaligned=False`, with optional
    `accepts` exposed. Confirm the default maximum and whether `accepts`
-   is in U27 or deferred.
+   is in U27 or deferred. Resolved as amended (section 10): defaults min
+   1, max 8, `unaligned=False`; `accepts` is reachable off-BQL via
+   `address_space_access_valid()` (`system/physmem.c:3681-3712`), so
+   defer it from U27 or, if kept, refuse `false` without calling Python
+   when `!bql_locked()`.
 5. **Container/address-space mapping scope.** Recommended: implement
    both system memory (existing U18 sysbus path) and explicit container
    mapping in U27; a non-sysbus peripheral base is deferred. Confirm if
-   v0 should cut container mapping to system memory only.
+   v0 should cut container mapping to system memory only. Resolved as
+   amended (section 10): both system memory and explicit container
+   mapping, with `contained` tracking, destroy/unmap extension, and the
+   container resolved by path when unmapping (U226).
 6. **Runtime hot-plug/unplug.** Recommended: v0 construction-time only,
    matching U18's hook-only `Device.destroy()`; after machine-ready only
    `Machine.close()` tears down. Confirm whether hotplug is in E6 scope.
+   Resolved (section 10): construction-time only plus explicit
+   `dc->hotpluggable = false` (U232b); R6 is sound.
 7. **Migration/snapshot of Python state.** Recommended: not in v0; no
    `VMStateDescription`, no serialization of Python state; record as
    debt/follow-up if snapshot or migration of a Python peripheral is
    required. Renode serialises scope variables (`renode-model.md:184-203`);
-   QEMU needs an explicit VMState design, not scope copying.
+   QEMU needs an explicit VMState design, not scope copying. Resolved as
+   amended (section 10): no Python-state serialization in v0, but
+   register an unmigratable `VMStateDescription` so savevm/migration
+   fails loudly instead of silently skipping the device (U227).
+
+## 10. Resolutions and validation (user, 2026-12-17)
+
+The user reviewed the seven section 9 recommendations on 2026-12-17
+and took them as recommended, subject to the heavy validation
+(`qemu:U221`) result, and then asked to fold validation findings
+`U224`-`U233` into this note. The option comparisons in section 9
+remain as rationale. Verdict: R2 (QOM property surface), R3 as API
+(attrs-only callback shape / `MemTxResult` bits) and R6 (hook-only
+destroy) are sound; R1/R4, R5 and R7 were amended.
+
+1. **Q1 — BQL-inline callbacks (R1, amended).** Callbacks run inline
+   on the accessing thread with the BQL held, no iothread and no
+   BQL-free region, with the `valid.accepts` exception below.
+2. **Q2 — QOM property surface (R2, sound).** No QOM properties beyond
+   `TYPE_DEVICE` in v0.
+3. **Q3 — callback shape and error type (R3 as API, sound).**
+   Attrs-only callbacks and typed `PeripheralAccessError` carrying
+   `MemTxResult` bits.
+4. **Q4 — `valid.accepts` and size defaults (R1/R4, amended).**
+   Defaults min 1, max 8, `unaligned=False`; max 8 is valid
+   (`system/memory.c:1371`, `accel/tcg/cputlb.c:1906`,
+   `system/physmem.c:3215-3239`), while the core's zero-field default
+   is 4 (`system/memory.c:542-544`). `valid.accepts` is reachable off
+   the BQL via `address_space_access_valid()`
+   (`system/physmem.c:3681-3712`, through `memory_region_access_valid()`,
+   `system/memory.c:1349-1356`): defer `accepts` from U27, or if kept
+   refuse `false` without calling Python when `!bql_locked()`. This
+   corrects the note's earlier blanket claim that every callback entry
+   holds the BQL, which is wrong for accepts.
+5. **Q5 — container mapping (R5, amended).** Both system memory and
+   explicit container mapping, with `contained` mapping tracking in the
+   wrapper, extended destroy/unmap, and the container resolved by path
+   when unmapping (U226).
+6. **Q6 — runtime hot-plug/unplug (R6, sound).** Construction-time
+   only, plus explicit `dc->hotpluggable = false` (U232b).
+7. **Q7 — migration/snapshot (R7, amended).** No Python-state
+   serialization in v0, but register an unmigratable
+   `VMStateDescription` (U227).
+
+### Validation findings folded into the body
+
+- **U224 (high) — GIL before `vm_stop()`.** `_run_main_loop()` restores
+  the GIL before `vm_stop()` (`pyqemu/qemu/_qemu.pyx:1491-1492`); on
+  poweroff the main loop returns with vCPUs running
+  (`system/runstate.c:1030-1042`), and `pause_all_vcpus()` drops the
+  BQL in `qemu_cond_wait()` (`system/cpus.c:600-601`) while the GIL is
+  held; a vCPU in an MMIO callback holds the BQL and waits for the GIL,
+  deadlocking. U29 must call `vm_stop()` with the GIL released and
+  prove the lock order (section 5).
+- **U225 — `accepts` off-BQL.** See Q4; also sections 3 and 5.
+- **U226 — container mapping.** `MMIO.map()` checks only `mapped`
+  (`pyqemu/board.py:667`); `_sysbus_mmio_info()` exposes both `mapped`
+  (sysmem) and `contained` (`pyqemu/qemu/_qemu.pyx:1203-1210`); a
+  contained region remap would hit `assert(!subregion->container)`
+  (`system/memory.c:2523`); `Device.destroy()` refuses contained
+  regions (`pyqemu/board.py:926-933`). U27/U28 must track contained
+  mappings, extend destroy/unmap, and resolve the container by path
+  when unmapping (section 3).
+- **U227 — migration safety.** A device with no `VMStateDescription`
+  is silently skipped by savevm/migration; register a
+  `VMStateDescription` with `.unmigratable = 1`
+  (`migration/savevm.c:1324`; precedent `hw/ufs/ufs-sysbus.c:59`) so
+  `qemu_savevm_state_blocked()` fails loudly (section 4).
+- **U228 — finalize on the RCU thread.** Finalize can run on the RCU
+  thread with the BQL held and no GIL (`util/rcu.c:309`); the lifecycle
+  table's "GIL held" was wrong. The Python ref release path is
+  `with gil` and a no-op after cleanup/interpreter finalization; never
+  call Python without the GIL (sections 2 and 4).
+- **U229 — close does not unrealize.** `qemu_cleanup()` has a TODO and
+  does not unrealize or finalize devices
+  (`system/runstate.c:1138-1183`, TODO at `:1182`); after
+  `Machine.close()` Python `unrealize()` never runs and the binding
+  leaks. U28/U29 must document this or add a close-time unbind that
+  releases the Python ref and record the lifetime rule (section 4).
+- **U230 — IRQ path contradiction.** The example used `irq_out[0]`,
+  but the shim never calls `sysbus_init_irq` and the wrapper cannot set
+  IRQs; the callback rules forbid QEMU calls while reset hold was said
+  to drive IRQ levels. U28/U30 must choose an allowed IRQ path (e.g. a
+  Cython `qemu_set_irq` helper marked `noexcept with gil`) or drop
+  `irq_out` from v0; the example omits `irq_out` until chosen (sections
+  4, 5 and 7).
+- **U231 — MMIO region count.** `sysbus_init_mmio()` asserts
+  `num_mmio < QDEV_MAX_MMIO` (32) (`hw/core/sysbus.c:186`,
+  `include/hw/core/sysbus.h:10`); `add_peripheral` rejects more than 32
+  regions before C (section 2).
+- **U232 (low) — corrections.** (a) R3 Cython snippet masks/converts
+  inside the `try` and clamps `e.result` to 1..7 (0 -> `MEMTX_ERROR`)
+  (sections 6 and 7); (b) set `dc->hotpluggable = false` explicitly
+  (`hw/core/qdev.c:667-670,775`); (c) realize fails when `!bound` or
+  regions are already initialized, and reset hold checks `realize_ok`
+  (`hw/core/qdev.c:528`); (d) the re-entrancy guard is per device
+  (`mr->dev`), flag `include/system/memory.h:605-606` not
+  `include/hw/core/qdev.h:291-295`, and the "same region" wording is
+  corrected; (e) `pyqemu_board_error` is
+  `pyqemu/qemu/pyqemu-board.c:138` / `pyqemu/qemu/_qemu.pyx:2035`, not
+  `pyqemu/qemu/_qemu.pyx:399-410`; (f) `Endian.NATIVE` is a legacy API
+  some targets opt out of
+  (`configs/targets/riscv64-linux-user.mak:11`); prefer explicit
+  `LITTLE` or require `endian`.
+- **U233 — `PyThreadState` cost.** A `noexcept with gil` trampoline
+  (`pyqemu/qemu/_qemu.pyx:1692`) on a vCPU thread creates/destroys a
+  `PyThreadState` per callback; U30's D4 callback-cost baseline must
+  measure it (sections 5 and 8).
 
 ## Pitfalls
 
@@ -852,6 +1095,28 @@ shown, not silently chosen.
   convert on every path (`.agents/pitfalls.md:62-66`).
 - Never hold the GIL and then wait for the BQL; the order is BQL then
   GIL (`high-level-api.md:225-227`).
+- `vm_stop()` must run with the GIL released: restoring the GIL first
+  deadlocks against a vCPU holding the BQL and waiting for the GIL
+  (`pyqemu/qemu/_qemu.pyx:1491-1492`, `system/cpus.c:600-601`; U224).
+- `valid.accepts` can be called without the BQL
+  (`system/physmem.c:3681-3712`); never enter Python there unless
+  guarded by `bql_locked()`.
+- Finalize can run on the RCU thread without the GIL (`util/rcu.c:309`);
+  never call Python without the GIL, and make the release path a no-op
+  after cleanup/interpreter finalization.
+- `qemu_cleanup()` does not unrealize or finalize devices
+  (`system/runstate.c:1138-1183`); a still-bound peripheral leaks its
+  Python reference at `Machine.close()` unless unbound.
+- QEMU's re-entrancy guard is per device (`mr->dev`), not per region;
+  do not set `disable_reentrancy_guard`
+  (`include/system/memory.h:605-606`).
+- `sysbus_init_mmio()` asserts at 32 regions (`hw/core/sysbus.c:186`);
+  validate the region count in Python before C.
+- A device with no `VMStateDescription` is silently skipped by
+  migration; register an unmigratable vmsd (`migration/savevm.c:1324`).
+- Container-mapped regions need `contained` tracking and container
+  resolution by path; `MMIO.map()` currently checks only `mapped`
+  (`pyqemu/board.py:667`; `system/memory.c:2523`).
 - Do not use `memory_region_enable_lockless_io()` in v0: it breaks the
   BQL serialization that makes callbacks safe and introduces cross-thread
   concurrency with the GIL (`include/system/memory.h:2031-2039`).
@@ -867,18 +1132,19 @@ shown, not silently chosen.
 
 - This change is documentation only: `scripts/checkpatch.pl` is
   `skipped` (no C code), build/tests/sanitizers are `skipped` (no code
-  or build changes), and the remaining gate is user review. The note
-  was checked for path existence, line citations and internal links;
+  or build changes). The note was checked for path existence, line
+  citations and internal links against this worktree;
   `git diff --cached --check` is clean.
 - No Python peripheral exists yet; every statement in sections 1-6
-  labelled Proposed is design, not a test result.
+  labelled Proposed is design, not a test result; section 10's
+  resolutions and validation findings are documentation, not a run.
 
 ## References
 
-- `.agents/decisions.md` — D1 (`:128-142`), D4 (`:144-154`), D9
-  (`:218-230`), D11 (`:80-89`), D17 (`:294-310`), D18 (`:312-323`),
-  D20 (`:336-347`), D21 (`:349-357`), D23 (`:369-385`), D26/D27
-  (`:426-455`)
+- `.agents/decisions.md` — D1 (`:128-142`), D4 (`:144-157`), D9
+  (`:224-236`), D11 (`:80-89`), D17 (`:300-316`), D18 (`:318-329`),
+  D20 (`:342-353`), D21 (`:355-363`), D23 (`:375-391`), D26/D27
+  (`:432-461`)
 - [`high-level-api.md`](high-level-api.md) — object model, ownership,
   errors, M1 hook
 - [`binding-boundary.md`](binding-boundary.md) — module boundary,
@@ -900,6 +1166,11 @@ shown, not silently chosen.
   `include/hw/core/sysbus.h`, `include/hw/core/resettable.h`,
   `include/exec/memattrs.h`, `include/qom/object.h`
 - `hw/core/qdev.c`, `hw/core/sysbus.c`, `hw/core/machine.c`,
-  `system/memory.c`, `system/physmem.c`
+  `hw/ufs/ufs-sysbus.c`, `system/memory.c`, `system/physmem.c`,
+  `system/cpus.c`, `system/runstate.c`, `util/rcu.c`,
+  `migration/savevm.c`, `accel/tcg/cputlb.c`
+- `configs/targets/riscv64-linux-user.mak`
+- Store validation: `qemu:U221` (heavy validation), findings
+  `qemu:U224`-`qemu:U233` folded into section 10.
 - `pyqemu/qemu/_qemu.pyx`, `pyqemu/qemu/pyqemu-board.c`,
   `pyqemu/board.py`

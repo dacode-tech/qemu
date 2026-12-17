@@ -151,7 +151,10 @@ peripheral implementation. The wrapper layer owns lifetime and error
 conversion; no Python exception crosses a C callback (D11).
 On sign-off: U26 peripheral API; U27 MemoryRegion bridge; U28
 realize/reset/unrealize; U29 error and GIL boundary; U30 example and
-test. The free-threading evaluation is U76.
+test. The free-threading evaluation is U76. The U26 note's section 9
+detail resolutions and heavy validation (user, 2026-12-17) are in
+`.agents/knowledge/patterns/python-peripheral-api.md` section 10;
+U27-U30 implement that section.
 
 ## D5 — RTC and synchronization semantics
 Store: qemu:D5
