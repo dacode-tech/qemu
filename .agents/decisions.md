@@ -162,7 +162,10 @@ and an explicit skew policy are options.
 On sign-off: U45 writes
 `.agents/knowledge/patterns/synchronization-design.md` with the modes,
 quantization, CPU-frequency-aware pacing and RTC semantics; U46-U49
-implement and measure. No code before U45 review.
+implement and measure. No code before U45 review. The Q1–Q10 detail
+resolutions (user, 2026-12-17) are in
+`.agents/knowledge/patterns/synchronization-design.md` section 11;
+U46–U48 implement that section.
 
 ## D6 — Remote interconnect transport and protocol
 Store: qemu:D6

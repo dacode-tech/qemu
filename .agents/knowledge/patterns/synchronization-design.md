@@ -4,14 +4,16 @@ Store: `qemu:U45` · Epic: E10 · Wave: W14 · Decisions: D5 (signed
 2026-12-07; user direction 2026-12-17), D6 (R2 amendment), D1
 (subprocess isolation), D4 (main-loop callbacks), D33 (protobuf
 schema/codegen) · Input: `qemu:U36` link protocol · Status: design
-note for user review; no code and no measurement yet.
+note for user review; Q1-Q10 resolved by the user 2026-12-17
+(section 11); no code and no measurement yet.
 
 Markers used below:
 
 - **O** — observed fact with a `path:line` citation.
-- **P** — concrete proposed default or work order for U45 review; not
-  signed, not implemented.
-- **Q** — open choice the user must still review.
+- **P** — concrete default or work order for U45; the Q1-Q10
+  resolutions (section 11) settle those they cover; not implemented.
+- **Q** — a choice put to the user for review; each Q below was
+  resolved on 2026-12-17 and points to section 11.
 
 D5 fixes the direction: clock-synchronized mode with configurable
 quantization and an emulated-timeline RTC by default; performance
@@ -19,9 +21,10 @@ mode, host-clock RTC and an explicit skew policy are options
 (`.agents/decisions.md:156-165`). The user direction of 2026-12-17
 confirmed that performance mode and clock-synchronized mode with
 configurable quantization are both to be built. D5's confidence is
-low: the numeric values and detailed semantics in this note are
-proposals, not settled decisions. No code lands before this note is
-reviewed.
+low: the numeric values and detailed semantics in this note were
+proposals for review; the user reviewed and resolved Q1-Q10 on
+2026-12-17 (section 11). U46-U48 implement the resolved semantics; no
+code lands from this note.
 
 ## When to use
 
@@ -170,10 +173,11 @@ performance mode is selected explicitly.
   never local CPU cycles. Conversion is deterministic:
   `quantum_ns = ceil(quantum_cycles * 1_000_000_000 / reference_hz)`,
   and the applied `quantum_ns` is reported back.
-- **Q** Alternative: expose only `quantum_ns` and drop the cycles
-  convenience. Keeping both is proposed because the user named
-  "cycles or quantized interval" and cycles are natural at a known
-  reference clock.
+- **Q** (resolved — section 11, Q1) Alternative: expose only
+  `quantum_ns` and drop the cycles convenience. Keeping both is
+  proposed because the user named "cycles or quantized interval" and
+  cycles are natural at a known reference clock. Resolution: accept
+  `quantum_ns` or `quantum_cycles`, never both.
 
 ### 3.2 Range and default
 
@@ -181,10 +185,13 @@ performance mode is selected explicitly.
 - **P** Proposed accepted range: **1,000 ns (1 µs) to 1,000,000,000 ns
   (1 s)**, inclusive, after conversion; reject out-of-range values
   before launching any peer (no silent clamp).
-- **Q** Alternatives to review: a 100 µs default for finer device
-  co-simulation (if U49 shows loopback barrier overhead is small), or
-  10 ms for long-run throughput. Default and floor are starting points
-  for U49 to measure; U45 does not claim them as measured.
+- **Q** (resolved — section 11, Q1) Alternatives to review: a
+  100 µs default for finer device co-simulation (if U49 shows loopback
+  barrier overhead is small), or 10 ms for long-run throughput.
+  Default and floor are starting points for U49 to measure; U45 does
+  not claim them as measured. Resolution: 1 ms is the default, 1 µs..1 s
+  the accepted range; the 100 µs and 10 ms alternatives are not the
+  default, and U49 may measure and recommend revised defaults.
 - **P** Reject `quantum_cycles <= 0`, `reference_hz <= 0`, and a
   conversion that rounds to 0 ns.
 
@@ -232,9 +239,12 @@ performance mode is selected explicitly.
   ledger or reject icount with clock-synchronized mode in the first
   slice; proposal: reject `shift=auto` always, and reject or disable
   autonomous warp for icount under lockstep until the hook covers it.
-- **Q** Whether the first clock-synchronized slice supports icount at
-  all, or requires it to be off until the hook integrates warp and
-  idle time, is a U47 design choice for the user.
+- **Q** (resolved — section 11, Q7) Whether the first
+  clock-synchronized slice supports icount at all, or requires it to
+  be off until the hook integrates warp and idle time, is a U47 design
+  choice for the user. Resolution: reject adaptive `shift=auto`; fixed
+  `shift=N` and idle-warp integration or rejection remain for the U47
+  hook design (`qemu:U216`/`qemu:U222`, pending review).
 
 ## 4. CPU-frequency-aware pacing
 
@@ -270,12 +280,14 @@ core.
      reference cycle);
   3. otherwise 1 GHz (1 cycle = 1 ns), logged as a default source when
      cycles are used.
-- **Q** Alternatives: require explicit `reference_hz` whenever
-  `quantum_cycles` is used (no fallback), or let the coordinator's
-  declared clock be the default. Proposal is the slowest-peer
-  derivation because it cannot let a fast core set the grid past a
-  slow core, with an explicit override for cases where the declared
-  clocks are not the pacing intent.
+- **Q** (resolved — section 11, Q2) Alternatives: require explicit
+  `reference_hz` whenever `quantum_cycles` is used (no fallback), or
+  let the coordinator's declared clock be the default. Proposal is the
+  slowest-peer derivation because it cannot let a fast core set the
+  grid past a slow core, with an explicit override for cases where the
+  declared clocks are not the pacing intent. Resolution: take the
+  derivation as proposed; forcing explicit `reference_hz` whenever
+  cycles are used was not taken.
 - **P** Virtual vs host wall clock:
   - Clock-synchronized mode paces the **virtual** timeline. Host wall
     time does not change grants by default; peers may execute faster
@@ -284,8 +296,11 @@ core.
   - Performance mode reports effective pace against the host wall
     clock (`virtual_ns` per host second) because each instance uses
     its own emulator pacing (`system/cpu-timers.c:90-99`).
-- **Q** Whether to add optional wall-clock pacing of the coordinator's
-  grants (a real-time mode) later; not included now.
+- **Q** (resolved — section 11, Q8) Whether to add optional
+  wall-clock pacing of the coordinator's grants (a real-time mode)
+  later; not included now. Resolution: not in this slice (pure
+  virtual-time lockstep); follow-up filed as `qemu:U223`, to revisit
+  after U47/U49.
 
 ## 5. RTC semantics
 
@@ -331,10 +346,11 @@ core.
   It runs independently of the emulated timeline and independently
   across peers; peers' RTCs can disagree and can jump on host NTP
   changes. Allowed only when chosen; U47 must not treat it as
-  emulated timeline state. **Q**: whether to also expose QEMU's
-  monotonic `-rtc clock=rt` (`system/rtc.c:166-167`) as a third
-  option; proposal is to keep `host` and `emulated` (`vm`) only for
-  now.
+  emulated timeline state. **Q** (resolved — section 11, Q9):
+  whether to also expose QEMU's monotonic `-rtc clock=rt`
+  (`system/rtc.c:166-167`) as a third option; proposal is to keep
+  `host` and `emulated` (`vm`) only for now. Resolution: host-clock
+  RTC accepted and explicitly selectable; `rt` is not exposed now.
 - **P** **Time master and epoch**: the coordinator is the single time
   master (`.agents/knowledge/patterns/interconnect-protocol.md:261-270`).
   For emulated-timeline RTC the coordinator owns the epoch and the
@@ -357,10 +373,15 @@ core.
   that same `-rtc base=<datetime>,clock=vm` string to every peer, so
   peers agree without user input. For reproducible runs the user sets
   a fixed epoch.
-- **Q** Default epoch source: coordinator-captured host UTC at start
-  versus a fixed reproducible constant (e.g. 1970-01-01 or
-  2000-01-01). The proposal is coordinator-captured now, with a
-  configured fixed epoch for determinism.
+- **Q** (resolved — section 11, Q3) Default epoch source:
+  coordinator-captured host UTC at start versus a fixed reproducible
+  constant (e.g. 1970-01-01 or 2000-01-01). The proposal is
+  coordinator-captured now, with a configured fixed epoch for
+  determinism. Resolution: coordinator captures host UTC once at
+  composition start and passes the identical explicit
+  `-rtc base=<datetime>,clock=vm` string to every peer (not per-peer
+  `base=utc`, which would capture different instants); a fixed epoch
+  gives reproducibility.
 - **P** **Reset behavior (U48)**:
   - A per-instance machine reset (`Machine.reset`, `pyqemu/board.py:1355-1365`)
     resets device state; it must preserve the emulated timeline and
@@ -376,10 +397,12 @@ core.
     configured epoch.
   - The link `MSG_RESET` is a notice, not a command
     (`.agents/knowledge/patterns/interconnect-protocol.md:331-333`,
-    `pyqemu/link/link.proto:263-265`). **Q**: whether a coordinator
-    reset notice rewinds the emulated epoch to `epoch + offset_s` or
-    only notifies; proposal is **no rewind** on a notice, rewind only
-    on a new composition run.
+    `pyqemu/link/link.proto:263-265`). **Q** (resolved — section 11,
+    Q4): whether a coordinator reset notice rewinds the emulated epoch
+    to `epoch + offset_s` or only notifies; proposal is **no rewind**
+    on a notice, rewind only on a new composition run. Resolution: no
+    rewind; a new composition run/restart or a reconnected peer
+    re-applies `epoch + offset_s`; snapshot/migration is separate.
 
 ### 5.3 Explicit skew policy
 
@@ -400,14 +423,20 @@ the receiver's current time and counts it
   the clock API only moves forward (`include/qemu/timer.h:248-253`).
 - **P** **Performance (advisory):** observe and report only. Report
   per peer `virtual_ns` per host second, coordinator-vs-peer skew,
-  `events_late`, `max_lateness_ns` and `events_dropped`. No
-  correction. Host-clock RTC drift is reported separately and never
-  corrected by the emulated timeline.
-- **Q** D5 leaves an explicit skew policy an option. Proposed knobs:
-  `skew_policy = report | fail` (default `report`; lockstep invariant
-  always fails regardless), and optional `max_skew_ns` abort
-  threshold. The user should confirm whether a numeric threshold is
-  needed and its default.
+  `events_late`, `max_lateness_ns` and `events_dropped`; log at
+  WARNING level (Python `logging`) when skew exceeds the configured
+  `max_skew_ns` (section 11, Q5). No correction. Host-clock RTC drift
+  is reported separately and never corrected by the emulated
+  timeline.
+- **Q** (resolved — section 11, Q5) D5 leaves an explicit skew
+  policy an option. Proposed knobs: `skew_policy = report | fail`
+  (default `report`; lockstep invariant always fails regardless), and
+  optional `max_skew_ns` threshold. Resolution: `skew_policy =
+  report` default — in performance mode report only and log at
+  WARNING level (Python `logging`) when skew exceeds the configured
+  `max_skew_ns` threshold; no abort or failure in performance mode.
+  Lockstep invariant mismatch or late event still fails the run
+  regardless of threshold.
 
 ### 5.4 Interaction with the modes
 
@@ -448,10 +477,11 @@ user reviews the shape):
   - `rtc`: `mode` (`"emulated"` default, `"host"`), `base`/`epoch`
     (optional datetime or signed seconds offset), `offset_s` (default
     0).
-  - `skew`: `policy` (`"report"` default, `"fail"`), optional
-    `max_skew_ns`.
-  - `claim_timeout_ms` for the lockstep start gate (proposed 5,000 ms;
-    see section 7).
+  - `skew`: `policy` (`"report"` default; no abort/failure in
+    performance mode), optional `max_skew_ns` threshold (section 11,
+    Q5).
+  - `claim_timeout_ms` for the lockstep start gate (configurable,
+    default 5,000 ms; section 7 and section 11, Q6).
 - Per-instance plumbing: a `sync=`/`rtc=` option on the spawn or
   composition API, translated by U46-U48 into QEMU `-rtc` arguments,
   any fixed `-icount` argument, and the U47 hook configuration. The
@@ -496,9 +526,13 @@ Per interconnect section 10
   composition declaration; a peer that does not claim before the start
   gate fails the run, because a silent continue would let an
   accidental missing peer masquerade as a complete lockstep run.
-- **Q** Whether `claim_timeout_ms` is configurable (proposed 5,000 ms)
-  or fixed by the link, and whether a composition may explicitly mark
-  an optional peer as non-participating in the barrier.
+- **Q** (resolved — section 11, Q6) Whether `claim_timeout_ms`
+  is configurable (proposed 5,000 ms) or fixed by the link, and
+  whether a composition may explicitly mark an optional peer as
+  non-participating in the barrier. Resolution: configurable with
+  default 5,000 ms; timeout is fatal; no optional non-participating
+  peer marker in v0 (a peer that should not participate is not
+  declared).
 - **O** Reconnect, heartbeat interval and miss count are U38 work and
   are not fixed here (`.agents/knowledge/patterns/interconnect-protocol.md:354-355`,
   `:537-539`). The requirements above are policy constraints on U38/U47
@@ -522,9 +556,13 @@ Per interconnect section 10
   the link, and must cover or disable icount idle warp
   (`accel/tcg/icount-common.c:292-340`). This is recorded as U47
   prerequisite `qemu:U216`, not implemented by this note.
-- **Q** The C hook's exact interface and whether it is fork-only or
-  upstream-shaped needs user review before U47 code, as does any new
-  QEMU-side option it uses.
+- **Q** (resolved — section 11, Q10) The C hook's exact
+  interface and whether it is fork-only or upstream-shaped needs user
+  review before U47 code, as does any new QEMU-side option it uses.
+  Resolution: design delegated to heavy task `qemu:U222` (wave
+  `qemu:W15`); `qemu:U216` remains the U47 prerequisite and no U47
+  code lands until that interface design is reviewed and accepted. The
+  interface itself is not decided in this note.
 
 ## 8. Work order for U46-U48
 
@@ -590,35 +628,134 @@ U49 can measure and report.
   hardware, commands, quantization values, skew and overhead tables;
   U49 may then recommend revised defaults to the user.
 
-## 10. Open choices for user review
+## 10. Open choices for user review (resolved 2026-12-17)
+
+All ten were resolved by the user on 2026-12-17; the full resolutions
+are in section 11. The comparisons below stay as rationale.
 
 1. **Q1 — quantization default and range**: proposed 1 ms default,
    1 µs..1 s accepted, wire in ns, cycles accepted at the reference
-   frequency; alternatives 100 µs or 10 ms defaults.
+   frequency; alternatives 100 µs or 10 ms defaults. Resolved as
+   proposed (section 11, Q1).
 2. **Q2 — reference frequency**: proposed explicit `reference_hz`,
    else the slowest declared peer core clock, else 1 GHz with a
    warning; alternative is forcing an explicit value whenever cycles
-   are used.
+   are used. Resolved as proposed (section 11, Q2).
 3. **Q3 — RTC default epoch**: proposed coordinator-captured host UTC
    at composition start, with a configured fixed epoch for
-   reproducible runs; alternative is a fixed constant default.
+   reproducible runs; alternative is a fixed constant default. Resolved
+   as discussed: coordinator captures host UTC once and passes the
+   identical explicit `-rtc base=<datetime>,clock=vm` string to every
+   peer; fixed epoch configurable for reproducibility (section 11, Q3).
 4. **Q4 — reset semantics**: proposed per-instance reset preserves the
    emulated timeline/RTC; new composition run or reconnect re-applies
-   `epoch + offset_s`; a link RESET notice does not rewind.
+   `epoch + offset_s`; a link RESET notice does not rewind. Resolved
+   as proposed; snapshot/migration is separate (section 11, Q4).
 5. **Q5 — skew policy**: proposed report-only in performance,
    invariant-fail in lockstep; whether a numeric `max_skew_ns` abort
-   threshold is wanted.
+   threshold is wanted. Resolved: `report` default, WARNING log above
+   `max_skew_ns` in performance mode, no abort there; lockstep still
+   fails on invariant mismatch or late event (section 11, Q5).
 6. **Q6 — lockstep start/absence**: proposed fatal if a declared peer
    does not CLAIM within a 5 s timeout; configurable timeout and
-   optional non-participating peer are open.
+   optional non-participating peer are open. Resolved as proposed:
+   configurable default 5,000 ms, fatal; no optional non-participating
+   peer marker in v0 (section 11, Q6).
 7. **Q7 — icount under lockstep**: proposed reject `shift=auto`; fixed
    shift and idle-warp integration (or rejection) are open for U47.
+   Resolved as proposed; fixed shift and idle-warp integration or
+   rejection remain for the U47 hook design (`qemu:U216`/`qemu:U222`,
+   pending review) (section 11, Q7).
 8. **Q8 — wall-clock pacing of grants**: proposed not included (pure
-   virtual-time lockstep); optional later real-time mode.
+   virtual-time lockstep); optional later real-time mode. Resolved: not
+   in this slice; follow-up `qemu:U223` to revisit after U47/U49
+   (section 11, Q8).
 9. **Q9 — host-clock option mapping**: proposed `host` only (QEMU
-   `-rtc clock=host`), not exposing monotonic `rt` yet.
+   `-rtc clock=host`), not exposing monotonic `rt` yet. Resolved as
+   proposed: host option accepted and explicitly selectable, emulated
+   timeline remains default, `rt` not exposed now (section 11, Q9).
 10. **Q10 — U47 C virtual-clock hook interface** (`qemu:U216`): must
-    be designed and reviewed before code; not decided here.
+    be designed and reviewed before code; not decided here. Resolved:
+    design delegated to `qemu:U222` (wave `qemu:W15`); `qemu:U216`
+    remains the U47 prerequisite; no U47 code lands until that
+    interface design is reviewed and accepted; the interface itself is
+    not decided in this note (section 11, Q10).
+
+## 11. Resolutions (user, 2026-12-17)
+
+The user reviewed section 10 on 2026-12-17 and resolved Q1-Q10. These
+resolutions settle the detail semantics above; the option comparisons
+remain as rationale.
+
+1. **Q1 — quantization default and range.** Taken as recommended:
+   default quantum 1,000,000 ns (1 ms); accepted range
+   1,000-1,000,000,000 ns inclusive after conversion; wire always ns;
+   accept `quantum_ns` or `quantum_cycles` (never both) at the
+   reference frequency; reject out-of-range, non-positive or
+   conversion-to-0 values before launch. The 100 µs and 10 ms
+   alternatives are not the default; U49 may measure and recommend
+   revised defaults.
+2. **Q2 — reference frequency.** Taken as recommended: explicit
+   `reference_hz` wins; else the minimum positive declared CPU/core
+   clock across peers; else 1 GHz logged as a default source. Forcing
+   explicit `reference_hz` whenever cycles are used was not taken.
+3. **Q3 — RTC default epoch and configuration.** Recorded as
+   discussed: the epoch is configurable in the composition config
+   (`epoch`/`base` — ISO UTC datetime as accepted by QEMU `-rtc
+   base=` or signed seconds from the Unix epoch — and `offset_s`,
+   default 0). Default when no epoch is configured: the coordinator
+   captures host UTC **once** at composition start and passes the
+   identical explicit `-rtc base=<datetime>,clock=vm` string to every
+   peer (not per-peer `base=utc`, which would capture different
+   instants). A fixed epoch gives reproducibility. Source facts: QEMU's
+   `-rtc base=<datetime>` parses second-resolution UTC into
+   `rtc_ref_start_datetime` (`system/rtc.c:111-139`), defaults that to
+   host startup time (`system/rtc.c:146-147`), `clock=vm` selects
+   `QEMU_CLOCK_VIRTUAL` (`system/rtc.c:169`), and
+   `qemu_ref_timedate()` computes base + virtual time
+   (`system/rtc.c:50-59`); QEMU has only a per-process base, no
+   composition epoch; `-rtc` options are documented at
+   `qemu-options.hx:5334-5355`. `Machine.spawn` plumbing is U48 work.
+4. **Q4 — reset semantics.** Taken as recommended: per-instance
+   machine reset preserves the emulated timeline and RTC value and
+   must not reload host date (matches usual QEMU device reset:
+   `hw/rtc/mc146818rtc.c:987-1013`, `hw/rtc/pl031.c:190-204`); a
+   composition run starts at `epoch + offset_s` at virtual time 0; a
+   new composition run/restart or a reconnected peer re-applies
+   `epoch + offset_s`; a link `MSG_RESET` notice does not rewind.
+   Snapshot/migration is separate.
+5. **Q5 — skew policy.** `skew_policy = report` default: in
+   performance mode report only, and log at WARNING level (Python
+   `logging`) when skew exceeds the configured `max_skew_ns` threshold;
+   no abort or failure in performance mode. Lockstep invariant mismatch
+   or late event still fails the run regardless of threshold.
+6. **Q6 — lockstep start/absence.** Taken as proposed: all declared
+   peers must send CLAIM within `claim_timeout_ms` before the first
+   GRANT; timeout is fatal to the run; `claim_timeout_ms` is
+   configurable with default 5,000 ms; no optional non-participating
+   peer marker in v0 (a peer that should not participate is not
+   declared).
+7. **Q7 — icount under lockstep.** Taken as recommended: reject
+   adaptive `shift=auto`; fixed `shift=N` and idle-warp integration or
+   rejection remain for the U47 hook design (`qemu:U216`/`qemu:U222`,
+   pending review).
+8. **Q8 — wall-clock pacing of grants.** Not included in this slice
+   (pure virtual-time lockstep); follow-up filed as `qemu:U223`
+   (optional wall-clock pacing of coordinator grants, real-time mode),
+   to revisit after U47/U49.
+9. **Q9 — host-clock RTC option.** Accepted and explicitly
+   selectable: maps to `-rtc clock=host` (`system/rtc.c:146`, `:165`);
+   rationale: RTC-like clocks synchronized with host rather than
+   ticking with emulation speed/cross-machine/CPU synchronization —
+   this deliberately breaks the deterministic instruction-count↔time-tick
+   relation but stays aligned with host communication. Emulated
+   timeline remains the default; `rt` (host monotonic) is not exposed
+   now.
+10. **Q10 — U47 C virtual-clock hook interface.** Design delegated to
+    heavy task `qemu:U222` (wave `qemu:W15`); `qemu:U216` remains the
+    U47 prerequisite and no U47 code lands until that interface design
+    is reviewed and accepted. The interface itself is not decided in
+    this note.
 
 ## Pitfalls
 
@@ -661,4 +798,6 @@ U49 can measure and report.
   (`coordinator.py`, `endpoint.py`, `peer.py`, `wire.py`,
   `link.proto`).
 - Store prerequisites/follow-ups: `qemu:U46`, `qemu:U47`, `qemu:U48`,
-  `qemu:U49`, `qemu:U216` (C virtual-clock hook).
+  `qemu:U49`, `qemu:U216` (C virtual-clock hook), `qemu:U222` (U47
+  hook interface design, wave `qemu:W15`), `qemu:U223` (optional
+  wall-clock pacing, real-time mode).
