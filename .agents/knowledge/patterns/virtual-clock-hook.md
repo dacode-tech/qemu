@@ -1,0 +1,859 @@
+# Virtual-clock hook for lockstep grant boundaries (U47 prerequisite)
+
+Store: `qemu:U222` (designs `qemu:U216`) · Epic: E10 · Wave: W15 ·
+Decisions: D1 (subprocess isolation), D4 (main-loop callbacks), D5
+(sync), D6 R2 (link protocol), D23 (shared core) · Inputs:
+[`synchronization-design`](synchronization-design.md) (U45, Q10),
+[`interconnect-protocol`](interconnect-protocol.md) section 6 · Status:
+design approved by the user on 2026-12-17 ("U216 hook design is fine"),
+including the recommended options of section 10. No C or Python code
+is written by this task; `qemu:U216` and U47 implement against this
+note, with the section 10 recommendations as their baseline.
+
+Markers used below:
+
+- **O** — observed fact with a `path:line` citation.
+- **P** — proposed default or work order for review; not signed, not
+  implemented.
+- **Q** — open choice the user must still review (section 10).
+
+## When to use
+
+Before writing `qemu:U216` (the C hook) and the U47
+`clock_synchronized` mode that drives it. U45 owns the policy
+(quantum, reference frequency, RTC, skew); U36/D6 owns the wire
+mechanism (CLAIM, GRANT, WAITING). This note owns only the QEMU-side
+mechanism: how one pyqemu child stops its virtual clock at a grant
+boundary, advances by a granted `advance_ns`, waits on the main loop
+and wakes on the next GRANT.
+
+## 1. Requirement recap
+
+- **O** The coordinator is the single time master. After CLAIM a peer
+  advances virtual time only by `GRANT{advance_ns}`; grants are amounts
+  and accumulate; a peer that used its grants stops in virtual time,
+  sends `WAITING{vtime_ns}` and still serves port requests at the
+  instant it stands at
+  (`.agents/knowledge/patterns/interconnect-protocol.md:261-270`,
+  `.agents/knowledge/patterns/synchronization-design.md:121-129`).
+- **O** The wire bodies are `Claim {}`, `Grant { advance_ns }` and
+  `Waiting { vtime_ns }` (`pyqemu/link/link.proto:247-255`); U37 does
+  not advertise `time.lockstep` and drops the time messages
+  (`pyqemu/link/wire.py:110-118`, `pyqemu/link/peer.py:29-31`,
+  `:320-324`).
+- **O** U45 requires the hook to be per machine/process, not to hold
+  the BQL while WAITING, to cover or disable icount idle warp, and to
+  be reviewed before code
+  (`.agents/knowledge/patterns/synchronization-design.md:507-527`,
+  Q10 at `:620-621`).
+- **O** In lockstep, skew is a correctness invariant: no peer may
+  advance virtual time beyond its grant ledger
+  (`.agents/knowledge/patterns/synchronization-design.md:394-400`,
+  `:585-586`).
+
+## 2. Observed constraints
+
+### 2.1 qtest's clock commands are not usable by a running peer
+
+- **O** `clock_step` and `clock_set` are parsed only when
+  `qtest_enabled()` (`system/qtest.c:727`, `:764`) and call
+  `qemu_clock_advance_virtual_time` (`system/qtest.c:744`, `:771`).
+- **O** `qtest_enabled()` is `qtest_allowed`
+  (`include/system/qtest.h:19-24`), which is the `allowed` flag of the
+  qtest *accelerator* (`accel/qtest/qtest.c:52`). That accelerator runs
+  dummy vCPU threads and keeps virtual time in its own counter
+  (`accel/qtest/qtest.c:30-40`, `:67-70`): a qtest process executes no
+  guest code. The qtest path is a test harness, not a run path.
+
+### 2.2 `qemu_clock_advance_virtual_time` only works for qtest
+
+- **O** It is documented for flows where time is delegated to an
+  external source, moves only forward, and returns the new time
+  (`include/qemu/timer.h:239-253`). It loops: compute the earliest
+  virtual deadline, set the clock by `min(dest - clock, deadline)`,
+  run `QEMU_CLOCK_VIRTUAL` timers of the main loop and the main
+  AioContext, until the target is reached (`util/qemu-timer.c:701-720`).
+- **O** "Set the clock" is `cpus_set_virtual_clock()`
+  (`util/qemu-timer.c:665-668`), which does nothing unless the
+  accelerator provides `set_virtual_clock` (`system/cpus.c:228-237`).
+  Only qtest does (`accel/qtest/qtest.c:69-70`); TCG installs
+  `get_virtual_clock = icount_get` under icount and no setter at all
+  (`accel/tcg/tcg-accel-ops.c:212-216`).
+- **O** Under TCG the clock read by the loop is host time without
+  icount (`system/cpus.c:222-225`, `system/cpu-timers.c:86-101`) or the
+  instruction counter with icount (`accel/tcg/icount-common.c:123-127`);
+  neither moves because of the setter call above.
+- **P** (inferred from the three items above) Calling it from the main
+  loop under TCG would therefore spin with the BQL held until the
+  clock moves on its own. The hook never calls it and never "sets" the
+  virtual clock. Advancing by `advance_ns` means raising a *horizon* and
+  letting the vCPU execute (or idle-warp) up to it.
+
+### 2.3 What `QEMU_CLOCK_VIRTUAL` is under TCG
+
+- **O** The virtual clock "only runs during the emulation"
+  (`include/qemu/timer.h:28-31`); `qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)`
+  is `cpus_get_virtual_clock()` (`util/qemu-timer.c:650-657`), which is
+  the accelerator's getter or else `cpu_get_clock()`
+  (`system/cpus.c:208-226`).
+- **O** Without icount, `cpu_get_clock()` is the host monotonic clock
+  plus an offset while ticks are enabled (`system/cpu-timers.c:74-101`);
+  ticks stop only through `cpu_disable_ticks()`
+  (`system/cpu-timers.c:120-136`), which `do_vm_stop` calls
+  (`system/runstate.c:436`). Execution is not bounded by virtual
+  deadlines: virtual time is host-paced and a boundary can only be
+  observed late.
+- **O** With icount, virtual time is `qemu_icount_bias +
+  (qemu_icount << shift)` (`accel/tcg/icount-common.c:123-127`,
+  `:156-159`), read under the `vm_clock_seqlock`
+  (`accel/tcg/icount-common.c:141-154`). The vCPU's instruction budget
+  is limited to the next virtual-timer deadline
+  (`accel/tcg/tcg-accel-ops-icount.c:37-67`), so a timer "will expire
+  exactly when we exit the main run loop"
+  (`docs/devel/tcg-icount.rst:35-49`). The budget is
+  `icount_round(deadline)`, a ceiling division by `2^shift`
+  (`accel/tcg/icount-common.c:225-229`,
+  `accel/tcg/tcg-accel-ops-icount.c:63`).
+- **O** icount is incompatible with MTTCG
+  (`docs/devel/tcg-icount.rst:17-18`, `accel/tcg/tcg-all.c:128-132`,
+  `:198-199`); under icount every vCPU runs in the single round-robin
+  thread.
+- **O** Under icount the main loop does not use the virtual clock for
+  its own deadline (`util/qemu-timer.c:138-141`, `:687-698`); virtual
+  timers run in the vCPU thread, from `icount_handle_deadline()` with
+  the BQL held (`accel/tcg/tcg-accel-ops-rr.c:243-255`,
+  `accel/tcg/tcg-accel-ops-icount.c:76-90`) or from a zero budget,
+  which takes the BQL for them (`accel/tcg/tcg-accel-ops-icount.c:124-132`).
+
+### 2.4 icount modes and idle warp
+
+- **O** Fixed `shift=N` is precise mode; `shift=auto` is adaptive and
+  rewrites the shift and bias against `QEMU_CLOCK_VIRTUAL_RT`
+  (`include/exec/icount.h:12-23`, `accel/tcg/icount-common.c:169-208`,
+  `:460-491`).
+- **O** When every vCPU is idle the main loop calls
+  `icount_start_warp_timer()` (`util/main-loop.c:632-637`). It returns
+  early when the VM is not running or under qtest
+  (`accel/tcg/icount-common.c:303-315`), takes the earliest deadline of
+  the non-EXTERNAL virtual timers (`:334-343`), and then:
+  - with `sleep=off`, adds exactly that deadline to the bias and
+    notifies (`:353-367`) — virtual time jumps to the next timer;
+  - with `sleep=on` (the default), arms a `QEMU_CLOCK_VIRTUAL_RT`
+    timer (`:368-387`); when it fires, the bias grows by the *real*
+    elapsed time (`:249-273`, `:256`), which can exceed the deadline by
+    host latency.
+- **O** With `sleep=off` and no armed timer, warp prints
+  `warn_report_once("icount sleep disabled and no active timers")`
+  (`accel/tcg/icount-common.c:338-342`).
+- **O** `qemu-options.hx:5386-5387` documents that `sleep=off` cannot
+  be combined with `shift=auto` or `align=on`, but `icount_configure`
+  enforces only `align=on,sleep=off` from the parsed options
+  (`accel/tcg/icount-common.c:433-436`). The `shift=auto` branch tests
+  the *globals* `icount_align_option` and `icount_sleep`
+  (`accel/tcg/icount-common.c:444-450`) before they are assigned from
+  the options (`:452`, `:458`); `icount_sleep` defaults to true
+  (`:47`). So `-icount shift=auto,sleep=off` (and `shift=auto,align=on`)
+  is accepted. See the finding in section 11. pyqemu therefore cannot
+  rely on QEMU to refuse these combinations.
+
+### 2.5 Stopping vCPUs, run state and the main loop
+
+- **O** `pause_all_vcpus()` disables `QEMU_CLOCK_VIRTUAL`, sets
+  `cpu->stop` on every vCPU and waits on `qemu_pause_cond` with the BQL
+  released until all are stopped (`system/cpus.c:586-611`);
+  `resume_all_vcpus()` returns early unless the run state is running,
+  re-enables the clock and resumes (`system/cpus.c:613-625`).
+- **O** A disabled clock reports no deadline and runs no timers
+  (`util/qemu-timer.c:223-225`, `:261-263`, `:531-533`), and
+  `qemu_clock_enable(type, false)` must not be called from a callback
+  of a timer on that clock (it waits for the timer list: deadlock)
+  (`util/qemu-timer.c:152-171`).
+- **O** A stopped vCPU counts as idle (`system/cpus.c:72-75`,
+  `:82-97`); a vCPU with `stop` pending or queued work does not
+  (`:84-86`). `cpu_can_run()` is false for both
+  (`system/cpus.c:274-283`).
+- **O** `pause_all_vcpus()` does not keep the virtual clock disabled
+  under icount; the round-robin thread re-enables it:
+  - `timer_mod_ns()` notifies the timer list when the timer becomes
+    the earliest (`util/qemu-timer.c:460-471`, `:291-298`); the main
+    loop's notify callback is `qemu_timer_notify_cb`
+    (`util/main-loop.c:198`), which, for the virtual clock under icount
+    and off the vCPU thread, queues `async_run_on_cpu(first_cpu,
+    do_nothing)` (`system/cpu-timers.c:240-263`). Queuing work does
+    `cpu_exit()`, which kicks (`cpu-common.c:133-142`,
+    `hw/core/cpu-common.c:77-82`).
+  - Queued work makes the vCPU non-idle, so `rr_wait_io_event()`
+    returns and runs the work (`accel/tcg/tcg-accel-ops-rr.c:109-125`).
+    The inner loop is then entered (`:263`) and calls
+    `qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true)` (`:276-277`)
+    *before* testing `cpu_can_run()` (`:279`), even for a stopped vCPU.
+  - With the clock enabled again and the vCPUs idle, a timer due now
+    gives warp a deadline of 0, which notifies the virtual clock
+    (`accel/tcg/icount-common.c:388-389`) and repeats the wake; the
+    next pass of the loop runs due timers from `icount_handle_deadline()`
+    (`accel/tcg/tcg-accel-ops-icount.c:87-88`).
+  So any `timer_mod` on a virtual timer while parked, including a
+  boundary re-arm or a device timer armed by port service, and any
+  other work queued on a vCPU, re-enables the clock. Virtual timers
+  due at the current instant then run while the vCPUs are paused, and
+  with `sleep=off` warp can advance to the next device timer. If a
+  timer is due now and nothing removes it, the main loop and the vCPU
+  thread spin.
+- **O** `vm_stop()` from a vCPU thread only queues a request and stops
+  the current vCPU (`system/runstate.c:467-479`); on the main thread
+  `do_vm_stop` changes the run state, disables ticks, pauses vCPUs,
+  emits the QMP STOP event and drains/flushes all block devices
+  (`system/runstate.c:428-452`).
+- **O** Other main-loop paths resume vCPUs directly: the reset request
+  path (`system/runstate.c:1045-1049`), wakeup (`:1060-1065`) and
+  `vm_start()` (`:527-531`).
+- **O** `qemu_main_loop()` alternates `main_loop_should_exit()` and
+  `main_loop_wait()` (`system/runstate.c:1077-1086`). The wait releases
+  the BQL around `qemu_poll_ns()` (`util/main-loop.c:331-346`).
+  Bottom halves are "wait-free, thread-safe and signal-safe" to
+  schedule (`include/qemu/main-loop.h:64-67`,
+  `include/qemu/aio.h:478-489`).
+- **O** `docs/devel/multiple-iothreads.rst:36-42` ties the main loop to
+  the BQL; legacy `timer_new_*()` timers live on the main loop and need
+  the BQL (`docs/devel/multiple-iothreads.rst:65-75`).
+- **O** Replay: virtual-clock timers are deterministic under icount,
+  `QEMU_CLOCK_VIRTUAL_RT` (warp) is not and must be logged
+  (`docs/devel/replay.rst:135-145`).
+
+### 2.6 Process model and the harness
+
+- **O** D1: one machine per Python subprocess
+  (`.agents/decisions.md:128-142`); each child has its own
+  `timers_state` and icount mode
+  (`.agents/knowledge/patterns/qemu-global-state.md:508-509`).
+  `timers_state` is a single process-global struct
+  (`include/system/cpu-timers-internal.h:30-64`,
+  `system/cpu-timers.c:267`).
+- **O** D4: Python callbacks run on the main loop; no Python exception
+  crosses a C callback (`.agents/decisions.md:144-154`).
+- **O** `_run_main_loop()` calls `vm_start()`, releases the GIL by hand
+  around `qemu_main_loop()`, then stops the VM in run state shutdown;
+  lock order is BQL then GIL (`pyqemu/qemu/_qemu.pyx:1468-1493`,
+  `:1472-1474`). No extension call releases the GIL otherwise
+  (`pyqemu/qemu/_qemu.pyx:77-85`). The spawned child builds its QEMU
+  arguments in `_child_main` and runs `Machine.run()`
+  (`pyqemu/board.py:1793-1832`, `:1367-1379`); its `.endpoint` is QMP
+  only (`pyqemu/board.py:1678-1682`).
+- **O** A link session reads frames on its own Python thread
+  (`pyqemu/link/endpoint.py:73-74`, `:127-161`); port handlers run on
+  that thread (`pyqemu/link/peer.py:22-27`). Main-loop integration of
+  G3 port service is E6/U37 work
+  (`.agents/knowledge/patterns/interconnect-protocol.md:321-323`).
+- **O** The fork's private C lives in the shared core next to the
+  `pyqemu-board` machine, whose per-machine state hangs off the
+  machine object (`pyqemu/qemu/pyqemu-board.h:1-9`,
+  `pyqemu/qemu/pyqemu-board.c:35-42`).
+
+### 2.7 Finding that revises U45 section 3.4
+
+U45 left open whether the first lockstep slice supports icount at all
+(`.agents/knowledge/patterns/synchronization-design.md:235-237`). The
+observations above point the other way: without icount the virtual
+clock is host-paced and execution is not bounded by virtual deadlines
+(2.3), so a grant boundary is only detected late. Without an added
+clamp on the clock read (the Q1 host-paced alternative) the ledger
+invariant cannot hold, and even with one the number of instructions
+per quantum depends on host speed, so it is not deterministic. With
+fixed-shift icount the boundary is an instruction-exact deadline.
+**P** Lockstep *requires* fixed-shift icount in the first slice (Q1).
+
+## 3. Proposed mechanism
+
+### 3.1 Overview
+
+- **P** A per-machine QOM object, `pyqemu-vclock` (fork-only, shared
+  core), holds an absolute **horizon**: `horizon = vtime_at_claim +
+  sum(advance_ns)`. The guest may execute, and idle time may warp,
+  only up to the horizon.
+- **P** A `QEMU_CLOCK_VIRTUAL` **boundary timer** (no
+  `QEMU_TIMER_ATTR_EXTERNAL`, so warp sees it) is armed at the horizon.
+  Under icount it caps the vCPU budget, so the vCPU stops at the
+  boundary (2.3), and its callback starts parking.
+- **P** Parking uses `pause_all_vcpus()` from a main-loop bottom half,
+  without changing the run state: the run state stays `running`, no
+  QMP STOP/RESUME event, no block drain (contrast 2.5 `do_vm_stop`).
+- **P** A GRANT raises the horizon, re-arms the boundary timer and
+  calls `resume_all_vcpus()` from a bottom half.
+- **P** A core guard (Q3, three sites in `accel/tcg/`, section 3.4)
+  clamps the icount budget and idle warp to the horizon, and keeps the
+  round-robin thread from re-enabling the virtual clock while parked
+  (2.5). Without it the clock does *not* stay disabled while WAITING.
+  With it, no path can move virtual time past the ledger: not a missed
+  timer, a foreign `resume_all_vcpus()`, warp racing the park, or a
+  `timer_mod` while parked.
+- **P** While WAITING the main loop runs normally with the BQL
+  released in its poll (`util/main-loop.c:331-346`): QMP, link port
+  service and timers on other clocks proceed. With the guard,
+  `QEMU_CLOCK_VIRTUAL` stays disabled and stands at the WAITING
+  instant.
+
+### 3.2 State per machine/process
+
+**P** One `PyqemuVclock` object per machine, a QOM child at a fixed
+name, `/machine/pyqemu-vclock`, created only when the composition
+selects `clock_synchronized`. It is a plain `Object`, not a device: it
+models no hardware and must survive `system_reset` (U45 Q4: reset
+preserves the timeline). Fields and locks:
+
+| Field | Written | Read from other threads | Meaning |
+|---|---|---|---|
+| `state` | BQL + `snap_lock` | `snapshot()` | `DETACHED`, `RUNNING`, `PARKING`, `WAITING`, `FAILED` |
+| `horizon_ns` | BQL + `snap_lock`; mirrored to the core guard | `snapshot()`; guard via `qatomic_read` | absolute virtual time limit; only increases while attached |
+| `ledger_ns`, `grants` | BQL + `snap_lock` | `snapshot()` | sum of applied `advance_ns`, number of applied grants |
+| `claim_vtime_ns`, `shift` | BQL + `snap_lock`, once at attach | `snapshot()` | virtual time at attach, icount shift |
+| `wait_vtime_ns`, `wait_grants`, `waits` | BQL + `snap_lock` | `snapshot()` | last completed park: instant, grant count at that park, number of distinct parks |
+| `fail_reason` | BQL + `snap_lock`, once | `snapshot()` | invariant, overflow or queue-full reason |
+| `pending`, `closed`, `overflowed` | `pending_lock` | — | bounded FIFO of posted, unapplied `advance_ns` (proposed capacity 64); `closed` set by detach; `overflowed` set (sticky) by a `post_grant` that found the queue full |
+| `boundary` | BQL | — | `QEMUTimer *` on `QEMU_CLOCK_VIRTUAL` |
+| `apply_bh`, `park_bh` | scheduled from any thread; run on the main loop | — | grant application, park completion |
+| `wake` | set on the main loop | Python reads the fd | "state changed" doorbell |
+
+- **P** Every field returned by `snapshot()` is written only while
+  holding `snap_lock` (a `QemuMutex`), and `snapshot()` reads them
+  all under it, so the copy is consistent and race-free. Lock order:
+  BQL, then `snap_lock` or `pending_lock`; the two inner locks are
+  never nested and never held across a QEMU or Python call.
+- **P** No new static or module-level mutable variable: everything
+  above lives in the object. The only process-global state touched is
+  QEMU's existing virtual clock (`timers_state`) plus one added field
+  in it (Q3). That is acceptable under D1 because the virtual clock is
+  already one per process (2.6).
+- **P** A second attach in the same process is refused without a
+  global: the machine already has a `pyqemu-vclock` child at the fixed
+  name (and the guard field is not `INT64_MAX`).
+
+### 3.3 State machine
+
+| From | Event | Action (thread) | To |
+|---|---|---|---|
+| — | attach (before `vm_start`) | horizon = claim vtime = now; arm boundary at horizon; set guard (main, BQL) | `RUNNING` (parks at once on start) |
+| `RUNNING` | boundary fires, now ≥ horizon | set `cpu->stop` on every vCPU, and `cpu_exit(current_cpu)` if in the vCPU thread; schedule `park_bh` (vCPU thread or main, BQL) | `PARKING` |
+| `RUNNING` | boundary fires, now < horizon (grant raced in) | re-arm at horizon (BQL) | `RUNNING` |
+| `PARKING` | boundary fires | nothing | `PARKING` |
+| `WAITING` | boundary fires, every vCPU stopped | nothing; no re-arm (only reachable when something else re-enabled the clock; see the note below the table) | `WAITING` |
+| `WAITING` | boundary fires, a vCPU not stopped (foreign resume: reset, wakeup, `cont`) | as from `RUNNING`, now ≥ horizon; the guard has kept the budget at zero | `PARKING` |
+| `RUNNING` | `apply_bh` | raise horizon and guard; re-arm boundary (grants accumulate) | `RUNNING` |
+| `PARKING` | `apply_bh` | raise the stored `horizon_ns` and re-arm the boundary, but leave the guard at the old horizon; nothing else (`park_bh` decides) | `PARKING` |
+| `WAITING` | `apply_bh` | raise horizon and guard; re-arm boundary; `resume_all_vcpus()`; set `wake` | `RUNNING` |
+| `PARKING` | `park_bh` | `pause_all_vcpus()`; if now < stored horizon (a grant came in during PARKING): set the guard to the stored horizon, then `resume_all_vcpus()`, go to `RUNNING` without WAITING; else complete the park (below) | `RUNNING` or `WAITING` |
+| any other | `park_bh` | return at once (`park_bh` only runs in `PARKING`) | unchanged |
+| any | `apply_bh` finds `overflowed` set, `advance_ns == 0` or a horizon overflow; or the invariant fails on a completed park | `pause_all_vcpus()` if running; record `fail_reason`; set `wake` (main, BQL) | `FAILED` |
+| any | detach | see 3.6 | `DETACHED` |
+
+- **P** The guard is raised only where vCPUs may run. During
+  `PARKING` the vCPUs are stopped and count as idle
+  (`system/cpus.c:87-88`). If the guard were raised already, a bottom
+  half that drops the BQL before `park_bh` (for example inside
+  `pause_all_vcpus()` elsewhere) could let `sleep=off` warp move
+  virtual time toward the new horizon with no instruction executed.
+  So `apply_bh` in `PARKING` stores the horizon, and `park_bh` copies
+  it to the guard just before it resumes. In `RUNNING` and `WAITING`,
+  `apply_bh` updates the guard before any resume.
+- **P** Known gap, accepted: the `WAITING` "every vCPU stopped" row
+  uses up the boundary without re-arming it. With the guard the clock
+  stays disabled while parked, so the row is reachable only when
+  something outside the hook re-enables the clock, such as gdbstub
+  single-step (`gdbstub/system.c:603`), which is unsupported under
+  lockstep (section 4, Q10). A later foreign resume would then find no
+  boundary. The guard keeps its budget at zero, so the ledger still
+  holds, but the vCPU thread spins until the next GRANT re-arms the
+  boundary. Re-arming from a bottom half is rejected: with the clock
+  left enabled by the outside caller, the timer would fire again at
+  once and loop.
+
+Park completion, only in `park_bh` with now ≥ horizon after
+`pause_all_vcpus()`:
+
+1. `wait_vtime = now`; check the invariant `horizon <= wait_vtime <
+   horizon + 2^shift` (ceiling rounding of the last budget, 2.3; Q7).
+   Horizons are absolute, so the rounding never accumulates.
+2. Re-arm the boundary at the horizon. The clock is disabled, and the
+   guard keeps it disabled (3.4), so the timer cannot fire until a
+   resume; its only job is to catch a foreign resume.
+3. If `(wait_vtime, grants)` differs from `(wait_vtime_ns,
+   wait_grants)` of the previous completed park, store both and
+   increment `waits`. A re-park after a foreign resume at the same
+   instant and grant count leaves `waits` alone, so Python sends no
+   duplicate WAITING.
+4. Set `wake`.
+
+- **P** Attach happens before `vm_start()` in `_run_main_loop`
+  (`pyqemu/qemu/_qemu.pyx:1484`): the first resume hits a boundary due
+  at once, so no instruction runs before the first GRANT (Q9). The
+  resulting first park happens before the coordinator's CLAIM;
+  section 6 says how the adapter holds that WAITING back.
+- **Q** Same-instant ordering of virtual timers and port requests is
+  open (Q8). With the guard, timers due exactly at the horizon run in
+  the boundary's own timer pass before the park (list order,
+  deterministic). Timers that port service arms at `wait_vtime` while
+  WAITING are deferred to the next resume and fire before its first
+  instruction, after every port request served at that instant.
+
+### 3.4 Core guard (Q3)
+
+The timer and the park alone leave these windows, each found in the
+sources:
+
+1. Between the boundary callback and `park_bh`, the vCPUs stop and
+   count as idle (2.5) while the clock is still enabled and the
+   boundary timer is no longer armed: with `sleep=off`, a main-loop
+   iteration can warp to the next device timer beyond the horizon
+   (`util/main-loop.c:632-637`, `accel/tcg/icount-common.c:353-367`).
+2. A reset, wakeup or `vm_start()` in that window resumes vCPUs with
+   no boundary armed (`system/runstate.c:1045-1049`, `:1060-1065`,
+   `:527-531`); the budget is then the next device deadline.
+3. The boundary timer cannot be re-armed inside its own callback at
+   the current instant: the timer list loop would run it again at once
+   (`util/qemu-timer.c:565`).
+4. While parked, any `timer_mod` on a virtual timer or other queued
+   vCPU work makes the round-robin thread re-enable the virtual clock
+   (2.5). Then due timers run while WAITING, warp can jump past the
+   horizon (`sleep=off`), and a timer due now spins the main loop and
+   the vCPU thread through the deadline-0 notify
+   (`accel/tcg/icount-common.c:388-389`,
+   `accel/tcg/tcg-accel-ops-icount.c:87-88`).
+
+- **P** (b, recommended) Add one field to `TimersState`,
+  `int64_t time_horizon_ns`. `INT64_MAX` means off and is the default,
+  so stock behaviour is unchanged. An accessor pair goes in
+  `include/exec/icount.h`. Writes: main loop, BQL, `qatomic_set`;
+  reads: `qatomic_read` from any thread. The horizon only increases
+  while attached, so a stale read is conservative (a smaller budget),
+  never an overshoot. Three sites read it:
+  - `icount_get_limit()` (`accel/tcg/tcg-accel-ops-icount.c:37-67`):
+    limit = `min(timer limit, icount_round(horizon - now))`, 0 at or
+    past the horizon. After a foreign resume the vCPU executes zero
+    instructions, runs the due boundary timer and re-parks (windows 2
+    and the `WAITING` foreign-resume row of 3.3).
+  - `icount_start_warp_timer()` (`accel/tcg/icount-common.c:334-391`):
+    with a horizon set, return at once when `horizon - now <= 0`. That
+    return comes *before* the `deadline < 0` warning (`:338-342`) and
+    before the `deadline == 0` notify (`:388-389`). Otherwise deadline
+    = `min(deadline, horizon - now)`, with "no timer" treated as
+    `horizon - now`. Idle warp is then grant-driven: it can reach the
+    horizon, never cross it (window 1).
+  - The round-robin inner loop (`accel/tcg/tcg-accel-ops-rr.c:276-277`):
+    with a horizon set, call `qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
+    ...)` only when `cpu_can_run(cpu)`. A stopped vCPU then leaves the
+    clock as `pause_all_vcpus()` set it (window 4). Only
+    `resume_all_vcpus()` re-enables it (`system/cpus.c:621`), and a
+    grant or a foreign resume is exactly the moment to do so.
+- **Q** (a) Zero change to `accel/tcg/` is not viable with the
+  pause-based park. After the round-robin re-enable (window 4),
+  `sleep=off` warp in WAITING jumps to the next device timer past the
+  horizon unless a timer caps it. A 1 ns sentinel timer caps it, but
+  each warp to the sentinel advances virtual time by 1 ns and the
+  re-arm repeats, so the drift grows without bound. The only
+  zero-core-change alternative is parking with `vm_stop` (Q2): the run
+  state is not running, so warp returns at
+  `accel/tcg/icount-common.c:303-305`. It pays the per-quantum costs
+  of 2.5, and the round-robin re-enable still lets due timers run
+  while parked, which leaves Q8 nondeterministic.
+
+### 3.5 Invocation from the Python/link side
+
+Options evaluated:
+
+| Option | Shape | Assessment |
+|---|---|---|
+| (A) C entry points in the shared core, called from the extension | `pyqemu/qemu/pyqemu-vclock.{c,h}` beside `pyqemu-board`, hand-declared in `_qemu.pyx` | lowest latency; no public interface; per-machine object; fork-only. **Recommended** |
+| (B) QMP command and event | e.g. `x-pyqemu-vclock-grant`, `X_PYQEMU_VCLOCK_WAITING` | a QAPI schema change (public interface, even with `x-`); JSON round trip per quantum; mixes time into the control channel, which D6 keeps for lifecycle (`.agents/knowledge/patterns/interconnect-protocol.md:325-333`). Only useful for stock `qemu-system-*` children; deferred (Q4) |
+| (C) chardev link device in C | the deferred G1 C device speaking the link | needs protobuf in the C build; D33 scopes protobuf to Python (`.agents/decisions.md:524-534`). Rejected now |
+| (D) qtest protocol | `clock_step` over a qtest chardev | impossible: needs the qtest accelerator, which runs no guest code (2.1) |
+| (E) timer only | Python arms a QEMU timer and nothing else | cannot stop vCPUs or bound warp. Rejected |
+
+**P** Recommended C surface (names indicative; `vc` is a borrowed
+pointer kept alive by a Python handle holding a QOM reference):
+
+```c
+/* Main thread, BQL, before vm_start(); one per process. */
+PyqemuVclock *pyqemu_vclock_attach(MachineState *ms, Error **errp);
+/* Any thread, no BQL, GIL released; false if detached or queue full. */
+bool pyqemu_vclock_post_grant(PyqemuVclock *vc, uint64_t advance_ns,
+                              Error **errp);
+/* Any thread; copies every field under snap_lock. */
+void pyqemu_vclock_snapshot(PyqemuVclock *vc, PyqemuVclockStatus *out);
+/* Any thread: QEMU_CLOCK_VIRTUAL now (seqlock read; see lag below). */
+int64_t pyqemu_vclock_now(PyqemuVclock *vc);
+/* Read side of the wake EventNotifier; valid while vc is referenced. */
+int pyqemu_vclock_wake_fd(PyqemuVclock *vc);
+/* Main thread, BQL; idempotent. */
+void pyqemu_vclock_detach(PyqemuVclock *vc);
+```
+
+- **P** Contract change, stated explicitly: today every extension
+  call holds the GIL throughout, none releases it, and each checks the
+  BQL rules (`pyqemu/qemu/_qemu.pyx:77-99`). `post_grant`,
+  `snapshot`, `now` and `wake_fd` would be the first extension calls
+  that run on a non-main thread without the BQL; `post_grant` also
+  runs with the GIL released (`nogil`). U216/U47 must amend the
+  module's GIL/BQL contract to name these calls and their thread-safety
+  rule, rather than slip them in under the existing one.
+- **P** Grant path: the link thread receives GRANT and calls
+  `post_grant` with the GIL released. Under `pending_lock` it checks
+  `closed` and the queue capacity, then either enqueues or, if the
+  queue is full, sets the sticky `overflowed` flag and returns false.
+  It unlocks and then schedules `apply_bh` in both cases. `post_grant`
+  holds no BQL, so it never changes `state`. `apply_bh` sees
+  `overflowed` under `pending_lock` and moves to `FAILED` under the
+  BQL. A coordinator that outruns 64 unapplied grants is a protocol
+  fault.
+- **P** Grant arithmetic stays in `uint64_t`, with no signed
+  overflow. While attached, `horizon_ns` is kept in `[0, INT64_MAX -
+  1]`. `apply_bh` rejects `advance_ns == 0` and `advance_ns >
+  (uint64_t)(INT64_MAX - 1) - (uint64_t)horizon_ns` before adding
+  (the subtraction cannot wrap, given that range), and only then
+  computes `horizon_ns += (int64_t)advance_ns`. No BQL is taken on the link
+  thread, so the BQL→GIL order of `pyqemu/qemu/_qemu.pyx:1472-1474`
+  cannot invert. `apply_bh` takes the BQL. If the state is `DETACHED`
+  or `FAILED` it discards the queue; otherwise it drains the queue
+  under `pending_lock` into a local list and applies the grants in
+  arrival order.
+- **P** WAITING path (Q5): the main loop sets the `wake` notifier; a
+  Python thread of the peer's time adapter blocks on the fd, reads a
+  snapshot and sends `WAITING{wait_vtime_ns}` once per new `waits`
+  value. No Python runs on a QEMU thread for the hook, so no exception
+  boundary or GIL acquisition is added to the main loop or the vCPU
+  thread.
+- **P** Stamping: `pyqemu_vclock_now` serves `Envelope.vtime_ns` and
+  replaces the `lambda: 0` clock of the endpoint
+  (`pyqemu/link/endpoint.py:61`). It reads the icount clock under the
+  seqlock (`accel/tcg/icount-common.c:141-154`). Off the vCPU thread
+  `current_cpu` is NULL, so in-flight instructions are not added
+  (`:107-118`). While RUNNING the value therefore lags by up to the
+  current budget (it moves at `icount_update`, `:98-105`), and a
+  link-thread stamp is a lower bound. While WAITING it is exact.
+  Events that originate in device code should be stamped on the vCPU
+  or main-loop path with the BQL, not with this call.
+- **P** Port service while WAITING: E6/U37 may choose either G3
+  dispatch (link thread plus BQL hand-off, or a main-loop fd handler).
+  Either way the hook guarantees the precondition: the BQL is free
+  outside short bottom halves, the main loop polls, and
+  `QEMU_CLOCK_VIRTUAL` reads `wait_vtime`, so responses carry
+  `vtime_ns = wait_vtime`.
+
+### 3.6 Ownership, lifetime, concurrency and RCU
+
+- **P** The machine owns the object as a QOM child. Python holds one
+  QOM reference through an `ObjectHandle`, following the extension's
+  handle rule (`pyqemu/qemu/_qemu.pyx:34-51`). `Machine.close()`
+  releases it, as it does the machine handle
+  (`pyqemu/board.py:1412-1414`). Machines are never freed during the
+  process (`pyqemu/qemu/pyqemu-board.h:26-31`), so `post_grant` from a
+  link thread racing teardown hits a live object; after `detach` it
+  returns false.
+- **P** Teardown order:
+  1. `detach` on the main thread with the BQL: set `closed` under
+     `pending_lock`; set `DETACHED` under `snap_lock`; clear the guard
+     (`INT64_MAX`); `timer_free` the boundary (the callback also runs
+     with the BQL, 2.3, so the two serialize); set `wake`.
+  2. The Python time thread wakes, sees `DETACHED` in its snapshot and
+     exits; `Machine.close()` joins it.
+  3. Python releases its handle. The notifier and bottom halves are
+     freed only in the object's `finalize`
+     (`include/qemu/aio.h:505-515`), which cannot run while the handle
+     is held. The wake fd is therefore valid for as long as any Python
+     thread can block on it, and Python never closes it.
+  `Machine.close()` and the shutdown path call `detach` before
+  `qemu_cleanup()`. Shutdown while WAITING needs nothing else, as
+  `do_vm_stop` tolerates paused vCPUs (`system/runstate.c:436-439`).
+- **P** Threads: the boundary callback may run in the vCPU thread
+  (icount) or on the main thread. It only writes object fields under
+  the BQL (and `snap_lock`), sets `cpu->stop`, kicks and schedules a
+  bottom half. It never calls `pause_all_vcpus()` or
+  `qemu_clock_enable()` (2.5). No lock is held across a call into
+  Python.
+- **P** RCU: the hook reads no RCU-protected structure and frees
+  nothing through `call_rcu`; QOM refcounting, not RCU, governs the
+  object. No `rcu_read_lock` section is added.
+- **P** The hook adds no blocking call to the main loop. The one wait,
+  inside `pause_all_vcpus()`, releases the BQL and lasts until the
+  vCPU leaves its current translation block, the same wait `vm_stop`
+  performs today.
+
+## 4. icount interaction
+
+- **P** `clock_synchronized` requires `-icount shift=N,sleep=off`
+  with fixed `0 <= N <= 10` (Q1; U45 Q7,
+  `.agents/knowledge/patterns/synchronization-design.md:614-615`).
+  The launcher validates the arguments before spawning. `attach`
+  re-checks `icount_enabled() == ICOUNT_PRECISE`
+  (`include/exec/icount.h:19-27`) and the sleep mode; this needs a
+  read accessor for `icount_sleep`, which is static today
+  (`accel/tcg/icount-common.c:47`).
+- **P** Choosing N: a fixed shift means `2^N` ns of virtual time per
+  instruction (`qemu-options.hx:5367-5369`), a power-of-two
+  approximation of the core speed. Each peer has its own N (its own
+  icount mode, 2.6). Proposed default: `N = round(log2(1e9 /
+  f_core))`, from the peer's declared CPU clock, clamped to 0..10 and
+  reported; an explicit per-peer override wins. For example, 100 MHz
+  gives 10 ns per instruction and N = 3 (8 ns); 800 MHz gives N = 0
+  (1 ns). The resulting instruction rate can be off from the declared
+  frequency by up to a factor of √2. N is independent of U45's
+  `reference_hz` (U45 section 4, Q2): grants are equal virtual ns for
+  every peer, and `reference_hz` only converts `quantum_cycles` to ns
+  (`.agents/knowledge/patterns/synchronization-design.md:254-272`).
+- **P** `shift=auto` is rejected (U45 Q7). QEMU does *not* refuse
+  `shift=auto,sleep=off` (2.4, section 11), so pyqemu rejects it
+  itself at launch, and again at attach by checking `ICOUNT_PRECISE`.
+- **P** `sleep=on` is rejected: its warp adds real elapsed time and can
+  cross the boundary (2.4). With `sleep=off` and the guard, idle warp
+  lands exactly on the next timer or the horizon, whichever comes
+  first. Warp is then grant-driven and deterministic, and needs no
+  separate ledger entry.
+- **P** `align=on` and `rr=record|replay` are rejected in the first
+  slice by pyqemu's own validation. Replay checkpoints around warp and
+  timers (`accel/tcg/icount-common.c:307-332`) are not analysed here.
+- **P** Single-threaded TCG follows from icount (2.3). SMP guests run
+  round-robin. The budget is split across vCPUs
+  (`accel/tcg/tcg-accel-ops-icount.c:92-103`), and the limit is
+  recomputed every round, so the boundary stays exact. The extra cost
+  for SMP guests is a U49 measurement.
+- **Q** Still open: a host-paced (no icount) lockstep variant, which
+  needs a clamp in `cpus_get_virtual_clock()` and a rewind of
+  `cpu_clock_offset` at park; gdbstub single-step with
+  `SSTEP_NOTIMER`, which toggles the virtual clock per vCPU
+  (`accel/tcg/tcg-accel-ops-rr.c:276-277`, `gdbstub/system.c:603`) and
+  is unsupported (not rejected) under lockstep. One consequence is the
+  zero-budget spin gap recorded under 3.3.
+
+## 5. Fork-only or upstream-shaped
+
+- **P** The object, the C entry points and the Python adapter are
+  fork-only, in the shared core beside `pyqemu-board`; they add no
+  QEMU CLI option, QAPI command, event or run state.
+- **P** The core guard (Q3(b)) is the only change to QEMU proper: one
+  `TimersState` field, accessors in `include/exec/icount.h` (horizon,
+  and a sleep-mode read) and three sites in `accel/tcg/`. It is
+  written upstream-shaped: accelerator-neutral naming, a no-op when
+  unset, no pyqemu symbol. It could therefore later become an upstream
+  RFC. Any such submission is human-written under the upstream policy
+  (`AGENTS.md`), not drafted from this note.
+- **Q** Interfaces deliberately *not* chosen, for review: a QMP
+  command/event (option B), a new `RunState` such as `sync-wait`
+  (public QAPI change), and a `-icount` suboption or user-creatable
+  `-object time-horizon` (public CLI). Each would make the hook
+  reachable from stock binaries and is upstream-visible.
+
+## 6. Python integration sketch (U47, not this task)
+
+- **P** Launch: `_child_main` (`pyqemu/board.py:1793-1832`) appends the
+  validated `-icount shift=N,sleep=off` and receives the link fd;
+  attach happens in construction, before `run()`.
+- **P** Peer side: a time adapter on `PeerLink` advertises
+  `time.lockstep` and replaces the drop in
+  `pyqemu/link/peer.py:320-324`. Because attach before start parks the
+  peer before any CLAIM (3.3), the adapter suppresses WAITING until it
+  has received CLAIM. On CLAIM it sends one WAITING carrying the
+  latest completed park (`claim_vtime` on a fresh start). After that
+  it maps GRANT to `post_grant` and each new `waits` value to WAITING.
+  The alternative, attaching only on CLAIM, is Q9.
+- **P** Status for U45 section 6 and U49: `snapshot()` exposes
+  `waiting`, `grants_received`, `grant_ledger_ns`, `virtual_ns` and
+  the park count; the coordinator keeps the barrier latency.
+
+## 7. Failure behaviour
+
+- **P** These conditions set `FAILED`, always in `apply_bh` or
+  `park_bh` with the BQL held: a failed invariant on a completed park;
+  an overflowing horizon or `advance_ns == 0` (checked in unsigned
+  arithmetic, 3.5); or a full grant queue, which `post_grant` records
+  as `overflowed` under `pending_lock`. `FAILED`
+  leaves the vCPUs paused and wakes Python, which reports to the
+  coordinator. Per U45, a lockstep invariant failure fails the run
+  (`.agents/knowledge/patterns/synchronization-design.md:394-400`).
+- **P** Link DOWN while WAITING is handled by the coordinator (fatal,
+  stop every peer:
+  `.agents/knowledge/patterns/interconnect-protocol.md:350`); the hook
+  needs no timeout of its own, and a WAITING peer stays responsive to
+  the coordinator's QMP `quit`.
+- **P** QMP `stop`/`cont` during lockstep stay legal: `stop` freezes
+  the run state; `cont` resumes only up to the horizon (3.3). A user
+  pause looks to the coordinator like a slow peer.
+
+## 8. Test and verification strategy for U47
+
+Tests live in `tests/pyqemu/` beside `test_link.py` and
+`test_isolation.py`, use the U35 subprocess model and a small guest
+(a counting loop, a virtual-clock timer device, a GPIO line across the
+link). Commands follow
+[`qemu-build-and-test`](../workflows/qemu-build-and-test.md).
+
+| # | Test | Asserts |
+|---|---|---|
+| T1 | single peer, k quanta, busy loop (no idle) | each WAITING `vtime` satisfies the 3.3 invariant; `vtime` never exceeds the ledger; cumulative instructions `I_k` satisfy `I_k * 2^shift` within `[D_k, D_k + 2^shift)`, where `D_k = wait_vtime_k - claim_vtime` (per-quantum counts may differ by ±1 under ceiling rounding) |
+| T2 | two peers, lockstep | GPIO events cross within one quantum. Determinism: with cross-link events delivered only while WAITING (or no cross traffic), two identical runs give identical WAITING sequences and cumulative instruction counts. With events applied mid-quantum, assert only the one-quantum bound, because the arrival instant depends on host timing |
+| T3 | WAITING responsiveness and quiescence | with no GRANT, QMP `query-status` and a link MMIO read are answered within a bound; the response `vtime_ns == wait_vtime`; `vtime` and the raw icount are unchanged afterwards; a device timer armed at `wait_vtime` by the port request does not fire until the next GRANT (Q8 (a)); host CPU time of the child stays near idle (no spin, 2.5) |
+| T4 | idle guest (WFI) | with no timer, and with a timer due past the horizon, the peer still reaches WAITING at exactly the horizon; the future timer does not fire early |
+| T5 | foreign resume | QMP `system_reset`, `stop`/`cont` while WAITING execute zero instructions and re-park; `waits` unchanged, so no second WAITING is sent |
+| T6 | grants during RUNNING and PARKING | grants accumulate; the boundary moves; a grant injected between the boundary callback and `park_bh` resumes without a WAITING and without a false `FAILED` |
+| T7 | validation | `shift=auto` (also `shift=auto,sleep=off`, which QEMU accepts), `sleep=on`, `align=on`, `rr=...`, no icount and a second attach are refused with a lockstep-specific error before any run |
+| T8 | failure and teardown | link DOWN while WAITING stops the run; shutdown while WAITING exits cleanly; `post_grant` after detach returns false; a full grant queue fails the run; the time thread exits and is joined before the handle is released |
+| T9 | core guard unit | with the guard set: no boundary timer leaves budget and warp at the horizon; a `timer_mod` while paused does not re-enable the virtual clock or warp; with the guard unset, behaviour is unchanged (U216 C-level test) |
+
+- **P** Sanitizers: run T1, T3, T5, T6 and T8 under an ASan/UBSan
+  build of the extension (timer/BH/notifier leaks, use after detach).
+  Run the cross-thread `post_grant`/`snapshot` paths under TSan once,
+  as the hook adds the first non-BQL entries into the extension.
+- **P** Stock behaviour: with the guard unset, an existing icount
+  functional test (for example `tests/functional/*/test_replay.py`)
+  and `make check-unit` must be unchanged; checkpatch on every C patch.
+- **P** Overhead (park/resume per quantum, cost of single-threaded TCG)
+  is U49's to measure, not a U47 pass criterion.
+
+## 9. Work order
+
+| Node | Scope |
+|---|---|
+| `qemu:U216` | the core guard, the `pyqemu-vclock` object and C surface, the extension contract amendment, T9, the C side of T1/T5/T6 |
+| `qemu:U47` | launcher validation, Python adapter and `PeerLink` time support, coordinator grants, T1-T8, sanitizer runs |
+| `qemu:U49` | barrier cost, park/resume cost, SMP round-robin cost |
+
+## 10. Open choices for user review
+
+**Approval (user, 2026-12-17).** The user accepted the design as
+written ("U216 hook design is fine"). The recommended option of each of
+Q1-Q10 below is the baseline for `qemu:U216` and U47. The alternatives
+stay recorded for reference. Changing any choice needs a new user
+decision.
+
+1. **Q1 — icount requirement.** Recommended: lockstep requires
+   `-icount shift=N,sleep=off`, fixed shift chosen per peer (section
+   4), single-threaded TCG. This refines U45 Q7
+   (`.agents/knowledge/patterns/synchronization-design.md:614-615`)
+   and revises U45 section 3.4. Alternatives: also accept `sleep=on`
+   with a grant-driven warp patch; a host-paced lockstep without
+   icount (clock clamp plus offset rewind; holds the ledger but
+   instructions per quantum are not deterministic).
+2. **Q2 — parking primitive.** Recommended: `pause_all_vcpus()` /
+   `resume_all_vcpus()` from bottom halves, run state stays
+   `running`. Alternatives: `vm_stop`/`vm_start` per quantum (QMP
+   STOP/RESUME events, block drain and flush each quantum, user-visible
+   `paused`; the only zero-core-change option, 3.4); a new run state
+   (public QAPI); a budget-only gate in the round-robin loop (lighter
+   per quantum, more invasive in `accel/tcg/`).
+3. **Q3 — core guard.** Recommended: (b) a `TimersState` horizon read
+   at three sites in `accel/tcg/`: budget clamp, warp early return,
+   and no clock re-enable for a vCPU that cannot run. It is a small
+   core patch with a structural invariant. Alternative (a) without
+   any `accel/tcg/` change is not viable with the pause-based park
+   (sentinel drift, 3.4); it reduces to the `vm_stop` choice in Q2.
+4. **Q4 — invocation channel.** Recommended: C entry points in the
+   shared core (option A), with the extension's GIL/BQL contract
+   amended for the non-BQL calls. Alternatives: QMP command/event
+   (needed only for stock children; public interface); chardev C link
+   device (needs C protobuf).
+5. **Q5 — WAITING notification.** Recommended: `EventNotifier` fd plus
+   snapshot, read by a Python thread. Alternative: a registered C
+   callback that takes the GIL in the main-loop bottom half (D4-style,
+   adds an exception boundary and a GIL wait on the main loop).
+6. **Q6 — fork-only vs upstream.** Recommended: fork-only object and
+   API, upstream-shaped core guard, no new CLI/QAPI surface.
+   Alternative: design the guard as an upstream `-icount` suboption or
+   QOM object now.
+7. **Q7 — rounding tolerance.** Recommended: accept the ceiling
+   rounding, `wait_vtime - horizon < 2^shift`, with absolute horizons.
+   Alternatives: require quanta and grants to be multiples of
+   `2^shift` (does not remove warp offsets); floor rounding with a warp
+   top-up (stops early; risks a zero-budget livelock if the top-up is
+   missed).
+8. **Q8 — virtual timers at the WAITING instant.** Open.
+   (a, recommended with Q3(b)) Keep the clock disabled while parked.
+   Timers due exactly at the horizon run in the boundary's timer pass
+   before the park. Timers that port service arms at `wait_vtime` fire
+   at the next resume, before the first instruction and after every
+   port request served at that instant. This is deterministic given a
+   deterministic request order. Cost: a device's reaction to a port
+   request at the WAITING instant is only visible after the next
+   GRANT.
+   (b) Let them run while WAITING on the vCPU thread. The guard drops
+   its third site, keeping the budget and warp clamps. Timers then
+   interleave with port requests in host-timing order
+   (nondeterministic), and the main loop and vCPU thread take extra
+   wakeups (2.5).
+   (c) Run due virtual timers explicitly on the main loop after each
+   served port request, keeping the clock otherwise disabled. This is
+   deterministic and immediate but needs more C: a timer pass with the
+   clock enabled only for its duration.
+9. **Q9 — attach timing.** Recommended: attach before `vm_start`, so
+   no instruction runs before the first GRANT, with WAITING held back
+   until CLAIM (section 6). Alternative: attach on CLAIM mid-run (the
+   peer free-runs until claimed; horizon = vtime at claim).
+10. **Q10 — unsupported combinations.** Recommended: reject
+    `rr=record|replay`, `align=on` and `sleep=on`; document gdbstub
+    single-step and savevm/migration as unsupported under lockstep.
+    Alternative: reject gdbstub as well.
+
+## 11. Finding: upstream `-icount` option validation
+
+- **O** `icount_configure` documents and intends that `sleep=off`
+  cannot be combined with `shift=auto` or `align=on`
+  (`qemu-options.hx:5386-5387`). The `shift=auto` branch checks the
+  previous values of the globals `icount_align_option` and
+  `icount_sleep` instead of the parsed `align` and `sleep`
+  (`accel/tcg/icount-common.c:444-450`). The globals are assigned only
+  afterwards (`:452`, `:458`), and `icount_sleep` starts true (`:47`).
+  So `-icount shift=auto,sleep=off` and `-icount shift=auto,align=on`
+  are accepted, giving adaptive icount without sleep, or with align.
+  The `align=on,sleep=off` check uses the parsed values and works
+  (`:433-436`).
+- **P** Classification: a CLI option-validation bug in TCG icount. It
+  is not a security issue: TCG is the non-virtualization use case
+  (`docs/system/security.rst:64-76`). pyqemu's validation does not
+  depend on it (section 4).
+- **P** Tracking: the main session may record this as a separate
+  finding in the store. Any upstream report or patch is human-written
+  under the upstream policy (`AGENTS.md`). This note does not draft
+  one.
+
+## Pitfalls
+
+- `qemu_clock_advance_virtual_time` under TCG does not set anything;
+  calling it from the main loop spins with the BQL held (2.2).
+- Under icount the boundary timer runs in the vCPU thread: never pause
+  vCPUs or disable the clock from its callback (2.5).
+- `pause_all_vcpus()` does not keep the virtual clock off under
+  icount: any `timer_mod` or queued vCPU work makes the round-robin
+  thread re-enable it (2.5). Never re-arm a timer "now" while parked
+  without the guard.
+- `sleep=on` warp adds host-elapsed time and crosses boundaries;
+  `sleep=off` warp crosses them too if no timer caps it (3.4).
+- `resume_all_vcpus()` has callers outside the hook; a hold built only
+  on `cpu->stop` is released by a reset or `cont` (3.4).
+- QEMU accepts `-icount shift=auto,sleep=off` despite its
+  documentation (section 11); validate in pyqemu.
+- A boundary timer marked `QEMU_TIMER_ATTR_EXTERNAL` is invisible to
+  warp (`accel/tcg/icount-common.c:336-337`).
+
+## References
+
+- [`synchronization-design`](synchronization-design.md) — U45 policy,
+  sections 2.2, 3.4, 4, 7, 10.
+- [`interconnect-protocol`](interconnect-protocol.md) — sections 6, 8,
+  9 and 10.
+- [`qemu-global-state`](qemu-global-state.md) — per-child virtual
+  clock.
+- [`python-peripheral-api`](python-peripheral-api.md) — G3 execution
+  model.
+- [`multi-instance-isolation`](multi-instance-isolation.md) — D1
+  consequences.
+- `.agents/decisions.md` — D1 (`:128-142`), D4 (`:144-154`), D5
+  (`:156-165`), D6 R2 (`:167-193`), D33 (`:524-534`).
+- QEMU docs: `docs/devel/tcg-icount.rst`, `docs/devel/replay.rst`,
+  `docs/devel/multiple-iothreads.rst`, `docs/system/security.rst`,
+  `qemu-options.hx` (`-icount`).
+- QEMU source: `include/qemu/timer.h`, `util/qemu-timer.c`,
+  `util/main-loop.c`, `system/qtest.c`, `accel/qtest/qtest.c`,
+  `system/cpus.c`, `system/cpu-timers.c`, `system/runstate.c`,
+  `cpu-common.c`, `hw/core/cpu-common.c`,
+  `include/system/cpu-timers-internal.h`, `include/exec/icount.h`,
+  `accel/tcg/icount-common.c`, `accel/tcg/tcg-accel-ops-icount.c`,
+  `accel/tcg/tcg-accel-ops-rr.c`, `accel/tcg/tcg-accel-ops.c`,
+  `accel/tcg/tcg-all.c`.
+- Harness: `pyqemu/qemu/_qemu.pyx`, `pyqemu/qemu/pyqemu-board.{c,h}`,
+  `pyqemu/board.py`, `pyqemu/link/`.

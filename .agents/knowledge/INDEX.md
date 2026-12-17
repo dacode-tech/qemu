@@ -64,6 +64,7 @@
 | [`qemu-global-state`](patterns/qemu-global-state.md) | U31 mutable globals on the machine path, TI/PT split, isolation |
 | [`interconnect-protocol`](patterns/interconnect-protocol.md) | U36 D6 R2 link protocol: layers, frame and protobuf schema sketch, handshake, ports, time-sync mechanism, topology, failure, security |
 | [`synchronization-design`](patterns/synchronization-design.md) | U45 D5 sync modes, quantization, CPU-frequency pacing, RTC semantics, failure/lifecycle, U49 measurement plan |
+| [`virtual-clock-hook`](patterns/virtual-clock-hook.md) | U222 design of the U216/U47 C virtual-clock hook: grant horizon, main-loop park, core guard, icount rules and the `-icount` validation finding, invocation options, U47 tests, open choices |
 
 ## Workflows
 
