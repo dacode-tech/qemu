@@ -9,10 +9,11 @@
 # reset with ResetType, unrealize through Device.destroy and
 # Machine.close, a failed realize (D26), the finalize release, the
 # unmigratable vmsd (.agents/knowledge/patterns/python-peripheral-api.md
-# sections 3, 4, 6 and 10); and the error/GIL boundary (U29): wrapper
-# calls refused inside a callback, a re-entrant and an off-BQL access
-# refused without Python (U239), vm_stop() with a vCPU in a callback
-# (U224).
+# sections 3, 4, 6 and 10); the error/GIL boundary (U29): wrapper calls
+# refused inside a callback, a re-entrant and an off-BQL access refused
+# without Python (U239), vm_stop() with a vCPU in a callback (U224);
+# and the runnable example (U30), peripheral_example.py: its registers,
+# reset, destroy/teardown, second instance and error injection/clamping.
 #
 # Machine.local() initializes QEMU in its process, once, so every
 # machine scenario runs in a fresh child process that builds one
@@ -138,6 +139,21 @@ def run_child(body, timeout=180):
     assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
         f'a sanitizer reported an error:\n{proc.stderr}')
     out = json.loads(proc.stdout.splitlines()[-1])
+    out['_stderr'] = proc.stderr
+    return out
+
+
+def run_example_script(timeout=180):
+    path = os.path.join(TESTS, 'peripheral_example.py')
+    proc = subprocess.run([sys.executable, path, _target()],
+                          env=child_env(), cwd=PKGDIR, check=False,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=timeout)
+    assert proc.returncode == 0, (
+        f'example exited with {proc.returncode}:\n{proc.stderr}')
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
+        f'a sanitizer reported an error:\n{proc.stderr}')
+    out = json.loads(proc.stdout)
     out['_stderr'] = proc.stderr
     return out
 
@@ -1518,6 +1534,128 @@ print(json.dumps(out))
     assert out['before'] == [False, False]
     assert out['after'] == [True, True, [[1, 'realize']]]
     assert out['result'] == ['ConstructionError', 'RealizeError']
+
+
+@machine
+def test_example_peripheral():
+    # U30: exercise the example Counter in a fresh child: registers,
+    # reset, destroy and close teardown, a second instance reusing the
+    # name and address, and error injection/clamping of the same machine.
+    out = run_child(r'''
+import peripheral_example as pe
+
+held = {}
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    main = pe.Counter(start=0x10, step=2)
+    held['main'] = main
+    m.add_peripheral(main, name='counter0', base=pb.BASE)
+    temp = pe.Counter(start=0x20)
+    tdev = m.add_peripheral(temp, name='temp0', base=pb.BASE + 0x1000)
+    out['temp_before'] = [read(m, pb.BASE + 0x1000, 4), list(temp.events)]
+    tdev.destroy()
+    out['temp_after'] = [tdev.closed, list(temp.events),
+                         read(m, pb.BASE + 0x1000, 4)]
+    repl = pe.Counter(start=0x30, step=4)
+    held['repl'] = repl
+    rdev = m.add_peripheral(repl, name='temp0', base=pb.BASE + 0x1000)
+    out['repl_path'] = [rdev.path, read(m, pb.BASE + 0x1000, 4)]
+    m.add_peripheral(pb.Raising(), name='err', base=pb.BASE + 0x2000)
+
+
+m = Machine.local(target, build)
+main, repl = held['main'], held['repl']
+out['ready'] = [m.phase, list(main.events), list(repl.events),
+                read(m, pb.BASE, 4), read(m, pb.BASE + 4, 4)]
+out['write'] = [write(m, pb.BASE, b'\x2a\0\0\0'),
+                write(m, pb.BASE + 4, b'\x05\0\0\0')]
+out['written'] = [read(m, pb.BASE, 4), read(m, pb.BASE + 4, 4)]
+out['tick'] = write(m, pb.BASE + 8, b'\0\0\0\0')
+out['after_tick'] = read(m, pb.BASE, 4)
+out['mask'] = [write(m, pb.BASE, b'\xff\xff\xff\xff'),
+               read(m, pb.BASE, 4)]
+out['decode'] = [read(m, pb.BASE + 0xc, 4),
+                 write(m, pb.BASE + 0xc, b'\0\0\0\0')]
+out['errors'] = [read(m, pb.BASE + 0x2000 + 8 * n, 4)
+                 for n in (0, 1, 2, 4, 5, 6)]
+out['errors_w'] = [write(m, pb.BASE + 0x2000 + 8 * n, b'\0\0\0\0')
+                   for n in (1, 2)]
+out['repl_write'] = [write(m, pb.BASE + 0x1000, b'\x99\0\0\0'),
+                     read(m, pb.BASE + 0x1000, 4)]
+out['independent'] = read(m, pb.BASE, 4)
+m.reset()
+out['reset'] = [read(m, pb.BASE, 4), read(m, pb.BASE + 4, 4),
+                read(m, pb.BASE + 0x1000, 4)]
+out['after_reset'] = [list(main.events), list(repl.events)]
+out['before_close'] = m.phase
+m.close()
+out['after_close'] = [m.phase, list(main.events), list(repl.events)]
+print(json.dumps(out))
+''')
+    assert out['temp_before'] == ['20000000', ['realize']]
+    assert out['temp_after'] == [True, ['realize', 'unrealize'],
+                                 ['MemoryAccessError', 2]]
+    assert out['repl_path'] == ['/machine/temp0', '30000000']
+    assert out['ready'] == ['ready', ['realize', 'reset COLD'],
+                            ['realize', 'reset COLD'], '10000000',
+                            '02000000']
+    assert out['write'] == ['ok', 'ok']
+    assert out['written'] == ['2a000000', '05000000']
+    assert out['tick'] == 'ok'
+    assert out['after_tick'] == '2f000000'
+    assert out['mask'] == ['ok', 'ffffffff']
+    assert out['decode'] == [['MemoryAccessError', 2],
+                             ['MemoryAccessError', 2]]
+    err = ['MemoryAccessError', 1]
+    assert out['errors'] == ['5a5a5a5a', err,
+                             ['MemoryAccessError', 2], err,
+                             ['MemoryAccessError', 6], err]
+    assert out['errors_w'] == [err, ['MemoryAccessError', 2]]
+    assert out['repl_write'] == ['ok', '99000000']
+    assert out['independent'] == 'ffffffff'
+    assert out['reset'] == ['10000000', '02000000', '30000000']
+    assert out['after_reset'] == [
+        ['realize', 'reset COLD', 'reset COLD'],
+        ['realize', 'reset COLD', 'reset COLD']]
+    assert out['before_close'] == 'ready'
+    assert out['after_close'] == [
+        'closed',
+        ['realize', 'reset COLD', 'reset COLD', 'unrealize'],
+        ['realize', 'reset COLD', 'reset COLD', 'unrealize']]
+
+
+@machine
+def test_example_script():
+    # U30: the example script itself runs in a fresh child and prints the
+    # register, reset, destroy/teardown and second-instance state.
+    out = run_example_script()
+    assert out['machine'] == ['/machine', 'ready']
+    assert out['closed_phase'] == 'closed'
+    assert out['device'] == ['/machine/counter0', 'pyqemu-peripheral', 1]
+    assert out['temp_read'] == 0x20
+    assert out['temp_destroyed'] == [True, ['realize', 'unrealize']]
+    assert out['replacement_path'] == '/machine/temp0'
+    assert out['initial'] == {'count': 7, 'step': 3}
+    assert out['after_write'] == {'count': 42, 'step': 5}
+    assert out['tick_write'] == 'ok'
+    assert out['after_tick'] == 47
+    assert out['after_mask'] == 0xffffffff
+    assert out['decode_error'] == ['MemoryAccessError', 2]
+    assert out['replacement_written'] == 0x99
+    assert out['counter_independent'] == 0xffffffff
+    assert out['after_reset'] == {'count': 7, 'step': 3,
+                                  'replacement_count': 0x30}
+    assert out['events_before_close'] == {
+        'counter': ['realize', 'reset COLD', 'reset COLD'],
+        'temp': ['realize', 'unrealize'],
+        'replacement': ['realize', 'reset COLD', 'reset COLD']}
+    assert out['events_after_close'] == {
+        'counter': ['realize', 'reset COLD', 'reset COLD', 'unrealize'],
+        'temp': ['realize', 'unrealize'],
+        'replacement': ['realize', 'reset COLD', 'reset COLD',
+                        'unrealize']}
 
 
 # --- Without pytest (the meson suite) --------------------------------------
