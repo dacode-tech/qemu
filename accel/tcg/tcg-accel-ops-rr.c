@@ -273,8 +273,15 @@ static void *rr_cpu_thread_fn(void *arg)
             }
             current_cpu = cpu;
 
-            qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
-                              (cpu->singlestep_flags & SSTEP_NOTIMER) == 0);
+            /*
+             * With a time horizon, a vCPU that cannot run leaves the
+             * clock as pause_all_vcpus() set it; resume_all_vcpus()
+             * re-enables it.
+             */
+            if (icount_get_time_horizon() == INT64_MAX || cpu_can_run(cpu)) {
+                qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
+                                  (cpu->singlestep_flags & SSTEP_NOTIMER) == 0);
+            }
 
             if (cpu_can_run(cpu)) {
                 int excp;

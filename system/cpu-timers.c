@@ -264,7 +264,21 @@ void qemu_timer_notify_cb(void *opaque, QEMUClockType type)
     }
 }
 
-TimersState timers_state;
+TimersState timers_state = {
+    .time_horizon_ns = INT64_MAX,
+};
+
+void icount_set_time_horizon(int64_t horizon_ns)
+{
+    assert(bql_locked());
+    assert(horizon_ns >= 0);
+    qatomic_set(&timers_state.time_horizon_ns, horizon_ns);
+}
+
+int64_t icount_get_time_horizon(void)
+{
+    return qatomic_read(&timers_state.time_horizon_ns);
+}
 
 /* initialize timers state and the cpu throttle for convenience */
 void cpu_timers_init(void)

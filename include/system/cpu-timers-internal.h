@@ -55,6 +55,13 @@ typedef struct TimersState {
     /* Only written by TCG thread */
     int64_t qemu_icount;
 
+    /*
+     * Absolute QEMU_CLOCK_VIRTUAL limit under icount, INT64_MAX when
+     * unset (the default).  Written with the BQL held, read with
+     * qatomic_read() from any thread: see icount_set_time_horizon().
+     */
+    int64_t time_horizon_ns;
+
     /* for adjusting icount */
     QEMUTimer *icount_rt_timer;
     QEMUTimer *icount_vm_timer;

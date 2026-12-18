@@ -30,3 +30,14 @@ void icount_notify_exit(void)
 {
     abort();
 }
+
+bool icount_sleep_enabled(void)
+{
+    return false;
+}
+
+int64_t icount_to_ns(int64_t icount)
+{
+    abort();
+    return 0;
+}

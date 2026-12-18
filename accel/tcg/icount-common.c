@@ -293,6 +293,8 @@ void icount_start_warp_timer(void)
 {
     int64_t clock;
     int64_t deadline;
+    int64_t horizon;
+    int64_t now;
 
     assert(icount_enabled());
 
@@ -335,6 +337,20 @@ void icount_start_warp_timer(void)
     clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
     deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
                                           ~QEMU_TIMER_ATTR_EXTERNAL);
+
+    /*
+     * With a time horizon, idle time may reach it, never cross it: no
+     * warp (and no notify) at or past it, and "no timer" warps to it.
+     */
+    horizon = icount_get_time_horizon();
+    if (horizon != INT64_MAX) {
+        now = icount_get();
+        if (now >= horizon) {
+            return;
+        }
+        deadline = icount_clamp_to_horizon(deadline, now, horizon);
+    }
+
     if (deadline < 0) {
         if (!icount_sleep) {
             warn_report_once("icount sleep disabled and no active timers");
@@ -489,6 +505,11 @@ bool icount_configure(QemuOpts *opts, Error **errp)
                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                    NANOSECONDS_PER_SECOND / 10);
     return true;
+}
+
+bool icount_sleep_enabled(void)
+{
+    return icount_sleep;
 }
 
 void icount_notify_exit(void)

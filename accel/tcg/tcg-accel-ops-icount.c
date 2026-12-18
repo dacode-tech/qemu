@@ -37,6 +37,7 @@
 static int64_t icount_get_limit(void)
 {
     int64_t deadline;
+    int64_t horizon;
 
     if (replay_mode != REPLAY_MODE_PLAY) {
         /*
@@ -58,6 +59,13 @@ static int64_t icount_get_limit(void)
          */
         if ((deadline < 0) || (deadline > INT32_MAX)) {
             deadline = INT32_MAX;
+        }
+
+        /* Never budget past the time horizon, if one is set. */
+        horizon = icount_get_time_horizon();
+        if (horizon != INT64_MAX) {
+            deadline = icount_clamp_to_horizon(deadline, icount_get(),
+                                               horizon);
         }
 
         return icount_round(deadline);
