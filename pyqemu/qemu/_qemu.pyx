@@ -75,12 +75,13 @@ functions of the same name; there is no high-level object model here.
   down.  A handle released before stays a ValueError.
 
 GIL and BQL.  Every call holds the GIL for its whole duration and none
-releases it: the calls are short, and the one Python callback that QEMU
-calls, the pyqemu-board construction hook (below), runs on the thread
-that holds both.  QEMU runs QOM, qdev and the memory API with the BQL
-held by the main loop thread (qemu_init_subsystems() takes it before
-the QOM module init); this extension never takes the BQL itself, so a
-caller holds it only inside a QEMU that did: after qemu_init() of the
+releases it, except _VClock.post_grant() (below): the calls are short,
+and the one Python callback that QEMU calls, the pyqemu-board
+construction hook (below), runs on the thread that holds both.  QEMU
+runs QOM, qdev and the memory API with the BQL held by the main loop
+thread (qemu_init_subsystems() takes it before the QOM module init);
+this extension never takes the BQL itself, so a caller holds it only
+inside a QEMU that did: after qemu_init() of the
 private construction driver, which keeps it (the machine construction
 hook of D20, M1).  The rules, checked by every call:
 
@@ -132,6 +133,25 @@ _peripheral_dispatch_without_bql() are test-only helpers.
 _mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
 sysbus device's MMIO region into a container named by its canonical QOM
 path.  All need the BQL and a created machine.
+
+The virtual-clock hook (U216; .agents/knowledge/patterns/
+virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
+attaches the fork's pyqemu-vclock object (pyqemu-vclock.c) to a ready
+machine before run(), with the BQL, under -icount shift=N,sleep=off.
+It amends the rules above: the _VClock methods post_grant(),
+snapshot(), now(), wake_fd(), wake_clear() and the test-only
+_test_hold_park()/_test_inject() are the first calls of this module
+that run on any thread and need no BQL (they take no BQL, so the lock
+order BQL, then GIL, cannot invert); post_grant() is the one call that
+releases the GIL, around a C call that only takes the object's leaf
+lock and schedules a bottom half.  No Python runs on a QEMU thread for
+the hook: the main loop signals state changes on the wake fd, which a
+Python thread polls before it reads snapshot().  _VClock.detach() and
+release() need the BQL like every other call; release() refuses while
+a post_grant() is in flight.  _icount_time_horizon() (any thread) and
+_icount_set_time_horizon() (BQL, VM stopped) are test-only access to
+the core guard, and _virtual_clock_now() (any thread) is the clock
+read of _VClock.now() for the tests that have no _VClock.
 """
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
@@ -252,6 +272,68 @@ cdef extern from "pyqemu-peripheral.h":
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
     c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
+
+# The pyqemu-vclock object (U216), from the shared core
+# (pyqemu-vclock.c): lockstep grant boundaries on the virtual clock.
+# The calls marked nogil run on any thread without the BQL.
+cdef extern from "pyqemu-vclock.h":
+    ctypedef struct PyqemuVclock:
+        pass
+    enum:
+        PYQEMU_VCLOCK_DETACHED
+        PYQEMU_VCLOCK_RUNNING
+        PYQEMU_VCLOCK_PARKING
+        PYQEMU_VCLOCK_WAITING
+        PYQEMU_VCLOCK_FAILED
+        PYQEMU_VCLOCK_QUEUE
+        PYQEMU_VCLOCK_TEST_RESUME
+        PYQEMU_VCLOCK_TEST_RESET
+        PYQEMU_VCLOCK_TEST_PROBE
+        PYQEMU_VCLOCK_TEST_KICK
+        PYQEMU_VCLOCK_TEST_PAUSE
+    ctypedef struct PyqemuVclockStatus:
+        int state
+        int shift
+        int64_t claim_vtime_ns
+        int64_t claim_icount
+        int64_t horizon_ns
+        uint64_t ledger_ns
+        uint64_t grants
+        int64_t wait_vtime_ns
+        int64_t wait_icount
+        uint64_t wait_grants
+        uint64_t waits
+        uint64_t parks
+        uint64_t fail_holds
+        int64_t guard_ns
+        uint64_t probe_fires
+        int64_t probe_vtime_ns
+        int64_t probe_icount
+        char fail_reason[1]
+    PyqemuVclock *pyqemu_vclock_attach(MachineState *ms, Error **errp)
+    c_bool pyqemu_vclock_post_grant(PyqemuVclock *vc, uint64_t advance_ns,
+                                    Error **errp) nogil
+    void pyqemu_vclock_snapshot(PyqemuVclock *vc,
+                                PyqemuVclockStatus *out) nogil
+    int64_t pyqemu_vclock_now(PyqemuVclock *vc) nogil
+    int pyqemu_vclock_wake_fd(PyqemuVclock *vc) nogil
+    c_bool pyqemu_vclock_wake_clear(PyqemuVclock *vc) nogil
+    void pyqemu_vclock_detach(PyqemuVclock *vc)
+    void pyqemu_vclock_test_hold_park(PyqemuVclock *vc, c_bool hold) nogil
+    c_bool pyqemu_vclock_test_inject(PyqemuVclock *vc, unsigned what,
+                                     Error **errp) nogil
+
+# The core guard of the virtual-clock hook (U216), declared by hand:
+# exec/icount.h is not in the generated trees.
+cdef extern from "exec/icount.h":
+    void icount_set_time_horizon(int64_t horizon_ns)
+    int64_t icount_get_time_horizon() nogil
+
+# Hand-declared: qemu/timer.h is not in the generated trees.
+cdef extern from "qemu/timer.h":
+    ctypedef enum QEMUClockType:
+        QEMU_CLOCK_VIRTUAL
+    int64_t qemu_clock_get_ns(QEMUClockType type) nogil
 
 # Hand-declared: the generated QAPI headers and glib's string functions
 # are not in the generated trees.
@@ -1840,6 +1922,216 @@ def _board_ram(ObjectHandle machine not None):
     _check_machine('_board_ram()')
     cdef memory.MemoryRegion *mr = pyqemu_board_ram(_get_board(machine))
     return None if mr == NULL else _region_path(mr)
+
+
+# --- The virtual-clock hook (U216) -----------------------------------------
+#
+# The low level of lockstep clock_synchronized mode (virtual-clock-hook.md;
+# the time adapter, launcher validation and link support are U47's).
+
+VCLOCK_STATES = {
+    PYQEMU_VCLOCK_DETACHED: 'detached',
+    PYQEMU_VCLOCK_RUNNING: 'running',
+    PYQEMU_VCLOCK_PARKING: 'parking',
+    PYQEMU_VCLOCK_WAITING: 'waiting',
+    PYQEMU_VCLOCK_FAILED: 'failed',
+}
+VCLOCK_QUEUE = PYQEMU_VCLOCK_QUEUE
+_VCLOCK_TEST = {
+    'resume': PYQEMU_VCLOCK_TEST_RESUME,
+    'reset': PYQEMU_VCLOCK_TEST_RESET,
+    'probe': PYQEMU_VCLOCK_TEST_PROBE,
+    'kick': PYQEMU_VCLOCK_TEST_KICK,
+    'pause': PYQEMU_VCLOCK_TEST_PAUSE,
+}
+
+
+cdef class _VClock:
+    """
+    The machine's pyqemu-vclock (/machine/pyqemu-vclock), from
+    _vclock_attach().  It holds one QOM reference, dropped by release().
+
+    Threads (the amendment of the module's GIL/BQL rules): post_grant(),
+    snapshot(), now(), wake_fd(), wake_clear() and the _test_* hooks may
+    be called from any Python thread, without the BQL; post_grant()
+    releases the GIL around the C call, the others hold it (they never
+    wait).  detach() and release() need the BQL (the main loop thread
+    while it holds it, as every other call).  release() refuses while a
+    post_grant() is in flight on another thread, so the object outlives
+    every call; release only after the threads that use the object
+    stopped.  The wake fd is the object's: never close it.
+    """
+    cdef PyqemuVclock *_vc
+    cdef ObjectHandle _handle
+    cdef int _inflight
+
+    def __init__(self):
+        raise TypeError('_VClock comes from _vclock_attach()')
+
+    cdef PyqemuVclock *_get(self) except NULL:
+        if self._vc == NULL:
+            raise ValueError('the _VClock was released')
+        _check_alive()
+        return self._vc
+
+    @property
+    def released(self):
+        return self._vc == NULL
+
+    @property
+    def handle(self):
+        """The ObjectHandle of the object (its QOM reference)."""
+        self._get()
+        return self._handle
+
+    def post_grant(self, uint64_t advance_ns):
+        """
+        Queue a grant of advance_ns; any thread, the GIL released.
+        False after detach() or with VCLOCK_QUEUE grants pending (which
+        fails the object).  A grant of 0 or one that overflows the
+        horizon fails the object when the main loop applies it.
+        """
+        cdef PyqemuVclock *vc = self._get()
+        cdef Error *err = NULL
+        cdef c_bool ok
+        self._inflight += 1
+        try:
+            with nogil:
+                ok = pyqemu_vclock_post_grant(vc, advance_ns, &err)
+        finally:
+            self._inflight -= 1
+        if err != NULL:
+            error_free(err)
+        return bool(ok)
+
+    def snapshot(self):
+        """A consistent copy of the object's state as a dict; any thread."""
+        cdef PyqemuVclockStatus st
+        pyqemu_vclock_snapshot(self._get(), &st)
+        return {
+            'state': VCLOCK_STATES.get(st.state, st.state),
+            'shift': st.shift,
+            'claim_vtime_ns': st.claim_vtime_ns,
+            'claim_icount': st.claim_icount,
+            'horizon_ns': st.horizon_ns,
+            'ledger_ns': st.ledger_ns,
+            'grants': st.grants,
+            'wait_vtime_ns': st.wait_vtime_ns,
+            'wait_icount': st.wait_icount,
+            'wait_grants': st.wait_grants,
+            'waits': st.waits,
+            'parks': st.parks,
+            'fail_holds': st.fail_holds,
+            'guard_ns': st.guard_ns,
+            'probe_fires': st.probe_fires,
+            'probe_vtime_ns': st.probe_vtime_ns,
+            'probe_icount': st.probe_icount,
+            'fail_reason': (<const char *>st.fail_reason).decode(
+                'utf-8', 'replace'),
+        }
+
+    def now(self):
+        """QEMU_CLOCK_VIRTUAL now; any thread (lags while running)."""
+        return pyqemu_vclock_now(self._get())
+
+    def wake_fd(self):
+        """The read side of the "state changed" notifier; any thread."""
+        return pyqemu_vclock_wake_fd(self._get())
+
+    def wake_clear(self):
+        """Clear the notifier; whether it was set.  Any thread."""
+        return bool(pyqemu_vclock_wake_clear(self._get()))
+
+    def detach(self):
+        """Detach (idempotent): needs the BQL; see pyqemu-vclock.h."""
+        cdef PyqemuVclock *vc = self._get()
+        _check_bql('_VClock.detach()')
+        pyqemu_vclock_detach(vc)
+
+    def release(self):
+        """Drop the QOM reference; needs the BQL, no call in flight."""
+        if self._vc == NULL:
+            raise ValueError('the _VClock was released')
+        _check_bql('_VClock.release()')
+        if self._inflight:
+            raise RuntimeError('_VClock.release(): a post_grant() is in '
+                               'flight on another thread')
+        self._vc = NULL
+        object_unref(self._handle)
+        self._handle = None
+
+    def _test_hold_park(self, bint hold):
+        """Test-only: hold the park after the boundary (pyqemu-vclock.h)."""
+        pyqemu_vclock_test_hold_park(self._get(), hold)
+
+    def _test_inject(self, str what):
+        """
+        Test-only: 'resume' (a foreign resume_all_vcpus()), 'reset' (a
+        reset request), 'pause' (a foreign pause_all_vcpus()), 'probe'
+        (a timer due now) or 'kick' (a virtual clock notify: no-op work
+        queued on a vCPU), run on the main loop.  False after detach().
+        """
+        cdef unsigned code = _VCLOCK_TEST[what]
+        cdef Error *err = NULL
+        cdef c_bool ok = pyqemu_vclock_test_inject(self._get(), code, &err)
+        if err != NULL:
+            error_free(err)
+        return bool(ok)
+
+
+def _vclock_attach(ObjectHandle machine not None):
+    """
+    Attach the virtual-clock hook to the machine (pyqemu_vclock_attach):
+    needs the BQL, a ready machine in run state prelaunch, and
+    -icount shift=N,sleep=off; once per process.  QEMUError if QEMU
+    refuses.  The returned _VClock holds its own QOM reference.
+    """
+    _check_ready('_vclock_attach()')
+    cdef qom.Object *o = _get(machine)
+    cdef Error *err = NULL
+    cdef PyqemuVclock *vc
+    cdef _VClock h
+    if qom.object_dynamic_cast(o, b'machine') == NULL:
+        raise TypeError(f'machine must be a machine, not '
+                        f'{qom.object_get_typename(o).decode()}')
+    vc = pyqemu_vclock_attach(<MachineState *>o, &err)
+    if vc == NULL:
+        _raise_error(err)
+    h = _VClock.__new__(_VClock)
+    h._handle = _acquire(<qom.Object *>vc)
+    h._vc = vc
+    return h
+
+
+def _icount_time_horizon():
+    """Test-only: the core guard (INT64_MAX if unset); any thread."""
+    return icount_get_time_horizon()
+
+
+def _virtual_clock_now():
+    """
+    Test-only: QEMU_CLOCK_VIRTUAL now, from any thread without the BQL
+    (as _VClock.now(), for the guard tests that have no _VClock).
+    """
+    _check_alive()
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+
+
+def _icount_set_time_horizon(int64_t horizon_ns):
+    """
+    Test-only (T9): set the core guard without a pyqemu-vclock; needs
+    the BQL, a ready machine and a VM that is not running, and no
+    attached hook.  INT64_MAX clears it.
+    """
+    _check_ready('_icount_set_time_horizon()')
+    if runstate.runstate_is_running():
+        raise RuntimeError('_icount_set_time_horizon() needs a stopped VM')
+    if horizon_ns < 0:
+        raise ValueError('the horizon must be >= 0')
+    if qom.object_resolve_path(b'/machine/pyqemu-vclock', NULL) != NULL:
+        raise RuntimeError('_icount_set_time_horizon(): a pyqemu-vclock '
+                           'owns the guard')
+    icount_set_time_horizon(horizon_ns)
 
 
 def address_space_read(uint64_t addr, Py_ssize_t size):

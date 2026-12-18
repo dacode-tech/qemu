@@ -91,9 +91,11 @@ endforeach
 # pyqemu-board machine class, and the symbol policy exports the
 # pyqemu_board_* functions that the Cython glue calls.  pyqemu-peripheral.c
 # is the generic Python peripheral device type and its MemoryRegion bridge
-# (U27), core code for the same reason.
+# (U27), core code for the same reason.  pyqemu-vclock.c is the
+# per-machine virtual-clock hook for lockstep grant boundaries (U216,
+# virtual-clock-hook.md), core code beside them.
 pyqemu_core_objs = static_library('pyqemu-core-objs',
-  files('pyqemu-board.c', 'pyqemu-peripheral.c') + genh,
+  files('pyqemu-board.c', 'pyqemu-peripheral.c', 'pyqemu-vclock.c') + genh,
   objects: pyqemu_core_objects,
   pic: true,
   build_by_default: false)

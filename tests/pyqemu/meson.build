@@ -200,6 +200,23 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+# The virtual-clock hook (U216, virtual-clock-hook.md): the core guard
+# of QEMU_CLOCK_VIRTUAL under icount (T9) and the C side of the
+# pyqemu-vclock object (T1, T5, T6, attach validation, failures,
+# detach), each machine under -icount shift=3,sleep=off in a fresh
+# child process; run without pytest.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-vclock-' + target, python,
+         args: [files('test_vclock.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
 if pyqemu_import_tests.keys().length() > 1
   foreach first, info : pyqemu_import_tests
     foreach second, other : pyqemu_import_tests
