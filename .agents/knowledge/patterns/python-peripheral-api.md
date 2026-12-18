@@ -5,9 +5,10 @@ Store: `qemu:U26` · Epic: E6 · Wave W14 · Decisions: D4 (signed
 note; section 9 recommendations accepted by the user 2026-12-17
 subject to heavy validation (`qemu:U221`), with findings `U224`-`U233`
 folded into section 10; `qemu:U27` (MemoryRegion bridge), `U28`
-(realize/reset/unrealize) and `U29` (error and GIL boundary) are
-implemented (section 10 implementation notes); `U30` (example and
-test) remains design.
+(realize/reset/unrealize), `U29` (error and GIL boundary) and `U30`
+(example, tests and callback-cost baseline) are implemented (section 10
+implementation notes); `U230` (IRQ path), `U225` (`accepts`) and `D32`
+remain open.
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -30,9 +31,10 @@ the heavy validation findings folded into this note.
 `.agents/decisions.md`. **Proposed** bullets are this note's design;
 section 10 records the 2026-12-17 Q1-Q7 resolutions and the heavy
 validation findings `U224`-`U233`, which are folded into the body.
-The U27 MMIO bridge, the U28 lifecycle and the U29 error/GIL boundary
-and their tests are implemented (section 10 implementation notes); the
-rest of this note is design only.
+The U27 MMIO bridge, the U28 lifecycle, the U29 error/GIL boundary and
+the U30 example, tests and callback-cost baseline are implemented
+(section 10 implementation notes); the remaining pieces (the `U230` IRQ
+path, `U225` `accepts`, `D32`) stay open.
 
 ## 1. Decision baseline and relation to the high-level API
 
@@ -1313,6 +1315,70 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
   (`pyqemu/qemu/_qemu.pyx:77-81`) / `_Construction` P2 comment
   (`pyqemu/qemu/_qemu.pyx:2487-2490`) about the GIL.
 
+### U30 implementation notes (2026-12-18)
+
+`qemu:U30` (commit `227275ac81`, `pyqemu: add U30 peripheral example
+and callback baseline`) adds the runnable example, its fresh-child tests
+and the U233 baseline; no C or extension code changed.
+
+- **Example** (`tests/pyqemu/peripheral_example.py`). A `Counter`
+  `Peripheral` with one 0x10-byte region of 32-bit registers
+  (`:43-91`): `COUNT` at 0x0 and `STEP` at 0x4 (read/write), `TICK` at
+  0x8 (read returns `COUNT`; write adds `STEP` modulo 2**32), any other
+  offset a `PeripheralDecodeError` (`:38-40,74-91`). It runs in a
+  `Machine.local` hook (`:113-133`) with `realize`/`reset`/`unrealize`
+  events, destroys a `temp0` instance inside the hook and creates a
+  replacement on the same name and address (`:121-130`), writes and
+  masks `COUNT`, resets the machine (`:160`), and closes through the
+  context manager (`:133,172`). It uses no `irq_out` (U230 stays open,
+  `:9-10`).
+- **Tests** (`tests/pyqemu/test_peripheral.py`). Two new fresh-child
+  scenarios bring the file to 22 scenarios:
+  `test_example_peripheral` (`:1539-1628`) covers the example's
+  registers, mask, decode error, `Raising` error injection/clamping,
+  destroy/teardown, replacement independence, reset and close;
+  `test_example_script` (`:1629-1660`) runs the example script itself
+  through `run_example_script()` (`:146-160`) and checks its JSON
+  state.
+- **U233 baseline** (`tests/pyqemu/peripheral_bench.py`). A standalone
+  measurement (not a pytest gate) comparing the vCPU-thread Python
+  peripheral MMIO slope and the stock PL011 MMIO slope (`vcpu-python`
+  vs `vcpu-c`) against the same reads from the main thread with the GIL
+  already held (`main-python` vs `main-c`); two access counts give
+  slopes, and the vCPU extra minus the main-thread extra estimates the
+  per-callback `PyThreadState` creation/destruction cost
+  (`:1-40,230-301`). The estimate includes the `noexcept with gil`
+  `PyThreadState` setup/teardown and U29's `bql_locked()`/thread-local
+  callback-depth work in the combined vCPU boundary; they are not
+  isolated separately.
+- **U233 baseline command and result** (main session):
+  `LD_PRELOAD=/usr/lib/gcc/x86_64-linux-gnu/15/libasan.so ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 PYQEMU_PKGDIR=/media/2TB/mouse/qemu/qemu-wt-u30-build/pyqemu /media/2TB/mouse/qemu/qemu-wt-u30-build/pyvenv/bin/python3 tests/pyqemu/peripheral_bench.py --repeat 3`
+  on arm-softmmu (debug, ASan/UBSan, counts `2000,12000`, repeat 3).
+  Median ns/callback: `vcpu_python` 90324.3224, `vcpu_c` 59882.9537,
+  `vcpu_python_extra` 30441.3687, `main_python` 5416.2835, `main_c`
+  2061.3687, `main_python_extra` 3399.1434, `pythreadstate_estimate`
+  27042.2253. This is a debug ASan/UBSan baseline, not
+  release-representative; separate child processes and host noise make
+  individual repeats vary (roughly 25-29 us for the estimate across the
+  three repeats).
+- **U30 verification gates** (main session):
+  `scripts/checkpatch.pl` 0 errors / 1 added-file `MAINTAINERS` prompt
+  (`tests/pyqemu` has no `MAINTAINERS` entry); `ninja -C
+  /media/2TB/mouse/qemu/qemu-wt-u30-build pyqemu-arm-softmmu
+  qemu-system-arm` rc=0; ASan/UBSan pytest
+  `tests/pyqemu/test_peripheral.py` 22 passed; build-tree
+  `./run meson test --suite pyqemu` 10 OK / 0 fail / 1 skip
+  (`pyqemu-link`, exit 77, no protobuf runtime).
+- **Known low review notes (unverified/limitations, follow-up tracked
+  separately):** the benchmark's printed command omits the
+  sanitizer/`PYQEMU_PKGDIR` environment (`:251-252`); the default
+  `--repeat 1` is noisy and `--repeat 0` is not guarded (`:236,255,292`);
+  `vcpu-c` checks only guest status, not the PL011 read value
+  (`:153-154`); and the example header's bare invocation (`:18-19`) needs
+  the ASan preload on sanitizer builds.
+- **Still open/untouched:** U230 (IRQ path, user choice), U225
+  (`accepts` deferred), D32.
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are
@@ -1376,20 +1442,27 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
   or build changes). The note was checked for path existence, line
   citations and internal links against this worktree;
   `git diff --cached --check` is clean.
-- The U27 MMIO bridge, the U28 lifecycle and the U29 error/GIL boundary
-  exist (`pyqemu/peripheral.py`, `pyqemu/qemu/pyqemu-peripheral.c/.h`,
-  `pyqemu/qemu/_qemu.pyx`, `pyqemu/board.py`) and
-  `tests/pyqemu/test_peripheral.py` (20 scenarios under ASan/UBSan and
+- The U27 MMIO bridge, the U28 lifecycle, the U29 error/GIL boundary and
+  the U30 example, tests and callback-cost baseline exist
+  (`pyqemu/peripheral.py`, `pyqemu/qemu/pyqemu-peripheral.c/.h`,
+  `pyqemu/qemu/_qemu.pyx`, `pyqemu/board.py`,
+  `tests/pyqemu/peripheral_example.py`,
+  `tests/pyqemu/peripheral_bench.py`).
+  `tests/pyqemu/test_peripheral.py` (22 scenarios under ASan/UBSan and
   the meson `pyqemu` suite) covers them, except the unrealize after a
-  failure later in `device_set_realized()`. The code commit
+  failure later in `device_set_realized()`. The U29 code commit
   `37477fedec` reported `scripts/checkpatch.pl --no-signoff` 0 errors /
   0 warnings, `ninja pyqemu-arm-softmmu qemu-system-arm` rc=0, ASan/UBSan
   pytest 20 passed, and meson `--suite pyqemu` 10 OK / 0 fail / 1 skip
-  (`pyqemu-link`, no protobuf runtime). U224/U240 were reproduced by
-  the tests' old-order/forced-synchronous checks as reported. The
-  remaining Proposed statements for U30 are design, not a test result.
+  (`pyqemu-link`, no protobuf runtime). The U30 code commit `227275ac81`
+  reported checkpatch 0 errors / 1 added-file `MAINTAINERS` prompt,
+  ninja rc=0, ASan/UBSan pytest 22 passed and the same meson result;
+  U224/U240 were reproduced by the tests' old-order/forced-synchronous
+  checks as reported. The U233 baseline is a debug ASan/UBSan
+  measurement, not release-representative; open items remain U230, U225
+  and D32.
 - Known skipped gates: no unit/qtest/functional/TCG run; the pre-patch
-  base was not built.
+  base was not built; no aarch64 run.
 
 ## References
 
