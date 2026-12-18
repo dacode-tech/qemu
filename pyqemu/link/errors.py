@@ -9,6 +9,7 @@ answers with its code.  `LinkTimeout` is also raised locally when a
 request's deadline expires.  `LinkDown` means the session is over: the
 transport closed, a framing or sequence fault, a heartbeat timeout,
 BYE, or REFUSE; `TlsError` is the `LinkDown` of a failed TLS handshake.
+`LockstepError` reports a failed lockstep run (U47).
 """
 
 from typing import Dict, Optional, Type
@@ -46,6 +47,20 @@ class TlsError(LinkDown):
     before any TLS is a plain `OSError`, as is a listener's connection
     that fails outside TLS (a reset, the handshake timeout).
     """
+
+
+class LockstepError(LinkError):
+    """
+    The lockstep run failed (U47): a declared peer was not claimed in
+    time, a lockstep session went DOWN, a WAITING broke the grant
+    ledger, an event was later than the quantum, or a peer's
+    virtual-clock hook failed.  The coordinator has stopped every peer;
+    ``reason`` says why.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(f'lockstep run failed: {reason}')
+        self.reason = reason
 
 
 class RemoteError(LinkError):

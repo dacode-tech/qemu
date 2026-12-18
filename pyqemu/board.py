@@ -79,6 +79,18 @@ starts from the identical explicit base; `Machine.rtc` and
 timeline; a new machine with the same policy starts it again at
 ``epoch + offset_s``.
 
+Synchronization (U47, D5): ``icount=`` passes a ``-icount`` argument.
+`Machine.spawn` with ``link=`` (a ``pyqemu.link.Coordinator``) and
+``peer_id=`` connects the child to the coordinator over a socketpair
+(its link session runs beside QMP); with a ``clock_synchronized``
+`pyqemu.sync.SyncPolicy` (``sync=``, by default the coordinator's) the
+peer runs in lockstep: the launch is checked first (the peer is
+declared, ``-icount shift=N,sleep=off`` with a fixed N, by default from
+the declared core clock), the child attaches the virtual-clock hook
+before the VM starts, so no instruction runs before the first GRANT,
+and its link DOWN stops the machine.  The policy's ``rtc`` is the
+default ``rtc=``.  See virtual-clock-hook.md section 6.
+
 Devices (U18), inside ``build``: ``Device(typename, **props)`` creates
 an unrealized device of this process's machine, `Machine.attach`
 parents and realizes it (a failed realize is fatal, D26),
@@ -109,6 +121,7 @@ import json
 import os
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -146,10 +159,11 @@ from .process import (
     loaded_extensions,
 )
 from .rtc import RTCPolicy, struct_tm_to_datetime
+from .sync import SyncPolicy, check_icount, icount_shift_for
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
-           'RTCPolicy', 'SpawnedMachine',
+           'RTCPolicy', 'SpawnedMachine', 'SyncPolicy',
            # Python peripherals (U27), from pyqemu.peripheral
            'MAX_REGIONS', 'MEMTX_ACCESS_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ERROR', 'MEMTX_OK', 'AccessSize', 'Attrs', 'Endian',
@@ -160,9 +174,9 @@ __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
 _TARGET = re.compile(r'[a-z0-9_]+$')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
 _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
-_LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc')
+_LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount')
 _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
-                             'shutdown_timeout')
+                             'shutdown_timeout', 'sync', 'link', 'peer_id')
 # Seconds to let a child that failed the QMP connect finish exiting
 # before it is classified as an exit rather than a launch failure.  A
 # child that sent its ready report and then shut down is running
@@ -272,7 +286,14 @@ def _validate_local(module: str, opts: Dict[str, Any],
         raise TypeError(f'rtc must be a pyqemu.rtc.RTCPolicy, not '
                         f'{type(rtc).__name__}')
     args += rtc.qemu_args()
-    return {'datadir': datadir, 'args': args, 'props': props, 'rtc': rtc}
+    icount = opts.get('icount')
+    if icount is not None:
+        if not isinstance(icount, str) or not icount:
+            raise TypeError('icount must be a non-empty str (the -icount '
+                            'argument)')
+        args += ['-icount', icount]
+    return {'datadir': datadir, 'args': args, 'props': props, 'rtc': rtc,
+            'icount': icount}
 
 
 def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> None:
@@ -1233,6 +1254,7 @@ class Machine:
         self._ran = False
         self._thread = threading.get_ident()
         self._rtc: Optional[RTCPolicy] = None
+        self._vclock: Any = None
 
     @property
     def _ext(self) -> Any:
@@ -1281,6 +1303,10 @@ class Machine:
         - rtc: a `pyqemu.rtc.RTCPolicy` (-rtc); default
           ``RTCPolicy()``, the emulated-timeline RTC from the host UTC
           time of this call (U48, D5); `rtc` reports it
+        - icount: the ``-icount`` argument as a non-empty str (U47),
+          passed through unchecked; none by default.  Lockstep needs
+          ``shift=N,sleep=off`` (`pyqemu.sync.check_icount`), which
+          `spawn` checks
 
         If build raises, or a component fails to be instantiated inside
         it (D26, even if build catches the error), the extension's
@@ -1786,11 +1812,49 @@ class Machine:
             raise RuntimeError(f'{what} runs on the thread that built the '
                                f'machine (it holds the BQL)')
 
+    def _attach_vclock(self) -> Any:
+        """
+        Attach the virtual-clock hook (U216) for lockstep, before `run`
+        (Q9: no instruction runs before the first GRANT); the
+        extension's ``_VClock``.  RuntimeError for a second attach, after
+        run(), or when QEMU refuses it (the icount mode).
+        """
+        self._check_thread('lockstep attach')
+        self._check_ready('lockstep attach')
+        if self._vclock is not None:
+            raise RuntimeError('lockstep: the machine already has a '
+                               'virtual-clock hook')
+        if self._ran:
+            raise RuntimeError('lockstep: the virtual-clock hook attaches '
+                               'before run()')
+        try:
+            self._vclock = self._ext._vclock_attach(self.handle)
+        except Exception as exc:
+            raise RuntimeError(f'lockstep: cannot attach the virtual-clock '
+                               f'hook: {exc}') from exc
+        return self._vclock
+
+    def _release_vclock(self) -> None:
+        """Detach and release the hook (BQL; its users have stopped)."""
+        vclock, self._vclock = self._vclock, None
+        if vclock is None or vclock.released:
+            return
+        vclock.detach()
+        try:
+            vclock.release()
+        except RuntimeError as exc:
+            # a post_grant() still in flight: leak the reference rather
+            # than free the object under it
+            print(f'pyqemu: virtual-clock hook not released: {exc}',
+                  file=sys.stderr)
+
     def _teardown(self) -> None:
         global _live  # pylint: disable=global-statement
         self._check_callback()
         if _live is not None and _live() is self:
             _live = None
+        if self._vclock is not None and self._phase != 'closed':
+            self._release_vclock()
         for ref in reversed(self._wrappers):
             wrapper = ref()
             if wrapper is not None:
@@ -1827,6 +1891,20 @@ class Machine:
         - pythonpath: directories prepended to the child's PYTHONPATH
         - launch_timeout: seconds to wait for the construction (30)
         - shutdown_timeout: seconds to wait for the exit on close (30)
+        - link: a ``pyqemu.link.Coordinator`` (of this process) to which
+          the child connects as ``peer_id`` over a socketpair, after
+          its construction and before the VM starts
+        - peer_id: the child's peer id on the link (with link=)
+        - sync: a `pyqemu.sync.SyncPolicy`; default the coordinator's.
+          ``clock_synchronized`` (lockstep) needs link= with a time
+          master of the same policy and a declared peer_id; the child
+          runs under ``-icount shift=N,sleep=off`` (icount= overrides
+          N, see `pyqemu.sync.check_icount`; the default N comes from
+          the core clock the peer was declared with, else the
+          reference frequency), attaches the virtual-clock hook before
+          the VM starts, and stops its machine when its link goes DOWN.
+          Its ``rtc`` is the default rtc=; another rtc= is refused.
+          Everything is checked before the child is launched.
 
         rtc is a `pyqemu.rtc.RTCPolicy` resolved here, in the
         coordinator: the default ``RTCPolicy()`` captures the host UTC
@@ -1890,10 +1968,12 @@ class SpawnedMachine:
                              f'{build!r}')
         _check_opts(opts, _SPAWN_OPTS)
         local = {k: opts[k] for k in _LOCAL_OPTS if k in opts}
+        link = self._check_sync(opts, local)
         # The default datadir is found next to the extension, which only
         # the child imports (through its PYTHONPATH and pythonpath=)
         checked = _validate_local(module, local, resolve_datadir=False)
         self._rtc: RTCPolicy = checked['rtc']
+        self._icount: Optional[str] = checked['icount']
         local.pop('rtc', None)
         build_args = opts.get('build_args') or {}
         if not isinstance(build_args, dict):
@@ -1910,20 +1990,125 @@ class SpawnedMachine:
                 threading.current_thread() is not threading.main_thread():
             raise MachineError('Machine.spawn() runs on the main thread '
                                '(the child exits with the forking thread)')
+        self._shift: Optional[int] = None
+        if self._sync is not None and self._sync.lockstep:
+            self._launch_lockstep(link, local)
         self._qmp: Any = None
         self._proc: Optional[subprocess.Popen] = None  # type: ignore
         self._stderr: Any = None
         self._output: Optional[str] = None
         self._exitcode: Optional[int] = None
+        self._session: Any = None
         # the child rebuilds the policy with this explicit epoch
         rtc_config = self._rtc._config()  # pylint: disable=protected-access
         config = {'target': target, 'build': build, 'build_args': build_args,
                   'opts': local, 'rtc': rtc_config}
-        # JSON check now, not in the child
-        config_json = json.dumps(config)
-        self._start(config_json, pythonpath)
+        link_socks = None
+        if link is not None:
+            # pylint: disable=import-outside-toplevel
+            from .link import schema as link_schema
+            module_pb = link_schema.loaded() or link.pb
+            gendir = os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(module_pb.__file__))))
+            link_socks = socket.socketpair()
+            config['link'] = {
+                'fd': link_socks[1].fileno(), 'peer_id': self._peer_id,
+                'lockstep': self._sync is not None and self._sync.lockstep,
+                'gendir': gendir, 'heartbeat_ms': link.heartbeat_ms,
+                'heartbeat_misses': link.heartbeat_misses,
+                'timeout': self._launch_timeout}
+        try:
+            # JSON check now, not in the child
+            config_json = json.dumps(config)
+            if link_socks is not None:
+                # pylint: disable=import-outside-toplevel
+                from .link import SocketTransport
+                self._session = link.attach(
+                    SocketTransport(link_socks[0], private=True))
+        except BaseException:
+            if link_socks is not None:
+                link_socks[0].close()
+                link_socks[1].close()
+            raise
+        self._start(config_json, pythonpath,
+                    None if link_socks is None else link_socks[1])
 
-    def _start(self, config_json: str, pythonpath: List[str]) -> None:
+    def _check_sync(self, opts: Dict[str, Any],
+                    local: Dict[str, Any]) -> Any:
+        """
+        U47: check sync=, link= and peer_id= before anything is
+        launched, apply the policy's defaults to ``local`` (rtc=, and in
+        lockstep icount=) and register the launch with the time master.
+        Returns the coordinator, or None.
+        """
+        sync = opts.get('sync')
+        link = opts.get('link')
+        peer_id = opts.get('peer_id')
+        if sync is not None and not isinstance(sync, SyncPolicy):
+            raise TypeError(f'sync must be a pyqemu.sync.SyncPolicy, not '
+                            f'{type(sync).__name__}')
+        if link is not None:
+            # pylint: disable=import-outside-toplevel
+            from .link import Coordinator
+            if not isinstance(link, Coordinator):
+                raise TypeError(f'link must be a pyqemu.link.Coordinator, '
+                                f'not {type(link).__name__}')
+            if not isinstance(peer_id, str) or not peer_id:
+                raise ValueError('link= needs peer_id=, the child\'s peer id')
+            if sync is None:
+                sync = link.sync
+            elif link.sync is not None and sync != link.sync:
+                raise ValueError('sync= differs from the policy of the '
+                                 'link coordinator')
+        elif peer_id is not None:
+            raise ValueError('peer_id= needs link=')
+        self._sync: Optional[SyncPolicy] = sync
+        self._peer_id: Optional[str] = peer_id
+        if sync is None:
+            return link
+        rtc = local.get('rtc')
+        if rtc is None:
+            local['rtc'] = sync.rtc
+        elif rtc != sync.rtc:
+            raise ValueError('rtc= differs from the rtc of the sync policy')
+        if not sync.lockstep:
+            return link
+        if link is None:
+            raise ValueError('lockstep (clock_synchronized) needs link=, the '
+                             'pyqemu.link.Coordinator that grants time')
+        master = link._time  # pylint: disable=protected-access
+        if master is None or not master.lockstep:
+            raise ValueError('lockstep: the link coordinator has no '
+                             'clock_synchronized policy (Coordinator(sync=))')
+        master.check_launch(peer_id)
+        icount = local.get('icount')
+        if icount is not None:
+            check_icount(icount)
+        return link
+
+    def _launch_lockstep(self, link: Any, local: Dict[str, Any]) -> None:
+        """
+        U47, once every other option was checked: freeze the time
+        master's composition (`Coordinator.declare` is refused from now
+        on), derive the default ``-icount shift=N,sleep=off`` and record
+        the peer's shift with the master.  Only here, so a spawn refused
+        for an unrelated option freezes nothing.
+        """
+        master = link._time  # pylint: disable=protected-access
+        hz = master.core_hz(self._peer_id)
+        applied = master.freeze()
+        icount = local.get('icount')
+        if icount is None:
+            shift = icount_shift_for(hz or applied['reference_hz'])
+            local['icount'] = f'shift={shift},sleep=off'
+        else:
+            shift = check_icount(icount)
+        master.launch(self._peer_id, shift)
+        self._icount = local['icount']
+        self._shift = shift
+
+    def _start(self, config_json: str, pythonpath: List[str],
+               link_sock: Optional[socket.socket] = None) -> None:
         parent_sock, child_sock = socket.socketpair()
         report_r, report_w = os.pipe()
         # pylint: disable=consider-using-with
@@ -1935,6 +2120,9 @@ class SpawnedMachine:
         if env.get('PYTHONPATH'):
             paths.append(env['PYTHONPATH'])
         env['PYTHONPATH'] = os.pathsep.join(paths)
+        fds = (child_sock.fileno(), report_w)
+        if link_sock is not None:
+            fds += (link_sock.fileno(),)
         try:
             self._proc = subprocess.Popen(
                 [sys.executable, '-c',
@@ -1943,15 +2131,18 @@ class SpawnedMachine:
                  config_json, str(child_sock.fileno()), str(report_w)],
                 env=env, stdin=subprocess.DEVNULL,
                 stdout=self._stderr, stderr=self._stderr,
-                pass_fds=(child_sock.fileno(), report_w))
+                pass_fds=fds)
         except BaseException:
             parent_sock.close()
             self._stderr.close()
             os.close(report_r)
+            self._close_session('launch failed')
             raise
         finally:
             child_sock.close()
             os.close(report_w)
+            if link_sock is not None:
+                link_sock.close()
         try:
             report = self._read_report(report_r)
         except LaunchError as exc:
@@ -1990,7 +2181,23 @@ class SpawnedMachine:
                               f'{self._rtc.argument!r}; child killed',
                               self._exitcode, 'pyqemu.board child',
                               self._output)
+        # lockstep: the shift the attached hook read from QEMU (the
+        # attach itself refused anything but fixed-shift icount with
+        # sleep=off); the -icount text is only the child's argv
+        if report.get('icount_shift') != self._shift:
+            parent_sock.close()
+            self.kill()
+            raise LaunchError(f'the machine child runs icount shift '
+                              f'{report.get("icount_shift")!r}, not '
+                              f'{self._shift!r}; child killed',
+                              self._exitcode, 'pyqemu.board child',
+                              self._output)
         self._connect(parent_sock)
+
+    def _close_session(self, reason: str) -> None:
+        session, self._session = self._session, None
+        if session is not None:
+            session.close(reason)
 
     def _read_report(self, fd: int) -> Optional[Dict[str, Any]]:
         """
@@ -2119,6 +2326,24 @@ class SpawnedMachine:
         """The child's stdout and stderr, once it is reaped."""
         return self._output
 
+    @property
+    def sync(self) -> Optional[SyncPolicy]:
+        """The synchronization policy of the child (U47), or None."""
+        return self._sync
+
+    @property
+    def icount(self) -> Optional[str]:
+        """The ``-icount`` argument the child was launched with, or
+        None.  In lockstep the child's ready report confirms the shift
+        its virtual-clock hook read from QEMU, and the hook's attach
+        refused anything but a fixed shift with sleep=off."""
+        return self._icount
+
+    @property
+    def peer_id(self) -> Optional[str]:
+        """The child's peer id on the link, or None without link=."""
+        return self._peer_id
+
     def qmp(self, command: str, **arguments: Any) -> Any:
         """Run one QMP command; its return value, or CommandError."""
         qmp = self.endpoint
@@ -2163,6 +2388,7 @@ class SpawnedMachine:
             if self._proc.poll() is None:
                 self._proc.kill()
             self._reap(None)
+        self._close_session('child killed')
         return self._exitcode
 
     def _reap(self, timeout: Optional[float]) -> bool:
@@ -2219,18 +2445,147 @@ def _close_qmp(qmp: Any) -> None:
 _CHILD_PHASES = ('setup', 'build')
 
 
+class _ChildLink:
+    """
+    The link session of a pyqemu child (U47; virtual-clock-hook.md
+    section 6): a ``pyqemu.link.PeerLink`` of kind ``qemu`` on
+    ``transport``, in lockstep with the machine's virtual-clock hook,
+    attached here, before the VM starts.  The machine's thread creates
+    it after the construction, calls `start` before `Machine.run` and
+    `finish` after it.
+
+    Lockstep link DOWN (the coordinator failed or ended the run, or this
+    side's hook failed) stops the machine: the DOWN hook sends this
+    process SIGTERM, which QEMU turns into a shutdown request, unless
+    the run already returned.  Without lockstep a DOWN only detaches
+    (advisory).  ``ports`` are link ports whose handlers run on the
+    link thread; they must not call QEMU (the G3 port service of
+    Python peripherals is E6 work).
+    """
+
+    def __init__(self, machine: Machine, transport: Any, peer_id: str,
+                 lockstep: bool, ports: Sequence[Any] = (),
+                 heartbeat_ms: Optional[int] = None,
+                 heartbeat_misses: Optional[int] = None):
+        # pylint: disable=import-outside-toplevel,too-many-arguments
+        from .link import PeerLink
+        self.machine = machine
+        self._lock = threading.Lock()
+        self._armed = False
+        self._finished = False
+        self.stop_reason: Optional[str] = None
+        self.vclock = machine._attach_vclock() if lockstep else None
+        extra: Dict[str, Any] = {}
+        if heartbeat_ms is not None:
+            extra['heartbeat_ms'] = heartbeat_ms
+        if heartbeat_misses is not None:
+            extra['heartbeat_misses'] = heartbeat_misses
+        try:
+            self.peer = PeerLink(transport, peer_id, ports, kind='qemu',
+                                 vclock=self.vclock, on_down=self._on_down,
+                                 **extra)
+        except BaseException:
+            transport.close()
+            machine._release_vclock()
+            self.vclock = None
+            raise
+
+    def start(self, timeout: float) -> None:
+        """
+        The handshake; raises as ``PeerLink.start``, and ``LinkDown``
+        when the session went DOWN between the handshake and the arming
+        of the stop (a BYE right after WELCOME, a CLAIM the hook could
+        not answer): a lockstep child must never report ready on a lost
+        link, as its run would park at the claim horizon for good.
+        """
+        # pylint: disable=import-outside-toplevel
+        from .link import LinkDown
+        try:
+            self.peer.start(timeout)
+        except BaseException:
+            self.finish()
+            raise
+        with self._lock:
+            # DOWN sets is_down before it runs the DOWN hooks, and the
+            # hook takes this lock: either the DOWN is visible here, or
+            # its hook runs after the arming and stops the machine
+            lost = self.vclock is not None and self.peer.is_down
+            self._armed = not self._finished and not lost
+        if lost:
+            reason = self.peer.down_reason
+            self.stop_reason = reason
+            self.finish()
+            raise LinkDown(f'lockstep: link DOWN before the run: {reason}')
+
+    def _on_down(self, reason: str) -> None:
+        if self.vclock is None:
+            return      # advisory: the run continues
+        with self._lock:
+            if not self._armed or self._finished:
+                return
+            self._armed = False
+            self.stop_reason = reason
+            print(f'pyqemu: lockstep link DOWN, stopping the machine: '
+                  f'{reason}', file=sys.stderr, flush=True)
+            # QEMU's handler requests the shutdown (os_setup_signal_
+            # handling).  The run may have returned already (finish()
+            # disarms only once it is called), but finish() comes before
+            # Machine.close() and its qemu_cleanup(), and it takes this
+            # lock first: the request reaches a live QEMU and is moot
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def finish(self) -> None:
+        """
+        After the run, on the machine's thread (BQL): detach the hook,
+        which wakes and ends the time thread, end the session (BYE) and
+        join its threads, then release the hook.  Idempotent.
+        """
+        # pylint: disable=import-outside-toplevel
+        from .link import LinkDown
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+        if self.vclock is not None:
+            self.vclock.detach()
+        if not self.peer.is_down:
+            try:
+                self.peer.bye('machine stopped')
+            except LinkDown:
+                pass
+        self.peer.close('machine stopped')
+        if self.vclock is not None:
+            self.vclock = None
+            self.machine._release_vclock()
+
+
 def _child_main(argv: List[str]) -> int:
     """
     The spawned child: import build, construct the machine with a QMP
-    monitor on the inherited socket, report, run until quit, close.
+    monitor on the inherited socket, connect the link if configured,
+    report, run until quit, close.
     """
+    # pylint: disable=too-many-locals
     config = json.loads(argv[0])
     qmp_fd, report_fd = int(argv[1]), int(argv[2])
+    link_cfg = config.get('link')
     called = []
+    child_link: Optional[_ChildLink] = None
 
     def build(m: Machine) -> None:
         called.append(True)
         func(m, **build_args)
+
+    def fail(exc: BaseException, phase: str) -> int:
+        cause = exc.__cause__
+        report.write(json.dumps({
+            'status': 'error',
+            'phase': phase,
+            'type': type(exc).__name__,
+            'message': str(exc),
+            'cause': None if cause is None else type(cause).__name__,
+        }) + '\n')
+        return 1
 
     with os.fdopen(report_fd, 'w') as report:
         try:
@@ -2247,19 +2602,33 @@ def _child_main(argv: List[str]) -> int:
             machine = Machine._local(  # pylint: disable=protected-access
                 config['target'], build, opts, args)
         except BaseException as exc:  # pylint: disable=broad-except
-            cause = exc.__cause__
-            report.write(json.dumps({
-                'status': 'error',
-                'phase': 'build' if called else 'setup',
-                'type': type(exc).__name__,
-                'message': str(exc),
-                'cause': None if cause is None else type(cause).__name__,
-            }) + '\n')
-            return 1
+            return fail(exc, 'build' if called else 'setup')
+        if link_cfg is not None:
+            # the link is launch configuration: a failure is "setup"
+            try:
+                # pylint: disable=import-outside-toplevel
+                from .link import SocketTransport, load_schema
+                load_schema(link_cfg['gendir'])
+                sock = socket.socket(fileno=link_cfg['fd'])
+                child_link = _ChildLink(
+                    machine, SocketTransport(sock, private=True),
+                    link_cfg['peer_id'], link_cfg['lockstep'],
+                    heartbeat_ms=link_cfg['heartbeat_ms'],
+                    heartbeat_misses=link_cfg['heartbeat_misses'])
+                child_link.start(link_cfg['timeout'])
+            except BaseException as exc:  # pylint: disable=broad-except
+                machine.close()
+                return fail(exc, 'setup')
+        shift = None
+        if child_link is not None and child_link.vclock is not None:
+            shift = child_link.vclock.snapshot()['shift']
         report.write(json.dumps({'status': 'ready',
-                                 'rtc': machine.rtc.argument}) + '\n')
+                                 'rtc': machine.rtc.argument,
+                                 'icount_shift': shift}) + '\n')
     try:
         status = machine.run()
     finally:
+        if child_link is not None:
+            child_link.finish()
         machine.close()
     return status

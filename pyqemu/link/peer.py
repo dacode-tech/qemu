@@ -26,9 +26,22 @@ on the same link.  A request handler answers ERROR by raising a
 at that boundary and answered with ``ERR_INTERNAL``, so no Python
 exception leaves the link thread.
 
-Time sync messages (CLAIM, GRANT, WAITING, CLOCK) are part of the
-schema but not of this implementation (U45/U47): this peer does not
-advertise ``time.lockstep`` and drops them.
+Time (U47, virtual-clock-hook.md section 6): a peer built with a
+virtual-clock hook (``vclock=``, the ``_VClock`` of a pyqemu child, or
+any object with its ``post_grant``, ``snapshot``, ``now``, ``wake_fd``
+and ``wake_clear`` methods) offers ``time.lockstep`` and fails `start`
+unless the coordinator negotiates it.  Its time adapter stamps frames
+with ``vclock.now()``, holds WAITING back until the coordinator's CLAIM,
+then answers CLAIM with one WAITING at the latest completed park (the
+virtual time at attach on a fresh start), maps each GRANT to
+``post_grant`` and announces each new park as WAITING from its own
+thread (``link-<id>-time``), which blocks on the hook's wake fd.  It
+counts the lateness of received port events against its virtual time
+and reports it in a CLOCK before the next WAITING.  A GRANT before
+CLAIM, a GRANT of 0, a refused grant or a failed hook ends the session
+(BYE with the reason): lockstep failures are fatal to the run.  A peer
+without a hook drops the time messages and never offers
+``time.lockstep``.
 
 Liveness (U38): once WELCOMEd, the peer PINGs the coordinator every
 ``heartbeat_ms`` and goes DOWN when no frame of any kind has arrived
@@ -42,6 +55,7 @@ the old session had in flight.
 import dataclasses
 import logging
 import random
+import select
 import ssl
 import threading
 import time
@@ -111,6 +125,206 @@ class Port:
         return DIRECTIONS[self.direction]
 
 
+_EVENT_TYPES = ('MSG_GPIO_LEVEL', 'MSG_IRQ', 'MSG_STREAM_DATA')
+# How often the time thread rechecks the session while the hook is
+# quiet; the wake fd wakes it for every state change.
+_TIME_POLL_S = 0.1
+
+
+def _wait_readable(fd: int, timeout: float) -> None:
+    """Block until ``fd`` is readable or ``timeout`` passes (any fd
+    number, as transport.py's waits)."""
+    if hasattr(select, 'poll'):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        poller.poll(int(timeout * 1000))
+    else:   # pragma: no cover  (no poll: Windows)
+        select.select([fd], [], [], timeout)
+
+
+class _TimeAdapter:
+    """
+    The peer side of lockstep (virtual-clock-hook.md section 6): CLAIM,
+    GRANT and WAITING over a virtual-clock hook.  The reader thread
+    calls `claim`, `grant` and `event`; `run` is the time thread.
+    ``_lock`` orders every WAITING and CLOCK this side sends and guards
+    the counters; it is never held across a call that waits for the
+    other end (sends are synchronous writes, released by DOWN).
+    """
+
+    # pylint: disable=too-many-instance-attributes
+
+    @staticmethod
+    def check(vclock: Any) -> None:
+        """TypeError unless ``vclock`` has the hook's methods."""
+        for method in ('post_grant', 'snapshot', 'now', 'wake_fd',
+                       'wake_clear'):
+            if not callable(getattr(vclock, method, None)):
+                raise TypeError(f'vclock has no {method}()')
+
+    def __init__(self, peer: 'PeerLink', vclock: Any):
+        self.check(vclock)
+        self.peer = peer
+        self.vc = vclock
+        self._lock = threading.Lock()
+        self.claimed = False
+        self.announced: Optional[Tuple[int, int]] = None  # (vtime, grants)
+        self.grants_received = 0
+        self.grant_ledger_ns = 0
+        self.waiting_sent = 0
+        self.clock_sent = 0
+        self.events = 0
+        self.events_late = 0
+        self.max_lateness_ns = 0
+        self.failure: Optional[str] = None
+        self._reported = (0, 0, 0)
+        self.thread = threading.Thread(target=self.run, daemon=True,
+                                       name=f'link-{peer.name}-time')
+
+    # -- reader thread ----------------------------------------------------
+
+    def claim(self) -> None:
+        """CLAIM: announce the latest completed park (or the attach
+        instant, which is the horizon until the first GRANT)."""
+        with self._lock:
+            if self.claimed:
+                self.peer.stats['time_dropped'] += 1
+                return
+            snap = self.vc.snapshot()
+            if snap['state'] in ('failed', 'detached'):
+                self._fail(f'claimed with the hook {snap["state"]}: '
+                           f'{snap["fail_reason"]}')
+            self.claimed = True
+            if snap['waits']:
+                key = (snap['wait_vtime_ns'], snap['wait_grants'])
+            else:
+                key = (snap['claim_vtime_ns'], snap['grants'])
+            self._announce(key)
+
+    def grant(self, advance_ns: int) -> None:
+        """GRANT: post it to the hook (in arrival order)."""
+        with self._lock:
+            if not self.claimed:
+                self._fail('GRANT before CLAIM')
+            if advance_ns <= 0:
+                self._fail('GRANT of 0 ns')
+            if not self.vc.post_grant(advance_ns):
+                snap = self.vc.snapshot()
+                if snap['state'] == 'detached':
+                    self.peer.stats['time_dropped'] += 1
+                    return
+                self._fail(f'grant of {advance_ns} ns refused by the hook '
+                           f'({snap["state"]}: {snap["fail_reason"]})')
+            self.grants_received += 1
+            self.grant_ledger_ns += advance_ns
+
+    def event(self, vtime_ns: int) -> None:
+        """A received port event stamped ``vtime_ns``: count lateness
+        against this side's virtual time (a lower bound while running)."""
+        lateness = self.vc.now() - vtime_ns
+        with self._lock:
+            self.events += 1
+            if lateness > 0:
+                self.events_late += 1
+                self.max_lateness_ns = max(self.max_lateness_ns, lateness)
+
+    def _fail(self, reason: str) -> None:
+        """A lockstep fault on the reader thread: BYE, then DOWN."""
+        reason = f'lockstep: {reason}'
+        self.failure = self.failure or reason
+        self._bye(reason)
+        raise LinkDown(reason)
+
+    def _bye(self, reason: str) -> None:
+        env = wire.make(self.peer.pb, 'MSG_BYE', vtime_ns=self.peer.clock())
+        env.bye.reason = wire.detail(reason)
+        try:
+            self.peer.send(env)
+        except LinkDown:
+            pass
+
+    # -- sends (under _lock) ---------------------------------------------
+
+    def _announce(self, key: Tuple[int, int]) -> None:
+        if key == self.announced:
+            return
+        pb = self.peer.pb
+        counters = (self.events_late, self.max_lateness_ns,
+                    self.peer.stats['dropped'])
+        if counters != self._reported:
+            clock = wire.make(pb, 'MSG_CLOCK', vtime_ns=key[0])
+            clock.clock.events_late = counters[0]
+            clock.clock.max_lateness_ns = counters[1]
+            clock.clock.events_dropped = counters[2]
+            self.peer.send(clock)
+            self._reported = counters
+            self.clock_sent += 1
+        env = wire.make(pb, 'MSG_WAITING', vtime_ns=key[0])
+        env.waiting.vtime_ns = key[0]
+        self.peer.send(env)
+        self.announced = key
+        self.waiting_sent += 1
+
+    # -- the time thread --------------------------------------------------
+
+    def run(self) -> None:
+        peer = self.peer
+        try:
+            fd = self.vc.wake_fd()
+            while not peer.is_down:
+                _wait_readable(fd, _TIME_POLL_S)
+                self.vc.wake_clear()
+                snap = self.vc.snapshot()
+                if snap['state'] == 'detached':
+                    return
+                if snap['state'] == 'failed':
+                    reason = (f'lockstep: virtual-clock hook failed: '
+                              f'{snap["fail_reason"]}')
+                    self.failure = self.failure or reason
+                    peer.bye(reason)
+                    return
+                with self._lock:
+                    if self.claimed and snap['state'] == 'waiting' and \
+                       snap['waits'] and \
+                       snap['wait_grants'] == self.grants_received:
+                        self._announce((snap['wait_vtime_ns'],
+                                        snap['wait_grants']))
+        except LinkDown:
+            return
+        except Exception as exc:  # pylint: disable=broad-except
+            LOG.exception('%s: time thread failed', peer.name)
+            peer.close(f'lockstep: time thread failed: {exc!r}')
+
+    def status(self) -> Dict[str, Any]:
+        snap = self.vc.snapshot()
+        with self._lock:
+            return {
+                'claimed': self.claimed,
+                'quantum_ns': self.peer.quantum_ns,
+                'state': snap['state'],
+                'waiting': snap['state'] == 'waiting',
+                'grants_received': self.grants_received,
+                'grant_ledger_ns': self.grant_ledger_ns,
+                'grants_applied': snap['grants'],
+                'applied_ledger_ns': snap['ledger_ns'],
+                'virtual_ns': self.vc.now(),
+                'claim_vtime_ns': snap['claim_vtime_ns'],
+                'horizon_ns': snap['horizon_ns'],
+                'wait_vtime_ns': snap['wait_vtime_ns'],
+                'waits': snap['waits'],
+                'parks': snap['parks'],
+                'shift': snap['shift'],
+                'waiting_sent': self.waiting_sent,
+                'clock_sent': self.clock_sent,
+                'events': self.events,
+                'events_late': self.events_late,
+                'max_lateness_ns': self.max_lateness_ns,
+                'events_dropped': self.peer.stats['dropped'],
+                'fail_reason': snap['fail_reason'],
+                'failure': self.failure,
+            }
+
+
 class PeerLink(Endpoint):
     """
     A peer's session with the coordinator.
@@ -131,7 +345,13 @@ class PeerLink(Endpoint):
     :param heartbeat_ms: PING interval once up; 0 disables the heartbeat.
     :param heartbeat_misses: intervals without any received frame
         before the session goes DOWN.
+    :param vclock: a virtual-clock hook: the peer takes part in lockstep
+        (see the module docstring); its ``now`` is the default clock.
+    :param on_down: called as ``on_down(reason)`` when the session goes
+        DOWN, on the thread that saw it.
     """
+
+    # pylint: disable=too-many-instance-attributes
 
     def __init__(self, transport: Transport, peer_id: str,
                  ports: Iterable[Port] = (), *, kind: str = 'python',
@@ -142,12 +362,30 @@ class PeerLink(Endpoint):
                  default_deadline_ms: int = DEFAULT_DEADLINE_MS,
                  clock: Optional[Callable[[], int]] = None,
                  heartbeat_ms: int = DEFAULT_HEARTBEAT_MS,
-                 heartbeat_misses: int = DEFAULT_HEARTBEAT_MISSES):
+                 heartbeat_misses: int = DEFAULT_HEARTBEAT_MISSES,
+                 vclock: Any = None,
+                 on_down: Optional[Callable[[str], None]] = None):
+        # pylint: disable=too-many-locals
+        if vclock is not None:
+            _TimeAdapter.check(vclock)
+            if clock is None:
+                clock = vclock.now
         super().__init__(pb or schema.load(), transport, peer_id,
                          default_deadline_ms, clock,
                          heartbeat_ms=heartbeat_ms,
                          heartbeat_misses=heartbeat_misses)
         self.peer_id = peer_id
+        self._time: Optional[_TimeAdapter] = None
+        if vclock is not None:
+            if caps is not None and 'time.lockstep' not in caps:
+                raise ValueError('a peer with a vclock offers time.lockstep')
+            self._time = _TimeAdapter(self, vclock)
+            self._threads.append(self._time.thread)
+            if caps is None:
+                caps = dict(wire.CAPS, **wire.TIME_CAPS)
+        if on_down is not None:
+            self._down_hooks.append(on_down)
+        self.quantum_ns = 0
         self._config: Dict[str, Any] = {
             'kind': kind, 'caps': caps, 'major': major, 'minor': minor,
             'default_deadline_ms': default_deadline_ms, 'clock': clock,
@@ -233,6 +471,9 @@ class PeerLink(Endpoint):
         """
         if not self.is_down:
             raise LinkError(f'{self.name}: session still up; close it first')
+        if self._time is not None:
+            raise LinkError(f'{self.name}: a lockstep session does not '
+                            f'reconnect; its run failed at DOWN')
         new = PeerLink(transport, self.peer_id, self.ports.values(),
                        auth=self._auth if auth is None else auth,
                        pb=self.pb, **self._config)
@@ -369,8 +610,9 @@ class PeerLink(Endpoint):
                 self._fail(env, *fault)
             elif name in wire.RESPONSES:
                 self._complete(env, payload)
-            elif name in wire.TYPE_CAP and name not in (
-                    'MSG_CLAIM', 'MSG_GRANT', 'MSG_WAITING'):
+            elif name in wire.TIME_TYPES:
+                self._time_message(name, env)
+            elif name in wire.TYPE_CAP:
                 self._serve(name, env, payload)
             else:
                 self._fail(env, 'ERR_UNSUPPORTED', f'{name} not served')
@@ -407,13 +649,47 @@ class PeerLink(Endpoint):
                                f'{binding.id} is invalid')
             bound[port.name] = binding.id
             by_id[binding.id] = port
+        if self._time is not None and 'time.lockstep' not in caps:
+            raise LinkDown('lockstep: the coordinator did not negotiate '
+                           'time.lockstep')
         self.version = (welcome.major, welcome.minor)
         self.session_id = welcome.session_id
+        self.quantum_ns = welcome.quantum_ns
         self.caps = caps
         self.bound = bound
         self._by_id = by_id
         self._arm()
         self._welcome.set()
+
+    def _time_message(self, name: str, env: Any) -> None:
+        adapter = self._time
+        if adapter is None or 'time.lockstep' not in self.caps or \
+           name not in ('MSG_CLAIM', 'MSG_GRANT'):
+            # a peer without a hook, or WAITING/CLOCK, which only the
+            # coordinator receives
+            self.stats['time_dropped'] += 1
+            return
+        if name == 'MSG_CLAIM':
+            adapter.claim()
+        else:
+            adapter.grant(env.grant.advance_ns)
+
+    def time_status(self) -> Optional[Dict[str, Any]]:
+        """
+        The lockstep state of this side (U47; synchronization-design.md
+        section 6), or None without a vclock: ``claimed``,
+        ``quantum_ns`` (from WELCOME), the hook's ``state``, ``waiting``,
+        ``grants_received``/``grant_ledger_ns`` (posted to the hook) and
+        ``grants_applied``/``applied_ledger_ns`` (applied by it),
+        ``virtual_ns``, ``claim_vtime_ns``, ``horizon_ns``,
+        ``wait_vtime_ns``, ``waits`` and ``parks`` (distinct and all
+        completed parks), ``shift``, ``waiting_sent``, ``clock_sent``,
+        the received-event counters ``events``, ``events_late``,
+        ``max_lateness_ns`` and ``events_dropped``, the hook's
+        ``fail_reason`` and the adapter's ``failure`` (why it ended the
+        session), or None.
+        """
+        return None if self._time is None else self._time.status()
 
     def _pong(self, env: Any) -> None:
         rsp = wire.make(self.pb, 'MSG_PONG', corr_id=env.corr_id,
@@ -442,6 +718,8 @@ class PeerLink(Endpoint):
             self._fail(env, 'ERR_UNSUPPORTED',
                        f'{name} on {port.direction} {port.kind} port')
             return
+        if self._time is not None and name in _EVENT_TYPES:
+            self._time.event(env.vtime_ns)
         # Every exception of the handler stops here and becomes an
         # answer; only this session's own send can take it DOWN.  A
         # LinkDown from the handler is another session's (a nested

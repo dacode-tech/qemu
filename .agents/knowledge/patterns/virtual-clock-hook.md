@@ -10,7 +10,8 @@ including the recommended options of section 10; Q8 (a) confirmed on
 2026-12-18. No C or Python code is written by this task; `qemu:U216`
 and U47 implement against this note, with the section 10
 recommendations as their baseline. `qemu:U216` is implemented
-(section 12); U47 is not.
+(section 12); U47 is implemented against it (section 13; staged; its
+decisions D34-D36 signed 2026-12-18).
 
 Markers used below:
 
@@ -37,21 +38,22 @@ and wakes on the next GRANT.
   sends `WAITING{vtime_ns}` and still serves port requests at the
   instant it stands at
   (`.agents/knowledge/patterns/interconnect-protocol.md:263-272`,
-  `.agents/knowledge/patterns/synchronization-design.md:121-129`).
+  `.agents/knowledge/patterns/synchronization-design.md:129-137`).
 - **O** The wire bodies are `Claim {}`, `Grant { advance_ns }` and
-  `Waiting { vtime_ns }` (`pyqemu/link/link.proto:247-255`); U37 does
-  not advertise `time.lockstep` and drops the time messages
+  `Waiting { vtime_ns }` (`pyqemu/link/link.proto:253-261`).
+  Historical (U37/U38, at base `fe39885590`): the link did not
+  advertise `time.lockstep` and dropped the time messages
   (`pyqemu/link/wire.py:110-118`, `pyqemu/link/peer.py:29-31`,
-  `:320-324`).
+  `:372-373`); U47 implements them (section 13).
 - **O** U45 requires the hook to be per machine/process, not to hold
   the BQL while WAITING, to cover or disable icount idle warp, and to
   be reviewed before code
-  (`.agents/knowledge/patterns/synchronization-design.md:507-527`,
-  Q10 at `:620-621`).
+  (`.agents/knowledge/patterns/synchronization-design.md:548-572`,
+  Q10 at `:761-765`).
 - **O** In lockstep, skew is a correctness invariant: no peer may
   advance virtual time beyond its grant ledger
-  (`.agents/knowledge/patterns/synchronization-design.md:394-400`,
-  `:585-586`).
+  (`.agents/knowledge/patterns/synchronization-design.md:422-428`,
+  `:630-631`).
 
 ## 2. Observed constraints
 
@@ -242,26 +244,26 @@ and wakes on the next GRANT.
   crosses a C callback (`.agents/decisions.md:144-154`).
 - **O** `_run_main_loop()` calls `vm_start()`, releases the GIL by hand
   around `qemu_main_loop()`, then stops the VM in run state shutdown;
-  lock order is BQL then GIL (`pyqemu/qemu/_qemu.pyx:1468-1493`,
-  `:1472-1474`). No extension call releases the GIL otherwise
-  (`pyqemu/qemu/_qemu.pyx:77-85`). The spawned child builds its QEMU
+  lock order is BQL then GIL (`pyqemu/qemu/_qemu.pyx:1689-1726`,
+  `:1711-1720`). Only `_VClock.post_grant()` (U216) releases it too
+  (`pyqemu/qemu/_qemu.pyx:77-80`). The spawned child builds its QEMU
   arguments in `_child_main` and runs `Machine.run()`
-  (`pyqemu/board.py:1793-1832`, `:1367-1379`); its `.endpoint` is QMP
-  only (`pyqemu/board.py:1678-1682`).
+  (`pyqemu/board.py:2562-2634`, `:1776-1789`); its `.endpoint` is QMP
+  only (`pyqemu/board.py:2290-2292`).
 - **O** A link session reads frames on its own Python thread
-  (`pyqemu/link/endpoint.py:73-74`, `:127-161`); port handlers run on
-  that thread (`pyqemu/link/peer.py:22-27`). Main-loop integration of
+  (`pyqemu/link/endpoint.py:131-132`, `:241-283`); port handlers run on
+  that thread (`pyqemu/link/peer.py:23-27`). Main-loop integration of
   G3 port service is E6/U37 work
   (`.agents/knowledge/patterns/interconnect-protocol.md:323-325`).
 - **O** The fork's private C lives in the shared core next to the
   `pyqemu-board` machine, whose per-machine state hangs off the
   machine object (`pyqemu/qemu/pyqemu-board.h:1-9`,
-  `pyqemu/qemu/pyqemu-board.c:35-42`).
+  `pyqemu/qemu/pyqemu-board.c:37-46`).
 
 ### 2.7 Finding that revises U45 section 3.4
 
 U45 left open whether the first lockstep slice supports icount at all
-(`.agents/knowledge/patterns/synchronization-design.md:235-237`). The
+(`.agents/knowledge/patterns/synchronization-design.md:247-252`). The
 observations above point the other way: without icount the virtual
 clock is host-paced and execution is not bounded by virtual deadlines
 (2.3), so a grant boundary is only detected late. Without an added
@@ -394,7 +396,7 @@ Park completion, only in `park_bh` with now ≥ horizon after
 4. Set `wake`.
 
 - **P** Attach happens before `vm_start()` in `_run_main_loop`
-  (`pyqemu/qemu/_qemu.pyx:1484`): the first resume hits a boundary due
+  (`pyqemu/qemu/_qemu.pyx:1722`): the first resume hits a boundary due
   at once, so no instruction runs before the first GRANT (Q9). The
   resulting first park happens before the coordinator's CLAIM;
   section 6 says how the adapter holds that WAITING back.
@@ -502,7 +504,7 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
 
 - **P** Contract change, stated explicitly: today every extension
   call holds the GIL throughout, none releases it, and each checks the
-  BQL rules (`pyqemu/qemu/_qemu.pyx:77-99`). `post_grant`,
+  BQL rules (`pyqemu/qemu/_qemu.pyx:77-101`). `post_grant`,
   `snapshot`, `now` and `wake_fd` would be the first extension calls
   that run on a non-main thread without the BQL; `post_grant` also
   runs with the GIL released (`nogil`). U216/U47 must amend the
@@ -523,7 +525,7 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
   (uint64_t)(INT64_MAX - 1) - (uint64_t)horizon_ns` before adding
   (the subtraction cannot wrap, given that range), and only then
   computes `horizon_ns += (int64_t)advance_ns`. No BQL is taken on the link
-  thread, so the BQL→GIL order of `pyqemu/qemu/_qemu.pyx:1472-1474`
+  thread, so the BQL→GIL order of `pyqemu/qemu/_qemu.pyx:1711-1720`
   cannot invert. `apply_bh` takes the BQL. If the state is `DETACHED`
   or `FAILED` it discards the queue; otherwise it drains the queue
   under `pending_lock` into a local list and applies the grants in
@@ -536,7 +538,7 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
   thread.
 - **P** Stamping: `pyqemu_vclock_now` serves `Envelope.vtime_ns` and
   replaces the `lambda: 0` clock of the endpoint
-  (`pyqemu/link/endpoint.py:61`). It reads the icount clock under the
+  (`pyqemu/link/endpoint.py:112`). It reads the icount clock under the
   seqlock (`accel/tcg/icount-common.c:141-154`). Off the vCPU thread
   `current_cpu` is NULL, so in-flight instructions are not added
   (`:107-118`). While RUNNING the value therefore lags by up to the
@@ -557,8 +559,8 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
   QOM reference through an `ObjectHandle`, following the extension's
   handle rule (`pyqemu/qemu/_qemu.pyx:34-51`). `Machine.close()`
   releases it, as it does the machine handle
-  (`pyqemu/board.py:1412-1414`). Machines are never freed during the
-  process (`pyqemu/qemu/pyqemu-board.h:26-31`), so `post_grant` from a
+  (`pyqemu/board.py:1793-1797`). Machines are never freed during the
+  process (`pyqemu/qemu/pyqemu-board.h:26-29`), so `post_grant` from a
   link thread racing teardown hits a live object; after `detach` it
   returns false.
 - **P** Teardown order:
@@ -594,7 +596,7 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
 
 - **P** `clock_synchronized` requires `-icount shift=N,sleep=off`
   with fixed `0 <= N <= 10` (Q1; U45 Q7,
-  `.agents/knowledge/patterns/synchronization-design.md:614-615`).
+  `.agents/knowledge/patterns/synchronization-design.md:745-748`).
   The launcher validates the arguments before spawning. `attach`
   re-checks `icount_enabled() == ICOUNT_PRECISE`
   (`include/exec/icount.h:19-27`) and the sleep mode; this needs a
@@ -611,7 +613,7 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
   frequency by up to a factor of √2. N is independent of U45's
   `reference_hz` (U45 section 4, Q2): grants are equal virtual ns for
   every peer, and `reference_hz` only converts `quantum_cycles` to ns
-  (`.agents/knowledge/patterns/synchronization-design.md:254-272`).
+  (`.agents/knowledge/patterns/synchronization-design.md:269-283`).
 - **P** `shift=auto` is rejected (U45 Q7). QEMU does *not* refuse
   `shift=auto,sleep=off` (2.4, section 11), so pyqemu rejects it
   itself at launch, and again at attach by checking `ICOUNT_PRECISE`.
@@ -656,17 +658,17 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
 
 ## 6. Python integration sketch (U47, not this task)
 
-- **P** Launch: `_child_main` (`pyqemu/board.py:1793-1832`) appends the
+- **P** Launch: `_child_main` (`pyqemu/board.py:2562-2634`) appends the
   validated `-icount shift=N,sleep=off` and receives the link fd;
   attach happens in construction, before `run()`.
 - **P** Peer side: a time adapter on `PeerLink` advertises
-  `time.lockstep` and replaces the drop in
-  `pyqemu/link/peer.py:320-324`. Because attach before start parks the
-  peer before any CLAIM (3.3), the adapter suppresses WAITING until it
-  has received CLAIM. On CLAIM it sends one WAITING carrying the
-  latest completed park (`claim_vtime` on a fresh start). After that
-  it maps GRANT to `post_grant` and each new `waits` value to WAITING.
-  The alternative, attaching only on CLAIM, is Q9.
+  `time.lockstep` and replaces the drop of U37 (historical, at base
+  `fe39885590`: `pyqemu/link/peer.py:372-373`). Because attach before
+  start parks the peer before any CLAIM (3.3), the adapter suppresses
+  WAITING until it has received CLAIM. On CLAIM it sends one WAITING
+  carrying the latest completed park (`claim_vtime` on a fresh start).
+  After that it maps GRANT to `post_grant` and each new `waits` value
+  to WAITING. The alternative, attaching only on CLAIM, is Q9.
 - **P** Status for U45 section 6 and U49: `snapshot()` exposes
   `waiting`, `grants_received`, `grant_ledger_ns`, `virtual_ns` and
   the park count; the coordinator keeps the barrier latency.
@@ -680,7 +682,7 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
   as `overflowed` under `pending_lock`. `FAILED`
   leaves the vCPUs paused and wakes Python, which reports to the
   coordinator. Per U45, a lockstep invariant failure fails the run
-  (`.agents/knowledge/patterns/synchronization-design.md:394-400`).
+  (`.agents/knowledge/patterns/synchronization-design.md:422-428`).
 - **P** Link DOWN while WAITING is handled by the coordinator (fatal,
   stop every peer:
   `.agents/knowledge/patterns/interconnect-protocol.md:352`); the hook
@@ -739,7 +741,7 @@ decision.
 1. **Q1 — icount requirement.** Recommended: lockstep requires
    `-icount shift=N,sleep=off`, fixed shift chosen per peer (section
    4), single-threaded TCG. This refines U45 Q7
-   (`.agents/knowledge/patterns/synchronization-design.md:614-615`)
+   (`.agents/knowledge/patterns/synchronization-design.md:745-748`)
    and revises U45 section 3.4. Alternatives: also accept `sleep=on`
    with a grant-driven warp patch; a host-paced lockstep without
    icount (clock clamp plus offset rewind; holds the ledger but
@@ -1004,6 +1006,168 @@ Build tree `qemu-wt-u216-build`: ASan+UBSan arm-softmmu,
   tests (no asset cache), pytest (not in this venv); T2, T3 port
   service, T7 launcher validation and T8 link DOWN are U47's.
 
+## 13. U47 implementation record
+
+Implemented 2026-12-18 in worktree `qemu-wt-u47`, branch `qemu/u47`,
+base `fe39885590`, staged and not committed.  Python only: no C, QAPI,
+CLI or QOM change, no change to the U216 hook or the wire schema.  The
+policy side (SyncPolicy, time master, public spelling, numbers) is
+[`synchronization-design`](synchronization-design.md) section 13.
+
+### 13.1 What landed (section 6 sketch)
+
+- Launch (`pyqemu/board.py`): `Machine.spawn(..., link=, peer_id=,
+  sync=, icount=)`.  `SpawnedMachine._check_sync` validates before any
+  launch (T7, `pyqemu/sync.py` `check_icount`), derives `-icount
+  shift=N,sleep=off` (section 4: N from the declared core clock, else
+  the reference frequency; `icount=` overrides it) and registers the
+  peer's shift with the time master.  The parent attaches one end of a
+  socketpair to the coordinator; `_child_main` passes the other to
+  `_ChildLink`, which attaches the hook with `Machine._attach_vclock()`
+  after the construction and before `run()` (Q9), starts a `PeerLink`
+  of kind `qemu` and reports the shift its hook read from QEMU (the
+  parent compares it with the one it chose; the `-icount` text is only
+  argv, and the attach re-check is the gate).  A session that goes
+  DOWN between the handshake and the arming of the stop fails the
+  launch (`LinkDown`, a setup `LaunchError` for `Machine.spawn`), so a
+  child never reports ready on a lost link.  Teardown
+  (`_ChildLink.finish`, main thread, BQL, after `run()`): detach (wakes
+  and ends the time thread), BYE, join every link thread, then release
+  the hook; `Machine._teardown` also detaches and releases a hook left
+  by a failure path, before `qemu_cleanup()` (3.6).
+- Peer adapter (`pyqemu/link/peer.py` `_TimeAdapter`, `PeerLink(...,
+  vclock=)`): offers `time.lockstep` (and fails `start` unless WELCOME
+  negotiates it), stamps frames with `vclock.now()`, holds WAITING back
+  until CLAIM, answers CLAIM with one WAITING at the latest completed
+  park (`claim_vtime` on a fresh start), posts each GRANT with
+  `post_grant` (GIL released by the extension) and announces each new
+  park `(wait_vtime, wait_grants)` from its time thread
+  (`link-<id>-time`, polls the wake fd, `wake_clear` then `snapshot`)
+  only when `wait_grants` equals the grants it posted, so a superseded
+  park is never announced and a re-park after a foreign resume (same
+  key) sends nothing.  Received port events are timed against
+  `vclock.now()`; their lateness travels in a CLOCK sent before the next
+  WAITING when the counters changed.  A GRANT before CLAIM, a GRANT of
+  0, a refused `post_grant` or a `failed` hook state ends the session
+  with a BYE that carries the reason.  `PeerLink.time_status()` exposes
+  `waiting`, `grants_received`, `grant_ledger_ns`, `virtual_ns`,
+  `waits`, `parks` and the rest of the snapshot (6).
+- Stop on link DOWN: `_ChildLink`'s DOWN hook sends its own process
+  SIGTERM (QEMU's termination handler requests the shutdown); without
+  lockstep a DOWN only detaches.  The hook is armed only after the
+  handshake, under a lock; `start()` checks for a DOWN that came
+  before the arming (review fix, `test_t8_down_before_arm`).  It may
+  still fire after `run()` returned and before `finish()` disarms it
+  (under the same lock); that request reaches a QEMU that is still
+  alive, as `finish()` comes before `Machine.close()` and its
+  `qemu_cleanup()`, and is moot.  A WAITING peer therefore exits
+  cleanly on the coordinator's BYE or on a lost link (7, T8).  The
+  self-SIGTERM stop was kept by D35 (signed 2026-12-18; the
+  coordinator holds no QMP handles, the extension exposes no shutdown
+  request).
+- Coordinator time master: synchronization-design.md 13.3.
+
+### 13.2 Tests (`test_lockstep.py`, meson `pyqemu-lockstep-arm-softmmu`)
+
+Helpers in `tests/pyqemu/lockstep_build.py` (A32 programs checked with
+`llvm-mc -triple=armv7a`).  20 scenarios (19 + the D34 one):
+
+| # | Scenario | Evidence |
+|---|---|---|
+| T1 | `test_t1_quanta`: spawned counting loop, shift 3, 6 quanta of 100,003 ns | each `D_k` in `[k*q, k*q + 8)`, `I_k * 8 == D_k` from r0/PC over HMP, history checked |
+| T2 | `test_t2_determinism`: 100 MHz (shift 3) and 800 MHz (shift 0) peers, 10 quanta, two runs | identical WAITING sequences (relative to base) and registers; 8x instructions |
+| T2 | `test_t2_gpio_across`: hand peers, a Python peripheral write toggles a link GPIO | 244 events, none lost, receive minus send in [-45,184, +99,456] ns, within q + 8 |
+| T3 | `test_t3_waiting_spawned` | `query-status` in about 1 ms, registers and WAITING count unchanged, child CPU < 0.25 s per s (0.00 measured) |
+| T3 | `test_t3_link_read_while_waiting`: hand peer with an MMIO port, a stub requester | answered in about 5 ms, `rsp.vtime_ns == wait_vtime`, icount unchanged, the probe armed by the request fires on the next GRANT at `wait_vtime` and `wait_icount` |
+| T4 | `test_t4_idle`: WFI guest, quantum 10 us, timer at 16 us | every WAITING exactly at base + ledger (0 ns skew), no warp warning |
+| T5 | `test_t5_foreign_resume`: QMP `stop`/`cont`, `system_reset` while WAITING | no instruction (registers unchanged, then (0, 0) after the reset), no extra WAITING, the next quantum is exactly q/8 instructions |
+| T6 | `test_t6_grants_running_parking`: hand peer against a scripted coordinator | a grant during a held PARKING raises the horizon, not the guard; resumes without a WAITING at h1; back-to-back grants accumulate; no failure |
+| T7 | `test_check_icount`, `test_spawn_validation`, `test_t7_attach_refused`, `test_t3_link_read_while_waiting` | every refusal before a launch; `shift=auto,sleep=off` at the attach gives `lockstep: cannot attach ... fixed shift`; a second attach is refused |
+| T8 | `test_t8_down_before_arm`: a BYE after WELCOME, delivered before the stop is armed | the launch fails with `LinkDown: lockstep: link DOWN before the run`; without the review fix the child reports ready and parks for good (60 s timeout) |
+| T8 | `test_t8_link_down_and_shutdown`, `test_t8_full_queue`, every hand peer's teardown | killing one peer stops the other (BYE, SIGTERM, exit 0); quitting a peer fails a running run; closing the coordinator first is clean; 65 grants: the 65th refused, BYE with the reason; `post_grant` after detach False; time thread joined before release |
+| D34 | `test_claim_gate_starts_at_run_until` | two spawns with 1.5 s pauses before `run_until()` under a 1,000 ms timeout pass; a declared, never-spawned peer fails `run_until()` after 1 s from its start and stops the spawned peer |
+| — | `test_policy`, `test_stub_lockstep`, `test_stub_failures` (no QEMU) | Q1/Q2 rules; claim gate (D34: no deadline before `run_until()`, a never-attaching peer fails it after the timeout, nothing declared is refused), rounds, partial grant, ledger invariant, late event, DOWN, REFUSE of a declared plain peer, GRANT before CLAIM, a hook failing on its own, a declared peer DOWN before its admission, a vclock without the hook's methods (TypeError) |
+| — | `test_performance_spawn` | a linked performance-mode peer is not claimed, keeps `shift=auto`, survives the coordinator's BYE |
+| verify | `test_two_instance_skew_overhead` | synchronization-design.md 13.5 |
+
+Commands (build tree `qemu-wt-u47-build`, ASan+UBSan, protobuf 7.37.0):
+
+Current (after D34, 2026-12-18):
+
+- `ninja -C qemu-wt-u47-build pyqemu-arm-softmmu qemu-system-arm`: rc 0.
+- `./run meson test --suite pyqemu --no-rebuild`: 15 OK, 0 skipped
+  (lockstep, vclock, rtc, link, link-net, isolation, subprocess
+  included); `pyqemu-lockstep-arm-softmmu` 20 of 20 scenarios; no
+  sanitizer report in `meson-logs/testlog.txt`.
+- pytest `test_lockstep.py test_vclock.py test_rtc.py` under the
+  ASan/UBSan environment: 40 passed.
+
+Historical, not rerun after D34:
+
+- `tests/pyqemu/test_lockstep.py --pkgdir <build>/pyqemu --gendir
+  <build>` under the meson ASan/UBSan environment: round 1, 18 passed,
+  5 sequential and 4 concurrent runs all 18/18; review round 2, 19
+  passed in 3 more runs (see 13.4).  Earlier pytest: 38 (round 1), 39
+  (round 2).
+- TSan (`qemu-wt-u47-tsan-build`, `--enable-tsan`, GCC, glib not
+  TSan-built, `LD_PRELOAD=libtsan.so`, `exitcode=0`): round 1, all 18
+  scenarios pass, 84 reports in 24 processes (round 2: 19 pass, 85
+  reports, same sites), none on the hook's own state:
+  QEMU's lockless bottom-half list (`aio_bh_enqueue` vs `aio_bh_poll`,
+  `util/async.c`, also reached from `pyqemu_vclock_post_grant` on the
+  link thread and from the boundary callback), `iothread_run` vs
+  `iothread_init` and the chardev mux at startup, plus one in the test
+  process: `SocketTransport.close` vs a reader's `recv` on the same fd
+  (U37 transport).
+
+### 13.3 Divergences and gaps
+
+- **G3 gap (U217).** The link ports of a QEMU peer are served on the
+  link thread (`PeerLink` handlers), not on the main loop.  The hand
+  peers' handlers touch Python state only; the GPIO sender calls
+  `PeerLink.set_level` from a Python peripheral callback (vCPU thread,
+  BQL held, a synchronous socket write).  A port request that must act
+  on QEMU (a device register, a timer armed by the request) needs the
+  E6 main-loop port service; T3's "timer armed by the request" uses the
+  test-only probe (`_test_inject`) from the handler instead.
+  `Machine.spawn` exposes no ports: only the hand peers have them.
+- The adapter reports a refused grant itself (BYE) instead of waiting
+  for the hook's FAILED state: a grant refused before the main loop
+  runs never reaches `apply_bh` when the stop comes first (T8).
+- `_ChildLink` stops a lockstep machine with SIGTERM to itself (the
+  extension exposes no shutdown request call); the child exits 0 and
+  logs `pyqemu: lockstep link DOWN, stopping the machine: <reason>`.
+- No test triggers the hook's `park_bh` ceiling-invariant failure
+  (as 12.5).
+
+### 13.4 Review round (2026-12-18)
+
+- Blocker fixed: a link DOWN between `PeerLink.start()` and the arming
+  of the stop was ignored, so the child reported ready and parked at
+  the claim horizon for good.  `_ChildLink.start` now checks
+  `peer.is_down` under the arming lock (DOWN sets it before it runs
+  the hooks) and raises `LinkDown`; `test_t8_down_before_arm` fails
+  without the check (child timeout after 60 s) and passes with it.
+- Also changed: `Machine.spawn` freezes the time master's composition
+  only after every other option passed; the ready report carries the
+  hook's icount shift; the time master refuses before the peer is
+  visible to routing; a declared peer DOWN before admission fails the
+  run; a vclock is type-checked before use; the stop's comment and
+  13.1 describe the post-run window correctly.
+- Decided by the user on 2026-12-18 (synchronization-design.md 13.1):
+  D34 option 2, the claim-gate deadline starts at `run_until()`
+  (implemented: `_TimeMaster._start_gate`; `test_stub_failures` cases
+  1-1c and `test_claim_gate_starts_at_run_until`); D35 option 1, the
+  BYE + self-SIGTERM stop is kept; D36, the 13.1 spelling is approved.
+- Round 2 (docs): every citation into `pyqemu/` and into these notes
+  in synchronization-design.md, this note and interconnect-protocol.md
+  was re-anchored to the text its sentence describes (many were stale
+  before U47 as well); historical statements cite base `fe39885590`.
+  A checker with one expected pattern per cited range (worktree, or
+  the base tree after "at base `fe39885590`") found 0 failures in 112
+  citations; the round-1 notes fail 55 of 111.  Citations into QEMU C
+  sources and docs were not re-audited (U249).
+
 ## Pitfalls
 
 - A TCG kick sets `exit_request`, so a stopped vCPU's wake-up rarely
@@ -1028,6 +1192,11 @@ Build tree `qemu-wt-u216-build`: ASan+UBSan arm-softmmu,
   documentation (section 11); validate in pyqemu.
 - A boundary timer marked `QEMU_TIMER_ATTR_EXTERNAL` is invisible to
   warp (`accel/tcg/icount-common.c:336-337`).
+- The attach parks the peer before CLAIM, while WAITING is held back:
+  the CLAIM handler must send that first WAITING itself (the attach
+  instant), as the park's wake came before the claim (13.1).
+- A lockstep peer's link DOWN must stop its machine; without the stop
+  a WAITING child parks forever (13.1).
 
 ## References
 

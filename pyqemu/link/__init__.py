@@ -12,7 +12,11 @@ Python API, layer 1 of .agents/knowledge/patterns/interconnect-protocol.md:
   PING/PONG and BYE;
 - `Coordinator`: topology v0, a star of sessions with relayed data,
   bounded per-session send queues and relay tables, heartbeat, tokens
-  and listeners (U38);
+  and listeners (U38), and with a ``clock_synchronized``
+  `pyqemu.sync.SyncPolicy` the lockstep time master (U47: CLAIM,
+  GRANT, WAITING, CLOCK; `Coordinator.run_until`,
+  `Coordinator.time_status`, `LockstepError`); a `PeerLink` with a
+  virtual-clock hook (``vclock=``) is its peer side;
 - `loopback` and `socketpair`: the in-process and socketpair transports;
 - `UnixListener`/`unix_connect`: the Unix-domain socket transport, and
   `TlsListener`/`tls_connect` with `tls_server_context` and
@@ -46,14 +50,15 @@ A remote peer (U38)::
     # secret from coord.issue_token('dev')
 
 Not here: the pipe/stdio transport; the fault-injection transport and
-the conformance suite (U40); the time-sync mechanism (U45/U47); a QEMU
-endpoint (G3, E6).
+the conformance suite (U40); the advisory CLOCK heartbeat sender of
+performance mode (U46); a QEMU port endpoint (G3, E6).
 """
 
 from .coordinator import Coordinator, Session
 from .errors import (AuthError, BusError, BusyError, ClosedError,
                      FrameError, InternalError, LinkDown, LinkError,
-                     LinkTimeout, MalformedError, OversizeFrame, Refused,
+                     LinkTimeout, LockstepError, MalformedError,
+                     OversizeFrame, Refused,
                      RemoteError, SchemaUnavailable, TlsError,
                      UnknownPortError, UnsupportedError, VersionError)
 from .peer import PeerLink, Port
@@ -67,8 +72,9 @@ from .wire import MAJOR, MAX_FRAME, MAX_MEM_CHUNK, MAX_STREAM_CHUNK, MINOR
 __all__ = (
     'AuthError', 'BusError', 'BusyError', 'ClosedError', 'Coordinator',
     'FrameError', 'InternalError', 'LinkDown', 'LinkError', 'LinkTimeout',
-    'Listener', 'LoopbackTransport', 'MAJOR', 'MAX_FRAME', 'MAX_MEM_CHUNK',
-    'MAX_STREAM_CHUNK', 'MINOR', 'MalformedError', 'OversizeFrame',
+    'Listener', 'LockstepError', 'LoopbackTransport', 'MAJOR',
+    'MAX_FRAME', 'MAX_MEM_CHUNK', 'MAX_STREAM_CHUNK', 'MINOR',
+    'MalformedError', 'OversizeFrame',
     'PeerLink', 'Port', 'Refused', 'RemoteError',
     'SchemaUnavailable', 'Session', 'SocketTransport', 'TlsError',
     'TlsListener', 'TlsTransport', 'Transport', 'UnixListener',

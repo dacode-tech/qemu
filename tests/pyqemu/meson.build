@@ -217,6 +217,28 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+# Clock-synchronized (lockstep) mode (U47, D5): pyqemu.sync.SyncPolicy,
+# the lockstep launch of Machine.spawn, the peer time adapter and the
+# coordinator time master over the U216 hook (T1-T8 of
+# virtual-clock-hook.md section 8), with spawned and hand-built
+# pyqemu-board peers; run without pytest.  Needs the extension, protoc
+# for the schema and the protobuf runtime: without the runtime it runs
+# the policy checks only and exits 77 (skip), as pyqemu-link does.
+if pyqemu_protoc.found()
+  foreach target, info : pyqemu_import_tests
+    if target in pyqemu_highlevel_cpus
+      test('pyqemu-lockstep-' + target, python,
+           args: [files('test_lockstep.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--gendir', meson.project_build_root(),
+                  '--module', info['module']],
+           depends: [info['ext'], pyqemu_link_schema],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 600)
+    endif
+  endforeach
+endif
 if pyqemu_import_tests.keys().length() > 1
   foreach first, info : pyqemu_import_tests
     foreach second, other : pyqemu_import_tests

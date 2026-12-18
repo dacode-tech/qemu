@@ -10,9 +10,9 @@ handshake, the mmio/mem/gpio/irq/stream ports, PING/PONG, BYE, the
 coordinator relay and the section 10 rules for deadlines, seq and
 framing faults. U38 adds the Unix-socket and TCP/mutual-TLS
 transports, tokens, heartbeat, reconnect as a new session and relay
-backpressure. Not implemented: the time mechanism and the pipe/stdio
-transport (see the U37 and U38 implementation records and "Open
-choices" below).
+backpressure. U47 adds the time mechanism (U47 record; D34-D36 signed
+2026-12-18). Not implemented: the pipe/stdio transport (see the U37,
+U38 and U47 records and "Open choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -337,7 +337,7 @@ here.
   not QMP.
 - Consequence: a spawned machine's `.endpoint` today is the QMP
   connection with the note "D6 adds the link" (O
-  `pyqemu/board.py:1677-1682`); the link endpoint is added beside QMP,
+  `pyqemu/board.py:2290-2292`); the link endpoint is added beside QMP,
   not in its place.
 
 ## 10. Failure semantics
@@ -473,7 +473,8 @@ fixed here; the U38 record states the rule and the defaults (1000 ms,
   port binds only if its kind's capability is in the intersection and
   the composition links it. `time.lockstep` and `route.direct` stay
   reserved; CLAIM/GRANT/WAITING/CLOCK are in the schema and dropped by
-  this implementation.
+  this implementation (U47 later implements `time.lockstep`: see the
+  U47 record below).
 
 **Relay (section 7) as implemented** (`pyqemu/link/coordinator.py`):
 the composition is `Coordinator.connect(peer_a, port_a, peer_b,
@@ -803,11 +804,43 @@ handshake timeout counted as `tls_failed` instead of `rejected`, and
 the repeated wrap failure leaking slots until a later peer got no
 WELCOME.
 
+## U47 record (time mechanism)
+
+U47 (2026-12-18, branch `qemu/u47`, staged) implements section 6
+without a schema change; the policy and the numbers are in
+[`synchronization-design`](synchronization-design.md) section 13, the
+QEMU side in [`virtual-clock-hook`](virtual-clock-hook.md) section 13.
+Signed by the user on 2026-12-18 (synchronization-design.md 13.1):
+D34, the claim gate's `claim_timeout_ms` deadline runs from the start
+of the first `Coordinator.run_until()`; D35, the stop on lockstep
+failure stays a coordinator BYE plus each child's self-SIGTERM; D36,
+the U47 public spelling as recorded there.
+
+- Capability: `wire.TIME_CAPS` (`time.lockstep`/1) is offered in
+  addition to `wire.CAPS` only by a `Coordinator(sync=SyncPolicy())`
+  (`clock_synchronized`) and by a `PeerLink(vclock=...)`, so the U37/U38
+  endpoints negotiate exactly what they did.  `wire.TIME_TYPES` names
+  CLAIM, GRANT, WAITING and CLOCK; all are events on port 0, dropped
+  and counted (`stats['time_dropped']`) where they are not served.
+- WELCOME carries the applied `quantum_ns` (0 without a lockstep
+  policy); the lockstep coordinator's clock is its granted master time.
+- Directions as section 6: CLAIM and GRANT coordinator to peer, WAITING
+  and CLOCK peer to coordinator.  A peer reports a lockstep fault (a
+  GRANT before CLAIM, a refused grant, a failed hook) as BYE with the
+  reason; there is no new message or error code.
+- Section 10's "link DOWN while in lockstep" is implemented as BYE to
+  every participant plus the peers' own stop on DOWN (synchronization-
+  design.md 13.4); a reconnect of a lockstep `PeerLink` is refused.
+- Not changed: `link.proto` (its `Welcome.quantum_ns` comment still
+  says "reserved ... 0"; the schema is normative, so the comment is left
+  for a schema review), framing, relay, TLS and heartbeat.
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user
   2026-12-18); the conformance suite and fault-injection transport
-  (U40); the time mechanism (U45/U47); any QEMU endpoint (G3/E6).
+  (U40); the advisory CLOCK sender of performance mode (U46); a QEMU
+  port endpoint on the main loop (G3/E6, `qemu:U217`).
 - No per-address limit on pre-authentication TCP connections (bound:
   16 handshakes per listener, each at most `handshake_timeout`).
 - U38 is tested on Linux only (Python 3.14.4, OpenSSL 3.5.5, TLS 1.3
@@ -819,7 +852,8 @@ WELCOME.
   `__init__` imports `pyqemu.process` and so `qemu.qmp`; a link-only
   user needs `qemu.qmp` installed. Not changed in U37.
 - The `route.direct` token design is not drafted.
-- U45 policy values (quantum, pacing, RTC, skew) are open there.
+- U45 policy values (quantum, pacing, RTC, skew) were resolved there
+  (section 11) and implemented by U47/U48 (sections 12-13).
 - Endpoint availability: no E6 Python peripheral exists, so no QEMU
   peer can speak the link yet. The qemu-old prototype
   (`qemu-old/python/pyqemu`) has no link or IPC code: `grep -n -i -E

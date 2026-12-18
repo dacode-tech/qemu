@@ -6,7 +6,9 @@ Store: `qemu:U45` · Epic: E10 · Wave: W14 · Decisions: D5 (signed
 schema/codegen) · Input: `qemu:U36` link protocol · Status: design
 note for user review; Q1-Q10 resolved by the user 2026-12-17
 (section 11); U48 (RTC policy) implemented, recorded in section 12;
-no U46/U47 code and no measurement yet.
+U47 (clock-synchronized mode) implemented, recorded in section 13
+(staged; D34-D36 signed 2026-12-18); no U46 code and no U49
+measurement yet.
 
 Markers used below:
 
@@ -35,7 +37,7 @@ quantization and the C virtual-clock hook), U48 (RTC policy) and U49
 *mechanism*: CLAIM/GRANT/WAITING, the coordinator as time master, the
 advisory CLOCK heartbeat and the failure rules
 (`.agents/knowledge/patterns/interconnect-protocol.md:249-254`,
-`:415`). This note owns the *policy*: mode definitions, quantization,
+`:343-358`). This note owns the *policy*: mode definitions, quantization,
 CPU-frequency-aware pacing, RTC semantics, skew policy, reporting and
 the measurement contract.
 
@@ -60,15 +62,17 @@ the measurement contract.
   capability `time.lockstep` (`pyqemu/link/link.proto:51-55`, `:151`);
   `Envelope.vtime_ns` (`pyqemu/link/link.proto:118-120`);
   `Welcome.quantum_ns` reserved for this policy
-  (`pyqemu/link/link.proto:191`); and the bodies of Claim, Grant,
-  Waiting and Clock (`pyqemu/link/link.proto:247-261`).
-- **O** U37 implements the schema but not the time mechanism:
-  `time.lockstep` is not advertised and the time messages are dropped
-  (`pyqemu/link/wire.py:110-111`, `pyqemu/link/peer.py:29-31`). The
-  coordinator's `Clock` callable defaults to 0
-  (`pyqemu/link/coordinator.py:243`, `pyqemu/link/endpoint.py:61`) and
-  `Welcome.quantum_ns` is hard-coded to 0
-  (`pyqemu/link/coordinator.py:173`). U46/U47 replace both.
+  (`pyqemu/link/link.proto:197`); and the bodies of Claim, Grant,
+  Waiting and Clock (`pyqemu/link/link.proto:253-267`).
+- **O** Historical (U37/U38, at base `fe39885590`, before U47): the
+  schema was implemented but not the time mechanism: `time.lockstep`
+  was not advertised and the time messages were dropped
+  (`pyqemu/link/wire.py:110-111`, `pyqemu/link/peer.py:29-31`,
+  `:372-373`); the coordinator's clock defaulted to 0
+  (`pyqemu/link/coordinator.py:400`, `pyqemu/link/endpoint.py:112`) and
+  `Welcome.quantum_ns` was hard-coded to 0
+  (`pyqemu/link/coordinator.py:251`).  U47 replaced both in lockstep
+  (section 13.3); without a lockstep policy they stay 0.
 - **O** U38 (TCP/TLS, heartbeat interval/miss count, reconnect) is
   open. This note assumes only section 6 and section 10 of the
   interconnect note, not U38 implementation detail; heartbeat interval
@@ -163,8 +167,8 @@ performance mode is selected explicitly.
 ### 3.1 Unit
 
 - **O** The wire carries nanoseconds: `Grant.advance_ns`
-  (`pyqemu/link/link.proto:249-251`), `Welcome.quantum_ns`
-  (`:191`) and `Envelope.vtime_ns` (`:118-120`). QEMU exposes virtual
+  (`pyqemu/link/link.proto:255-257`), `Welcome.quantum_ns`
+  (`:197`) and `Envelope.vtime_ns` (`:118-120`). QEMU exposes virtual
   time in ns (`include/qemu/timer.h:106`) and
   `qemu_clock_advance_virtual_time` takes a target in ns
   (`include/qemu/timer.h:253`, `util/qemu-timer.c:701`).
@@ -259,7 +263,7 @@ core.
   (`docs/devel/clocks.rst:7-8`, `:56-57`, `:71-72`;
   `include/hw/core/clock.h:78`, `:241`). pyqemu exposes source clocks
   as `Machine.clock(name, hz)` and `Clock.hz`
-  (`pyqemu/board.py:1217-1234`, `:549-552`). A declared core
+  (`pyqemu/board.py:1457-1460`, `:629-632`). A declared core
   frequency is therefore a **pacing parameter**, not a model of
   instruction timing.
 - **P** The shared pacing rule in clock-synchronized mode: the
@@ -358,10 +362,10 @@ core.
   virtual-time reference. The CLOCK heartbeat carries the sender's
   `vtime_ns` in the envelope (`pyqemu/link/link.proto:118-120`) and
   cumulative `events_late`, `max_lateness_ns`, `events_dropped`
-  (`:257-261`). U46/U47 must supply real coordinator time and a real
-  `Welcome.quantum_ns` in place of the current 0 defaults
-  (`pyqemu/link/coordinator.py:173`, `:243`,
-  `pyqemu/link/endpoint.py:61`).
+  (`:263-267`). U46/U47 must supply real coordinator time and a real
+  `Welcome.quantum_ns` in place of the 0 defaults of U37 (historical,
+  at base `fe39885590`: `pyqemu/link/coordinator.py:251`, `:400`,
+  `pyqemu/link/endpoint.py:112`); U47 does so in lockstep (13.3).
 - **P** **Initial offset (U48)**: composition RTC configuration:
   `mode = "emulated" | "host"` (default `emulated`),
   `base`/`epoch` (ISO datetime as accepted by QEMU `-rtc base=`, or a
@@ -384,7 +388,7 @@ core.
   `base=utc`, which would capture different instants); a fixed epoch
   gives reproducibility.
 - **P** **Reset behavior (U48)**:
-  - A per-instance machine reset (`Machine.reset`, `pyqemu/board.py:1355-1365`)
+  - A per-instance machine reset (`Machine.reset`, `pyqemu/board.py:1764-1767`)
     resets device state; it must preserve the emulated timeline and
     the RTC value, and must not re-run host-date initialization or
     jump to host time. This matches QEMU device reset today
@@ -398,7 +402,7 @@ core.
     configured epoch.
   - The link `MSG_RESET` is a notice, not a command
     (`.agents/knowledge/patterns/interconnect-protocol.md:333-335`,
-    `pyqemu/link/link.proto:263-265`). **Q** (resolved — section 11,
+    `pyqemu/link/link.proto:269-271`). **Q** (resolved — section 11,
     Q4): whether a coordinator reset notice rewinds the emulated epoch
     to `epoch + offset_s` or only notifies; proposal is **no rewind**
     on a notice, rewind only on a new composition run. Resolution: no
@@ -411,7 +415,7 @@ Skew is the difference between a peer's virtual time (`vtime_ns`) and
 the coordinator's master timeline (and between peers), plus event
 lateness. `max_lateness_ns`, `events_late` and `events_dropped`
 already have counter fields in the CLOCK message
-(`pyqemu/link/link.proto:257-261`); section 6 applies a late event at
+(`pyqemu/link/link.proto:263-267`); section 6 applies a late event at
 the receiver's current time and counts it
 (`.agents/knowledge/patterns/interconnect-protocol.md:257-262`).
 
@@ -452,19 +456,21 @@ This is a pyqemu harness/coordinator and QEMU-launch-argument sketch,
 not a committed QEMU public interface change. No C or Python code is
 written by U45.
 
-Current anchors:
+Anchors when U45 was written (before U46-U48; numbers refreshed to the
+U47 tree where the code is unchanged; U47's changes are section 13):
 
 - **O** `Machine.spawn` accepts only a fixed option set (`datadir`,
   `ram_size`, `props`, `build_args`, `pythonpath`, timeouts;
-  `pyqemu/board.py:114-116`, `:1431-1468`, `:1497-1498`), and its
-  child builds the QEMU args in `_child_main` (`pyqemu/board.py:1793-1832`).
+  `pyqemu/board.py:177-179`, `:1882-1888`, `:1890-1893`), and its
+  child builds the QEMU args in `_child_main` (`pyqemu/board.py:2562-2634`;
+  since U47 also the link and the hook).
   `MachineProcess` takes arbitrary QEMU arguments
   (`pyqemu/process.py:235-250`) and exposes QMP `command`
   (`pyqemu/process.py:445`). `SpawnedMachine.endpoint` is today QMP,
-  with the note that D6 adds the link (`pyqemu/board.py:1678-1682`).
+  with the note that D6 adds the link (`pyqemu/board.py:2290-2292`).
 - **O** The link coordinator is already per-instance (no module-global
-  state, `pyqemu/link/coordinator.py:27-28`), has a clock callable
-  (`:243`) and sends `Welcome.quantum_ns` (`:173`).
+  state, `pyqemu/link/coordinator.py:108-109`), has a clock callable
+  (`:1117`) and sends `Welcome.quantum_ns` (`:920-921`).
 
 **P** Sketch (names indicative; U46-U48 decide exact spelling, the
 user reviews the shape):
@@ -514,12 +520,12 @@ Per interconnect section 10
 
 | Condition | Performance (advisory) | Clock-synchronized (lockstep) |
 |---|---|---|
-| link DOWN (no PONG/traffic in the heartbeat window) | port detached; run continues and reports it (`:351`) | fatal to the run; coordinator stops every peer (QMP or adapter) and reports failure (`:350`) |
-| request deadline expires | requester raises local timeout; late response discarded/counted (`:345`) | same; a peer still serves port requests at its current instant (`:265-266`) |
-| duplicate `seq` | frame discarded and counted (`:347`) | same |
-| gap/reorder in `seq` or framing fault | link DOWN (`:348-349`) | link DOWN, fatal (`:348-349`, `:350`) |
-| reconnect | new session: HELLO, new `seq` from 1, no state replay, ports restart from reset (`:352`) | not a silent resume; proposal: fail the lockstep run, require a new composition run / fresh claim (`:352`, `:350`) |
-| declared peer absent / not attached | port requests get `ERR_CLOSED`; advisory run continues and reports (`:482-483`) | **P**: all declared peers must send CLAIM within `claim_timeout_ms` before the first GRANT; timeout is a fatal run abort |
+| link DOWN (no PONG/traffic in the heartbeat window) | port detached; run continues and reports it (`:353`) | fatal to the run; coordinator stops every peer (QMP or adapter) and reports failure (`:352`) |
+| request deadline expires | requester raises local timeout; late response discarded/counted (`:347`) | same; a peer still serves port requests at its current instant (`:267-268`) |
+| duplicate `seq` | frame discarded and counted (`:349`) | same |
+| gap/reorder in `seq` or framing fault | link DOWN (`:350-351`) | link DOWN, fatal (`:350-351`, `:352`) |
+| reconnect | new session: HELLO, new `seq` from 1, no state replay, ports restart from reset (`:354`) | not a silent resume; proposal: fail the lockstep run, require a new composition run / fresh claim (`:354`, `:352`) |
+| declared peer absent / not attached | port requests get `ERR_CLOSED`; advisory run continues and reports (`:484-487`) | **P**: all declared peers must send CLAIM within `claim_timeout_ms` before the first GRANT; timeout is a fatal run abort (U47: deadline from the start of `run_until()`, D34, 13.1) |
 | single claimed peer | no barrier | vacuous barrier; coordinator still grants quanta |
 
 - **P** Missing declared peers in clock-synchronized mode are not
@@ -536,7 +542,7 @@ Per interconnect section 10
   declared).
 - **O** Reconnect, heartbeat interval and miss count are U38 work and
   are not fixed here (`.agents/knowledge/patterns/interconnect-protocol.md:356-358`,
-  `:537-539`). The requirements above are policy constraints on U38/U47
+  `:656`, `:698`). The requirements above are policy constraints on U38/U47
   integration, not a claim about U38's implementation.
 
 ### U47 prerequisite: C virtual-clock hook (`qemu:U216`)
@@ -595,7 +601,7 @@ U49 can measure and report.
   - skew: signed peer-vs-coordinator `vtime_ns` at barrier, max/mean
     observed skew, `events_late`, `max_lateness_ns`,
     `events_dropped` (CLOCK fields,
-    `pyqemu/link/link.proto:257-261`);
+    `pyqemu/link/link.proto:263-267`);
   - RTC: mode, effective RTC time per peer, difference between peers
     in emulated mode, difference from host in host mode, and results
     of an initial non-zero offset and a per-instance reset check.
@@ -787,19 +793,19 @@ U48 code.
 - **O** `Machine.local(..., rtc=policy)` and
   `Machine.spawn(..., rtc=policy)`; the default is a fresh
   `RTCPolicy()`, so every machine gets the emulated `clock=vm` RTC
-  (`pyqemu/board.py:266-275`). `Machine.rtc` and
+  (`pyqemu/board.py:280-288`). `Machine.rtc` and
   `SpawnedMachine.rtc` return the policy;
   `SpawnedMachine.rtc_time(path="/machine", prop="rtc-time")` converts
   an existing QAPI `StructTm` property (the machine's `rtc-time` alias
   or an RTC's `date`) to an aware UTC datetime
-  (`pyqemu/board.py:2104-2115`). A PL031 has no such property; its
+  (`pyqemu/board.py:2311-2322`). A PL031 has no such property; its
   RTCDR is read over HMP `xp` instead.
 - **O** Spawn plumbing: the coordinator resolves (by default, captures)
   the policy and sends its explicit epoch in the child's JSON config;
   the child rebuilds the same policy, launches QEMU with the identical
   `-rtc` argument and returns that argument in its ready report; a
   mismatch kills the child and raises `LaunchError`
-  (`pyqemu/board.py:1985-1992`, `:2259-2260`).
+  (`pyqemu/board.py:2176-2183`, `:2625-2627`).
 
 ```python
 from pyqemu import RTCPolicy
@@ -848,7 +854,7 @@ with Machine.spawn("arm", "boards.a:build", rtc=RTCPolicy("host")) as h:
 - Restart / reconnect: a new launch with the same policy object
   re-applies `start`; `argument` is a pure function of the immutable
   policy. There is no runtime rewind API, so a link `MSG_RESET` notice
-  (`pyqemu/link/coordinator.py:206-208`, `:375-380`) cannot rewind the
+  (`pyqemu/link/coordinator.py:962-964`, `:1484-1489`) cannot rewind the
   RTC; the link package is unchanged.
 - Captured default: one capture per policy object; peers sharing the
   object share the explicit base; a spawn without `rtc=` is its own
@@ -907,6 +913,259 @@ arm-softmmu recipe of `qemu-build-and-test.md`, Python 3.14, pytest
 - pytest `test_highlevel.py test_lowlevel.py test_peripheral.py
   test_isolation.py test_subprocess.py test_rtc.py`: 82 passed.
 
+## 13. U47 implementation record (clock-synchronized mode)
+
+Store: `qemu:U47` · Wave: W22 · Branch `qemu/u47` on base
+`fe39885590`, worktree `qemu-wt-u47`, staged and not committed.  This
+section records what landed against sections 2-7 and 9.1 and where it
+diverges; the hook side (adapter, launch, tests) is also recorded in
+[`virtual-clock-hook`](virtual-clock-hook.md) section 13.  **O** here
+cites the U47 code by file and symbol.
+
+### 13.1 Public spelling (approved: D36, 2026-12-18)
+
+Names fixed by this note or by the hook note are used as written
+(`SyncPolicy`, `mode`, `quantum_ns`, `quantum_cycles`, `reference_hz`,
+`skew_policy`, `max_skew_ns`, `claim_timeout_ms`, `rtc`, `sync=`,
+`time.lockstep`, and of the section 6 status names `mode`,
+`barrier_active`, `quantum_ns`, `reference_hz`, `virtual_ns`,
+`virtual_to_host_ratio`, `effective_hz`, `waiting`, `grants_received`,
+`grant_ledger_ns`, `last_grant_seq`, `events_late`, `max_lateness_ns`,
+`events_dropped`).  Everything else below is new; the user approved
+the complete list as recorded here on 2026-12-18 (D36, option 1).
+
+Module `pyqemu.sync` (new):
+
+- `SyncPolicy(mode="clock_synchronized", *, quantum_ns=None,
+  quantum_cycles=None, reference_hz=None, skew_policy="report",
+  max_skew_ns=None, claim_timeout_ms=5000, rtc=None)`; read-only
+  properties `mode`, `lockstep` (new), `quantum_ns`, `quantum_cycles`,
+  `reference_hz`, `skew_policy`, `max_skew_ns`, `claim_timeout_ms`,
+  `rtc`; methods `resolve(core_hz=())` (new) returning `{mode,
+  quantum_ns, quantum_cycles, reference_hz, reference_source}` with
+  `reference_source` one of `configured`, `peers`, `default`, and
+  `report()` (new) returning `{mode, quantum_ns, quantum_cycles,
+  reference_hz, skew_policy, max_skew_ns, claim_timeout_ms, rtc}`
+  (`rtc` is `RTCPolicy.report()`).
+- Functions `check_icount(value) -> int`, `icount_shift_for(hz) -> int`,
+  `cycles_to_ns(cycles, reference_hz) -> int`; constants
+  `SYNC_MODES`, `SKEW_POLICIES`, `DEFAULT_QUANTUM_NS`,
+  `DEFAULT_REFERENCE_HZ`, `DEFAULT_CLAIM_TIMEOUT_MS`,
+  `QUANTUM_MIN_NS`, `QUANTUM_MAX_NS`, `MAX_ICOUNT_SHIFT` (all in
+  `__all__`).  Re-exports: `pyqemu.SyncPolicy`,
+  `pyqemu.board.SyncPolicy`.
+
+`pyqemu.link`:
+
+- `Coordinator(..., sync=None, time_limit_ns=None, on_fail=None)`;
+  `Coordinator.sync` (attribute), `Coordinator.declare(peer_id,
+  cpu_hz=None)`, `Coordinator.run_until(target_ns, timeout=None)`,
+  `Coordinator.time_status(history=False)`.
+- `time_status()` keys (`host_ns` is section 6's
+  `host_monotonic_ns`, measured from the first GRANT to the last
+  completed barrier; per peer `grants` is the coordinator's count,
+  `grants_received` the peer's): `mode`, `barrier_active`, `state`
+  (`idle`, `claiming`, `running`, `held`, `failed`, `closed`),
+  `failure`, `requested` {`quantum_ns`, `quantum_cycles`,
+  `reference_hz`}, `quantum_ns`, `quantum_cycles`, `reference_hz`,
+  `reference_source`, `claim_timeout_ms`, `time_limit_ns`,
+  `virtual_ns`, `barrier_virtual_ns`, `rounds`, `barriers`,
+  `partial_grants`, `host_ns`, `virtual_to_host_ratio`, `effective_hz`,
+  `barrier_latency_ns` {`count`, `mean`, `p50`, `p95`, `max`},
+  `skew_ns` {`max`, `peer_spread_max`, `peer_spread_mean`},
+  `events_late`, `max_lateness_ns`, `events_dropped`, `rtc` {`mode`,
+  `start`, `spread_s`}, `peers` {peer id: {`claimed`, `waiting`,
+  `cpu_hz`, `icount_shift`, `grants`, `last_grant_seq`,
+  `grant_ledger_ns`, `base_vtime_ns`, `virtual_ns`, `elapsed_ns`,
+  `skew_ns`, `max_skew_ns`, `mean_skew_ns`, `intermediate_waits`,
+  `wait_host_ns`, `events_late`, `max_lateness_ns`, `events_dropped`,
+  `rtc_s`, and with `history=True` `history` (a list of `(grants,
+  vtime)`)}}, `others` {undeclared peer id: {`events_late`,
+  `max_lateness_ns`, `events_dropped`}}.
+- `LockstepError(LinkError)` with `.reason`.
+- `PeerLink(..., vclock=None, on_down=None)`, `PeerLink.quantum_ns`
+  (from WELCOME), `PeerLink.time_status()` (None without a vclock)
+  with keys `claimed`, `quantum_ns`, `state`, `waiting`,
+  `grants_received`, `grant_ledger_ns`, `grants_applied`,
+  `applied_ledger_ns`, `virtual_ns`, `claim_vtime_ns`, `horizon_ns`,
+  `wait_vtime_ns`, `waits`, `parks`, `shift`, `waiting_sent`,
+  `clock_sent`, `events`, `events_late`, `max_lateness_ns`,
+  `events_dropped`, `fail_reason`, `failure`.
+- Behaviour visible on the wire: BYE reasons starting `lockstep:` (a
+  peer's fault) and `lockstep run failed:` (the coordinator's); REFUSE
+  `ERR_UNSUPPORTED` for a declared peer without `time.lockstep`;
+  `stats` keys `time_dropped`, `waiting`, `clock`.
+
+`pyqemu.board`:
+
+- `Machine.spawn(..., sync=, link=, peer_id=, icount=)`,
+  `Machine.local(..., icount=)`; `SpawnedMachine.sync`, `.icount`,
+  `.peer_id`; the child's stderr line `pyqemu: lockstep link DOWN,
+  stopping the machine: <reason>`.
+
+Internal, not public: `wire.TIME_CAPS`, `wire.TIME_TYPES`,
+`board._ChildLink`, `Machine._attach_vclock()`,
+`Machine._release_vclock()`, the ready report's `icount_shift`.
+
+Signed resolutions of the U47 review (user, 2026-12-18):
+
+- **D34 — claim-gate anchor, option 2 (implemented).** The
+  `claim_timeout_ms` deadline starts at the start of the first
+  `Coordinator.run_until()` (the barrier loop), once.  Every declared
+  peer must be claimed and WAITING within `claim_timeout_ms` from then;
+  a declared peer that never attaches fails the run after the timeout
+  (claim timeout: BYE to every participant, `on_fail`, `LockstepError`
+  from `run_until`), so `run_until(timeout=None)` no longer waits for
+  ever.  Declaring and spawning peers before `run_until()` consumes
+  nothing; a peer claimed before it counts as claimed.  The timeout
+  stays configurable (default 5,000 ms).  `run_until()` with no
+  declared peer is a `LinkError` at once.  A free-running coordinator
+  (`time_limit_ns=None`) that is never given a `run_until()` has no
+  gate deadline.  Before D34 the clock started at the first CLAIM.
+- **D35 — stop mechanism, option 1 (unchanged).** The coordinator
+  stops participants by BYE; each lockstep child stops its own machine
+  on link DOWN by sending itself SIGTERM (QEMU's shutdown request); the
+  coordinator sends no QMP `quit`.
+- **D36 — public spelling, option 1.** This section as recorded.
+
+```python
+from pyqemu import SyncPolicy
+from pyqemu.board import Machine
+from pyqemu.link import Coordinator, load_schema
+
+load_schema('<build>')
+coord = Coordinator(sync=SyncPolicy(quantum_ns=100_000),
+                    time_limit_ns=0)
+coord.declare('a', cpu_hz=100_000_000)     # shift 3
+coord.declare('b', cpu_hz=800_000_000)     # shift 0
+with Machine.spawn('arm', 'boards:a', link=coord, peer_id='a') as a, \
+     Machine.spawn('arm', 'boards:b', link=coord, peer_id='b') as b:
+    status = coord.run_until(20_000_000)   # 200 barriers
+    coord.close()                          # ends the run cleanly
+```
+
+### 13.2 Policy and validation (sections 3, 4, 5.3, 7, 11)
+
+- **O** `SyncPolicy` (`pyqemu/sync.py`) is immutable like `RTCPolicy`
+  (`__slots__`, setattr refused, equality/hash over every field) and
+  embeds `rtc` (default `RTCPolicy()`, captured at creation).  Q1: one
+  of `quantum_ns`/`quantum_cycles`, default 1,000,000 ns, applied
+  range 1,000..1,000,000,000 ns inclusive, ceiling conversion; Q2:
+  `resolve(core_hz)` returns `reference_source` `configured`, `peers`
+  (minimum declared core clock) or `default` (1 GHz, logged at WARNING
+  when a cycle quantum uses it).  A cycle quantum without
+  `reference_hz` is range-checked by `resolve`, which the coordinator
+  runs at the first admission or spawn, before that peer launches.
+- **O** Q5: `skew_policy` accepts only `"report"`; performance mode
+  logs a WARNING when a peer's CLOCK `max_lateness_ns` exceeds
+  `max_skew_ns`.  Q6: `claim_timeout_ms` default 5,000, configurable,
+  fatal.
+- **O** `Machine.spawn` checks before any launch (T7): lockstep needs
+  `link=` with a `clock_synchronized` time master of the same policy, a
+  `peer_id` declared with `Coordinator.declare`, an `rtc=` equal to the
+  policy's (default: the policy's), and `-icount shift=N,sleep=off`.
+  `check_icount` refuses a missing argument, `shift=auto` (also with
+  `sleep=off`, which QEMU accepts: virtual-clock-hook.md section 11),
+  `sleep=on` or no `sleep=off`, `align=on`, `rr=`/`rrfile=`/
+  `rrsnapshot=`, unknown or repeated suboptions and a shift outside
+  0..10, each with a `lockstep:` ValueError.  The default N is
+  `round(log2(1e9 / hz))` clamped to 0..10 from the declared core clock,
+  else from the resolved reference frequency.
+
+### 13.3 Time master (sections 2.2, 6, 7, 9.1)
+
+- **O** `pyqemu/link/coordinator.py` `_TimeMaster`: the participants
+  are the declared peers (`Coordinator.declare`; `connect` does not
+  declare, so a plain port peer can share the composition).  Declared
+  peers must negotiate `time.lockstep` (REFUSE `ERR_UNSUPPORTED`, run
+  fails); undeclared peers are admitted and never claimed.  The time
+  master's check runs before the peer is published for routing
+  (`Coordinator._admit`, review fix).  An authenticated session of a
+  declared, not yet attached participant that goes DOWN before its
+  admission (HELLO passed, no PORTS) fails the run too; a second
+  session refused `ERR_BUSY` while the participant is attached does
+  not.  WELCOME
+  carries the applied `quantum_ns` (0 without a lockstep policy); the
+  coordinator clock in lockstep is the granted master time.
+- **O** CLAIM after each participant's WELCOME; its first WAITING is
+  the peer's base.  The claim gate passes when every participant is
+  WAITING; its `claim_timeout_ms` deadline runs from the start of the
+  first `run_until()` (D34) and its expiry fails the run.  Rounds
+  grant equal `advance_ns` to all, the last one cut to a `run_until`
+  target.
+- **O** Ledger invariant: a WAITING must lie in `[base + L, base + L +
+  2^shift)` for the total ledger `L` (shift from the spawn, else 1024
+  ns); a WAITING at an earlier ledger boundary counts as an
+  intermediate park; anything else fails the run.  A CLOCK with
+  `max_lateness_ns` over `quantum_ns + 2^shift` fails it (late event).
+- **O** Failure: a participant's DOWN (heartbeat, EOF, a BYE from a
+  peer whose hook failed or that quit) or the gate timeout sends BYE to
+  every participant (the peers stop their machines, 13.4), records
+  `failure`, calls `on_fail(reason)` once and makes `run_until` raise
+  `LockstepError`.  `Coordinator.close()` ends a run without failure.
+- **O** `time_status()` reports section 6/9.1: mode, `barrier_active`,
+  state, requested and applied quantum/cycles/reference_hz (+ source),
+  `virtual_ns`, `barrier_virtual_ns`, `rounds`, `barriers`,
+  `partial_grants`, `host_ns` (first grant to last barrier),
+  `virtual_to_host_ratio`, `effective_hz`, barrier round-trip latency
+  (count, mean, p50, p95, max), skew (max past the ledger, inter-peer
+  spread max/mean), CLOCK counters, RTC (mode, start, spread of the
+  peers' emulated RTC second), per peer grants, ledger, base, last
+  WAITING, skew, host time WAITING for the others, counters, and an
+  optional WAITING history.
+
+### 13.4 Divergences from sections 2-9
+
+- `connect()` does not declare participants: a test stub requester on
+  a lockstep peer's port must not be claimed.  The participant set is
+  `Coordinator.declare` only.
+- `effective_hz` is reference cycles per host second
+  (`virtual_to_host_ratio * reference_hz`); section 6 glossed it as
+  "virtual ns/s", which is `virtual_to_host_ratio * 1e9` and is not a
+  separate field.
+- Barrier latency follows 9.1 literally (GRANT send to the last
+  WAITING), so it includes the quantum's guest execution time.
+- The claim gate's deadline starts at the first `run_until()` (D34),
+  not at composition creation or the first CLAIM; spawns before it
+  cost nothing (the spawn tests use the 5,000 ms default; the
+  hand-built peers, launched while `run_until()` waits, use 60,000 ms
+  under ASan).
+- The coordinator stops peers by BYE; each lockstep child's link DOWN
+  hook stops its own machine (SIGTERM to itself, QEMU's shutdown
+  request), as section 7 allows ("QMP or adapter").  No QMP `quit` is
+  sent by the coordinator, which holds no QMP handles (D35, signed).
+- `Machine.spawn` freezes the composition only once every other option
+  was checked; the child's ready report confirms the icount shift its
+  hook read from QEMU, not the `-icount` text.
+- Per-peer and coordinator CPU time, RSS and vCPU exits (9.1) are not
+  collected; U49 measures them from outside.
+- `skew_policy="fail"` (the section 5.3 proposal) is not accepted: Q5
+  left no behaviour for it.
+
+### 13.5 Verification and numbers (2026-12-18)
+
+Build tree `qemu-wt-u47-build` (ASan+UBSan arm-softmmu, python
+bindings + pxdgen, protobuf 7.37.0 and pytest 9.2.0 in its pyvenv):
+`./run meson test --suite pyqemu --no-rebuild`: 15 OK, 0 skipped,
+after D34 (the new `pyqemu-lockstep-arm-softmmu`: 20 of 20 scenarios
+pass, `test_claim_gate_starts_at_run_until` included; no sanitizer
+report in `meson-logs/testlog.txt`).  The skew/overhead numbers below
+were measured before D34 (round 1), which did not change the barrier
+loop.  The stored verify,
+`test_two_instance_skew_overhead`: two spawned peers, both shift 3, a
+busy counting loop, ASan build on this host (numbers are not U49
+measurements):
+
+| quantum | virtual | barriers | barrier latency p50 / p95 / max | lockstep pace | free pace | overhead | skew max / peer spread max |
+|---|---|---|---|---|---|---|---|
+| 100,000 ns | 20 ms | 200 | 0.48 / 1.37 / 4.3 ms | 0.16 virtual s/s | 3.40 | 95 % | 0 / 0 ns |
+| 1,000,000 ns | 50 ms | 50 | 0.78 / 1.70 / 2.8 ms | 1.15 virtual s/s | 3.40 | 66 % | 0 / 0 ns |
+
+GPIO across the link (T2, quantum 100,000 ns): 244 events, receive
+minus send virtual time between -45,184 and +99,456 ns, all within one
+quantum.  Commands and the rest of T1-T8 are in virtual-clock-hook.md
+section 13.
+
 ## Pitfalls
 
 - Treating "cycles" as each peer's local core cycles instead of the
@@ -918,8 +1177,11 @@ arm-softmmu recipe of `qemu-build-and-test.md`, Python 3.14, pytest
 - Starting peers with the QEMU default `-rtc clock=host` or a
   per-peer `base=utc` gives different epochs; emulated-timeline RTC
   needs a shared `base` and `clock=vm`.
-- The 0 values in `Welcome.quantum_ns` and the coordinator clock are
-  U37 placeholders, not behavior to depend on.
+- Without a `clock_synchronized` policy `Welcome.quantum_ns` and the
+  coordinator clock stay 0; with one they are the applied quantum and
+  the granted master time (U47).
+- A lockstep peer that quits fails the run; end a lockstep run with
+  `Coordinator.close()` first, then close the machines.
 - `clock_step`/`clock_set` cannot be driven outside qtest
   (`system/qtest.c:727`, `:764`); a lockstep peer needs the U47 hook.
 - WAITING must not block the main loop or hold the BQL; the peer must

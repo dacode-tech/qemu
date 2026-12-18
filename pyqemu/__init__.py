@@ -12,9 +12,11 @@ Each machine runs in its own process (D1); see `pyqemu.process`.  The
 link protocol between instances (E8, D6 R2) is the subpackage
 `pyqemu.link`; it is imported explicitly and needs the protobuf runtime
 (D33).  `RTCPolicy` (`pyqemu.rtc`, U48, D5) is the composition's RTC
-policy, the ``rtc=`` option of ``pyqemu.board.Machine.spawn``.  The
-API is provisional: machine definitions (E5, D18-D20) are not part of
-it yet.
+policy, the ``rtc=`` option of ``pyqemu.board.Machine.spawn``, and
+`SyncPolicy` (`pyqemu.sync`, U47, D5) its synchronization policy, the
+``sync=`` option of the link ``Coordinator`` and of ``Machine.spawn``.
+The API is provisional: machine definitions (E5, D18-D20) are not part
+of it yet.
 """
 
 from .process import (
@@ -26,6 +28,7 @@ from .process import (
     MachineProcess,
 )
 from .rtc import RTCPolicy
+from .sync import SyncPolicy
 
 __all__ = (
     'CommandError',
@@ -35,4 +38,5 @@ __all__ = (
     'MachineExited',
     'MachineProcess',
     'RTCPolicy',
+    'SyncPolicy',
 )

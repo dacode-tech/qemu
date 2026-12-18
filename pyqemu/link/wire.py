@@ -107,8 +107,8 @@ KIND: Dict[str, Tuple[str, FrozenSet[str]]] = {
 }
 LINE_KINDS: FrozenSet[str] = frozenset({'PORT_GPIO', 'PORT_IRQ_LINE'})
 
-# The capabilities this implementation serves.  time.lockstep and
-# route.direct are reserved by the note and not implemented (U45, U38).
+# The capabilities every endpoint of this implementation serves.
+# route.direct is reserved by the note and not implemented (U38).
 CAPS: Dict[str, int] = {
     'port.mmio': 1,
     'port.mem': 1,
@@ -116,6 +116,14 @@ CAPS: Dict[str, int] = {
     'port.irq': 1,
     'port.stream': 1,
 }
+# The lockstep time mechanism (U47): offered in addition to CAPS only by
+# a coordinator with a clock_synchronized policy and by a peer with a
+# virtual-clock hook, so a plain endpoint never negotiates it.
+TIME_CAPS: Dict[str, int] = {'time.lockstep': 1}
+# The time messages (section 6): CLAIM and GRANT go coordinator -> peer,
+# WAITING and CLOCK peer -> coordinator; all are events on port 0.
+TIME_TYPES: FrozenSet[str] = frozenset(
+    {'MSG_CLAIM', 'MSG_GRANT', 'MSG_WAITING', 'MSG_CLOCK'})
 
 
 def type_name(pb: Any, env: Any) -> Optional[str]:

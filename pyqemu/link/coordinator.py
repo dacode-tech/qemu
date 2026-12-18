@@ -7,8 +7,8 @@ interconnect-protocol.md).  The composition names point-to-point links
 between ports of peers (`Coordinator.connect`); the coordinator binds
 the linked ports at each peer's WELCOME and routes their traffic,
 rewriting the port id and the ``corr_id`` per session.  It also owns
-authentication and the handshake; time mastering (``time.lockstep``)
-is reserved for U45/U47 and not implemented.
+authentication and the handshake, and, with a ``clock_synchronized``
+`pyqemu.sync.SyncPolicy`, it is the single time master (U47, below).
 
 Relay rules:
 
@@ -64,6 +64,47 @@ Authentication (section 11), checked at HELLO in this order:
 Anything else is REFUSE ``ERR_AUTH``.  TCP is always mutual TLS
 (transport.py), so a token adds to the certificate, never replaces it.
 
+Time master (U47; interconnect-protocol.md section 6,
+synchronization-design.md sections 2.2, 6, 7 and 9.1).  With
+``sync=SyncPolicy()`` (``clock_synchronized``) the coordinator offers
+``time.lockstep`` and sends the applied quantum in WELCOME.  The
+participants are the peers named by `Coordinator.declare` (a link of
+`Coordinator.connect` does not declare: a port peer such as a test stub
+need not take part in time).  The first admission (or the
+first `Machine.spawn` with ``link=``) freezes the declarations and
+resolves the policy (reference frequency, quantum).  A declared peer
+must negotiate ``time.lockstep`` (else REFUSE ``ERR_UNSUPPORTED`` and
+the run fails); an undeclared peer is admitted but never claimed.
+
+- CLAIM follows each participant's WELCOME; the peer answers with
+  WAITING at the instant it stands at, which becomes its base.  The
+  claim gate passes once every participant is WAITING; the first GRANT
+  comes only then.  Its deadline (D34, signed 2026-12-18) is
+  ``claim_timeout_ms`` from the start of the first `run_until`, for
+  every declared peer whether it attached or not; declaring and
+  launching peers before that costs nothing.  A free-running
+  coordinator (``time_limit_ns=None``) that is never given a
+  `run_until` has no gate deadline.
+- Each round grants every participant the same ``advance_ns`` (the
+  quantum; a last partial grant up to a `run_until` target) and waits
+  for every WAITING.  A WAITING must lie at ``base + ledger`` within one
+  instruction (``2^shift`` ns: the shift `Machine.spawn` chose, else the
+  maximum 1024 ns); one at an earlier grant boundary of the ledger is an
+  intermediate park; anything else fails the run (the ledger
+  invariant).  A CLOCK whose ``max_lateness_ns`` exceeds the quantum
+  plus that tolerance fails it too (a late event).
+- Any participant's session DOWN (including a BYE from a peer whose hook
+  failed) and a missed claim gate fail the run: the coordinator sends
+  BYE to every participant, which stops its machine, records the reason
+  (`time_status`), calls ``on_fail(reason)`` and raises `LockstepError`
+  from `run_until`.  `close` ends the run without a failure.
+- ``time_limit_ns`` holds the grants at a master virtual time (None:
+  free running); `run_until` raises it and waits for the barrier there.
+- `time_status` reports the pace and skew data of sections 6 and 9.1.
+
+In ``performance`` mode nothing is claimed; CLOCK counters are recorded
+and a lateness above ``max_skew_ns`` is logged at WARNING level.
+
 The coordinator's state is per instance; nothing is module-global, so
 several coordinators can run in one process.
 """
@@ -73,18 +114,20 @@ several coordinators can run in one process.
 # endpoint internals.
 # pylint: disable=protected-access
 
+import collections
 import logging
 import secrets
 import threading
 import time
-from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Set,
-                    Tuple)
+from typing import (Any, Callable, Deque, Dict, List, NamedTuple, Optional,
+                    Set, Tuple)
 
 from . import schema, wire
 from .endpoint import (DEFAULT_DEADLINE_MS, DEFAULT_HEARTBEAT_MISSES,
                        DEFAULT_HEARTBEAT_MS, Endpoint, check_heartbeat,
                        monotonic_deadline)
-from .errors import LinkDown, LinkError, LinkTimeout, OversizeFrame, TlsError
+from .errors import (LinkDown, LinkError, LinkTimeout, LockstepError,
+                     OversizeFrame, TlsError)
 from .transport import Listener, Transport
 
 
@@ -135,6 +178,632 @@ def _compatible(a: _Decl, b: _Decl) -> bool:
         return False
     return (a.dir in _SOURCE and b.dir in _SINK) or \
         (b.dir in _SOURCE and a.dir in _SINK)
+
+
+# The WAITING tolerance when a participant's icount shift is unknown:
+# 2^MAX_ICOUNT_SHIFT ns (accel/tcg/icount-common.c).
+_MAX_ROUNDING_NS = 1 << 10
+# Barrier latencies kept for the percentiles of time_status().
+_LATENCY_WINDOW = 65536
+_HISTORY = 100000
+
+
+def _percentile(values: List[int], frac: float) -> Optional[int]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(frac * len(ordered)))]
+
+
+class _Participant:  # pylint: disable=too-few-public-methods
+    """A declared lockstep peer, as the time master sees it."""
+
+    # pylint: disable=too-many-instance-attributes
+
+    def __init__(self, peer_id: str, cpu_hz: Optional[int]):
+        self.peer_id = peer_id
+        self.cpu_hz = cpu_hz
+        self.shift: Optional[int] = None
+        self.session: Optional['Session'] = None
+        self.attached = False
+        self.claimed = False
+        self.base: Optional[int] = None     # vtime of the first WAITING
+        self.waiting = False
+        self.grants = 0
+        self.ledger = 0
+        self.pending: Deque[int] = collections.deque()  # ledgers unconfirmed
+        self.last_vtime: Optional[int] = None
+        self.intermediate = 0
+        self.wait_since: Optional[float] = None
+        self.wait_host_ns = 0
+        self.skew_max = 0
+        self.skew_sum = 0
+        self.skew_count = 0
+        self.clock = (0, 0, 0)  # events_late, max_lateness_ns, dropped
+        self.history: Deque[Tuple[int, int]] = collections.deque(
+            maxlen=_HISTORY)
+
+    @property
+    def rounding(self) -> int:
+        return _MAX_ROUNDING_NS if self.shift is None else 1 << self.shift
+
+
+class _TimeMaster:
+    """
+    The coordinator as the single time master (see the module
+    docstring).  ``_lock`` guards the state; nothing is sent while it is
+    held (a send can take a session DOWN, whose hook re-enters here).
+    """
+
+    # pylint: disable=too-many-instance-attributes
+
+    def __init__(self, coord: 'Coordinator', policy: Any,
+                 time_limit_ns: Optional[int]):
+        self.coord = coord
+        self.policy = policy
+        self.lockstep = bool(policy.lockstep)
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self.peers: Dict[str, _Participant] = {}
+        self.applied: Optional[Dict[str, Any]] = None
+        self.state = 'idle'    # claiming, running, held, failed, closed
+        self.gate_passed = False
+        self.master_ns = 0
+        self.limit = time_limit_ns
+        self.rounds = 0
+        self.last_advance = 0
+        self.partial_grants = 0
+        self.round_start: Optional[float] = None
+        self.first_grant: Optional[float] = None
+        self.last_barrier: Optional[float] = None
+        self.latencies: Deque[int] = collections.deque(maxlen=_LATENCY_WINDOW)
+        self.latency_sum = 0
+        self.latency_max = 0
+        self.spread_max = 0
+        self.spread_sum = 0
+        self.failure: Optional[str] = None
+        self.gate_timer: Optional[threading.Timer] = None
+        self.claim_started: Optional[float] = None
+        self.sessions_clock: Dict[str, Tuple[int, int, int]] = {}
+
+    # -- composition ------------------------------------------------------
+
+    def declare(self, peer_id: str, cpu_hz: Optional[int]) -> None:
+        if not isinstance(peer_id, str) or not peer_id:
+            raise ValueError(f'peer id {peer_id!r}')
+        if cpu_hz is not None and (isinstance(cpu_hz, bool) or
+                                   not isinstance(cpu_hz, int) or
+                                   cpu_hz <= 0):
+            raise ValueError(f'cpu_hz {cpu_hz!r} of {peer_id}')
+        with self._lock:
+            known = self.peers.get(peer_id)
+            if known is not None and (cpu_hz is None or
+                                      known.cpu_hz == cpu_hz):
+                return
+            if self.applied is not None:
+                raise LinkError(f'peer {peer_id}: the lockstep composition '
+                                f'is frozen (a peer was launched or '
+                                f'admitted)')
+            if known is not None and known.cpu_hz is not None:
+                raise ValueError(f'peer {peer_id} declared at '
+                                 f'{known.cpu_hz} Hz already')
+            if known is None:
+                self.peers[peer_id] = _Participant(peer_id, cpu_hz)
+            else:
+                known.cpu_hz = cpu_hz
+
+    def freeze(self) -> Dict[str, Any]:
+        """Resolve the policy over the declarations, once."""
+        with self._lock:
+            if self.applied is None:
+                self.applied = self.policy.resolve(
+                    [p.cpu_hz for p in self.peers.values()])
+            return dict(self.applied)
+
+    def core_hz(self, peer_id: str) -> Optional[int]:
+        """The declared core clock of ``peer_id``; ValueError if it is
+        not declared."""
+        with self._lock:
+            part = self.peers.get(peer_id)
+            if part is None:
+                raise ValueError(f'lockstep: peer {peer_id!r} is not '
+                                 f'declared (Coordinator.declare)')
+            return part.cpu_hz
+
+    def check_launch(self, peer_id: str) -> None:
+        """Would `launch` accept ``peer_id``?  Changes nothing."""
+        with self._lock:
+            self._check_launch(peer_id)
+
+    def _check_launch(self, peer_id: str) -> '_Participant':
+        if self.state in ('failed', 'closed'):
+            raise LockstepError(self.failure or 'the coordinator closed')
+        part = self.peers.get(peer_id)
+        if part is None:
+            raise ValueError(f'lockstep: peer {peer_id!r} is not '
+                             f'declared (Coordinator.declare)')
+        if part.attached:
+            raise ValueError(f'lockstep: peer {peer_id!r} was attached '
+                             f'already')
+        return part
+
+    def launch(self, peer_id: str, shift: int) -> Dict[str, Any]:
+        """`Machine.spawn` is about to launch ``peer_id`` with ``shift``."""
+        applied = self.freeze()
+        with self._lock:
+            self._check_launch(peer_id).shift = shift
+        return applied
+
+    def quantum_ns(self) -> int:
+        with self._lock:
+            if not self.lockstep or self.applied is None:
+                return 0
+            return int(self.applied['quantum_ns'])
+
+    # -- session events (reader threads) ----------------------------------
+
+    def admit_check(self, sess: 'Session') -> Optional[Tuple[str, str,
+                                                             Optional[str]]]:
+        """
+        Whether ``sess`` may be admitted at PORTS: None, or ``(REFUSE
+        code, reason, run failure or None)``.  Changes nothing but the
+        one-time freeze; `attach` commits an admission.
+        """
+        if not self.lockstep:
+            return None
+        try:
+            self.freeze()
+        except ValueError as exc:
+            return 'ERR_CLOSED', f'lockstep: {exc}', f'policy: {exc}'
+        with self._lock:
+            part = self.peers.get(sess.peer_id)
+            if part is None:
+                return None
+            if self.state in ('failed', 'closed'):
+                return 'ERR_CLOSED', 'lockstep: the run is over', None
+            if part.attached:
+                fail = f'peer {sess.peer_id} attached a second session'
+            elif 'time.lockstep' not in sess.caps:
+                fail = (f'peer {sess.peer_id} did not negotiate '
+                        f'time.lockstep')
+            else:
+                return None
+        return 'ERR_UNSUPPORTED', f'lockstep: {fail}', fail
+
+    def attach(self, sess: 'Session') -> None:
+        """Commit the admission of ``sess`` (coord._lock held)."""
+        with self._lock:
+            part = self.peers.get(sess.peer_id)
+            if part is not None and self.lockstep:
+                part.attached = True
+                part.session = sess
+
+    def up(self, sess: 'Session') -> None:
+        """``sess`` was WELCOMEd: CLAIM it if it is a participant."""
+        with self._lock:
+            part = self.peers.get(sess.peer_id)
+            if not self.lockstep or part is None or part.claimed or \
+               part.session is not sess or \
+               self.state in ('failed', 'closed'):
+                return
+            part.claimed = True
+            if self.state == 'idle':
+                self.state = 'claiming'
+            vtime = self.master_ns
+        env = wire.make(sess.pb, 'MSG_CLAIM', vtime_ns=vtime)
+        try:
+            sess.send(env)
+        except LinkDown:
+            pass    # its DOWN hook fails the run
+
+    def _start_gate(self) -> None:
+        """
+        D34 (signed 2026-12-18): the claim gate's deadline starts with
+        the first `run_until` (the barrier loop), once; time spent
+        declaring and launching peers before it does not count.  Every
+        declared peer, attached or not, must be claimed and WAITING
+        within ``claim_timeout_ms`` from then (``_lock`` held).
+        """
+        if self.gate_passed or self.gate_timer is not None:
+            return
+        self.claim_started = time.monotonic()
+        timeout = self.policy.claim_timeout_ms / 1000
+        self.gate_timer = threading.Timer(timeout, self._gate_expired)
+        self.gate_timer.daemon = True
+        self.gate_timer.start()
+
+    def _gate_expired(self) -> None:
+        with self._lock:
+            if self.gate_passed or self.state in ('failed', 'closed'):
+                return
+            missing = sorted(p.peer_id for p in self.peers.values()
+                             if p.base is None)
+            timeout = self.policy.claim_timeout_ms
+        self.fail(f'claim timeout: {", ".join(missing)} not claimed and '
+                  f'WAITING within {timeout} ms')
+
+    def _part(self, sess: 'Session') -> Optional[_Participant]:
+        part = self.peers.get(sess.peer_id)
+        if part is None or part.session is not sess or not part.claimed:
+            return None
+        return part
+
+    def waiting(self, sess: 'Session', vtime: int) -> None:
+        now = time.monotonic()
+        fail = None
+        with self._lock:
+            part = self._part(sess)
+            if part is None or self.state in ('failed', 'closed'):
+                sess.stats['time_dropped'] += 1
+                return
+            sess.stats['waiting'] += 1
+            part.last_vtime = vtime
+            part.history.append((part.grants, vtime))
+            if part.base is None:
+                part.base = vtime
+                part.waiting = True
+                part.wait_since = now
+                if all(p.base is not None for p in self.peers.values()):
+                    self.gate_passed = True
+                    self.state = 'running'
+                    if self.gate_timer is not None:
+                        self.gate_timer.cancel()
+            else:
+                fail = self._check(part, vtime, now)
+            grants = None if fail else self._round(now)
+        if fail is not None:
+            self.fail(fail)
+            return
+        self._send_grants(grants)
+
+    def _check(self, part: _Participant, vtime: int,
+               now: float) -> Optional[str]:
+        """The ledger invariant of one WAITING (``_lock`` held)."""
+        assert part.base is not None
+        off = vtime - part.base
+        tol = part.rounding
+        if part.waiting or not part.pending:
+            return (f'peer {part.peer_id}: WAITING at {vtime} without an '
+                    f'outstanding grant (ledger {part.ledger} ns)')
+        reached = None
+        for ledger in part.pending:
+            if ledger <= off < ledger + tol:
+                reached = ledger
+        if reached is None:
+            return (f'peer {part.peer_id}: WAITING at {vtime} = base + '
+                    f'{off} ns breaks the ledger: expected [{part.ledger}, '
+                    f'{part.ledger + tol}) ns past base {part.base}')
+        while part.pending and part.pending[0] <= reached:
+            part.pending.popleft()
+        if part.pending:
+            part.intermediate += 1      # an earlier grant boundary
+            return None
+        skew = off - part.ledger
+        part.skew_max = max(part.skew_max, skew)
+        part.skew_sum += skew
+        part.skew_count += 1
+        part.waiting = True
+        part.wait_since = now
+        return None
+
+    def _round(self, now: float) -> Optional[List[Tuple['Session', int,
+                                                        int]]]:
+        """The next round's grants, if every participant waits
+        (``_lock`` held)."""
+        if not self.gate_passed or self.state not in ('running', 'held'):
+            return None
+        parts = list(self.peers.values())
+        if not all(p.waiting for p in parts):
+            return None
+        if self.round_start is not None:
+            # the previous round completed: its barrier
+            latency = int((now - self.round_start) * 1e9)
+            self.latencies.append(latency)
+            self.latency_sum += latency
+            self.latency_max = max(self.latency_max, latency)
+            offs = [p.last_vtime - p.base for p in parts
+                    if p.last_vtime is not None and p.base is not None]
+            spread = max(offs) - min(offs) if offs else 0
+            self.spread_max = max(self.spread_max, spread)
+            self.spread_sum += spread
+            for part in parts:
+                # host time this peer stood WAITING for the others
+                if part.wait_since is not None:
+                    part.wait_host_ns += int((now - part.wait_since) * 1e9)
+                part.wait_since = None
+            self.round_start = None
+            self.last_barrier = now
+            self._cond.notify_all()
+        assert self.applied is not None
+        quantum = int(self.applied['quantum_ns'])
+        advance = quantum
+        if self.limit is not None:
+            advance = min(quantum, self.limit - self.master_ns)
+            if advance <= 0:
+                if self.state != 'held':
+                    self.state = 'held'
+                    self._cond.notify_all()
+                return None
+            if advance < quantum:
+                self.partial_grants += 1
+        self.state = 'running'
+        vtime = self.master_ns
+        self.master_ns += advance
+        self.last_advance = advance
+        self.rounds += 1
+        self.round_start = now
+        if self.first_grant is None:
+            self.first_grant = now
+            self.last_barrier = now
+        grants = []
+        for part in parts:
+            # the claim gate's wait (the launch of the other peers) and
+            # a hold at the time limit are not a barrier's
+            part.wait_since = None
+            part.waiting = False
+            part.grants += 1
+            part.ledger += advance
+            part.pending.append(part.ledger)
+            assert part.session is not None
+            grants.append((part.session, advance, vtime))
+        return grants
+
+    def _send_grants(self, grants: Optional[List[Tuple['Session', int,
+                                                       int]]]) -> None:
+        for sess, advance, vtime in grants or ():
+            env = wire.make(sess.pb, 'MSG_GRANT', vtime_ns=vtime)
+            env.grant.advance_ns = advance
+            try:
+                sess.send(env)
+            except LinkDown:
+                pass    # its DOWN hook fails the run
+
+    def clock(self, sess: 'Session', env: Any) -> None:
+        body = env.clock
+        counters = (body.events_late, body.max_lateness_ns,
+                    body.events_dropped)
+        fail = None
+        with self._lock:
+            sess.stats['clock'] += 1
+            self.sessions_clock[sess.peer_id] = counters
+            part = self._part(sess)
+            if part is not None:
+                part.clock = counters
+                if self.lockstep and self.applied is not None:
+                    bound = int(self.applied['quantum_ns']) + part.rounding
+                    if body.max_lateness_ns > bound:
+                        fail = (f'peer {part.peer_id}: an event '
+                                f'{body.max_lateness_ns} ns late, over the '
+                                f'quantum tolerance of {bound} ns')
+            limit = self.policy.max_skew_ns
+        if fail is not None:
+            self.fail(fail)
+        elif not self.lockstep and limit is not None and \
+                body.max_lateness_ns > limit:
+            LOG.warning('peer %s: events up to %d ns late, over '
+                        'max_skew_ns %d', sess.peer_id,
+                        body.max_lateness_ns, limit)
+
+    def down(self, sess: 'Session', reason: str) -> None:
+        with self._lock:
+            part = self.peers.get(sess.peer_id)
+            if part is None or part.session is not sess or \
+               self.state in ('failed', 'closed') or self.coord._closed:
+                return
+        self.fail(f'peer {sess.peer_id} link DOWN: {reason}')
+
+    def down_unadmitted(self, sess: 'Session', reason: str) -> None:
+        """
+        An authenticated session (its HELLO passed) of a declared,
+        not yet attached participant went DOWN before its admission: the
+        participant's link is lost, which fails the run as any lockstep
+        DOWN does.  A second session refused while the participant is
+        attached (``ERR_BUSY``) does not count.
+        """
+        with self._lock:
+            part = self.peers.get(sess.peer_id)
+            if not self.lockstep or part is None or part.attached or \
+               self.state in ('failed', 'closed') or self.coord._closed:
+                return
+        self.fail(f'peer {sess.peer_id} link DOWN before its admission: '
+                  f'{reason}')
+
+    # -- run control ------------------------------------------------------
+
+    def fail(self, reason: str) -> None:
+        """Fail the run once: BYE to every participant, report."""
+        with self._lock:
+            if self.state in ('failed', 'closed') or self.coord._closed:
+                return
+            self.failure = reason
+            self.state = 'failed'
+            if self.gate_timer is not None:
+                self.gate_timer.cancel()
+            sessions = [p.session for p in self.peers.values()
+                        if p.session is not None]
+            self._cond.notify_all()
+        LOG.error('lockstep run failed: %s', reason)
+        for sess in sessions:
+            if sess.is_down:
+                continue
+            env = wire.make(sess.pb, 'MSG_BYE', vtime_ns=self.master_ns)
+            env.bye.reason = wire.detail(f'lockstep run failed: {reason}')
+            try:
+                sess.send(env)
+            except LinkDown:
+                pass
+            sess._go_down(f'lockstep run failed: {reason}')
+        if self.coord.on_fail is not None:
+            try:
+                self.coord.on_fail(reason)
+            except Exception:  # pylint: disable=broad-except
+                LOG.exception('on_fail failed')
+
+    def close(self) -> None:
+        with self._lock:
+            if self.state != 'failed':
+                self.state = 'closed'
+            if self.gate_timer is not None:
+                self.gate_timer.cancel()
+            timer = self.gate_timer
+            self._cond.notify_all()
+        if timer is not None and timer is not threading.current_thread():
+            timer.join(5)
+
+    def run_until(self, target_ns: int,
+                  timeout: Optional[float]) -> Dict[str, Any]:
+        if isinstance(target_ns, bool) or not isinstance(target_ns, int) or \
+           target_ns < 0:
+            raise ValueError(f'target {target_ns!r}')
+        if not self.lockstep:
+            raise LinkError('run_until needs a clock_synchronized policy')
+        end = None if timeout is None else time.monotonic() + timeout
+        with self._lock:
+            if not self.peers:
+                raise LinkError('run_until(): no peer was declared '
+                                '(Coordinator.declare)')
+            if target_ns < self.master_ns:
+                raise ValueError(f'target {target_ns} ns is before the '
+                                 f'master time {self.master_ns} ns')
+            if self.failure is None and self.state != 'closed':
+                self._start_gate()
+            self.limit = target_ns
+            grants = self._round(time.monotonic())
+        self._send_grants(grants)
+        with self._lock:
+            while True:
+                if self.failure is not None:
+                    raise LockstepError(self.failure)
+                if self.state == 'closed':
+                    raise LinkError('the coordinator closed')
+                if self.gate_passed and self.master_ns == target_ns and \
+                   all(p.waiting for p in self.peers.values()):
+                    break
+                left = None if end is None else end - time.monotonic()
+                if left is not None and left <= 0:
+                    raise TimeoutError(f'lockstep: master time '
+                                       f'{self.master_ns} ns, not at '
+                                       f'{target_ns} ns after {timeout} s '
+                                       f'({self.state})')
+                self._cond.wait(left)
+        return self.status()
+
+    def status(self, history: bool = False) -> Dict[str, Any]:
+        # pylint: disable=too-many-locals
+        with self._lock:
+            applied = dict(self.applied or {})
+            parts = list(self.peers.values())
+            elapsed = None
+            if self.first_grant is not None and \
+               self.last_barrier is not None:
+                elapsed = int((self.last_barrier - self.first_grant) * 1e9)
+            done = self.barrier_ns()
+            ratio = None
+            if elapsed:
+                ratio = done / elapsed
+            lat = list(self.latencies)
+            count = len(lat)
+            barriers = self.barriers()
+            rtc = self.policy.rtc
+            peers = {}
+            for part in parts:
+                vt = part.last_vtime
+                entry = {
+                    'claimed': part.claimed,
+                    'waiting': part.waiting,
+                    'cpu_hz': part.cpu_hz,
+                    'icount_shift': part.shift,
+                    'grants': part.grants,
+                    'last_grant_seq': part.grants,
+                    'grant_ledger_ns': part.ledger,
+                    'base_vtime_ns': part.base,
+                    'virtual_ns': vt,
+                    'elapsed_ns': None if vt is None or part.base is None
+                    else vt - part.base,
+                    'skew_ns': None if vt is None or part.base is None or
+                    not part.waiting else vt - part.base - part.ledger,
+                    'max_skew_ns': part.skew_max,
+                    'mean_skew_ns': part.skew_sum / part.skew_count
+                    if part.skew_count else None,
+                    'intermediate_waits': part.intermediate,
+                    'wait_host_ns': part.wait_host_ns,
+                    'events_late': part.clock[0],
+                    'max_lateness_ns': part.clock[1],
+                    'events_dropped': part.clock[2],
+                    'rtc_s': None if rtc.start is None or vt is None
+                    else rtc.start + vt // 1_000_000_000,
+                }
+                if history:
+                    entry['history'] = list(part.history)
+                peers[part.peer_id] = entry
+            rtc_s = [e['rtc_s'] for e in peers.values()
+                     if e['rtc_s'] is not None]
+            others = {k: {'events_late': v[0], 'max_lateness_ns': v[1],
+                          'events_dropped': v[2]}
+                      for k, v in self.sessions_clock.items()
+                      if k not in self.peers}
+            return {
+                'mode': self.policy.mode,
+                'barrier_active': self.lockstep and self.gate_passed and
+                self.state in ('running', 'held'),
+                'state': self.state,
+                'failure': self.failure,
+                'requested': {
+                    'quantum_ns': self.policy.quantum_ns,
+                    'quantum_cycles': self.policy.quantum_cycles,
+                    'reference_hz': self.policy.reference_hz,
+                },
+                'quantum_ns': applied.get('quantum_ns'),
+                'quantum_cycles': applied.get('quantum_cycles'),
+                'reference_hz': applied.get('reference_hz'),
+                'reference_source': applied.get('reference_source'),
+                'claim_timeout_ms': self.policy.claim_timeout_ms,
+                'time_limit_ns': self.limit,
+                'virtual_ns': self.master_ns,
+                'barrier_virtual_ns': done,
+                'rounds': self.rounds,
+                'barriers': barriers,
+                'partial_grants': self.partial_grants,
+                'host_ns': elapsed,
+                'virtual_to_host_ratio': ratio,
+                'effective_hz': None if ratio is None or
+                not applied else ratio * applied['reference_hz'],
+                'barrier_latency_ns': {
+                    'count': count,
+                    'mean': self.latency_sum / barriers if barriers
+                    else None,
+                    'p50': _percentile(lat, 0.5),
+                    'p95': _percentile(lat, 0.95),
+                    'max': self.latency_max if count else None,
+                },
+                'skew_ns': {
+                    'max': max((p.skew_max for p in parts), default=0),
+                    'peer_spread_max': self.spread_max,
+                    'peer_spread_mean': self.spread_sum / barriers
+                    if barriers else None,
+                },
+                'events_late': sum(p.clock[0] for p in parts),
+                'max_lateness_ns': max((p.clock[1] for p in parts),
+                                       default=0),
+                'events_dropped': sum(p.clock[2] for p in parts),
+                'rtc': {
+                    'mode': rtc.mode,
+                    'start': rtc.start,
+                    'spread_s': max(rtc_s) - min(rtc_s) if rtc_s else None,
+                },
+                'peers': peers,
+                'others': others,
+            }
+
+    def barriers(self) -> int:
+        """Completed barriers: rounds whose every WAITING arrived."""
+        return self.rounds - (1 if self.round_start is not None else 0)
+
+    def barrier_ns(self) -> int:
+        """The master time at the last completed barrier."""
+        if self.round_start is None:
+            return self.master_ns
+        return self.master_ns - self.last_advance
 
 
 class Session(Endpoint):
@@ -248,12 +917,15 @@ class Session(Endpoint):
             welcome.welcome.ports.add(name=decl.name,
                                       kind=pb.PortKind.Value(decl.kind),
                                       id=decl.id)
-        welcome.welcome.quantum_ns = 0
+        welcome.welcome.quantum_ns = 0 if self.coord._time is None \
+            else self.coord._time.quantum_ns()
         welcome.welcome.session_id = self.session_id
         self.state = 'up'
         self.send(welcome)
         self._arm()
         self.up.set()
+        if self.coord._time is not None:
+            self.coord._time.up(self)
 
     # -- receive ----------------------------------------------------------
 
@@ -290,6 +962,8 @@ class Session(Endpoint):
         elif name == 'MSG_RESET':
             self.stats['reset'] += 1
             self.coord._on_reset(self, env.reset.reason)
+        elif name in wire.TIME_TYPES:
+            self._time_message(name, env)
         elif name in wire.TYPE_CAP:
             self.coord._route(self, name, env, payload)
         else:
@@ -301,6 +975,17 @@ class Session(Endpoint):
         else:
             self.stats['dropped'] += 1
             LOG.debug('%s: dropped: %s %s', self.name, code, detail)
+
+    def _time_message(self, name: str, env: Any) -> None:
+        master = self.coord._time
+        if name == 'MSG_CLOCK' and master is not None:
+            master.clock(self, env)
+        elif name == 'MSG_WAITING' and master is not None and \
+                'time.lockstep' in self.caps:
+            master.waiting(self, env.waiting.vtime_ns)
+        else:
+            # CLAIM and GRANT come from the coordinator only
+            self.stats['time_dropped'] += 1
 
     # -- housekeeping -----------------------------------------------------
 
@@ -367,6 +1052,13 @@ class Coordinator:
     :param require_token: refuse any scheme but ``token`` on a
         transport that is not private (TLS, a shared Unix socket), so a
         certificate holder must also present a token.
+    :param sync: a `pyqemu.sync.SyncPolicy`; ``clock_synchronized`` makes
+        this coordinator the time master (module docstring).  None: no
+        time mechanism (U37/U38 behaviour).
+    :param time_limit_ns: lockstep only: the master virtual time at
+        which grants stop until `run_until`; None runs free.
+    :param on_fail: called as ``on_fail(reason)`` once when the lockstep
+        run fails, after every participant got its BYE.
     """
 
     # pylint: disable=too-many-instance-attributes
@@ -383,9 +1075,22 @@ class Coordinator:
                  max_relay: int = DEFAULT_MAX_RELAY,
                  max_queue_bytes: int = DEFAULT_MAX_QUEUE_BYTES,
                  max_deadline_ms: int = DEFAULT_MAX_DEADLINE_MS,
-                 require_token: bool = False):
+                 require_token: bool = False,
+                 sync: Any = None,
+                 time_limit_ns: Optional[int] = None,
+                 on_fail: Optional[Callable[[str], None]] = None):
         # pylint: disable=too-many-arguments,too-many-locals
         check_heartbeat(heartbeat_ms, heartbeat_misses)
+        if sync is not None:
+            # pylint: disable=import-outside-toplevel
+            from ..sync import SyncPolicy
+            if not isinstance(sync, SyncPolicy):
+                raise TypeError(f'sync must be a pyqemu.sync.SyncPolicy, '
+                                f'not {type(sync).__name__}')
+        if time_limit_ns is not None and (
+                isinstance(time_limit_ns, bool) or
+                not isinstance(time_limit_ns, int) or time_limit_ns < 0):
+            raise ValueError(f'time_limit_ns {time_limit_ns!r}')
         for key, value, low in (
                 ('handshake_timeout_ms', handshake_timeout_ms, 1),
                 ('max_relay', max_relay, 1),
@@ -394,9 +1099,21 @@ class Coordinator:
             if not isinstance(value, int) or value < low:
                 raise ValueError(f'{key} {value!r}')
         self.pb = pb or schema.load()
-        self.caps = dict(wire.CAPS if caps is None else caps)
+        self.sync = sync
+        self.on_fail = on_fail
+        self._time: Optional[_TimeMaster] = None
+        if sync is not None:
+            self._time = _TimeMaster(self, sync, time_limit_ns)
+        lockstep = sync is not None and sync.lockstep
+        if caps is None:
+            caps = dict(wire.CAPS, **wire.TIME_CAPS) if lockstep \
+                else wire.CAPS
+        self.caps = dict(caps)
         self.token = token
         self.default_deadline_ms = default_deadline_ms
+        if clock is None and self._time is not None and lockstep:
+            master = self._time
+            clock = lambda: master.master_ns  # noqa: E731
         self.clock = clock or (lambda: 0)
         self.on_reset = on_reset
         self.on_down = on_down
@@ -441,6 +1158,68 @@ class Coordinator:
                     raise ValueError(f'peer {ref[0]} is already attached')
             self._links[a] = b
             self._links[b] = a
+
+    def declare(self, peer_id: str, cpu_hz: Optional[int] = None) -> None:
+        """
+        Declare a lockstep participant (U47), with its core clock in Hz
+        for the reference frequency (Q2) and its default icount shift.
+        The declared peers are the run's participant set: each must
+        attach with ``time.lockstep`` and is claimed.  Only before the
+        composition freezes (the first admission or `Machine.spawn` with
+        ``link=``): `LinkError` after.
+        """
+        if self._time is None or not self._time.lockstep:
+            raise LinkError('declare() needs a clock_synchronized policy')
+        self._time.declare(peer_id, cpu_hz)
+
+    def run_until(self, target_ns: int,
+                  timeout: Optional[float] = None) -> Dict[str, Any]:
+        """
+        Grant up to the master virtual time ``target_ns`` (the last
+        grant may be shorter than the quantum) and wait for the barrier
+        there: every participant WAITING at ``base + target_ns``.
+        Returns `time_status`.
+
+        The first call starts the claim gate's deadline (D34): every
+        declared peer must be claimed and WAITING within the policy's
+        ``claim_timeout_ms`` from then, or the run fails with a claim
+        timeout, also for a peer that never attaches.
+
+        :raise LockstepError: the run failed (also before the call).
+        :raise TimeoutError: not there within ``timeout`` seconds.
+        :raise ValueError: ``target_ns`` is before the master time.
+        :raise LinkError: no peer was declared.
+        """
+        if self._time is None:
+            raise LinkError('run_until() needs a clock_synchronized policy')
+        return self._time.run_until(target_ns, timeout)
+
+    def time_status(self, history: bool = False) -> Optional[Dict[str, Any]]:
+        """
+        The time master's report (synchronization-design.md sections 6
+        and 9.1), or None without ``sync``: ``mode``,
+        ``barrier_active``, ``state`` (idle, claiming, running, held,
+        failed, closed), ``failure``, the ``requested`` and applied
+        ``quantum_ns``/``quantum_cycles``/``reference_hz`` (with
+        ``reference_source``), ``virtual_ns`` (granted master time),
+        ``barrier_virtual_ns`` (at the last completed barrier),
+        ``rounds``, ``barriers``, ``host_ns`` (first grant to last
+        barrier), ``virtual_to_host_ratio``, ``effective_hz`` (reference
+        cycles per host second), ``barrier_latency_ns`` (round trip from
+        a round's GRANTs to its last WAITING: count, mean, p50, p95,
+        max), ``skew_ns`` (``max``: the largest WAITING past its ledger;
+        ``peer_spread_max``/``peer_spread_mean``: the spread of the
+        peers' elapsed virtual time at a barrier), the CLOCK counters,
+        ``rtc`` (mode, start and the spread of the peers' emulated RTC
+        seconds at their last WAITING) and per participant in ``peers``
+        its claim, grants, ledger, base and last WAITING time, skew,
+        host time spent waiting for the others and counters;
+        ``history=True`` adds each participant's ``(grants, vtime)``
+        WAITING log.
+        """
+        if self._time is None:
+            return None
+        return self._time.status(history)
 
     def attach(self, transport: Transport,
                allow_none: Optional[bool] = None) -> Session:
@@ -602,10 +1381,13 @@ class Coordinator:
                 self._helpers.discard(threading.current_thread())
 
     def close(self, reason: str = 'coordinator closing') -> None:
-        """Stop listening, BYE to every session and close them."""
+        """Stop listening, BYE to every session and close them (this
+        ends a lockstep run without a failure)."""
         with self._lock:
             self._closed = True
             listeners = list(self._listeners)
+        if self._time is not None:
+            self._time.close()
         for listener in listeners:
             listener.close()    # also aborts handshakes in progress
         with self._lock:
@@ -628,35 +1410,51 @@ class Coordinator:
     # -- session callbacks ------------------------------------------------
 
     def _admit(self, sess: Session) -> Optional[Tuple[str, str]]:
-        """Register a peer at PORTS and bind its linked ports."""
+        """
+        Register a peer at PORTS and bind its linked ports; the time
+        master's refusal comes before the peer is visible to routing.
+        """
+        refusal = None if self._time is None else \
+            self._time.admit_check(sess)
         with self._lock:
             if self._closed:
                 return 'ERR_CLOSED', 'coordinator closed'
             if sess.peer_id in self._peers:
                 return 'ERR_BUSY', f'peer id {sess.peer_id} in use'
-            next_id = 1
-            for decl in sess.decls.values():
-                if decl.kind not in wire.KIND or decl.dir is None or \
-                   decl.dir == 'DIR_UNSPECIFIED':
-                    continue
-                if wire.KIND[decl.kind][0] not in sess.caps:
-                    continue
-                if (decl.kind in wire.LINE_KINDS) != (decl.width > 0):
-                    continue
-                other = self._links.get((sess.peer_id, decl.name))
-                if other is None:
-                    continue
-                peer = self._peers.get(other[0])
-                if peer is not None:
-                    them = peer.decls.get(other[1])
-                    if them is None or not them.id or \
-                       not _compatible(decl, them):
-                        continue
-                decl.id = next_id
-                sess.by_id[next_id] = decl
-                next_id += 1
-            self._peers[sess.peer_id] = sess
+            if refusal is None:
+                self._bind(sess)
+        if refusal is not None:
+            if refusal[2] is not None and self._time is not None:
+                self._time.fail(refusal[2])
+            return refusal[0], refusal[1]
         return None
+
+    def _bind(self, sess: Session) -> None:
+        """Bind ``sess``'s linked ports and publish it (_lock held)."""
+        next_id = 1
+        for decl in sess.decls.values():
+            if decl.kind not in wire.KIND or decl.dir is None or \
+               decl.dir == 'DIR_UNSPECIFIED':
+                continue
+            if wire.KIND[decl.kind][0] not in sess.caps:
+                continue
+            if (decl.kind in wire.LINE_KINDS) != (decl.width > 0):
+                continue
+            other = self._links.get((sess.peer_id, decl.name))
+            if other is None:
+                continue
+            peer = self._peers.get(other[0])
+            if peer is not None:
+                them = peer.decls.get(other[1])
+                if them is None or not them.id or \
+                   not _compatible(decl, them):
+                    continue
+            decl.id = next_id
+            sess.by_id[next_id] = decl
+            next_id += 1
+        if self._time is not None:
+            self._time.attach(sess)
+        self._peers[sess.peer_id] = sess
 
     def _detach(self, sess: Session, reason: str) -> None:
         admitted = False
@@ -677,6 +1475,11 @@ class Coordinator:
                 self.on_down(sess.peer_id, reason)
             except Exception:  # pylint: disable=broad-except
                 LOG.exception('on_down failed')
+        if self._time is not None:
+            if admitted:
+                self._time.down(sess, reason)
+            elif sess.peer_id:
+                self._time.down_unadmitted(sess, reason)
 
     def _on_reset(self, sess: Session, reason: str) -> None:
         if self.on_reset is not None:
