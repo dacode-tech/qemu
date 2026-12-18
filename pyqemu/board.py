@@ -69,6 +69,16 @@ machine down immediately), is reaped and reported as
 Machine properties are read freely; only the `WRITABLE_PROPS`
 allowlist is written, through ``props=`` before the hook (D27).
 
+The guest RTC (U48, D5) follows a `pyqemu.rtc.RTCPolicy` given as
+``rtc=``, re-exported here: by default the emulated timeline
+(``-rtc base=<start>,clock=vm`` from a host UTC time captured once per
+policy), or explicitly the host clock.  `Machine.spawn` resolves the
+policy in the coordinator, so every peer launched with one policy object
+starts from the identical explicit base; `Machine.rtc` and
+`SpawnedMachine.rtc` report it.  A machine reset keeps the RTC on its
+timeline; a new machine with the same policy starts it again at
+``epoch + offset_s``.
+
 Devices (U18), inside ``build``: ``Device(typename, **props)`` creates
 an unrealized device of this process's machine, `Machine.attach`
 parents and realizes it (a failed realize is fatal, D26),
@@ -92,6 +102,7 @@ call of this module that would reach QEMU raises RuntimeError first
 (U29).
 """
 
+import datetime
 import importlib
 import importlib.util
 import json
@@ -134,10 +145,11 @@ from .process import (
     MachineExited,
     loaded_extensions,
 )
+from .rtc import RTCPolicy, struct_tm_to_datetime
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
-           'SpawnedMachine',
+           'RTCPolicy', 'SpawnedMachine',
            # Python peripherals (U27), from pyqemu.peripheral
            'MAX_REGIONS', 'MEMTX_ACCESS_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ERROR', 'MEMTX_OK', 'AccessSize', 'Attrs', 'Endian',
@@ -148,7 +160,7 @@ __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
 _TARGET = re.compile(r'[a-z0-9_]+$')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
 _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
-_LOCAL_OPTS = ('datadir', 'ram_size', 'props')
+_LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc')
 _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
                              'shutdown_timeout')
 # Seconds to let a child that failed the QMP connect finish exiting
@@ -251,7 +263,16 @@ def _validate_local(module: str, opts: Dict[str, Any],
     props = dict(opts.get('props') or {})
     for name, value in props.items():
         _check_writable(name, value)
-    return {'datadir': datadir, 'args': args, 'props': props}
+    # U48, D5: the emulated-timeline RTC unless a policy says otherwise;
+    # a default policy captures the host UTC time here, once
+    rtc = opts.get('rtc')
+    if rtc is None:
+        rtc = RTCPolicy()
+    elif not isinstance(rtc, RTCPolicy):
+        raise TypeError(f'rtc must be a pyqemu.rtc.RTCPolicy, not '
+                        f'{type(rtc).__name__}')
+    args += rtc.qemu_args()
+    return {'datadir': datadir, 'args': args, 'props': props, 'rtc': rtc}
 
 
 def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> None:
@@ -1211,6 +1232,7 @@ class Machine:
         self._ncpus = 0
         self._ran = False
         self._thread = threading.get_ident()
+        self._rtc: Optional[RTCPolicy] = None
 
     @property
     def _ext(self) -> Any:
@@ -1256,6 +1278,9 @@ class Machine:
         - ram_size: bytes of main RAM (-m), a multiple of 8 KiB; `ram`
         - props: machine QOM properties from WRITABLE_PROPS (D27),
           set before the hook
+        - rtc: a `pyqemu.rtc.RTCPolicy` (-rtc); default
+          ``RTCPolicy()``, the emulated-timeline RTC from the host UTC
+          time of this call (U48, D5); `rtc` reports it
 
         If build raises, or a component fails to be instantiated inside
         it (D26, even if build catches the error), the extension's
@@ -1277,6 +1302,7 @@ class Machine:
         checked = _validate_local(module, opts)
         # P0: the lazy extension import
         m = cls(_LOCAL_TOKEN)
+        m._rtc = checked['rtc']
         m._ext = importlib.import_module(module)
         m._construction = m._ext._Construction(
             m._hook, checked['datadir'],
@@ -1692,6 +1718,16 @@ class Machine:
         return Bus(self, self._ext.sysbus_get_default())
 
     @property
+    def rtc(self) -> RTCPolicy:
+        """
+        The RTC policy this machine was launched with (U48): its mode,
+        epoch, offset and ``-rtc`` argument.  A `reset` keeps the RTC on
+        that timeline; only a new machine starts it at ``start`` again.
+        """
+        assert self._rtc is not None
+        return self._rtc
+
+    @property
     def ram(self) -> Optional[Region]:
         """The main RAM of ram_size= (not mapped by default), or None."""
         path = self._ext._board_ram(self.handle)
@@ -1785,12 +1821,19 @@ class Machine:
         Build the machine in a Python child process and return it,
         running, controlled over QMP.  build is "module:function",
         imported in the child and called as function(m, **build_args).
-        Options: those of `local`, all JSON values, plus
+        Options: those of `local`, all JSON values except rtc, plus
 
         - build_args: a JSON object of keyword arguments for build
         - pythonpath: directories prepended to the child's PYTHONPATH
         - launch_timeout: seconds to wait for the construction (30)
         - shutdown_timeout: seconds to wait for the exit on close (30)
+
+        rtc is a `pyqemu.rtc.RTCPolicy` resolved here, in the
+        coordinator: the default ``RTCPolicy()`` captures the host UTC
+        time of this call, so peers that must share an emulated epoch
+        get one policy object (U48).  The child launches QEMU with the
+        policy's explicit ``-rtc`` argument and reports it back; a
+        mismatch is a ``pyqemu.LaunchError``.
 
         A failed construction (build raised, or a component failed
         inside it, D26) raises `ConstructionError` once the child has
@@ -1849,7 +1892,9 @@ class SpawnedMachine:
         local = {k: opts[k] for k in _LOCAL_OPTS if k in opts}
         # The default datadir is found next to the extension, which only
         # the child imports (through its PYTHONPATH and pythonpath=)
-        _validate_local(module, local, resolve_datadir=False)
+        checked = _validate_local(module, local, resolve_datadir=False)
+        self._rtc: RTCPolicy = checked['rtc']
+        local.pop('rtc', None)
         build_args = opts.get('build_args') or {}
         if not isinstance(build_args, dict):
             raise TypeError('build_args must be a dict')
@@ -1870,8 +1915,10 @@ class SpawnedMachine:
         self._stderr: Any = None
         self._output: Optional[str] = None
         self._exitcode: Optional[int] = None
+        # the child rebuilds the policy with this explicit epoch
+        rtc_config = self._rtc._config()  # pylint: disable=protected-access
         config = {'target': target, 'build': build, 'build_args': build_args,
-                  'opts': local}
+                  'opts': local, 'rtc': rtc_config}
         # JSON check now, not in the child
         config_json = json.dumps(config)
         self._start(config_json, pythonpath)
@@ -1935,6 +1982,14 @@ class SpawnedMachine:
                    f'{report["message"]}')
             raise ConstructionError(msg, report['type'], report.get('cause'),
                                     self._exitcode, self._output)
+        if report.get('rtc') != self._rtc.argument:
+            parent_sock.close()
+            self.kill()
+            raise LaunchError(f'the machine child applied -rtc '
+                              f'{report.get("rtc")!r}, not '
+                              f'{self._rtc.argument!r}; child killed',
+                              self._exitcode, 'pyqemu.board child',
+                              self._output)
         self._connect(parent_sock)
 
     def _read_report(self, fd: int) -> Optional[Dict[str, Any]]:
@@ -2035,6 +2090,29 @@ class SpawnedMachine:
     @property
     def exitcode(self) -> Optional[int]:
         return self._exitcode
+
+    @property
+    def rtc(self) -> RTCPolicy:
+        """
+        The RTC policy the child was launched with (U48); the child
+        reported its ``-rtc`` argument as `RTCPolicy.argument`.  A
+        machine reset keeps the RTC on that timeline; a new spawn with
+        the same policy starts it at ``start`` again.
+        """
+        return self._rtc
+
+    def rtc_time(self, path: str = '/machine',
+                 prop: str = 'rtc-time') -> datetime.datetime:
+        """
+        The guest RTC's current time as an aware UTC datetime, read with
+        QMP qom-get from an existing ``struct tm`` property: the
+        machine's ``rtc-time`` alias or an RTC device's ``date``, where
+        the board has one (an mc146818 or spapr RTC; a PL031 has none,
+        read its RTCDR instead).  CommandError if there is no such
+        property.
+        """
+        return struct_tm_to_datetime(self.qmp('qom-get', path=path,
+                                              property=prop))
 
     @property
     def output(self) -> Optional[str]:
@@ -2163,8 +2241,11 @@ def _child_main(argv: List[str]) -> int:
                     '-mon', 'chardev=pyqemu-qmp,mode=control']
             if EXIT_WITH_PARENT:
                 args += ['-run-with', 'exit-with-parent=on']
+            # pylint: disable=protected-access
+            opts = dict(config['opts'],
+                        rtc=RTCPolicy._from_config(config['rtc']))
             machine = Machine._local(  # pylint: disable=protected-access
-                config['target'], build, config['opts'], args)
+                config['target'], build, opts, args)
         except BaseException as exc:  # pylint: disable=broad-except
             cause = exc.__cause__
             report.write(json.dumps({
@@ -2175,7 +2256,8 @@ def _child_main(argv: List[str]) -> int:
                 'cause': None if cause is None else type(cause).__name__,
             }) + '\n')
             return 1
-        report.write(json.dumps({'status': 'ready'}) + '\n')
+        report.write(json.dumps({'status': 'ready',
+                                 'rtc': machine.rtc.argument}) + '\n')
     try:
         status = machine.run()
     finally:

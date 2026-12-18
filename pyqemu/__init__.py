@@ -11,8 +11,10 @@ subprocess.
 Each machine runs in its own process (D1); see `pyqemu.process`.  The
 link protocol between instances (E8, D6 R2) is the subpackage
 `pyqemu.link`; it is imported explicitly and needs the protobuf runtime
-(D33).  The API is provisional: machine definitions (E5, D18-D20) are
-not part of it yet.
+(D33).  `RTCPolicy` (`pyqemu.rtc`, U48, D5) is the composition's RTC
+policy, the ``rtc=`` option of ``pyqemu.board.Machine.spawn``.  The
+API is provisional: machine definitions (E5, D18-D20) are not part of
+it yet.
 """
 
 from .process import (
@@ -23,6 +25,7 @@ from .process import (
     MachineExited,
     MachineProcess,
 )
+from .rtc import RTCPolicy
 
 __all__ = (
     'CommandError',
@@ -31,4 +34,5 @@ __all__ = (
     'MachineError',
     'MachineExited',
     'MachineProcess',
+    'RTCPolicy',
 )

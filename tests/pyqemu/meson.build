@@ -184,6 +184,22 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+# The RTC policy (U48, D5): pyqemu.rtc.RTCPolicy, its validation before
+# launch, and the guest PL031 of spawned and local pyqemu-board machines
+# under the emulated (non-zero epoch offset, reset, restart, shared
+# captured epoch) and host policies; run without pytest.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-rtc-' + target, python,
+         args: [files('test_rtc.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach
 if pyqemu_import_tests.keys().length() > 1
   foreach first, info : pyqemu_import_tests
     foreach second, other : pyqemu_import_tests
