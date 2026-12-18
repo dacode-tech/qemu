@@ -49,9 +49,12 @@ A remote peer (U38)::
     # with Coordinator(require_token=True): auth=('token', secret), the
     # secret from coord.issue_token('dev')
 
+Advisory time (U46): a `PeerLink` without a vclock sends a CLOCK with
+each heartbeat PING; a `Coordinator(sync=SyncPolicy("performance"))`
+records them and reports each peer's measured pace (`time_status`).
+
 Not here: the pipe/stdio transport; the fault-injection transport and
-the conformance suite (U40); the advisory CLOCK heartbeat sender of
-performance mode (U46); a QEMU port endpoint (G3, E6).
+the conformance suite (U40); a QEMU port endpoint (G3, E6).
 """
 
 from .coordinator import Coordinator, Session

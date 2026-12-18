@@ -539,6 +539,26 @@ scoped to the pyqemu Python environment, not the QEMU C build.
 On sign-off: U37 records the dependency and its setup, and the note's
 open protobuf-runtime choice is closed by this decision.
 
+## D37 — U46 performance mode public spelling and observables
+Store: qemu:D37
+Signed: 2026-12-19, user
+Resolution: Option 1. Approve the U46 public spelling and observable
+changes A-K as recorded in
+`.agents/knowledge/patterns/synchronization-design.md` section 14.1
+(`pyqemu.sync.icount_pacing` and its pacing values, the
+`performance:` error and WARNING prefix, the performance-mode
+`time_status()` per-peer keys, the virtual-time frame stamps of a
+non-lockstep spawned child, the advisory CLOCK heartbeat, skew between
+peers, the WARNING rate limits, the composition pace, the spawn
+refusals and the pacing/RTC reporting scope), and take the three
+recommended section 14.4 choices: the composition pace is the slowest
+attached peer's; the heartbeat CLOCK is on by default for every
+`PeerLink` without a vclock (no opt-in keyword); a frame stamp of 0
+means an unclocked sender.
+On sign-off: U46 implements nothing further; this decision is the gate
+for the U46 commit. U49 consumes the performance-mode `time_status()`
+keys as its data source.
+
 Format for a signed decision:
 
 ```

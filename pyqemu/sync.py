@@ -14,7 +14,12 @@ composition share time
   every peer is WAITING at its horizon.  Each peer runs under
   ``-icount shift=N,sleep=off`` with a fixed N and the virtual-clock hook
   (virtual-clock-hook.md).
-- ``mode="performance"``: no barrier; each machine paces itself.
+- ``mode="performance"`` (U46): no barrier; each machine paces itself
+  with its own emulator pacing (the host-paced default virtual clock, a
+  fixed ``-icount shift=N`` or adaptive ``-icount shift=auto``, checked
+  by `icount_pacing`).  Linked peers send advisory CLOCK heartbeats that
+  the coordinator records and reports with the measured pace; nothing
+  is claimed, granted or waited for, and a link DOWN only detaches.
 
 Quantization (Q1): ``quantum_ns`` or ``quantum_cycles``, never both;
 the default is 1,000,000 ns.  Cycles are cycles of the composition's
@@ -40,6 +45,8 @@ run fails.
 accepts, section 11), ``sleep=on``, ``align=on``, ``rr=`` and a missing
 argument are refused with a lockstep-specific ValueError.
 `icount_shift_for` is the default N for a declared core clock.
+`icount_pacing` validates the ``-icount`` argument of a performance-mode
+peer instead (prefix ``performance:``) and names its pacing source.
 
 Everything is checked when the policy is created (or, for a cycle
 quantum whose reference frequency comes from the peers, by `resolve`),
@@ -50,14 +57,16 @@ module-global and the module imports no extension.
 
 import logging
 import math
-from typing import Any, Dict, Iterable, Optional, Tuple
+import types
+from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 from .rtc import RTCPolicy
 
 __all__ = ('DEFAULT_CLAIM_TIMEOUT_MS', 'DEFAULT_QUANTUM_NS',
            'DEFAULT_REFERENCE_HZ', 'MAX_ICOUNT_SHIFT', 'QUANTUM_MAX_NS',
            'QUANTUM_MIN_NS', 'SKEW_POLICIES', 'SYNC_MODES', 'SyncPolicy',
-           'check_icount', 'cycles_to_ns', 'icount_shift_for')
+           'check_icount', 'cycles_to_ns', 'icount_pacing',
+           'icount_shift_for')
 
 LOG = logging.getLogger(__name__)
 
@@ -71,6 +80,10 @@ DEFAULT_CLAIM_TIMEOUT_MS = 5_000
 # accel/tcg/icount-common.c: MAX_ICOUNT_SHIFT
 MAX_ICOUNT_SHIFT = 10
 _NS_PER_S = 1_000_000_000
+# QEMU's boolean option words (qapi_bool_parse); read-only
+_BOOL_WORDS: Mapping[str, bool] = types.MappingProxyType({
+    'on': True, 'yes': True, 'true': True, 'y': True,
+    'off': False, 'no': False, 'false': False, 'n': False})
 
 
 def _check_int(name: str, value: Any, low: int = 1) -> int:
@@ -164,6 +177,95 @@ def check_icount(value: Any) -> int:
     return int(shift)
 
 
+def icount_pacing(value: Any) -> Dict[str, Any]:
+    """
+    Validate the ``-icount`` argument of a performance-mode peer (U46,
+    synchronization-design.md section 2.1) and classify its pacing
+    source.  Performance mode leaves pacing to the instance, so every
+    pacing QEMU offers is accepted; only what is not a pacing source or
+    what QEMU documents as incompatible is refused, before any launch:
+
+    - None: ``{"pacing": "host", ...}``, the default virtual clock,
+      which follows the host monotonic clock while the VM runs;
+    - ``shift=N`` (``0 <= N <= 10``, decimal), ``sleep=on|off``,
+      ``align=on|off`` (QEMU's spellings: also yes/no/true/false/y/n
+      and the bare ``sleep``/``nosleep`` flags): ``"icount"``, fixed
+      instruction counting, one instruction per ``2^N`` virtual ns;
+    - ``shift=auto`` (``sleep=on``, ``align=off``): ``"icount_auto"``,
+      adaptive icount, its shift fed back from host time.
+
+    Returns ``{"pacing", "icount", "icount_shift"}`` (the shift is None
+    for the host clock and for ``shift=auto``).
+
+    :raise ValueError: with the prefix ``performance:``: no ``shift``
+        (QEMU would not enable icount at all), ``shift=auto`` with
+        ``sleep=off`` or ``align=on``, ``align=on`` with ``sleep=off``
+        (``accel/tcg/icount-common.c`` icount_configure), a shift out of
+        range, a value other than on/off, an unknown or repeated
+        suboption, and record/replay (``rr=``, ``rrfile=``,
+        ``rrsnapshot=``), which is not a pacing source.
+    :raise TypeError: not a str, or an empty one.
+    """
+    if value is None:
+        return {'pacing': 'host', 'icount': None, 'icount_shift': None}
+    if not isinstance(value, str) or not value:
+        raise TypeError('icount must be a non-empty str (the -icount '
+                        'argument)')
+    opts: Dict[str, str] = {}
+    for index, item in enumerate(value.split(',')):
+        key, sep, val = item.partition('=')
+        if not sep:
+            if index == 0:
+                # QEMU's implied key: "-icount 3" is shift=3
+                key, val = 'shift', key
+            elif key.startswith('no'):
+                # QEMU's (deprecated) short-form flag: "nosleep"
+                key, val = key[2:], 'off'
+            else:
+                # "sleep" is sleep=on (util/qemu-option.c)
+                val = 'on'
+        if key in opts:
+            raise ValueError(f'performance: -icount {value}: {key} repeated')
+        opts[key] = val
+    for key in ('rr', 'rrfile', 'rrsnapshot'):
+        if key in opts:
+            raise ValueError(f'performance: -icount {value}: record/replay '
+                             f'({key}=) is not a pacing source')
+    unknown = sorted(set(opts) - {'shift', 'sleep', 'align'})
+    if unknown:
+        raise ValueError(f'performance: -icount {value}: unknown suboption '
+                         f'{", ".join(unknown)}')
+    flags = {}
+    for key, default in (('sleep', True), ('align', False)):
+        word = opts.get(key)
+        if word is None:
+            flags[key] = default
+        elif word in _BOOL_WORDS:
+            flags[key] = _BOOL_WORDS[word]
+        else:
+            raise ValueError(f'performance: -icount {value}: {key} must be '
+                             f'on or off')
+    sleep, align = flags['sleep'], flags['align']
+    shift = opts.get('shift')
+    if shift is None:
+        raise ValueError(f'performance: -icount {value}: needs shift=N or '
+                         f'shift=auto (without a shift QEMU does not enable '
+                         f'icount)')
+    if align and not sleep:
+        raise ValueError(f'performance: -icount {value}: align=on and '
+                         f'sleep=off are incompatible')
+    if shift == 'auto':
+        if not sleep or align:
+            raise ValueError(f'performance: -icount {value}: shift=auto '
+                             f'needs sleep=on and align=off')
+        return {'pacing': 'icount_auto', 'icount': value,
+                'icount_shift': None}
+    if not shift.isdigit() or not 0 <= int(shift) <= MAX_ICOUNT_SHIFT:
+        raise ValueError(f'performance: -icount {value}: shift must be '
+                         f'0..{MAX_ICOUNT_SHIFT} or auto')
+    return {'pacing': 'icount', 'icount': value, 'icount_shift': int(shift)}
+
+
 class SyncPolicy:
     """
     How a composition shares time; immutable, see the module docstring.
@@ -176,7 +278,8 @@ class SyncPolicy:
     :param reference_hz: the composition reference frequency; None
         derives it from the peers' declared core clocks (`resolve`).
     :param skew_policy: ``"report"``.
-    :param max_skew_ns: optional WARNING threshold (performance mode).
+    :param max_skew_ns: optional WARNING threshold (performance mode:
+        event lateness and the spread of the peers' virtual times).
     :param claim_timeout_ms: the lockstep start gate (default 5,000).
     :param rtc: the composition's `RTCPolicy`; default ``RTCPolicy()``,
         captured now.

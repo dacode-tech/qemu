@@ -7,8 +7,9 @@ schema/codegen) · Input: `qemu:U36` link protocol · Status: design
 note for user review; Q1-Q10 resolved by the user 2026-12-17
 (section 11); U48 (RTC policy) implemented, recorded in section 12;
 U47 (clock-synchronized mode) implemented, recorded in section 13
-(staged; D34-D36 signed 2026-12-18); no U46 code and no U49
-measurement yet.
+(D34-D36 signed 2026-12-18); U46 (performance mode) implemented,
+recorded in section 14 (staged; its public spelling and observables,
+14.1, approved as D37 on 2026-12-19); no U49 measurement yet.
 
 Markers used below:
 
@@ -1166,6 +1167,325 @@ minus send virtual time between -45,184 and +99,456 ns, all within one
 quantum.  Commands and the rest of T1-T8 are in virtual-clock-hook.md
 section 13.
 
+## 14. U46 implementation record (performance mode)
+
+Store: `qemu:U46` · Wave: W23 · Branch `qemu/u46` on base
+`19ed6dad04`, worktree `qemu-wt-u46`, staged and not committed.
+This section records what landed against sections 2.1, 5.3-5.4, 6, 7
+and 9.1 and where it diverges.  Python only: no QEMU C, QAPI, CLI, QOM
+or `link.proto` change, no new dependency; the lockstep code is
+untouched (see F for the `others` counters a lockstep `time_status`
+now shows for plain peers; `test_lockstep.py` passes unchanged but for
+the one performance scenario, 14.6).  **O** cites the U46 code by file and
+symbol.
+
+### 14.1 Public spelling and observable changes (approved: D37, 2026-12-19)
+
+Reused as approved (13.1/D36), no change of meaning:
+`SyncPolicy("performance")`, `mode`, `reference_hz`, `max_skew_ns`,
+`rtc`, `sync=`, `icount=`, `link=`, `peer_id=`, `time_status()` and its
+composition keys, the per-peer keys `icount_shift`, `base_vtime_ns`,
+`virtual_ns`, `elapsed_ns`, `virtual_to_host_ratio`, `effective_hz`,
+`skew_ns`, `max_skew_ns`, `events_late`, `max_lateness_ns`,
+`events_dropped`, `rtc_s`, and the U47 lockstep `others` key.
+
+The user approved A-K as recorded here, with the three recommended
+14.4 choices, as D37, option 1, on 2026-12-19 (as D36 did for U47).
+Items A-D are new names; E-K change observable behaviour without a new
+name.
+
+- **A. Function** `pyqemu.sync.icount_pacing(value) -> dict` (in
+  `pyqemu.sync.__all__`, not re-exported elsewhere), returning
+  `{"pacing", "icount", "icount_shift"}` with `pacing` one of
+  `"host"`, `"icount"`, `"icount_auto"` (three new value spellings).
+  It is stricter than QEMU in one parse rule: a repeated suboption is
+  refused, where QEMU keeps the last one.
+- **B. Error prefix** `performance:` on the new performance-specific
+  ValueErrors: every one of `icount_pacing`, the `Machine.spawn`
+  refusal of `link=` to a coordinator without a policy, and
+  `Coordinator(sync=performance, caps={... "time.lockstep" ...})`.
+  The U47 spawn errors that also apply in performance mode (`sync=
+  differs from the policy of the link coordinator`, `rtc= differs from
+  the rtc of the sync policy`) stay unprefixed, as approved by D36.
+- **C. WARNING texts** (logger `pyqemu.link.coordinator`):
+  `performance: peer <id>: events up to <n> ns late, over max_skew_ns
+  <m>` and `performance: the peers' virtual times are <n> ns apart,
+  over max_skew_ns <m>`.
+- **D. Performance-mode `time_status()` per-peer keys** `attached`,
+  `down_reason`, `pacing`, `icount` (new), and `host_ns` (a U47
+  composition key, now also per peer: the peer's window).
+- **E. Frame stamps of a non-lockstep spawned child.**  Every frame
+  such a child sends (HELLO, PORTS, PING, CLOCK, port requests and
+  events, BYE) carries its `QEMU_CLOCK_VIRTUAL` in `vtime_ns` instead
+  of 0 (`board._ChildLink._virtual_clock`), in performance mode and
+  also for a spawn with a plain link (no policy).
+- **F. Advisory CLOCK heartbeat on the wire.**  Every `PeerLink`
+  without a vclock (U37/U38 peers included) sends one CLOCK in the
+  same write as each heartbeat PING (`heartbeat_ms=0`: none).  A
+  coordinator without a policy counts it in `stats['clock']` (no
+  longer `stats['time_dropped']`); a lockstep coordinator reports an
+  undeclared sender's counters under `time_status()["others"]` (the
+  U47 key, now fed by every plain peer); a performance coordinator
+  observes it.  An event stamped 0 (an unclocked sender) is counted but
+  never timed as late, and a CLOCK stamped 0 gives no pace point.
+- **G. Skew meaning in performance mode.**  `skew_ns` is measured
+  between peers (each peer's lead over the slowest attached peer, from
+  extrapolated virtual times), not peer versus coordinator as section
+  6 sketched: the coordinator has no timeline in this mode.
+- **H. WARNING rate limits.**  Lateness: when a peer's cumulative
+  `max_lateness_ns` first exceeds `max_skew_ns`, then only each time
+  it at least doubles (U47's performance branch warned on every CLOCK
+  over the threshold).  Spread: once when it first exceeds the
+  threshold, again only after it fell back to or below it.
+- **I. Composition pace** in performance mode = the slowest *attached*
+  peer's `virtual_to_host_ratio`/`effective_hz`; `host_ns` = the
+  longest attached peer window (open alternatives in 14.4).
+- **J. `Machine.spawn` refusals in performance mode**: `icount=` not
+  accepted by `icount_pacing`, and `link=` to a `Coordinator` without
+  a `sync=` policy (`performance: the link coordinator has no sync
+  policy ...`); a repeated icount suboption is refused (QEMU keeps the
+  last one).  `Coordinator(sync=performance)` refuses `caps=` with
+  `time.lockstep`.
+- **K. Pacing/RTC reporting scope.**  `pacing`, `icount`,
+  `icount_shift` and `rtc_s` are reported only for the session
+  `Machine.spawn` attached for its child (where it applied the
+  policy's `-rtc`); every other session, also a later one of the same
+  peer id, reports None.
+
+Internal, not public: `coordinator._Observed`, `Session.launch`,
+`_TimeMaster.register_pacing`/`_observe`/`_performance_status`,
+`PeerLink._advisory_event`/`_ping`, `board._ChildLink._virtual_clock`,
+`SpawnedMachine._pacing`, `sync._BOOL_WORDS`; the extension's private
+`_virtual_clock_now()` lost its "test-only" docstring (now also the
+performance child's link clock; no code change).
+
+```python
+from pyqemu import RTCPolicy, SyncPolicy
+from pyqemu.board import Machine
+from pyqemu.link import Coordinator, load_schema
+
+load_schema('<build>')
+policy = SyncPolicy('performance', max_skew_ns=1_000_000)  # rtc captured
+coord = Coordinator(sync=policy, heartbeat_ms=100)
+with Machine.spawn('arm', 'boards:a', link=coord, peer_id='a') as a, \
+     Machine.spawn('arm', 'boards:b', link=coord, peer_id='b',
+                   icount='shift=3,sleep=off') as b:
+    ...                                   # both run, nobody waits
+    st = coord.time_status()   # st['peers']['b']['pacing'] == 'icount'
+```
+
+### 14.2 Validation (before any launch)
+
+- **O** `pyqemu/sync.py` `icount_pacing`: None is the host-paced
+  default clock; otherwise a fixed `shift=N` (decimal 0..10,
+  `sleep=on|off`, `align=on|off`) or `shift=auto` (`sleep=on`,
+  `align=off`), with QEMU's option syntax: the implied first key
+  (`-icount 3`), the bare `sleep`/`nosleep` flags
+  (`util/qemu-option.c` get_opt_name_value) and the boolean words
+  on/off/yes/no/true/false/y/n (`qapi_bool_parse`).  Refused with a
+  `performance:` ValueError: no shift (QEMU then does not enable
+  icount, so the report would lie), `shift=auto` with `sleep=off`
+  (QEMU's own incompatibility, which its `icount_configure` misses
+  because it tests the global before setting it,
+  virtual-clock-hook.md section 11) or `align=on`, `align=on` with
+  `sleep=off`, a sleep/align value outside QEMU's boolean words
+  (on/off/yes/no/true/false/y/n), record/replay (`rr=`, `rrfile=`,
+  `rrsnapshot=`: not a pacing source), unknown suboptions and repeated
+  ones (QEMU keeps the last); TypeError for a non-str or empty value.
+  The lockstep
+  `check_icount` rule is not applied.
+- **O** `pyqemu/board.py` `SpawnedMachine._check_sync`: a
+  `performance` policy (given or the coordinator's) checks `icount=`
+  with `icount_pacing`, keeps the U47 rule that `rtc=` must equal
+  `policy.rtc` (default: the policy's), and refuses `link=` to a
+  coordinator without a policy (`performance:`: its pace would not be
+  observed); a different policy than the coordinator's was refused by
+  U47 already.  Once every option passed and the child's session is
+  attached (before the child starts), the pacing is recorded on that
+  session (`register_pacing`), so a failed spawn or another session of
+  the id never reports it (K).
+- **O** `pyqemu/link/coordinator.py` `Coordinator.__init__`: a
+  performance policy with `caps=` containing `time.lockstep` is a
+  `performance:` ValueError (a vclock peer would otherwise wait for a
+  CLAIM that never comes).  `declare()` and `run_until()` keep raising
+  `LinkError` without a lockstep policy (U47 code, unchanged).
+- `Machine.local(icount=)` is unchanged (passed through unchecked):
+  a local machine has no policy and no barrier, and the U47 tests use
+  it to launch hook peers with arguments the performance rule refuses
+  (`shift=auto,sleep=off`, T7).
+
+### 14.3 Semantics as implemented
+
+- **No barrier.**  The coordinator offers no `time.lockstep`, WELCOMEs
+  with quantum 0, sends no CLAIM or GRANT, receives no WAITING (a
+  stray one is `time_dropped`), never fails a run and calls no
+  `on_fail`.  Children are launched without the hook and without a
+  forced `-icount`; each keeps its own pacing.
+- **Advisory CLOCK heartbeat** (`pyqemu/link/peer.py` `PeerLink._ping`,
+  `_advisory_event`): a peer without a vclock times every received
+  GPIO/IRQ/STREAM event against its `clock` (an event stamped in its
+  past is applied now and counted late, its lateness kept as a
+  cumulative maximum; an event stamped 0, from an unclocked sender such
+  as a plain `PeerLink` with the default clock, is counted but not
+  timed) and sends `CLOCK{events_late, max_lateness_ns,
+  events_dropped}` stamped with its clock in the same transport write
+  as each heartbeat PING, so it shares the PING's interval
+  (`heartbeat_ms`, the coordinator's for spawned peers) and skip rule;
+  `heartbeat_ms=0` sends none.  A performance child's link clock is
+  its own `QEMU_CLOCK_VIRTUAL` (`board._ChildLink._virtual_clock`,
+  read on the link threads without the BQL; 0 after `qemu_cleanup`,
+  which `finish()` precedes), so its frames now carry real virtual
+  time instead of 0 (also for a spawn with a plain link).
+- **Observer** (`coordinator._TimeMaster._observe`): every admitted
+  peer is observed (no declaration in performance mode); a new session
+  of a peer id starts a new window.  Each CLOCK records
+  `(monotonic receive time, envelope vtime_ns)` and the counters; a
+  CLOCK stamped 0 updates the counters only (no pace point).
+- **Pace window (stated):** per peer, from its session's first clocked
+  CLOCK to its latest one.  `virtual_to_host_ratio` = virtual ns between
+  those two CLOCKs / host ns between their receipts; `effective_hz` =
+  ratio × `reference_hz` (the configured one, else 1 GHz with
+  `reference_source="default"`), U47's definition (13.4).  Both are
+  None before two clocked CLOCKs (never fabricated; also with
+  `heartbeat_ms=0`).  The composition's ratio and `effective_hz` are
+  the slowest *attached* peer's, its `host_ns` the longest attached
+  peer window, so a detached peer's old window does not hold them.
+  Accuracy: receive-time jitter over a window of `n` heartbeats; reports
+  lag by up to one heartbeat.
+- **Skew (report only, between peers, G):** at each CLOCK every
+  attached observed peer's virtual time at that instant is estimated as
+  its latest report moved on at its measured ratio (a peer without a
+  ratio yet is left out, and reports `skew_ns` None); the spread
+  (max − min) is accumulated (`skew_ns.peer_spread_max/mean`), and each
+  peer's `skew_ns` is its lead over the slowest one (`max_skew_ns`
+  its maximum).  Spawned peers start at different host instants, so
+  the spread includes their launch offsets: it is instance skew,
+  reported, not corrected.
+- **WARNING (Q5, H):** with `max_skew_ns`, when a peer's cumulative
+  `max_lateness_ns` first exceeds it and then each time it at least
+  doubles (bounded by log2 of the lateness), and once when the spread
+  first exceeds it (again only after it fell back to or below it).  No
+  failure, no abort.  (Before U46 a performance coordinator warned on
+  every CLOCK over the threshold; with periodic heartbeats that would
+  repeat every interval.)
+- **Link DOWN is advisory** (`_TimeMaster.down`): the peer is reported
+  `attached=False` with its `down_reason`; its ports are detached by
+  the U37 relay rules (requests to it: `ERR_CLOSED`); the others keep
+  running and reporting; `state` stays `running`.  A performance
+  child's DOWN does not stop its machine (U47 `_ChildLink._on_down`).
+- **Pacing source per instance (K):** `pacing`, `icount`,
+  `icount_shift` from `Machine.spawn`'s record on the child's session;
+  None for any other session (a hand-built or foreign peer, or a later
+  session of a spawned peer id).
+- **RTC (5.4):** `SyncPolicy.rtc` is the default `rtc=` of every
+  performance spawn, so peers of one policy share its explicit
+  emulated base (captured once at policy creation, or configured);
+  `RTCPolicy("host")` gives `base=utc,clock=host`.  Status `rtc`
+  {`mode`, `start`, `spread_s`} and per peer `rtc_s = start +
+  virtual_ns // 1e9` (each instance's own virtual clock, so the
+  emulated RTCs drift with the skew and the spread shows it), only for
+  sessions `Machine.spawn` launched with the policy's `-rtc` (K; a
+  hand-built or foreign peer's RTC was never applied, so `rtc_s` is
+  None and it is not in `spread_s`); host mode reports `start`/`rtc_s`
+  None (the host clock, not observed).
+- `Coordinator.time_status()` keeps U47's composition keys in
+  performance mode with no barrier values: `barrier_active` False,
+  `state` idle/running/closed, `failure` None, quantum keys,
+  `time_limit_ns`, `virtual_ns`, `barrier_virtual_ns` None, `rounds`,
+  `barriers`, `partial_grants` 0, empty `barrier_latency_ns`;
+  `history=` has no effect (tested); `others` lists CLOCK senders that
+  are not observed (none normally).  In lockstep, `others` now has the
+  counters of every undeclared plain peer, which sends heartbeat
+  CLOCKs (F; tested).  `PeerLink.time_status()` stays None
+  without a vclock (U47 contract kept; the advisory counters reach the
+  coordinator).
+
+### 14.4 Divergences and alternatives
+
+- Section 6 sketched `host_monotonic_ns`; U47 named it `host_ns`, which
+  U46 reuses per peer.
+- "`skew_ns` peer vs coordinator" (section 6): performance mode has no
+  coordinator timeline (its frames are stamped 0), so skew is measured
+  between peers.  Alternative not taken: a coordinator host-time
+  reference (would compare virtual time with host time, i.e. the pace,
+  already reported).
+- **D37 — composition pace (decided).**  The slowest *attached*
+  peer's.  Not taken: the mean, or no composition value (the per-peer
+  values are the data).
+- **D37 — heartbeat CLOCK by default (decided).**  On for every peer
+  without a vclock (protocol section 6), no opt-in keyword (no new
+  name); U37/U38 peers now send one CLOCK per PING (F).  Not taken: an
+  opt-in `PeerLink` keyword (a new public name).
+- **D37 — a 0 stamp means unclocked (decided)** (F): a real VM never
+  reports 0 once it ran, but a peer whose clock legitimately starts at
+  0 loses its very first point and events stamped exactly 0.  Not
+  taken: a capability or per-peer flag for clocked senders (a wire
+  change).
+- `Machine.local(icount=)` unchanged (14.2).  A spawn with
+  `sync=SyncPolicy("performance")` and no `link=` is allowed, checks
+  `icount=` and applies the policy's RTC, but has no observer.
+- Not done: per-peer CPU time/RSS (U49 from outside, as 13.4); a
+  coordinator-side virtual clock; RTC application for peers that are
+  not launched by `Machine.spawn` (hand-built or foreign peers pass
+  their own `-rtc`); wall-clock pacing (U223).
+
+### 14.5 Left for later
+
+- U49: the measurement report from these keys (`virtual_to_host_ratio`,
+  `effective_hz`, skew, counters, RTC spread), with the U49 workload.
+- A spawn that fails after its session was attached keeps its launch
+  record on that session.  If the child failed before PORTS, the
+  session was never admitted and no status shows it; if it was admitted
+  first, `time_status` keeps showing that observed session, detached
+  (`attached` False, `down_reason`), with its `pacing`/`icount`/
+  `rtc_s`, until a new session of the peer id replaces it.
+- U38/E6: CLOCKs from foreign peers; event lateness on Python
+  peripheral ports (no spawned port service yet, E6/U217).
+
+### 14.6 Verification and numbers (2026-12-18, review round 2026-12-19)
+
+Build tree `qemu-wt-u46-build` (ASan+UBSan arm-softmmu, python
+bindings + pxdgen; protobuf 7.37.0 via `meson compile
+pyvenv_pyqemu_group`, pytest 9.2.0 installed in its pyvenv):
+`ninja pyqemu-arm-softmmu qemu-system-arm` rc 0; `./run meson test
+--suite pyqemu --no-rebuild` 16 OK (new `pyqemu-performance-arm-softmmu`;
+76 PASS lines, no SKIP/FAIL and no sanitizer report in
+`testlog.txt`); pytest `test_performance.py test_lockstep.py
+test_rtc.py` 37 passed (the 7 performance scenarios also passed 3 of 3
+further meson-style runs); `test_link.py` 43 and
+`test_link_net.py` 60 tests OK.  `test_lockstep.py`'s
+`test_performance_spawn` now expects the peer observed (`peers` has
+`a` with `pacing="icount_auto"`, no WAITING).  After review, also covered:
+`heartbeat_ms=0` (ratio None), a configured `reference_hz`, `history=`
+no-op, a new session of a peer id (new window, no pacing/RTC record),
+unclocked (0) stamps, the spread WARNING re-arming, a lockstep
+coordinator's `others` for a plain peer, fixed icount pace equal to
+the guest's instruction rate x 2^3 ns (within 15 %), and the
+short-form icount flags.
+
+`test_performance_three_instances`, three spawned peers running the
+counting loop, heartbeat 100 ms, window first to latest CLOCK (about
+4 s), ASan build on this host (not U49 numbers; four runs agreed
+within 5 %):
+
+| peer | pacing | `-icount` | virtual s per host s | `effective_hz` |
+|---|---|---|---|---|
+| host | `host` | none | 1.000 | 1.000 GHz |
+| fixed | `icount` | `shift=3,sleep=off` | 4.55-4.65 | 4.55-4.65 GHz |
+| auto | `icount_auto` | `shift=auto` | 0.95-0.99 | 0.95-0.99 GHz |
+
+Guest progress over 3 s of host time: about 290 M loop iterations/s
+under both icount pacings and 820-829 M/s on the host clock (no icount
+instrumentation); every guest kept executing (no barrier).  Peer
+spread max 15.6 s of virtual time (launch offsets plus the fixed
+peer's 4.6x pace); RTC spread 15-16 s.  The killed `auto` peer was
+reported `attached=False` with its DOWN reason while `host` and
+`fixed` kept sending CLOCKs and stayed `running`, also after
+`Coordinator.close()`.  Stub scenario (`test_stub_advisory`): paces
+0.5 and 2.0 measured within 15 %, three late GPIO events (> 2 s late)
+counted and warned, one spread WARNING, ERR_CLOSED to the detached
+peer, no CLAIM/GRANT/WAITING.
+
 ## Pitfalls
 
 - Treating "cycles" as each peer's local core cycles instead of the
@@ -1180,6 +1500,11 @@ section 13.
 - Without a `clock_synchronized` policy `Welcome.quantum_ns` and the
   coordinator clock stay 0; with one they are the applied quantum and
   the granted master time (U47).
+- Performance-mode pace needs two CLOCKs per session: with
+  `heartbeat_ms=0` (or before the second heartbeat) the ratio and
+  `effective_hz` are None, not 0.
+- Performance-mode peer spread includes the launch offsets of the
+  peers; it is not a clock error to correct (14.3).
 - A lockstep peer that quits fails the run; end a lockstep run with
   `Coordinator.close()` first, then close the machines.
 - `clock_step`/`clock_set` cannot be driven outside qtest
@@ -1192,7 +1517,8 @@ section 13.
 ## References
 
 - `.agents/decisions.md` — D5 (`:156-165`), D6 R2 (`:167-193`), D1
-  (`:128-142`), D4 (`:144-154`), D33 (`:524-534`).
+  (`:128-142`), D4 (`:144-154`), D33 (`:524-534`), D37
+  (`:542-560`, U46 spelling, section 14).
 - [`interconnect-protocol`](interconnect-protocol.md) — section 6
   time mechanism, section 10 failure semantics, section 14 work order.
 - [`qemu-global-state`](qemu-global-state.md) — per-child virtual

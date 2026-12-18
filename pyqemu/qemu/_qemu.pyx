@@ -151,7 +151,8 @@ release() need the BQL like every other call; release() refuses while
 a post_grant() is in flight.  _icount_time_horizon() (any thread) and
 _icount_set_time_horizon() (BQL, VM stopped) are test-only access to
 the core guard, and _virtual_clock_now() (any thread) is the clock
-read of _VClock.now() for the tests that have no _VClock.
+read of _VClock.now() for the tests that have no _VClock and for the
+link clock of a performance-mode child (U46, pyqemu.board._ChildLink).
 """
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
@@ -2110,8 +2111,9 @@ def _icount_time_horizon():
 
 def _virtual_clock_now():
     """
-    Test-only: QEMU_CLOCK_VIRTUAL now, from any thread without the BQL
-    (as _VClock.now(), for the guard tests that have no _VClock).
+    QEMU_CLOCK_VIRTUAL now, from any thread without the BQL (as
+    _VClock.now()): the guard tests that have no _VClock, and the link
+    clock of a performance-mode child (U46, pyqemu.board._ChildLink).
     """
     _check_alive()
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)

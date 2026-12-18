@@ -43,6 +43,17 @@ CLAIM, a GRANT of 0, a refused grant or a failed hook ends the session
 without a hook drops the time messages and never offers
 ``time.lockstep``.
 
+Advisory time (U46, interconnect-protocol.md section 6,
+synchronization-design.md section 2.1): a peer without a hook runs at
+its own pace.  It times each received port event against its ``clock``
+(an event whose ``vtime_ns`` is in this side's past is applied now, at
+this side's time, and counted late; a ``vtime_ns`` of 0, an unclocked
+sender's, is not timed) and, once WELCOMEd, sends a CLOCK
+with its cumulative ``events_late``, ``max_lateness_ns`` and
+``events_dropped`` together with each heartbeat PING (one write, so the
+CLOCK shares the PING's interval and skip rule).  Its ``vtime_ns`` is
+the sender's clock, from which a coordinator measures the peer's pace.
+
 Liveness (U38): once WELCOMEd, the peer PINGs the coordinator every
 ``heartbeat_ms`` and goes DOWN when no frame of any kind has arrived
 for ``heartbeat_ms * heartbeat_misses``, even while another thread is
@@ -376,6 +387,10 @@ class PeerLink(Endpoint):
                          heartbeat_misses=heartbeat_misses)
         self.peer_id = peer_id
         self._time: Optional[_TimeAdapter] = None
+        # advisory time (no vclock): received-event lateness counters
+        # (events, events_late, max_lateness_ns) under _adv_lock
+        self._adv_lock = threading.Lock()
+        self._adv = (0, 0, 0)
         if vclock is not None:
             if caps is not None and 'time.lockstep' not in caps:
                 raise ValueError('a peer with a vclock offers time.lockstep')
@@ -691,6 +706,43 @@ class PeerLink(Endpoint):
         """
         return None if self._time is None else self._time.status()
 
+    # -- advisory time (no vclock) ----------------------------------------
+
+    def _advisory_event(self, vtime_ns: int) -> None:
+        """A received port event: applied now (the handler runs next, at
+        this side's time); late if its stamp is in this side's past.  A
+        stamp of 0 is an unclocked sender's (a plain PeerLink's default
+        clock): counted, never timed."""
+        lateness = self.clock() - vtime_ns if vtime_ns > 0 else 0
+        with self._adv_lock:
+            events, late, worst = self._adv
+            if lateness > 0:
+                late += 1
+                worst = max(worst, lateness)
+            self._adv = (events + 1, late, worst)
+
+    def _ping(self, blocking: bool = False) -> None:
+        """The heartbeat; an advisory peer adds its CLOCK to the PING's
+        write (a lockstep peer reports its CLOCK before each WAITING)."""
+        if self._time is not None:
+            super()._ping(blocking)
+            return
+        pb = self.pb
+        corr = self._alloc_corr()
+        vtime = self.clock()
+        ping = wire.make(pb, 'MSG_PING', corr_id=corr, vtime_ns=vtime)
+        ping.ping.nonce = corr
+        with self._adv_lock:
+            _, late, worst = self._adv
+        clock = wire.make(pb, 'MSG_CLOCK', vtime_ns=vtime)
+        clock.clock.events_late = late
+        clock.clock.max_lateness_ns = worst
+        clock.clock.events_dropped = self.stats['dropped']
+        if self.send_frames([(ping, b''), (clock, b'')], blocking=blocking):
+            self.stats['ping'] += 1
+        else:
+            self.stats['ping_skipped'] += 1
+
     def _pong(self, env: Any) -> None:
         rsp = wire.make(self.pb, 'MSG_PONG', corr_id=env.corr_id,
                         vtime_ns=self.clock())
@@ -718,8 +770,11 @@ class PeerLink(Endpoint):
             self._fail(env, 'ERR_UNSUPPORTED',
                        f'{name} on {port.direction} {port.kind} port')
             return
-        if self._time is not None and name in _EVENT_TYPES:
-            self._time.event(env.vtime_ns)
+        if name in _EVENT_TYPES:
+            if self._time is not None:
+                self._time.event(env.vtime_ns)
+            else:
+                self._advisory_event(env.vtime_ns)
         # Every exception of the handler stops here and becomes an
         # answer; only this session's own send can take it DOWN.  A
         # LinkDown from the handler is another session's (a nested

@@ -953,7 +953,10 @@ def test_performance_spawn():
             assert 'time.lockstep' not in sess.caps
             st = coord.time_status()
             assert st['mode'] == 'performance' and not st['barrier_active']
-            assert st['peers'] == {} and st['quantum_ns'] is None
+            # U46: the peer is observed, never claimed
+            assert set(st['peers']) == {'a'} and st['quantum_ns'] is None
+            assert st['peers']['a']['pacing'] == 'icount_auto'
+            assert sess.stats['waiting'] == 0
             coord.close()
             time.sleep(0.5)
             assert a.qmp('query-status')['status'] == 'running'

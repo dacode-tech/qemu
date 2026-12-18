@@ -236,6 +236,20 @@ if pyqemu_protoc.found()
            env: pyqemu_test_env,
            suite: 'pyqemu',
            timeout: 600)
+      # Performance mode (U46, D5): no barrier, per-instance pacing
+      # (host clock, fixed and adaptive icount), the advisory CLOCK
+      # heartbeat, skew WARNINGs, advisory link DOWN, measured pace
+      # and the RTC policy, with stub and spawned pyqemu-board peers;
+      # same prerequisites and skip as pyqemu-lockstep.
+      test('pyqemu-performance-' + target, python,
+           args: [files('test_performance.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--gendir', meson.project_build_root(),
+                  '--module', info['module']],
+           depends: [info['ext'], pyqemu_link_schema],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 300)
     endif
   endforeach
 endif

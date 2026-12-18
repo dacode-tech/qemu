@@ -102,8 +102,47 @@ the run fails); an undeclared peer is admitted but never claimed.
   free running); `run_until` raises it and waits for the barrier there.
 - `time_status` reports the pace and skew data of sections 6 and 9.1.
 
-In ``performance`` mode nothing is claimed; CLOCK counters are recorded
-and a lateness above ``max_skew_ns`` is logged at WARNING level.
+Performance mode (U46; synchronization-design.md sections 2.1, 5.3, 6
+and 14).  With ``sync=SyncPolicy("performance")`` there is no barrier:
+the coordinator does not offer ``time.lockstep`` (a ``caps=`` that does
+is refused), sends no CLAIM, GRANT or WAITING, WELCOMEs with quantum 0,
+refuses `declare` and `run_until`, and never fails a run.  Every
+admitted peer is an observed instance:
+
+- Its advisory CLOCK heartbeats (peer.py) are recorded with their
+  envelope ``vtime_ns`` and this process's monotonic receive time; a
+  CLOCK stamped 0 (an unclocked sender) gives counters but no pace
+  point.  The pace window of a session runs from its first to its
+  latest clocked CLOCK: ``virtual_to_host_ratio`` is the virtual ns the
+  peer reported over that window divided by the host ns between the
+  two receipts, None before two of them; ``effective_hz`` is that ratio
+  times the reference frequency (``reference_hz``, else 1 GHz), as in
+  lockstep.  The composition's values are those of the slowest
+  attached peer (a detached peer's old window is not counted).
+- Skew is report-only and measured between peers, not against the
+  coordinator, which has no timeline in this mode: at each CLOCK the
+  coordinator estimates every attached peer's virtual time at that
+  instant (its latest report moved on at its measured pace; a peer
+  without a pace yet is left out) and records the spread; a peer's
+  ``skew_ns`` is its lead over the slowest peer.  A WARNING (Python
+  ``logging``) is logged when a peer's cumulative ``max_lateness_ns``
+  first exceeds ``max_skew_ns`` and again each time it at least
+  doubles, and when the spread first exceeds the threshold (again only
+  after it fell back to or below it).
+- A link DOWN is advisory: the session's ports are detached
+  (``ERR_CLOSED`` for requests to it), the others keep running and
+  `time_status` reports the peer with ``attached`` False and its
+  ``down_reason``.  A new session of the peer id starts a new window.
+- `Machine.spawn` registers each peer's pacing source (``pacing``,
+  ``icount``, ``icount_shift`` from `pyqemu.sync.icount_pacing`) on the
+  session it attaches for the child, which also means the policy's RTC
+  was applied (``rtc_s``); any other session, also of the same peer id,
+  reports None there.
+
+A plain peer (no vclock) sends its CLOCK heartbeats to a lockstep
+coordinator too: an undeclared one is reported under `time_status`
+``others``; a coordinator without a policy counts them in the
+session's ``stats['clock']``.
 
 The coordinator's state is per instance; nothing is module-global, so
 several coordinators can run in one process.
@@ -228,6 +267,44 @@ class _Participant:  # pylint: disable=too-few-public-methods
         return _MAX_ROUNDING_NS if self.shift is None else 1 << self.shift
 
 
+class _Observed:  # pylint: disable=too-few-public-methods
+    """One session of a performance-mode peer, as its CLOCKs show it."""
+
+    # pylint: disable=too-many-instance-attributes
+
+    def __init__(self, sess: 'Session'):
+        self.session = sess
+        # what Machine.spawn launched this session with (pacing,
+        # icount, icount_shift), or None: a peer it did not launch
+        self.launch: Optional[Dict[str, Any]] = sess.launch
+        self.attached = True
+        self.down_reason: Optional[str] = None
+        self.first: Optional[Tuple[float, int]] = None   # (host s, vtime)
+        self.last: Optional[Tuple[float, int]] = None
+        self.clocks = 0
+        self.clock = (0, 0, 0)  # events_late, max_lateness_ns, dropped
+        self.warned_lateness = 0
+        self.skew = 0           # lead over the slowest peer, last CLOCK
+        self.skew_max = 0
+
+    def ratio(self) -> Optional[float]:
+        """Virtual ns per host ns over the window, or None."""
+        if self.first is None or self.last is None or \
+           self.last[0] <= self.first[0]:
+            return None
+        return (self.last[1] - self.first[1]) / \
+            ((self.last[0] - self.first[0]) * 1e9)
+
+    def estimate(self, now: float) -> Optional[float]:
+        """The peer's virtual time at host time ``now``: its latest
+        report moved on at its measured pace; None without a pace (fewer
+        than two clocked CLOCKs)."""
+        ratio = self.ratio()
+        if ratio is None or self.last is None:
+            return None
+        return self.last[1] + ratio * (now - self.last[0]) * 1e9
+
+
 class _TimeMaster:
     """
     The coordinator as the single time master (see the module
@@ -265,6 +342,11 @@ class _TimeMaster:
         self.gate_timer: Optional[threading.Timer] = None
         self.claim_started: Optional[float] = None
         self.sessions_clock: Dict[str, Tuple[int, int, int]] = {}
+        # performance mode (U46): the observed instances by peer id, and
+        # the pacing Machine.spawn registered for them
+        self.observed: Dict[str, _Observed] = {}
+        self.spread_count = 0
+        self.spread_over = False
 
     # -- composition ------------------------------------------------------
 
@@ -334,6 +416,15 @@ class _TimeMaster:
             self._check_launch(peer_id).shift = shift
         return applied
 
+    @staticmethod
+    def register_pacing(sess: 'Session', pacing: Dict[str, Any]) -> None:
+        """Performance mode: `Machine.spawn` launches the peer of the
+        session ``sess`` (attached, the child not started yet) with
+        ``pacing`` (`pyqemu.sync.icount_pacing`) and the policy's RTC.
+        The record lives on that session only, so a failed spawn or
+        another session of the same peer id never reports it."""
+        sess.launch = dict(pacing)
+
     def quantum_ns(self) -> int:
         with self._lock:
             if not self.lockstep or self.applied is None:
@@ -373,8 +464,15 @@ class _TimeMaster:
     def attach(self, sess: 'Session') -> None:
         """Commit the admission of ``sess`` (coord._lock held)."""
         with self._lock:
+            if not self.lockstep:
+                # performance: every admitted peer is observed; a new
+                # session of a peer id starts a new pace window
+                self.observed[sess.peer_id] = _Observed(sess)
+                if self.state == 'idle':
+                    self.state = 'running'
+                return
             part = self.peers.get(sess.peer_id)
-            if part is not None and self.lockstep:
+            if part is not None:
                 part.attached = True
                 part.session = sess
 
@@ -559,6 +657,9 @@ class _TimeMaster:
                 pass    # its DOWN hook fails the run
 
     def clock(self, sess: 'Session', env: Any) -> None:
+        if not self.lockstep:
+            self._observe(sess, env)
+            return
         body = env.clock
         counters = (body.events_late, body.max_lateness_ns,
                     body.events_dropped)
@@ -575,17 +676,73 @@ class _TimeMaster:
                         fail = (f'peer {part.peer_id}: an event '
                                 f'{body.max_lateness_ns} ns late, over the '
                                 f'quantum tolerance of {bound} ns')
-            limit = self.policy.max_skew_ns
         if fail is not None:
             self.fail(fail)
-        elif not self.lockstep and limit is not None and \
-                body.max_lateness_ns > limit:
-            LOG.warning('peer %s: events up to %d ns late, over '
-                        'max_skew_ns %d', sess.peer_id,
-                        body.max_lateness_ns, limit)
+
+    def _observe(self, sess: 'Session', env: Any) -> None:
+        """Performance mode: record an advisory CLOCK (report only)."""
+        now = time.monotonic()
+        body = env.clock
+        counters = (body.events_late, body.max_lateness_ns,
+                    body.events_dropped)
+        warnings: List[Tuple[Any, ...]] = []
+        with self._lock:
+            sess.stats['clock'] += 1
+            self.sessions_clock[sess.peer_id] = counters
+            obs = self.observed.get(sess.peer_id)
+            if obs is None or obs.session is not sess:
+                return
+            obs.clock = counters
+            # vtime_ns 0: the sender has no clock (a plain PeerLink's
+            # default, or a VM that never ran): no pace point
+            if env.vtime_ns > 0:
+                point = (now, env.vtime_ns)
+                if obs.first is None:
+                    obs.first = point
+                obs.last = point
+            limit = self.policy.max_skew_ns
+            # bounded: once past the threshold, then each time the
+            # cumulative maximum at least doubles
+            if limit is not None and counters[1] > limit and \
+               counters[1] >= 2 * obs.warned_lateness:
+                obs.warned_lateness = counters[1]
+                warnings.append(('performance: peer %s: events up to %d ns '
+                                 'late, over max_skew_ns %d', sess.peer_id,
+                                 counters[1], limit))
+            est = {pid: o.estimate(now) for pid, o in self.observed.items()
+                   if o.attached}
+            est = {pid: v for pid, v in est.items() if v is not None}
+            if len(est) >= 2:
+                low = min(est.values())
+                spread = int(max(est.values()) - low)
+                self.spread_max = max(self.spread_max, spread)
+                self.spread_sum += spread
+                self.spread_count += 1
+                for pid, value in est.items():
+                    peer = self.observed[pid]
+                    peer.skew = int(value - low)
+                    peer.skew_max = max(peer.skew_max, peer.skew)
+                if limit is not None:
+                    if spread > limit and not self.spread_over:
+                        self.spread_over = True
+                        warnings.append((
+                            'performance: the peers\' virtual times are %d '
+                            'ns apart, over max_skew_ns %d', spread, limit))
+                    elif spread <= limit:
+                        self.spread_over = False
+        for args in warnings:
+            LOG.warning(*args)
 
     def down(self, sess: 'Session', reason: str) -> None:
         with self._lock:
+            if not self.lockstep:
+                # advisory: the port is detached, the run continues and
+                # the status reports it
+                obs = self.observed.get(sess.peer_id)
+                if obs is not None and obs.session is sess:
+                    obs.attached = False
+                    obs.down_reason = reason
+                return
             part = self.peers.get(sess.peer_id)
             if part is None or part.session is not sess or \
                self.state in ('failed', 'closed') or self.coord._closed:
@@ -690,6 +847,8 @@ class _TimeMaster:
 
     def status(self, history: bool = False) -> Dict[str, Any]:
         # pylint: disable=too-many-locals
+        if not self.lockstep:
+            return self._performance_status()
         with self._lock:
             applied = dict(self.applied or {})
             parts = list(self.peers.values())
@@ -795,6 +954,108 @@ class _TimeMaster:
                 'others': others,
             }
 
+    def _performance_status(self) -> Dict[str, Any]:
+        """`status` of performance mode (module docstring)."""
+        # pylint: disable=too-many-locals
+        # pylint: disable=import-outside-toplevel
+        from ..sync import DEFAULT_REFERENCE_HZ
+        with self._lock:
+            ref = self.policy.reference_hz
+            source = 'configured'
+            if ref is None:
+                ref, source = DEFAULT_REFERENCE_HZ, 'default'
+            rtc = self.policy.rtc
+            peers = {}
+            for pid, obs in self.observed.items():
+                ratio = obs.ratio()
+                base = None if obs.first is None else obs.first[1]
+                vt = None if obs.last is None else obs.last[1]
+                pacing = obs.launch or {}
+                peers[pid] = {
+                    'attached': obs.attached,
+                    'down_reason': obs.down_reason,
+                    'pacing': pacing.get('pacing'),
+                    'icount': pacing.get('icount'),
+                    'icount_shift': pacing.get('icount_shift'),
+                    'base_vtime_ns': base,
+                    'virtual_ns': vt,
+                    'elapsed_ns': None if vt is None else vt - base,
+                    'host_ns': None if ratio is None else
+                    int((obs.last[0] - obs.first[0]) * 1e9),
+                    'virtual_to_host_ratio': ratio,
+                    'effective_hz': None if ratio is None else ratio * ref,
+                    'skew_ns': None if ratio is None else obs.skew,
+                    'max_skew_ns': obs.skew_max,
+                    'events_late': obs.clock[0],
+                    'max_lateness_ns': obs.clock[1],
+                    'events_dropped': obs.clock[2],
+                    # only where Machine.spawn applied the policy's RTC
+                    'rtc_s': None if rtc.start is None or vt is None or
+                    obs.launch is None
+                    else rtc.start + vt // 1_000_000_000,
+                }
+            # the composition pace: the attached peers only, so a
+            # detached peer's old window does not hold it
+            live = [e for e in peers.values() if e['attached']]
+            ratios = [e['virtual_to_host_ratio'] for e in live
+                      if e['virtual_to_host_ratio'] is not None]
+            hosts = [e['host_ns'] for e in live
+                     if e['host_ns'] is not None]
+            ratio = min(ratios) if ratios else None
+            rtc_s = [e['rtc_s'] for e in peers.values()
+                     if e['rtc_s'] is not None]
+            others = {k: {'events_late': v[0], 'max_lateness_ns': v[1],
+                          'events_dropped': v[2]}
+                      for k, v in self.sessions_clock.items()
+                      if k not in self.observed}
+            return {
+                'mode': self.policy.mode,
+                'barrier_active': False,
+                'state': self.state,
+                'failure': None,
+                'requested': {
+                    'quantum_ns': self.policy.quantum_ns,
+                    'quantum_cycles': self.policy.quantum_cycles,
+                    'reference_hz': self.policy.reference_hz,
+                },
+                'quantum_ns': None,
+                'quantum_cycles': None,
+                'reference_hz': ref,
+                'reference_source': source,
+                'claim_timeout_ms': self.policy.claim_timeout_ms,
+                'time_limit_ns': None,
+                'virtual_ns': None,
+                'barrier_virtual_ns': None,
+                'rounds': 0,
+                'barriers': 0,
+                'partial_grants': 0,
+                'host_ns': max(hosts) if hosts else None,
+                'virtual_to_host_ratio': ratio,
+                'effective_hz': None if ratio is None else ratio * ref,
+                'barrier_latency_ns': {'count': 0, 'mean': None,
+                                       'p50': None, 'p95': None,
+                                       'max': None},
+                'skew_ns': {
+                    'max': max((o.skew_max for o in self.observed.values()),
+                               default=0),
+                    'peer_spread_max': self.spread_max,
+                    'peer_spread_mean': self.spread_sum / self.spread_count
+                    if self.spread_count else None,
+                },
+                'events_late': sum(e['events_late'] for e in peers.values()),
+                'max_lateness_ns': max((e['max_lateness_ns']
+                                        for e in peers.values()), default=0),
+                'events_dropped': sum(e['events_dropped']
+                                      for e in peers.values()),
+                'rtc': {
+                    'mode': rtc.mode,
+                    'start': rtc.start,
+                    'spread_s': max(rtc_s) - min(rtc_s) if rtc_s else None,
+                },
+                'peers': peers,
+                'others': others,
+            }
+
     def barriers(self) -> int:
         """Completed barriers: rounds whose every WAITING arrived."""
         return self.rounds - (1 if self.round_start is not None else 0)
@@ -837,6 +1098,9 @@ class Session(Endpoint):
         # when the housekeeping thread wakes next (None: not scheduled);
         # guarded by coord._lock
         self.sleep_until: Optional[float] = None
+        # performance mode: set by Machine.spawn before its child starts
+        # (_TimeMaster.register_pacing); None for any other peer
+        self.launch: Optional[Dict[str, Any]] = None
 
     def __repr__(self) -> str:
         return f'<Session {self.peer_id or self.name} {self.state}>'
@@ -980,6 +1244,10 @@ class Session(Endpoint):
         master = self.coord._time
         if name == 'MSG_CLOCK' and master is not None:
             master.clock(self, env)
+        elif name == 'MSG_CLOCK':
+            # an advisory peer's heartbeat (U46) without a policy to
+            # record it: counted, not an error
+            self.stats['clock'] += 1
         elif name == 'MSG_WAITING' and master is not None and \
                 'time.lockstep' in self.caps:
             master.waiting(self, env.waiting.vtime_ns)
@@ -1053,8 +1321,10 @@ class Coordinator:
         transport that is not private (TLS, a shared Unix socket), so a
         certificate holder must also present a token.
     :param sync: a `pyqemu.sync.SyncPolicy`; ``clock_synchronized`` makes
-        this coordinator the time master (module docstring).  None: no
-        time mechanism (U37/U38 behaviour).
+        this coordinator the time master, ``performance`` an observer of
+        its peers' advisory CLOCKs and pace (module docstring).  None: no
+        time mechanism (U37/U38 behaviour; a CLOCK is only counted in
+        the session's ``stats['clock']``).
     :param time_limit_ns: lockstep only: the master virtual time at
         which grants stop until `run_until`; None runs free.
     :param on_fail: called as ``on_fail(reason)`` once when the lockstep
@@ -1105,6 +1375,10 @@ class Coordinator:
         if sync is not None:
             self._time = _TimeMaster(self, sync, time_limit_ns)
         lockstep = sync is not None and sync.lockstep
+        if sync is not None and not lockstep and caps is not None and \
+           'time.lockstep' in caps:
+            raise ValueError('performance: a performance-mode coordinator '
+                             'does not offer time.lockstep')
         if caps is None:
             caps = dict(wire.CAPS, **wire.TIME_CAPS) if lockstep \
                 else wire.CAPS
@@ -1216,6 +1490,32 @@ class Coordinator:
         host time spent waiting for the others and counters;
         ``history=True`` adds each participant's ``(grants, vtime)``
         WAITING log.
+
+        In performance mode (U46) the same keys report no barrier:
+        ``barrier_active`` False, ``state`` idle, running or closed,
+        ``failure`` None, the quantum keys, ``time_limit_ns``,
+        ``virtual_ns`` and ``barrier_virtual_ns`` None (there is no
+        master timeline), ``rounds``/``barriers`` 0, ``reference_hz``
+        the configured one or 1 GHz (``reference_source``), the
+        composition ``virtual_to_host_ratio`` and ``effective_hz`` those
+        of the slowest observed peer and ``host_ns`` the longest peer
+        window; ``skew_ns`` ``max`` is the largest lead of a peer over
+        the slowest one and ``peer_spread_max``/``peer_spread_mean`` the
+        spread of the estimated peer virtual times at each CLOCK.
+        ``peers`` has every admitted peer: ``attached``,
+        ``down_reason``, its pacing source (``pacing``: ``host``,
+        ``icount`` or ``icount_auto``; ``icount``; ``icount_shift``;
+        None unless this session was attached by `Machine.spawn`),
+        ``base_vtime_ns`` and ``virtual_ns`` (its first and latest
+        CLOCK), ``elapsed_ns``, ``host_ns`` (the receive-time window
+        between them), ``virtual_to_host_ratio`` and ``effective_hz``
+        over that window (None before two CLOCKs), ``skew_ns`` and
+        ``max_skew_ns`` (its lead over the slowest peer), the CLOCK
+        counters and ``rtc_s`` (None unless `Machine.spawn` applied the
+        policy's RTC).  The composition ratio and ``host_ns`` count the
+        attached peers only.  ``history`` has no effect there.  In
+        lockstep, ``others`` has the CLOCK counters of the peers that are
+        not participants (e.g. a plain port peer's heartbeats).
         """
         if self._time is None:
             return None

@@ -89,7 +89,12 @@ declared, ``-icount shift=N,sleep=off`` with a fixed N, by default from
 the declared core clock), the child attaches the virtual-clock hook
 before the VM starts, so no instruction runs before the first GRANT,
 and its link DOWN stops the machine.  The policy's ``rtc`` is the
-default ``rtc=``.  See virtual-clock-hook.md section 6.
+default ``rtc=``.  See virtual-clock-hook.md section 6.  With a
+``performance`` policy (U46) there is no barrier: the child keeps its
+own pacing (``icount=`` checked by `pyqemu.sync.icount_pacing`), stamps
+its link frames with its virtual time, sends advisory CLOCK heartbeats
+that the coordinator turns into a measured pace, and a link DOWN only
+detaches it.
 
 Devices (U18), inside ``build``: ``Device(typename, **props)`` creates
 an unrealized device of this process's machine, `Machine.attach`
@@ -159,7 +164,7 @@ from .process import (
     loaded_extensions,
 )
 from .rtc import RTCPolicy, struct_tm_to_datetime
-from .sync import SyncPolicy, check_icount, icount_shift_for
+from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
@@ -1904,6 +1909,15 @@ class Machine:
           reference frequency), attaches the virtual-clock hook before
           the VM starts, and stops its machine when its link goes DOWN.
           Its ``rtc`` is the default rtc=; another rtc= is refused.
+          ``performance`` (U46) puts up no barrier: the child keeps its
+          own pacing, the default host-paced virtual clock or the
+          icount= it was given (checked by
+          `pyqemu.sync.icount_pacing`: a fixed ``shift=N`` with sleep on
+          or off, or adaptive ``shift=auto``); with link= the coordinator
+          must have the same policy and reports the child's pacing
+          source and its measured pace (``Coordinator.time_status``);
+          the child stamps link frames with its virtual time, sends
+          advisory CLOCK heartbeats, and a link DOWN only detaches it.
           Everything is checked before the child is launched.
 
         rtc is a `pyqemu.rtc.RTCPolicy` resolved here, in the
@@ -2025,6 +2039,12 @@ class SpawnedMachine:
                 from .link import SocketTransport
                 self._session = link.attach(
                     SocketTransport(link_socks[0], private=True))
+                if self._pacing is not None and link._time is not None:
+                    # performance mode: the observer reports this pacing
+                    # source and RTC for this session only (the child
+                    # has not started, so no HELLO has arrived yet)
+                    # pylint: disable-next=protected-access
+                    link._time.register_pacing(self._session, self._pacing)
         except BaseException:
             if link_socks is not None:
                 link_socks[0].close()
@@ -2064,6 +2084,7 @@ class SpawnedMachine:
             raise ValueError('peer_id= needs link=')
         self._sync: Optional[SyncPolicy] = sync
         self._peer_id: Optional[str] = peer_id
+        self._pacing: Optional[Dict[str, Any]] = None
         if sync is None:
             return link
         rtc = local.get('rtc')
@@ -2072,6 +2093,14 @@ class SpawnedMachine:
         elif rtc != sync.rtc:
             raise ValueError('rtc= differs from the rtc of the sync policy')
         if not sync.lockstep:
+            # U46: the instance keeps its own pacing; icount= must be a
+            # usable one (pyqemu.sync.icount_pacing), and a link
+            # coordinator must observe this same policy
+            self._pacing = icount_pacing(local.get('icount'))
+            if link is not None and link.sync is None:
+                raise ValueError('performance: the link coordinator has no '
+                                 'sync policy (Coordinator(sync=)); its '
+                                 'pace would not be observed')
             return link
         if link is None:
             raise ValueError('lockstep (clock_synchronized) needs link=, the '
@@ -2458,7 +2487,9 @@ class _ChildLink:
     side's hook failed) stops the machine: the DOWN hook sends this
     process SIGTERM, which QEMU turns into a shutdown request, unless
     the run already returned.  Without lockstep a DOWN only detaches
-    (advisory).  ``ports`` are link ports whose handlers run on the
+    (advisory).  Without lockstep the session's ``clock`` is the
+    machine's virtual clock (U46): frames and the advisory CLOCK
+    heartbeats carry it.  ``ports`` are link ports whose handlers run on the
     link thread; they must not call QEMU (the G3 port service of
     Python peripherals is E6 work).
     """
@@ -2476,6 +2507,10 @@ class _ChildLink:
         self.stop_reason: Optional[str] = None
         self.vclock = machine._attach_vclock() if lockstep else None
         extra: Dict[str, Any] = {}
+        if self.vclock is None:
+            # advisory (U46): frames and CLOCK heartbeats carry this
+            # machine's virtual time, read on the link threads
+            extra['clock'] = self._virtual_clock(machine)
         if heartbeat_ms is not None:
             extra['heartbeat_ms'] = heartbeat_ms
         if heartbeat_misses is not None:
@@ -2489,6 +2524,21 @@ class _ChildLink:
             machine._release_vclock()
             self.vclock = None
             raise
+
+    @staticmethod
+    def _virtual_clock(machine: Machine) -> Callable[[], int]:
+        """QEMU_CLOCK_VIRTUAL of ``machine``'s process, from any thread
+        without the BQL (the extension's _virtual_clock_now); 0 once
+        QEMU was cleaned up (finish() comes before that)."""
+        # pylint: disable-next=protected-access
+        now = machine._ext._virtual_clock_now
+
+        def clock() -> int:
+            try:
+                return int(now())
+            except RuntimeError:
+                return 0
+        return clock
 
     def start(self, timeout: float) -> None:
         """

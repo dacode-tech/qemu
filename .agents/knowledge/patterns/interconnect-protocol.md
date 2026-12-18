@@ -822,6 +822,10 @@ the U47 public spelling as recorded there.
   endpoints negotiate exactly what they did.  `wire.TIME_TYPES` names
   CLAIM, GRANT, WAITING and CLOCK; all are events on port 0, dropped
   and counted (`stats['time_dropped']`) where they are not served.
+  Since U46 a CLOCK is never dropped by a coordinator: one without a
+  policy counts it in the session's `stats['clock']`, a lockstep one
+  records a non-participant's counters under `time_status()['others']`,
+  a performance one observes it (synchronization-design.md section 14).
 - WELCOME carries the applied `quantum_ns` (0 without a lockstep
   policy); the lockstep coordinator's clock is its granted master time.
 - Directions as section 6: CLAIM and GRANT coordinator to peer, WAITING
@@ -839,8 +843,10 @@ the U47 public spelling as recorded there.
 
 - Not implemented: the pipe/stdio transport (deferred by the user
   2026-12-18); the conformance suite and fault-injection transport
-  (U40); the advisory CLOCK sender of performance mode (U46); a QEMU
-  port endpoint on the main loop (G3/E6, `qemu:U217`).
+  (U40); a QEMU port endpoint on the main loop (G3/E6, `qemu:U217`).
+  The advisory CLOCK sender of performance mode is implemented by U46
+  (`PeerLink._ping`: one CLOCK per heartbeat PING from every peer
+  without a vclock; synchronization-design.md section 14).
 - No per-address limit on pre-authentication TCP connections (bound:
   16 handshakes per listener, each at most `handshake_timeout`).
 - U38 is tested on Linux only (Python 3.14.4, OpenSSL 3.5.5, TLS 1.3
