@@ -5,7 +5,8 @@ Store: `qemu:U45` · Epic: E10 · Wave: W14 · Decisions: D5 (signed
 (subprocess isolation), D4 (main-loop callbacks), D33 (protobuf
 schema/codegen) · Input: `qemu:U36` link protocol · Status: design
 note for user review; Q1-Q10 resolved by the user 2026-12-17
-(section 11); no code and no measurement yet.
+(section 11); U48 (RTC policy) implemented, recorded in section 12;
+no U46/U47 code and no measurement yet.
 
 Markers used below:
 
@@ -757,6 +758,155 @@ remain as rationale.
     is reviewed and accepted. The interface itself is not decided in
     this note.
 
+## 12. U48 implementation record (RTC policy)
+
+Store: `qemu:U48` · Wave: W20 · Branch `qemu/u48` on base
+`11a7b4a58b`. This section records what landed against sections 5, 6
+and 8 and where it diverges. Markers as above; **O** here cites the
+U48 code.
+
+### 12.1 Public spelling
+
+- **O** `pyqemu.rtc.RTCPolicy(mode="emulated", epoch=None, offset_s=0)`
+  (`pyqemu/rtc.py:137-186`), re-exported as `pyqemu.RTCPolicy` and
+  `pyqemu.board.RTCPolicy`. An immutable value (`__slots__`, setattr
+  refused, equality/hash on mode, epoch and offset); no module-global
+  state, no extension import.
+  - `mode`: `"emulated"` (default) or `"host"`; `rt` is not offered
+    (Q9).
+  - `epoch` (emulated only): `"YYYY-MM-DD"` or `"YYYY-MM-DDTHH:MM:SS"`
+    UTC with an optional `Z`, an aware `datetime` with whole seconds, or
+    signed int seconds from the Unix epoch. `None` captures
+    `int(time.time())` once, when the policy is created
+    (`epoch_source="captured"`; else `"configured"`).
+  - `offset_s` (emulated only): signed int seconds, default 0.
+  - Read-only reporting: `mode`, `epoch`, `epoch_source`, `offset_s`,
+    `start` (`epoch + offset_s`), `start_datetime`, `argument` (the
+    `-rtc` value), `qemu_args()` (`("-rtc", argument)`) and `report()`
+    (all of them as a JSON object).
+- **O** `Machine.local(..., rtc=policy)` and
+  `Machine.spawn(..., rtc=policy)`; the default is a fresh
+  `RTCPolicy()`, so every machine gets the emulated `clock=vm` RTC
+  (`pyqemu/board.py:266-275`). `Machine.rtc` and
+  `SpawnedMachine.rtc` return the policy;
+  `SpawnedMachine.rtc_time(path="/machine", prop="rtc-time")` converts
+  an existing QAPI `StructTm` property (the machine's `rtc-time` alias
+  or an RTC's `date`) to an aware UTC datetime
+  (`pyqemu/board.py:2104-2115`). A PL031 has no such property; its
+  RTCDR is read over HMP `xp` instead.
+- **O** Spawn plumbing: the coordinator resolves (by default, captures)
+  the policy and sends its explicit epoch in the child's JSON config;
+  the child rebuilds the same policy, launches QEMU with the identical
+  `-rtc` argument and returns that argument in its ready report; a
+  mismatch kills the child and raises `LaunchError`
+  (`pyqemu/board.py:1985-1992`, `:2259-2260`).
+
+```python
+from pyqemu import RTCPolicy
+from pyqemu.board import Machine
+
+policy = RTCPolicy(epoch="2000-01-01", offset_s=3600)  # or RTCPolicy()
+with Machine.spawn("arm", "boards.a:build", rtc=policy) as a, \
+     Machine.spawn("arm", "boards.b:build", rtc=policy) as b:
+    assert a.rtc.argument == "base=2000-01-01T01:00:00,clock=vm"
+with Machine.spawn("arm", "boards.a:build", rtc=RTCPolicy("host")) as h:
+    assert h.rtc.argument == "base=utc,clock=host"
+```
+
+### 12.2 Validation (all before any child is launched)
+
+- TypeError: a non-str mode; a bool, float, bytes or other epoch type;
+  a non-int or bool `offset_s`; an `rtc=` that is not an `RTCPolicy`
+  (strings and dicts included).
+- ValueError: an unknown mode (`rt`, `vm`, case variants); a string
+  that is not one of the two ISO forms (QEMU's parser is laxer, with
+  `%d` fields and calendar normalization, `system/rtc.c:111-139`; the
+  policy refuses `2000-1-1`, `2000-02-30`, `utc`, `localtime`,
+  fractional seconds and UTC offsets in strings); a naive or
+  fractional-second datetime; a start outside years 1-9999
+  (`MIN_START`..`MAX_START`, which Python can print and QEMU's
+  `sscanf`/`mktimegm` takes); start `-1` (1969-12-31T23:59:59), which
+  `mktimegm` returns like its error value so QEMU exits on it
+  (`system/rtc.c:129-136`); and any `epoch` or non-zero `offset_s`
+  with `mode="host"`.
+- **P** Host mode refuses epoch/offset because QEMU turns
+  `base=<datetime>,clock=host` into a per-process offset taken at each
+  peer's own startup (`rtc_host_datetime_offset`,
+  `system/rtc.c:60-63`, `:137`): that follows neither the host
+  clock nor a shared timeline. Host mode always passes `base=utc`.
+- Ranges a guest model cannot hold (the 32-bit PL031 wraps outside
+  1970-2106) are not refused; that is a guest property.
+
+### 12.3 Semantics as implemented
+
+- Emulated: `-rtc base=<start>,clock=vm`; RTC = start + virtual seconds
+  (`system/rtc.c:50-59`), so it stops with the VM.
+- Reset: a machine reset (`Machine.reset`, QMP `system_reset`) does not
+  touch the base; PL031 sets its tick offset only at init
+  (`hw/rtc/pl031.c:190-204`). Verified on a running and on a stopped
+  VM.
+- Restart / reconnect: a new launch with the same policy object
+  re-applies `start`; `argument` is a pure function of the immutable
+  policy. There is no runtime rewind API, so a link `MSG_RESET` notice
+  (`pyqemu/link/coordinator.py:206-208`, `:375-380`) cannot rewind the
+  RTC; the link package is unchanged.
+- Captured default: one capture per policy object; peers sharing the
+  object share the explicit base; a spawn without `rtc=` is its own
+  one-peer composition with its own capture.
+
+### 12.4 Divergences from sections 5-6 and alternatives
+
+- `RTCPolicy` is a standalone value, not yet a field of a `SyncPolicy`
+  (U46/U47 own that object and can embed it as `SyncPolicy.rtc`).
+- "Captured at composition start" is the policy's creation, not the
+  first spawn: lazy capture at first use would make the policy mutable
+  or need a shared mutable holder. Create the policy when the
+  composition starts.
+- The emulated default also applies to `Machine.local` (before U48 its
+  RTC was QEMU's default `clock=host`), so local and spawned machines
+  behave alike; no in-tree test depended on the host RTC.
+- Alternatives considered and not taken: `rtc="emulated"`/dict
+  shorthands (one typed value, no second spelling); capture per spawn
+  (refused by Q3); `base=` with host mode (12.2); a status call now
+  (left to the U46/U47 coordinator status call; this slice reports the
+  policy, the child-confirmed argument and `rtc_time()`).
+- `pyqemu.MachineProcess` (stock binaries) is not plumbed; append
+  `policy.qemu_args()` to its arguments.
+- No QEMU C, QMP, QOM or extension change was needed.
+
+### 12.5 Left for later
+
+- U46/U47: `SyncPolicy`, the status/reporting call (per-peer effective
+  RTC, inter-peer RTC difference, `virtual_ns`), and RTC agreement at
+  grant barriers.
+- U38: wiring an actual reconnect to a respawn with the same policy.
+- U49: measuring RTC agreement and host-mode jitter.
+
+### 12.6 Verification
+
+Build tree `/media/2TB/mouse/qemu/qemu-wt-u48-build` (the ASan+UBSan
+arm-softmmu recipe of `qemu-build-and-test.md`, Python 3.14, pytest
+9.2.0 installed in its `pyvenv`), 2026-12-18:
+
+- `ninja pyqemu-arm-softmmu qemu-system-arm`: rc=0.
+- `tests/pyqemu/test_rtc.py` (builds in `rtc_build.py`) under the
+  ASan/UBSan environment: 10 passed (pytest), and meson test
+  `pyqemu-rtc-arm-softmmu`: OK. Scenarios: policy forms, range and
+  immutability; the validation cases; `rtc_time` conversion; no child
+  launched for a bad `rtc=`; an emulated spawn at 2000-01-01 + 3600 s
+  (advances, freezes with the VM, unchanged by `system_reset` on a
+  running and a stopped VM, re-applied by a restart); one captured
+  policy shared by two peers; the range-end bases launch; host mode
+  within 3 s of host UTC, also with the VM stopped; `Machine.local`
+  plus `Machine.reset` exactly at the start.
+- Mutation check: with the `-rtc` argument dropped from
+  `_validate_local`, the four emulated machine tests fail and the host
+  test passes (QEMU's default is `clock=host`).
+- `./run meson test --suite pyqemu`: 11 OK, 1 skipped (`pyqemu-link`:
+  no protobuf runtime in the pyvenv).
+- pytest `test_highlevel.py test_lowlevel.py test_peripheral.py
+  test_isolation.py test_subprocess.py test_rtc.py`: 82 passed.
+
 ## Pitfalls
 
 - Treating "cycles" as each peer's local core cycles instead of the
@@ -794,8 +944,8 @@ remain as rationale.
   `include/system/rtc.h`, `include/exec/icount.h`,
   `accel/tcg/icount-common.c`, `hw/rtc/mc146818rtc.c`,
   `hw/rtc/pl031.c`, `include/hw/core/clock.h`.
-- Harness: `pyqemu/board.py`, `pyqemu/process.py`, `pyqemu/link/`
-  (`coordinator.py`, `endpoint.py`, `peer.py`, `wire.py`,
+- Harness: `pyqemu/board.py`, `pyqemu/process.py`, `pyqemu/rtc.py`,
+  `pyqemu/link/` (`coordinator.py`, `endpoint.py`, `peer.py`, `wire.py`,
   `link.proto`).
 - Store prerequisites/follow-ups: `qemu:U46`, `qemu:U47`, `qemu:U48`,
   `qemu:U49`, `qemu:U216` (C virtual-clock hook), `qemu:U222` (U47

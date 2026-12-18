@@ -55,14 +55,23 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   path) and `Machine.spawn(target, build, **opts)` (child process, the
   multi-machine path). Both return a context manager with `close()`.
   Local: `.handle`, `.props`, `.cpus`, `.memory`, `.ram`, `.sysbus`,
-  `.clock()`, `.attach()`, `.reset()`, `.run()`. Spawned
-  (`SpawnedMachine`): `.qmp()`, `.endpoint`, `.pid`.
+  `.clock()`, `.attach()`, `.reset()`, `.run()`, `.rtc`. Spawned
+  (`SpawnedMachine`): `.qmp()`, `.endpoint`, `.pid`, `.rtc`,
+  `.rtc_time()`.
 - **Construction:** `build(m)` runs only inside the hook (section 5);
   `Machine.local` validates `opts` in Python before `qemu_init` (R8).
 - **Properties:** `m.props[name]` reads any machine QOM property.
   Writes (D27) are limited to the allowlist `WRITABLE_PROPS` and happen
   only before the hook (`-preconfig` phase), through
   `Machine.local(..., props={...})`; see section 9.
+- **RTC (U48, D5):** both take `rtc=RTCPolicy(...)` (`pyqemu/rtc.py`,
+  also `pyqemu.RTCPolicy`); the default `RTCPolicy()` is the
+  emulated-timeline RTC (`-rtc base=<captured host UTC>,clock=vm`),
+  captured once per policy object. `Machine.spawn` resolves the policy
+  in the coordinator and the child reports the applied `-rtc` argument;
+  `.rtc` returns the policy. A reset keeps the RTC on its timeline; a
+  new machine with the same policy starts at `epoch + offset_s` again
+  (`synchronization-design.md` section 12).
 - **Reset:** `m.reset()` calls `qemu_system_reset()` when the VM is
   stopped, `qemu_system_reset_request()` when it runs
   (`docs/devel/reset.rst:330-366`). Needs `PHASE_MACHINE_READY`.
@@ -309,8 +318,9 @@ in a global (Q3=H2).
 
 Implemented additions: `_Construction(build, datadir, *, argv0=None,
 args=(), preconfig=None)` (U17): `args` are appended to the fixed argv
-(the caller builds them from validated values only: `-m`, the spawned
-child's QMP `-chardev`/`-mon` and `-run-with exit-with-parent=on`);
+(the caller builds them from validated values only: `-m`, the RTC
+policy's `-rtc` (U48), the spawned child's QMP `-chardev`/`-mon` and
+`-run-with exit-with-parent=on`);
 `preconfig(c)` runs after `qemu_init()` and before the hook
 registration, in the `-preconfig` phase with the BQL held (the
 allowlisted machine properties are set there). `_poison(exc)` (U17,
