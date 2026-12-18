@@ -153,7 +153,13 @@ message Capability {
 }
 
 message Auth {
-  string scheme = 1;         // "none" or "token"
+  // "none": private transports only (socketpair, loopback, an
+  // owner-only Unix socket); "tls": the transport's verified client
+  // certificate, whose subject CN is peer_id, credential empty;
+  // "token": a coordinator-issued secret.  On TLS the certificate CN
+  // must equal peer_id whatever the scheme, and a coordinator may
+  // require "token" on every transport that is not private.
+  string scheme = 1;
   bytes credential = 2;
 }
 

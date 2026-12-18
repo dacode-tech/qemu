@@ -7,7 +7,8 @@ a peer that answers a request with ``ERROR{code, detail}`` raises the
 matching class in the requester, and a request handler that raises one
 answers with its code.  `LinkTimeout` is also raised locally when a
 request's deadline expires.  `LinkDown` means the session is over: the
-transport closed, a framing or sequence fault, BYE, or REFUSE.
+transport closed, a framing or sequence fault, a heartbeat timeout,
+BYE, or REFUSE; `TlsError` is the `LinkDown` of a failed TLS handshake.
 """
 
 from typing import Dict, Optional, Type
@@ -34,6 +35,17 @@ class OversizeFrame(LinkError):
 
 class LinkDown(LinkError):
     """The session is over; no request on it can complete."""
+
+
+class TlsError(LinkDown):
+    """
+    A TLS failure (U38): `tls_connect` failed (certificate verification,
+    a TLS alert, or no handshake within its timeout), a listener's TLS
+    handshake failed with an ``ssl.SSLError``, or `PeerLink.start` saw
+    the session end on an ``ssl.SSLError``.  A TCP connect failure
+    before any TLS is a plain `OSError`, as is a listener's connection
+    that fails outside TLS (a reset, the handshake timeout).
+    """
 
 
 class RemoteError(LinkError):

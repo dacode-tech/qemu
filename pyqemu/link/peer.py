@@ -29,20 +29,30 @@ exception leaves the link thread.
 Time sync messages (CLAIM, GRANT, WAITING, CLOCK) are part of the
 schema but not of this implementation (U45/U47): this peer does not
 advertise ``time.lockstep`` and drops them.
+
+Liveness (U38): once WELCOMEd, the peer PINGs the coordinator every
+``heartbeat_ms`` and goes DOWN when no frame of any kind has arrived
+for ``heartbeat_ms * heartbeat_misses``, even while another thread is
+blocked sending (endpoint.py).  A session that went
+DOWN stays DOWN; `reconnect` starts a new session with the same ports
+and configuration: a new HELLO, ``seq`` from 1, no replay of anything
+the old session had in flight.
 """
 
 import dataclasses
 import logging
 import random
+import ssl
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 from . import schema, wire
-from .endpoint import DEFAULT_DEADLINE_MS, Endpoint, code_name
-from .errors import (InternalError, LinkDown, LinkTimeout, MalformedError,
-                     Refused, RemoteError, UnknownPortError,
-                     UnsupportedError)
+from .endpoint import (DEFAULT_DEADLINE_MS, DEFAULT_HEARTBEAT_MISSES,
+                       DEFAULT_HEARTBEAT_MS, Endpoint, code_name)
+from .errors import (InternalError, LinkDown, LinkError, LinkTimeout,
+                     MalformedError, Refused, RemoteError, TlsError,
+                     UnknownPortError, UnsupportedError)
 from .transport import Transport
 
 
@@ -109,11 +119,18 @@ class PeerLink(Endpoint):
     :param peer_id: the peer's name in the coordinator's composition.
     :param ports: the ports the peer exports (unique names).
     :param kind: ``'python'``, ``'qemu'`` or ``'foreign'``.
-    :param auth: ``(scheme, credential)``; ``('none', b'')`` is accepted
-        only on a private transport (socketpair, loopback).
+    :param auth: ``(scheme, credential)``: ``('none', b'')`` is accepted
+        only on a private transport (socketpair, loopback, an owner-only
+        Unix socket); ``('tls', b'')`` on a TLS transport whose client
+        certificate names ``peer_id``, unless the coordinator requires
+        a token; ``('token', secret)`` with a coordinator token
+        (`Coordinator.issue_token`).
     :param caps: capabilities to offer; defaults to `wire.CAPS`.
     :param pb: the schema module; defaults to `schema.load()`.
     :param clock: the peer's virtual time in ns, stamped on each frame.
+    :param heartbeat_ms: PING interval once up; 0 disables the heartbeat.
+    :param heartbeat_misses: intervals without any received frame
+        before the session goes DOWN.
     """
 
     def __init__(self, transport: Transport, peer_id: str,
@@ -123,10 +140,19 @@ class PeerLink(Endpoint):
                  major: int = wire.MAJOR, minor: int = wire.MINOR,
                  pb: Any = None,
                  default_deadline_ms: int = DEFAULT_DEADLINE_MS,
-                 clock: Optional[Callable[[], int]] = None):
+                 clock: Optional[Callable[[], int]] = None,
+                 heartbeat_ms: int = DEFAULT_HEARTBEAT_MS,
+                 heartbeat_misses: int = DEFAULT_HEARTBEAT_MISSES):
         super().__init__(pb or schema.load(), transport, peer_id,
-                         default_deadline_ms, clock)
+                         default_deadline_ms, clock,
+                         heartbeat_ms=heartbeat_ms,
+                         heartbeat_misses=heartbeat_misses)
         self.peer_id = peer_id
+        self._config: Dict[str, Any] = {
+            'kind': kind, 'caps': caps, 'major': major, 'minor': minor,
+            'default_deadline_ms': default_deadline_ms, 'clock': clock,
+            'heartbeat_ms': heartbeat_ms,
+            'heartbeat_misses': heartbeat_misses}
         self.ports: Dict[str, Port] = {}
         for port in ports:
             if port.name in self.ports:
@@ -155,6 +181,8 @@ class PeerLink(Endpoint):
         :raise Refused: the coordinator answered REFUSE.
         :raise LinkTimeout: no WELCOME within ``timeout`` seconds; the
             link is closed.
+        :raise TlsError: the session ended on a TLS error (e.g. the
+            coordinator rejected the client certificate).
         :raise LinkDown: the session ended first.
         """
         pb = self.pb
@@ -177,16 +205,38 @@ class PeerLink(Endpoint):
         wire.encode(hello)
         wire.encode(ports)
         self._start_reader()
-        self.send(hello)
-        self.send(ports)
+        self.send_frames([(hello, b''), (ports, b'')])
         if not self._welcome.wait(timeout):
             self.close('handshake timeout')
             raise LinkTimeout(f'no WELCOME in {timeout} s')
         if self.refused is not None:
             raise self.refused
         if self.is_down:
+            if isinstance(self._down_exc, ssl.SSLError):
+                raise TlsError(f'{self.name}: {self.down_reason}')
             raise LinkDown(f'{self.name}: {self.down_reason}')
         return self
+
+    def reconnect(self, transport: Transport,
+                  auth: Optional[Tuple[str, bytes]] = None,
+                  timeout: float = 5.0) -> 'PeerLink':
+        """
+        A new session of this peer over ``transport``, once this one is
+        DOWN: the same peer id, ports (and their handlers) and settings,
+        a new HELLO, ``seq`` from 1 and no state replayed.  ``auth``
+        replaces the credential (a token is single-use).  This object
+        stays DOWN; the coordinator accepts the peer id again once it
+        has seen the old session DOWN (until then: REFUSE ``ERR_BUSY``).
+
+        :raise LinkError: this session is not DOWN.
+        :raise: as `start`.
+        """
+        if not self.is_down:
+            raise LinkError(f'{self.name}: session still up; close it first')
+        new = PeerLink(transport, self.peer_id, self.ports.values(),
+                       auth=self._auth if auth is None else auth,
+                       pb=self.pb, **self._config)
+        return new.start(timeout)
 
     def bye(self, reason: str = '') -> None:
         """Send BYE and close the session."""
@@ -307,6 +357,8 @@ class PeerLink(Endpoint):
         name = wire.type_name(self.pb, env)
         if name == 'MSG_PING':
             self._pong(env)
+        elif name == 'MSG_PONG' and env.WhichOneof('body') == 'pong':
+            self._complete(env, payload)
         elif name == 'MSG_BYE':
             raise LinkDown(f'bye received: {env.bye.reason}')
         elif not self._welcome.is_set():
@@ -360,6 +412,7 @@ class PeerLink(Endpoint):
         self.caps = caps
         self.bound = bound
         self._by_id = by_id
+        self._arm()
         self._welcome.set()
 
     def _pong(self, env: Any) -> None:

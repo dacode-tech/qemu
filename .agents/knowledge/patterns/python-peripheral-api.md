@@ -57,8 +57,8 @@ open.
   ports; U26/U27 implement the API and MemoryRegion bridge
   (`.agents/decisions.md:355-363`). The D6 link's typed ports include
   `mmio`, `mem`, `gpio` and `irq`
-  (`interconnect-protocol.md:128-135,232-238`); its QEMU endpoint is a
-  Python peripheral (`interconnect-protocol.md:300-323`).
+  (`interconnect-protocol.md:130-137,234-240`); its QEMU endpoint is a
+  Python peripheral (`interconnect-protocol.md:302-325`).
 - D18: IR/DTS/SVD are construction-time only; the only Python on the
   runtime path is a Python peripheral (E6) and connector/medium
   communication (E8) (`.agents/decisions.md:318-329`;
@@ -588,7 +588,7 @@ class MMIORegion:
   a literal rule requires marshalling those accesses to the main loop
   (bottom half/eventfd plus a vCPU wait and BQL handoff) — a new design
   with latency and deadlock tradeoffs that must be measured before
-  adoption. `interconnect-protocol.md:321-323` already notes that a
+  adoption. `interconnect-protocol.md:323-325` already notes that a
   relayed MMIO read from a Python peripheral blocks the vCPU for one
   round trip and that G3 I/O integration with the main loop is decided
   in E6/U37.

@@ -270,4 +270,16 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # The remote network link (U38): the same scenario over a Unix socket
+  # and TCP with mutual TLS, Unix-socket and TLS authentication and
+  # tokens, heartbeat (also with a blocked send), handshake and relay
+  # deadlines, reconnect and relay backpressure.  Same prerequisites and
+  # skip as pyqemu-link; the TLS cases also need the openssl command for
+  # a throwaway test PKI and are skipped without it or when it fails.
+  test('pyqemu-link-net', python,
+       args: [files('test_link_net.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 120)
 endif

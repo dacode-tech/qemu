@@ -34,7 +34,7 @@ quantization and the C virtual-clock hook), U48 (RTC policy) and U49
 (accuracy/overhead measurement). U36/D6 owns only the time
 *mechanism*: CLAIM/GRANT/WAITING, the coordinator as time master, the
 advisory CLOCK heartbeat and the failure rules
-(`.agents/knowledge/patterns/interconnect-protocol.md:247-252`,
+(`.agents/knowledge/patterns/interconnect-protocol.md:249-254`,
 `:415`). This note owns the *policy*: mode definitions, quantization,
 CPU-frequency-aware pacing, RTC semantics, skew policy, reporting and
 the measurement contract.
@@ -46,7 +46,7 @@ the measurement contract.
   Each child has its own virtual clock (`timers_state`) and icount
   mode, so cross-instance time control is an IPC barrier
   (`.agents/knowledge/patterns/qemu-global-state.md:508-509`,
-  `.agents/knowledge/patterns/interconnect-protocol.md:278-280`).
+  `.agents/knowledge/patterns/interconnect-protocol.md:280-282`).
 - **O** D4 runs Python callbacks on QEMU's main loop
   (`.agents/decisions.md:144-154`). The U47 hook and its wait/advance
   path must therefore be main-loop driven and must not block the loop
@@ -73,7 +73,7 @@ the measurement contract.
   open. This note assumes only section 6 and section 10 of the
   interconnect note, not U38 implementation detail; heartbeat interval
   and miss count remain U38 link configuration
-  (`.agents/knowledge/patterns/interconnect-protocol.md:354-355`).
+  (`.agents/knowledge/patterns/interconnect-protocol.md:356-358`).
 - **O** The QEMU-side C virtual-clock hook needed by U47 does not
   exist yet: `clock_step` and `clock_set` are gated on
   `qtest_enabled()` (`system/qtest.c:727`, `:764`). This is tracked as
@@ -108,7 +108,7 @@ performance mode is selected explicitly.
   time synchronization is advisory: peers run at their own pace and
   send CLOCK heartbeats carrying cumulative `events_late`,
   `max_lateness_ns` and `events_dropped`
-  (`.agents/knowledge/patterns/interconnect-protocol.md:255-260`).
+  (`.agents/knowledge/patterns/interconnect-protocol.md:257-262`).
   An event whose `vtime_ns` is already in the receiver's past is
   applied at the receiver's current time and counted late.
 - **P** The API selects the mode and reports the effective pace
@@ -123,7 +123,7 @@ performance mode is selected explicitly.
 ### 2.2 Clock-synchronized mode (`clock_synchronized`)
 
 - **O** The coordinator is the single time master
-  (`.agents/knowledge/patterns/interconnect-protocol.md:261-270`:
+  (`.agents/knowledge/patterns/interconnect-protocol.md:263-272`:
   "here only the coordinator may hold it"). It sends CLAIM; from then
   a peer advances virtual time only by `GRANT{advance_ns}`. Grants
   are amounts, not absolute times, and accumulate. When a peer has
@@ -353,7 +353,7 @@ core.
   `host` and `emulated` (`vm`) only for now. Resolution: host-clock
   RTC accepted and explicitly selectable; `rt` is not exposed now.
 - **P** **Time master and epoch**: the coordinator is the single time
-  master (`.agents/knowledge/patterns/interconnect-protocol.md:261-270`).
+  master (`.agents/knowledge/patterns/interconnect-protocol.md:263-272`).
   For emulated-timeline RTC the coordinator owns the epoch and the
   virtual-time reference. The CLOCK heartbeat carries the sender's
   `vtime_ns` in the envelope (`pyqemu/link/link.proto:118-120`) and
@@ -393,11 +393,11 @@ core.
     is 0.
   - A full composition restart or a new link session re-applies the
     epoch and offset. Reconnect is a new session with no state replay
-    (`.agents/knowledge/patterns/interconnect-protocol.md:352`), so a
+    (`.agents/knowledge/patterns/interconnect-protocol.md:354`), so a
     reconnected peer restarts its guest/port state and re-applies the
     configured epoch.
   - The link `MSG_RESET` is a notice, not a command
-    (`.agents/knowledge/patterns/interconnect-protocol.md:331-333`,
+    (`.agents/knowledge/patterns/interconnect-protocol.md:333-335`,
     `pyqemu/link/link.proto:263-265`). **Q** (resolved — section 11,
     Q4): whether a coordinator reset notice rewinds the emulated epoch
     to `epoch + offset_s` or only notifies; proposal is **no rewind**
@@ -413,7 +413,7 @@ lateness. `max_lateness_ns`, `events_late` and `events_dropped`
 already have counter fields in the CLOCK message
 (`pyqemu/link/link.proto:257-261`); section 6 applies a late event at
 the receiver's current time and counts it
-(`.agents/knowledge/patterns/interconnect-protocol.md:255-260`).
+(`.agents/knowledge/patterns/interconnect-protocol.md:257-262`).
 
 - **P** **Clock-synchronized (lockstep):** skew is a correctness
   invariant, not a correction to hide. The coordinator checks each
@@ -510,7 +510,7 @@ user reviews the shape):
 ## 7. Failure and lifecycle behavior
 
 Per interconnect section 10
-(`.agents/knowledge/patterns/interconnect-protocol.md:341-355`):
+(`.agents/knowledge/patterns/interconnect-protocol.md:343-358`):
 
 | Condition | Performance (advisory) | Clock-synchronized (lockstep) |
 |---|---|---|
@@ -535,7 +535,7 @@ Per interconnect section 10
   peer marker in v0 (a peer that should not participate is not
   declared).
 - **O** Reconnect, heartbeat interval and miss count are U38 work and
-  are not fixed here (`.agents/knowledge/patterns/interconnect-protocol.md:354-355`,
+  are not fixed here (`.agents/knowledge/patterns/interconnect-protocol.md:356-358`,
   `:537-539`). The requirements above are policy constraints on U38/U47
   integration, not a claim about U38's implementation.
 

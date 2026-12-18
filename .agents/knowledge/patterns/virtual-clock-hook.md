@@ -36,7 +36,7 @@ and wakes on the next GRANT.
   and accumulate; a peer that used its grants stops in virtual time,
   sends `WAITING{vtime_ns}` and still serves port requests at the
   instant it stands at
-  (`.agents/knowledge/patterns/interconnect-protocol.md:261-270`,
+  (`.agents/knowledge/patterns/interconnect-protocol.md:263-272`,
   `.agents/knowledge/patterns/synchronization-design.md:121-129`).
 - **O** The wire bodies are `Claim {}`, `Grant { advance_ns }` and
   `Waiting { vtime_ns }` (`pyqemu/link/link.proto:247-255`); U37 does
@@ -252,7 +252,7 @@ and wakes on the next GRANT.
   (`pyqemu/link/endpoint.py:73-74`, `:127-161`); port handlers run on
   that thread (`pyqemu/link/peer.py:22-27`). Main-loop integration of
   G3 port service is E6/U37 work
-  (`.agents/knowledge/patterns/interconnect-protocol.md:321-323`).
+  (`.agents/knowledge/patterns/interconnect-protocol.md:323-325`).
 - **O** The fork's private C lives in the shared core next to the
   `pyqemu-board` machine, whose per-machine state hangs off the
   machine object (`pyqemu/qemu/pyqemu-board.h:1-9`,
@@ -476,7 +476,7 @@ Options evaluated:
 | Option | Shape | Assessment |
 |---|---|---|
 | (A) C entry points in the shared core, called from the extension | `pyqemu/qemu/pyqemu-vclock.{c,h}` beside `pyqemu-board`, hand-declared in `_qemu.pyx` | lowest latency; no public interface; per-machine object; fork-only. **Recommended** |
-| (B) QMP command and event | e.g. `x-pyqemu-vclock-grant`, `X_PYQEMU_VCLOCK_WAITING` | a QAPI schema change (public interface, even with `x-`); JSON round trip per quantum; mixes time into the control channel, which D6 keeps for lifecycle (`.agents/knowledge/patterns/interconnect-protocol.md:325-333`). Only useful for stock `qemu-system-*` children; deferred (Q4) |
+| (B) QMP command and event | e.g. `x-pyqemu-vclock-grant`, `X_PYQEMU_VCLOCK_WAITING` | a QAPI schema change (public interface, even with `x-`); JSON round trip per quantum; mixes time into the control channel, which D6 keeps for lifecycle (`.agents/knowledge/patterns/interconnect-protocol.md:327-335`). Only useful for stock `qemu-system-*` children; deferred (Q4) |
 | (C) chardev link device in C | the deferred G1 C device speaking the link | needs protobuf in the C build; D33 scopes protobuf to Python (`.agents/decisions.md:524-534`). Rejected now |
 | (D) qtest protocol | `clock_step` over a qtest chardev | impossible: needs the qtest accelerator, which runs no guest code (2.1) |
 | (E) timer only | Python arms a QEMU timer and nothing else | cannot stop vCPUs or bound warp. Rejected |
@@ -683,7 +683,7 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
   (`.agents/knowledge/patterns/synchronization-design.md:394-400`).
 - **P** Link DOWN while WAITING is handled by the coordinator (fatal,
   stop every peer:
-  `.agents/knowledge/patterns/interconnect-protocol.md:350`); the hook
+  `.agents/knowledge/patterns/interconnect-protocol.md:352`); the hook
   needs no timeout of its own, and a WAITING peer stays responsive to
   the coordinator's QMP `quit`.
 - **P** QMP `stop`/`cont` during lockstep stay legal: `stop` freezes

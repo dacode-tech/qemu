@@ -8,9 +8,11 @@ design signed. U37 implements the first slice in `pyqemu/link/` with
 the normative schema `pyqemu/link/link.proto`: framing, schema,
 handshake, the mmio/mem/gpio/irq/stream ports, PING/PONG, BYE, the
 coordinator relay and the section 10 rules for deadlines, seq and
-framing faults. Not implemented: heartbeat, reconnect, the time
-mechanism and the non-local transports (see "U37 implementation
-record" and "Open choices" below).
+framing faults. U38 adds the Unix-socket and TCP/mutual-TLS
+transports, tokens, heartbeat, reconnect as a new session and relay
+backpressure. Not implemented: the time mechanism and the pipe/stdio
+transport (see the U37 and U38 implementation records and "Open
+choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -352,7 +354,8 @@ here.
 | reconnect | a new session: HELLO again, new `seq` from 1, no state replay; port state restarts from reset values |
 
 Heartbeat interval and miss count are U38 link configuration, not
-fixed here.
+fixed here; the U38 record states the rule and the defaults (1000 ms,
+3 misses).
 
 ## 11. Security
 
@@ -532,24 +535,289 @@ direct), PING before HELLO/WELCOME, WELCOME validation, framing faults
 (no ERROR sent) and seq duplicate/gap. It skips (77) only without the
 protobuf runtime, `qemu.qmp`, or (standalone, no `--gendir`) protoc.
 
+## U38 implementation record
+
+User-approved scope (2026-12-18): Unix-socket and TCP/TLS transports,
+pipe/stdio deferred; stdlib `ssl` only, mutual TLS on TCP, optional
+coordinator-issued tokens, no unauthenticated TCP, `none` only on
+private transports; configurable heartbeat, default 1 s / 3 missed
+PONGs; bounded relay without cross-session blocking. No new
+dependency, no QEMU C/QAPI change, no wire schema change (one comment
+in `link.proto`). **Status: the public spelling below (the `tls` scheme
+string, the CN = peer id rule, `require_token`, the token lifetime, the
+new keyword arguments and fields) was approved by the user on
+2026-12-18.**
+
+**Transports** (`pyqemu/link/transport.py`):
+
+- `UnixListener(path, mode=0o600, backlog=16)` (`.path`, `.private`),
+  `unix_connect(path, timeout=5.0)`. The socket file gets `mode`; an
+  existing path is an `OSError`, never replaced; `close()` unlinks it if
+  it is still the listener's inode. Privacy follows the mode:
+  - owner-only `mode` (no group/other bits, the default) on a host with
+    `SO_PEERCRED`: `private` is True; every connection's peer uid
+    (`struct ucred`, unpacked as `iII`) must equal the coordinator's,
+    else it is closed at accept (`stats['rejected']`; this also closes
+    the bind-to-chmod window); auth `none` is accepted;
+  - any other `mode` (e.g. 0660 for a group), or no `SO_PEERCRED`:
+    `private` is False, no uid check, and the peer must present a token
+    (`none` and `tls` are refused).
+- `TlsListener(host, port, context, handshake_timeout=10.0,
+  backlog=16)` (`.address` is the bound `(host, port)`; port 0 picks
+  one), `tls_connect(host, port, context, server_hostname=None,
+  timeout=5.0) -> TlsTransport`. Supplied contexts are validated, so
+  none is weaker than the two constructors below build: `TlsListener`
+  raises `ValueError` unless the context is a `PROTOCOL_TLS_SERVER`
+  context with `CERT_REQUIRED` and `check_hostname` off, `tls_connect`
+  unless it is a `PROTOCOL_TLS_CLIENT` context with `CERT_REQUIRED` and
+  `check_hostname` on; both refuse a `minimum_version` below TLS 1.2
+  (the stdlib default `MINIMUM_SUPPORTED` included) and a
+  `handshake_timeout`/`timeout` that is not a finite number above 0.
+  There is no plaintext TCP transport. Bind the address peers dial, not
+  a wildcard.
+- `tls_server_context(certfile, keyfile, cafile)`,
+  `tls_client_context(cafile, certfile, keyfile)`: stdlib
+  `ssl.SSLContext`, TLS 1.2 minimum, `CERT_REQUIRED` both ways, the
+  client checks the server name.
+- `TlsTransport` is non-blocking with one lock around every TLS call
+  (an `ssl` socket must not be read and written by two threads at
+  once); `close()` sends no `close_notify` (it could block on a peer
+  that does not read). `Transport.identity` is the subject CN of the
+  peer's verified certificate (None unless exactly one CN).
+- Readiness waits (a listener's accept, a `TlsTransport` read or write
+  that would block) use a fresh `select.poll` object per wait, so any
+  descriptor number works and a concurrent reader and writer share no
+  state; a TLS wait lasts at most 0.1 s, so a `close()` from another
+  thread is seen even if it does not wake the wait (it also shuts the
+  socket down, which does). Without `select.poll` (Windows) the
+  fallback is `select.select`, limited to `FD_SETSIZE` descriptors;
+  that path is untested.
+- `Coordinator.listen(listener)` accepts in a thread
+  (`link-listen-<n>`); each handshake runs in its own thread
+  (`link-accept`). Pre-authentication bound: at most 16 handshakes in
+  progress per listener, each at most `handshake_timeout` (more
+  connections are closed at accept, `stats['rejected']`); there is no
+  per-address limit. Only a failed TLS handshake (`ssl.SSLError`,
+  raised as `TlsError`) is `stats['tls_failed']`; any other rejection
+  is `stats['rejected']`: an `OSError` (a reset before TLS, the
+  handshake timeout, the listener closed — also an `ssl.SSLError` once
+  `close()` aborted the handshake), a `LinkError` (a Unix peer's uid)
+  or an unexpected exception (logged with its traceback). Every failure
+  closes the connection, frees the handshake slot and leaves no
+  session; the accept loop logs and retries on any exception from
+  accept, so it does not end before `close()`. `Coordinator.close()`
+  stops the accept loops (which re-check the closed flag before
+  starting a handshake thread), closes the listeners, and
+  `TlsListener.close()` aborts the handshakes in progress.
+- Errors: `TlsError(LinkDown)` from `tls_connect` for a failed TLS
+  handshake (certificate check, alert, or no handshake within
+  `timeout`), from a listener's handshake that failed with an
+  `ssl.SSLError` (`Listener.accept`; a listener's other failures raise
+  their `OSError`), and from `PeerLink.start`
+  when the session ended on an `ssl.SSLError`. A TCP connect failure
+  before TLS is a plain `OSError`. With TLS 1.3 the client handshake
+  completes before the server checks the client certificate, so a
+  rejected client certificate shows at the peer as `LinkDown` (often
+  `TlsError`) at the first read, not in `tls_connect`.
+
+**Certificate layout, authorization, tokens:**
+
+- One coordinator CA. It signs the coordinator's server certificate
+  (subjectAltName = the address peers dial; `extendedKeyUsage
+  serverAuth`) and one client certificate per peer whose subject CN is
+  the peer id (`extendedKeyUsage clientAuth`). Peers trust only that CA.
+- HELLO authentication, in this order (each failure is REFUSE
+  `ERR_AUTH`):
+  1. on a TLS transport the client certificate's single subject CN must
+     equal `HELLO.peer_id`, whatever the scheme (fixed authorization
+     rule, no policy file; composition still decides which ports bind);
+  2. `Coordinator(require_token=True)`: on a transport that is not
+     private (TLS, a shared Unix socket) the scheme must be `token`, so
+     a certificate holder cannot skip the token with `tls`. Privacy is
+     the transport's own (`Transport.private`): `attach(...,
+     allow_none=True)` can admit `none` on a shared transport only when
+     no token is required, and never lifts `require_token`;
+  3. scheme `none`: private transports only (socketpair, loopback, an
+     owner-only Unix socket); `tls` (new scheme string, `credential`
+     empty): TLS transports only; `token`: a valid token; any other
+     scheme is refused.
+  TCP is always mutual TLS, so a token adds to the certificate and
+  never replaces it. `require_token` defaults to False (approved scope:
+  tokens are optional).
+- Tokens: `Coordinator.issue_token(peer_id, ttl_ms=60000) -> bytes` (32
+  bytes from `secrets`), valid for one HELLO of that peer id within
+  `ttl_ms`; the first HELLO whose token check sees it consumes it,
+  accepted or not (a REFUSE at step 1 or 2 comes earlier and consumes
+  nothing); a reconnect needs a new token. The U37 static
+  `Coordinator(token=...)` is kept unchanged (any peer id, no expiry)
+  for compatibility.
+
+**Heartbeat and deadlines** (`endpoint.py`):
+
+- Rule: from WELCOME (sent or received) the endpoint sends a PING every
+  `heartbeat_ms`, and takes the session DOWN (`heartbeat: no frame
+  received for ...`) as soon as no frame of any kind (a PONG or any
+  other traffic) has been received for `heartbeat_ms *
+  heartbeat_misses`. Defaults 1000 ms and 3 (the approved "3 missed
+  PONGs" when nothing else arrives); `heartbeat_ms=0` disables it. DOWN
+  fails outstanding requests with `LinkDown` and relayed ones toward
+  the dead peer with `ERR_CLOSED` (section 10).
+- Scheduling: one housekeeping thread per endpoint sleeps until its
+  earliest due check and is woken early when the schedule changes. For
+  a coordinator session that is the earliest of the next heartbeat
+  check, the handshake deadline and the earliest relay expiry, so none
+  waits for the heartbeat interval.
+- The checking thread never writes to the transport. A session queues
+  its PING (waiting for its send lock, which is held only for queue
+  operations, never across a transport write); a peer hands it to a
+  pinger thread (`link-<id>-ping`) that
+  skips it (`stats['ping_skipped']`) when another thread holds the send
+  lock or the previous PING is still being written. A send blocked on a
+  frozen coordinator (an application's or a PING's) therefore cannot
+  stop the idle check, and the DOWN closes the transport, which releases
+  the blocked send.
+- Time the reader spends in a handler does not count as silence: the
+  end of a dispatch restarts the idle clock and no DOWN is taken while
+  a dispatch runs, so a slow handler does not end its own session; the
+  PINGs continue, so the other end sees traffic.
+- Heartbeat PINGs are fire-and-forget: `nonce` = `corr_id` from the
+  session's request allocator (the coordinator's relay allocator), and
+  a PONG nobody waits for is counted `stats['pong']`, not `late`. A
+  coordinator session accepts a PONG in any state, also before HELLO;
+  a peer accepts one before WELCOME. Neither side PINGs before WELCOME.
+- Handshake deadline: `Coordinator(handshake_timeout_ms=10000)` from
+  attach to WELCOME; the peer side keeps `PeerLink.start(timeout)`.
+- Request deadlines are the requester's (`LinkTimeout`, as U37). The
+  relay caps a forwarded deadline at `max_deadline_ms` (default 60000)
+  and drops the entry when it expires. Only when the cap cut the
+  requester's deadline does it answer `ERR_TIMEOUT` ("relayed request
+  expired"), at expiry or at the late answer; otherwise the requester
+  times out by itself.
+
+**Reconnect:** `PeerLink.reconnect(transport, auth=None, timeout=5.0)
+-> PeerLink`, only once the session is DOWN (`LinkError` otherwise): a
+new `PeerLink` with the same peer id, ports, handlers and settings, new
+HELLO, `seq` from 1, nothing replayed; the old object stays DOWN. The
+coordinator detaches the old session at DOWN (and calls
+`Coordinator(on_down=...)(peer_id, reason)`), so the peer id is free
+again and the linked ports bind as before; a HELLO for a peer id whose
+old session is not yet DOWN is still REFUSE `ERR_BUSY` (no takeover).
+The coordinator holds no port state, so "port state restarts from reset
+values" means fresh bindings, counters, `seq` and `corr_id`s; emulator
+state is the adapter's.
+
+**Relay backpressure** (fixes the U37 open choice): each coordinator
+session sends through a queue drained by its own writer thread
+(`link-coord-<n>-tx`); no reader writes to another session's
+transport. Limits: `Coordinator(max_relay=1024)` relayed requests
+outstanding per target and `max_queue_bytes=4 MiB` queued per target
+(minimum `MAX_FRAME + 4`); past either a request gets `ERR_BUSY` and an
+event is dropped (`stats['dropped']` of the source,
+`stats['backpressure']` of the target). Frames past the check (answers,
+PONGs, ERRORs) may fill a queue to `2 * max_queue_bytes`; beyond that
+the session goes DOWN (`send queue over ...`): its peer does not read.
+At DOWN the writer gets 0.25 s to flush (REFUSE, BYE), then the rest is
+dropped. `Endpoint.backlog` exposes the queued bytes. Loopback stays
+unbounded underneath, but the coordinator queue bounds it. Peers still
+send synchronously; they cannot deadlock with the coordinator because
+its readers never block.
+
+**Other changes:** `PeerLink.start` sends HELLO and PORTS in one
+transport write (`Endpoint.send_frames(frames, blocking=True) -> bool`),
+so a REFUSE after HELLO is read rather than lost to a failing PORTS
+write; an endpoint starts its reader thread last, so its writer exists
+at the first frame (a same-instant REFUSE was otherwise dropped).
+Threads: a coordinator session runs three (reader, writer, tick), a
+peer three with the heartbeat on (reader, tick, pinger) and two
+without it (the tick thread exits at once).
+
+**Public spelling added** (`pyqemu.link` exports): `UnixListener`
+(`.path`, `.private`), `unix_connect`, `TlsListener` (`.address`),
+`tls_connect`, `TlsTransport`, `tls_server_context`,
+`tls_client_context`, `Listener`, `TlsError`; `Transport.identity`;
+`Coordinator(on_down=None, heartbeat_ms=1000, heartbeat_misses=3,
+handshake_timeout_ms=10000, max_relay=1024,
+max_queue_bytes=4194304, max_deadline_ms=60000,
+require_token=False)`, `Coordinator.listen(listener)`,
+`Coordinator.issue_token(peer_id, ttl_ms=60000)`;
+`PeerLink(heartbeat_ms=1000, heartbeat_misses=3)`,
+`PeerLink.reconnect(transport, auth=None, timeout=5.0)`;
+`Endpoint.backlog`; auth scheme string `tls`. U37 calls keep their
+meaning.
+
+**Divergences from sections 1-14 and the U37 record:** the coordinator
+accepts PONG in any session state (section 4 lists HELLO/PORTS/PING
+before WELCOME), the peer before WELCOME; the relay caps deadlines,
+and answers `ERR_TIMEOUT` when the cap cut one (U37 forwarded deadlines
+unchanged); outstanding requests fail at heartbeat DOWN with the local
+`LinkDown`, the API's spelling of section 10's `closed`; a new auth
+scheme string `tls`; a shared-mode Unix socket is not private.
+
+**Test:** `tests/pyqemu/test_link_net.py`, meson test `pyqemu-link-net`
+(60 cases): the U37 scenario plus a reconnect over an owner-only Unix
+socket and over TCP/mutual TLS via `Coordinator.listen`; a 0660 Unix
+socket (`none` refused, token accepted) and a peer of another uid
+(rejected; simulated by changing the listener's expected uid); missing,
+rogue and wrong-CN client certificates, untrusted server and wrong
+name, `none` and `tls` on the wrong transport, supplied contexts that
+do not authenticate, have a TLS floor below 1.2 or are the other
+side's, non-positive timeouts; a silent client's handshake timeout
+counted `rejected`, not `tls_failed`; an unexpected error after the
+handshake, 20 times (more than the 16 slots), closing the connection
+and freeing its slot each time; a listener and a TLS pair on
+descriptors at or above 1024 (dummy descriptors held, skipped if the
+limit does not allow it), the TLS pair moving 4 MiB and its idle reader
+using under 0.5 s of CPU in 1 s; `require_token` against `tls` and against an
+`attach(allow_none=True)` override; token binding, single use (one
+token survives a CN refusal and is then accepted) and expiry; `close()` aborting a silent TLS handshake; heartbeat
+(healthy, slow handler, mute coordinator, mute peer, a send blocked on
+a frozen coordinator), handshake timeout and relay expiry far below the
+heartbeat interval, deadline cap; reconnect (new session, seq reset, no
+replay, a token reconnect); a muted target (no reader blocked,
+`ERR_BUSY`, dropped events), the relay table bound and expiry, and a
+muted requester past the hard queue bound. The TLS cases make a
+throwaway PKI with the `openssl` command and are skipped without it or
+when it fails. Timing bounds are generous upper bounds: waits are
+bounded by `SLOW` = 4 s against 30 s deadlines, and the relay-table
+case holds its four requests with 8 s deadlines. Event counts are
+waited for, not slept for: the healthy-heartbeat case waits for more
+than three PINGs and PONGs at every end with a 3 s DOWN window
+(30 ms x 100), and the reconnect case closes the peer once its slow
+handler has been entered. Two cases still keep a 150 ms heartbeat
+window at an end that must stay up, so a stall longer than that could
+fail them: the slow-handler case at the peer running the 0.4 s handler
+(no DOWN is taken during the dispatch, the window matters only before
+and after it; the other ends have 2 s), and the mute-peer case at the
+requesting peer. Negative checks, run by
+patching the U38 code in a test process (not against the U37 tree):
+with the session queues disabled (direct sends, as U37 did)
+`test_muted_target` hung for more than 20 s; with the PING sent from
+the tick thread under the send lock (the first U38 version)
+`test_blocked_send` failed, the blocked send never ending. Against the
+review-time `transport.py` and `coordinator.py` (`select.select`
+waits, unvalidated contexts, an unguarded handshake thread) the
+review-fix cases fail: the high-descriptor accept with `ValueError:
+filedescriptor out of range in select()`, the idle TLS reader with
+0.99 s of CPU in 1 s, the context checks with no `ValueError`, the
+handshake timeout counted as `tls_failed` instead of `rejected`, and
+the repeated wrap failure leaking slots until a later peer got no
+WELCOME.
+
 ## Open choices / unverified
 
-- Not implemented by U37: heartbeat, reconnect, Unix/TCP/TLS/pipe
-  transports (U38); the conformance suite and fault-injection transport
+- Not implemented: the pipe/stdio transport (deferred by the user
+  2026-12-18); the conformance suite and fault-injection transport
   (U40); the time mechanism (U45/U47); any QEMU endpoint (G3/E6).
-- The relay applies no backpressure: a session's reader thread writes
-  the relayed frame to the other session's socket itself, so readers
-  blocked on each other's full socket buffers can deadlock in a cycle
-  (A's reader waits on B's socket while B's reader waits on A's).
-  Loopback buffers are unbounded instead. The relay table is unbounded
-  too: an entry lives until its answer or its deadline (a `u32` of
-  milliseconds), so a mute target can pin many entries. For U38/U40.
+- No per-address limit on pre-authentication TCP connections (bound:
+  16 handshakes per listener, each at most `handshake_timeout`).
+- U38 is tested on Linux only (Python 3.14.4, OpenSSL 3.5.5, TLS 1.3
+  negotiated): not tested are TLS 1.2, IPv6, a host without
+  `SO_PEERCRED` (where every Unix socket needs a token), a real
+  second uid, and relay throughput or latency over TLS.
 - A frame with `seq` 0 (unset) is treated as a duplicate and dropped.
 - Importing `pyqemu.link` imports the `pyqemu` package, whose
   `__init__` imports `pyqemu.process` and so `qemu.qmp`; a link-only
   user needs `qemu.qmp` installed. Not changed in U37.
-- TLS and authorization details (certificate layout, authz policy
-  format, token lifetime) are U38.
 - The `route.direct` token design is not drafted.
 - U45 policy values (quantum, pacing, RTC, skew) are open there.
 - Endpoint availability: no E6 Python peripheral exists, so no QEMU
