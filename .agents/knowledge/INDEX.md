@@ -51,6 +51,7 @@
 | [`pyqemu-adoption-plan`](patterns/pyqemu-adoption-plan.md) | U5 DTS/SVD/Python IR layering, components, simulation setup, risk register |
 | [`high-level-api`](patterns/high-level-api.md) | U16 high-level object model, lifetime/error rules, M1 hook phases |
 | [`python-peripheral-api`](patterns/python-peripheral-api.md) | U26 Python peripheral API and execution model: qdev binding, MemoryRegion, lifecycle, GIL/errors, open questions |
+| [`machine-definition-schema`](patterns/machine-definition-schema.md) | U21 normalized machine IR, SVD/DTS import mapping, alias table, override precedence, open schema choices and STM32F405/Python-peripheral examples |
 | [`pxdgen-analysis`](patterns/pxdgen-analysis.md) | fork pipeline, defects, output shape, toolchain install |
 | [`pxdgen-contract`](patterns/pxdgen-contract.md) | U6 output contract, open choices, U7 fixture implications |
 | [`pxdgen-refactor-plan`](patterns/pxdgen-refactor-plan.md) | U52 recovered invocation, hand edits, re-run matrix, recursion/refactor plan |
