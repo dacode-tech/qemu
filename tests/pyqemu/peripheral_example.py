@@ -6,10 +6,10 @@
 # Machine.local() construction hook.  It demonstrates MMIO register
 # reads and writes, reset restoring the reset values, an instance
 # destroyed inside the hook, a second instance reusing its name and
-# address, and teardown at Machine.close().  It has no irq_out: the
-# Python IRQ path is open (U230).  The API and its lifetime rules are in
-# .agents/knowledge/patterns/python-peripheral-api.md; the pytest gate
-# is tests/pyqemu/test_peripheral.py.
+# address, and teardown at Machine.close().  It has no irq_out: Python
+# peripherals have no IRQ path in v0 (U230 resolved option B); Device.irq_out
+# is C-only.  API: .agents/knowledge/patterns/python-peripheral-api.md;
+# gate: tests/pyqemu/test_peripheral.py.
 #
 # The script needs a build tree with the arm-softmmu Python extension
 # and the source checkout plus this directory on PYTHONPATH, e.g. with

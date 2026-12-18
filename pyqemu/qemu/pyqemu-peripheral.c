@@ -28,8 +28,8 @@
  *   unrealize: realize_ok stays false, the regions stay initialized (so
  *   the device is never realized again) and the binding is released by
  *   pyqemu_peripheral_unbind() or at finalize.
- * - reset: a resettable hold phase chained after the parent's; calls
- *   ops->reset only while realize_ok (no IRQ is driven, U230).
+ * - reset: resettable hold chained after the parent's; calls ops->reset
+ *   only while realize_ok (no Python IRQ path in v0, U230 resolved option B).
  * - unrealize (also after a failure later in device_set_realized()):
  *   stop dispatching, unmap the regions, ops->unrealize if realize had
  *   succeeded, release the binding once.

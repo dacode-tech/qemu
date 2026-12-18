@@ -7,8 +7,9 @@ subject to heavy validation (`qemu:U221`), with findings `U224`-`U233`
 folded into section 10; `qemu:U27` (MemoryRegion bridge), `U28`
 (realize/reset/unrealize), `U29` (error and GIL boundary) and `U30`
 (example, tests and callback-cost baseline) are implemented (section 10
-implementation notes); `U230` (IRQ path), `U225` (`accepts`) and `D32`
-remain open.
+implementation notes); `U230` (IRQ path) is resolved by the user's
+2026-12-18 option B decision (Python peripherals have no `irq_out` or
+IRQ path in v0); `U225` (`accepts`) and `D32` remain open.
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -33,8 +34,10 @@ section 10 records the 2026-12-17 Q1-Q7 resolutions and the heavy
 validation findings `U224`-`U233`, which are folded into the body.
 The U27 MMIO bridge, the U28 lifecycle, the U29 error/GIL boundary and
 the U30 example, tests and callback-cost baseline are implemented
-(section 10 implementation notes); the remaining pieces (the `U230` IRQ
-path, `U225` `accepts`, `D32`) stay open.
+(section 10 implementation notes); `U230`'s IRQ path is resolved by the
+user's 2026-12-18 option B decision (no Python peripheral `irq_out` or
+IRQ path in v0); the remaining pieces (`U225` `accepts`, `D32`) stay
+open.
 
 ## 1. Decision baseline and relation to the high-level API
 
@@ -128,8 +131,10 @@ path, `U225` `accepts`, `D32`) stay open.
   Python class identity lives in the bound per-instance Python object.
 - `TYPE_SYS_BUS_DEVICE` is the base because it gives `sysbus_init_mmio`
   (`include/hw/core/sysbus.h:71-86`), the existing U18
-  `Device.mmio[n].map()`/`irq_out`/`gpio_in` wiring
-  (`pyqemu/board.py:617-871`), and reset traversal: the machine
+  `Device.mmio[n].map()`/`gpio_in` wiring
+  (`pyqemu/board.py:617-871`; `irq_out` remains for existing C
+  qdev/sysbus devices, while a Python peripheral cannot expose `irq_out`
+  in v0, U230 option B), and reset traversal: the machine
   registers the default sysbus as resettable
   (`hw/core/machine.c:1755-1766`), so devices on the sysbus tree are
   reset with the machine.
@@ -162,10 +167,13 @@ path, `U225` `accepts`, `D32`) stay open.
      (`hw/core/sysbus.c:121-190`).
 - `add_peripheral()` returns the existing `Device` wrapper (with a
   `.peripheral` view of the Python instance) so `.handle`, `.path`,
-  `.props`, `.mmio`, `.irq_out`, `.gpio_in`, `.clock_in`, `.clock_out`,
-  `.reset` and `.destroy` keep their U18 semantics and lifetime
-  (`high-level-api.md:144-183`). `PyPeripheral(MyClass)` is the binding
-  descriptor the future IR/L3 override uses
+  `.props`, `.mmio`, `.gpio_in`, `.clock_in`, `.clock_out`, `.reset` and
+  `.destroy` keep their U18 semantics and lifetime
+  (`high-level-api.md:144-183`). A Python peripheral exposes no IRQ
+  outputs in v0: `pyqemu-peripheral` does not call `sysbus_init_irq`,
+  there is no Python IRQ-set helper, and `.irq_out` remains a C
+  qdev/sysbus device facility only (U230 option B). `PyPeripheral(MyClass)`
+  is the binding descriptor the future IR/L3 override uses
   (`pyqemu-adoption-plan.md:272`); `add_peripheral` is its in-hook
   implementation.
 
@@ -384,7 +392,7 @@ class MMIORegion:
 | realize | shim `DeviceClass.realize` | held / held | initialize region MRs, `sysbus_init_mmio`, then `Peripheral.realize()`; a raise sets `Error **`, returns false, and does **not** get a QEMU `unrealize` call (`hw/core/qdev.c:528-533,643-644`) |
 | map | after realize, in `add_peripheral` or `Device.mmio[n].map` | held / held | not mapped before realization; overlap validated first |
 | MMIO | memory core dispatch | BQL held by core for `read`/`write`; GIL taken at boundary | `read`/`write`; `accepts` is also reachable off-BQL (`system/physmem.c:3681-3712`), deferred or guarded (section 10, Q4/U225) |
-| reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state (no IRQ drive unless U230 chooses an IRQ helper) |
+| reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state; no IRQ drive (no Python IRQ path in v0, U230 option B) |
 | unrealize | shim `DeviceClass.unrealize` or `device_unparent` | held / held | unmap/disable regions, `Peripheral.unrealize()`, release the Python ref exactly once |
 | finalize | QOM finalization (may run on the RCU thread) | held / no GIL (`util/rcu.c:309`) | free shim arrays/regions; Python ref release is `with gil` and a no-op after cleanup/interpreter finalization (U228) |
 
@@ -438,11 +446,16 @@ class MMIORegion:
   `DeviceClass.legacy_reset` (`include/hw/core/qdev.h:973-985`). One
   Python `reset(kind)` callback is called in hold, where it restores
   local state. Driving outputs/IRQ reset levels conflicts with the
-  no-QEMU-calls rule (section 5): validation U230 leaves an explicit
-  U28/U30 choice — either define the allowed IRQ path as a Cython
-  `qemu_set_irq` helper marked `noexcept with gil` (plus shim
-  `sysbus_init_irq` outputs) or drop `irq_out` from v0; the example
-  below omits `irq_out` until chosen (section 10, U230). `ResetType` is
+  no-QEMU-calls rule (section 5): U230 was resolved by the user's
+  2026-12-18 option B decision (drop `irq_out` from Python peripherals
+  in v0). A `Peripheral`-hosted device has no IRQ outputs and no IRQ
+  path in v0: the shim does not call `sysbus_init_irq`, there is no
+  Python IRQ-set helper, callbacks make no QEMU/QOM/memory/wrapper calls
+  (no IRQ helper exception), and reset does not drive IRQ levels.
+  `Device.irq_out` remains for existing C qdev/sysbus devices; the
+  example below exposes no `irq_out` (section 10, U230). Revisit the IRQ
+  path when an IRQ-producing Python peripheral or U217 needs it; no code
+  change was in scope. `ResetType` is
   mapped to a Python enum (`COLD`, `SNAPSHOT_LOAD`, `WAKEUP`,
   `S390_CPU_INITIAL`, `S390_CPU_NORMAL`); an unknown value maps to
   `COLD`. Reset never frees the Python object, regions or handles
@@ -621,9 +634,9 @@ class MMIORegion:
   Python may touch only the peripheral's own instance state and pure
   Python helpers. It must not:
   - call QEMU/QOM/memory APIs, or the high-level `Machine`, `Device`,
-    `Memory`, `Region`, `Clock` or `Bus` wrappers (except an explicitly
-    defined allowed IRQ helper if U230 takes the `qemu_set_irq`
-    option);
+    `Memory`, `Region`, `Clock` or `Bus` wrappers; there is no IRQ
+    helper exception (U230 resolved by the user's 2026-12-18 option B
+    decision: Python peripherals have no `irq_out` or IRQ path in v0);
   - create, realize, unmap, destroy or reset any device or region;
   - block on I/O, locks, threads, `time.sleep` or wait for the main loop;
     or call another QEMU entry point.
@@ -781,9 +794,11 @@ def build(m):
     # or: dev = m.add_peripheral(PyPeripheral(Counter, start=7),
     #                           name="counter0")
     #     dev.mmio[0].map(0x4000_1000, priority=0)
-    # irq_out is omitted in v0 pending the U230 IRQ-path choice:
-    # the shim never calls sysbus_init_irq and callbacks may not call
-    # QEMU; either add a qemu_set_irq helper or keep irq_out out of v0.
+    # Python peripherals have no irq_out and no IRQ path in v0 (U230
+    # resolved 2026-12-18, option B): the shim never calls
+    # sysbus_init_irq, there is no Python IRQ-set helper, and callbacks
+    # make no QEMU calls. Device.irq_out remains for C qdev/sysbus
+    # devices.
 ```
 
 `Attrs` mirrors the `MemTxAttrs` fields (`secure`, `space`, `user`,
@@ -913,8 +928,8 @@ concrete use is designed.
 |---|---|---|
 | U27 | MemoryRegion bridge: `MMIORegion`/`AccessSize`/`Endian` validation, `MemoryRegionOps` with attrs variants, `valid`/`impl`, endianness (explicit `LITTLE`/required; legacy `NATIVE` opt-out), bounds checks, typed/clamped `MemTxResult`, `accepts` deferred or guarded off-BQL, system-memory and container mapping/unmapping with `contained` tracking, container resolved by path, priority/overlap | sections 3, 6 and 10; test split/rounding, endianness, overlap, decode/access errors, bounds, off-BQL `accepts` guard, contained unmap |
 | U28 | shim type (`pyqemu-peripheral`), bind/release, realize (reject `!bound`/already-initialized), resettable `hold` reset (check `realize_ok`), unmigratable vmsd, explicit `hotpluggable=false`, unrealize/destroy/finalize, finalize release `with gil`/post-cleanup no-op, close-time unbind decision (U229), D26 rollback, second-instance survival, max-32 region check | sections 2, 4 and 10 |
-| U29 | Cython trampolines, `with gil`/GIL pairing, `BaseException` barrier both directions, typed/clamped errors, BQL assertion, callback re-entry guard, `vm_stop` with GIL released (U224), `accepts` guard/off-BQL rule, IRQ helper or `irq_out` v0 choice (U230), no `error_fatal`/`error_abort` | sections 5, 6 and 10 |
-| U30 | runnable example and tests: counter-like peripheral in `Machine.local` hook (no `irq_out` until U230), read/write/reset/destroy, error injection/clamping, second instance, ASan/UBSan run, callback-cost baseline for D4 including `noexcept with gil` `PyThreadState` cost (U233) | sections 4, 5, 7 and 10 |
+| U29 | Cython trampolines, `with gil`/GIL pairing, `BaseException` barrier both directions, typed/clamped errors, BQL assertion, callback re-entry guard, `vm_stop` with GIL released (U224), `accepts` guard/off-BQL rule, IRQ path resolved as no IRQ helper or `irq_out` for Python peripherals in v0 (U230 option B), no `error_fatal`/`error_abort` | sections 5, 6 and 10 |
+| U30 | runnable example and tests: counter-like peripheral in `Machine.local` hook (no `irq_out` in v0; U230 resolved option B), read/write/reset/destroy, error injection/clamping, second instance, ASan/UBSan run, callback-cost baseline for D4 including `noexcept with gil` `PyThreadState` cost (U233) | sections 4, 5, 7 and 10 |
 
 U27 and U28 share the shim/region structs; U29 defines the trampoline
 boundary both use; U30 is the first integration and measurement gate.
@@ -1054,13 +1069,23 @@ destroy) are sound; R1/R4, R5 and R7 were amended.
   `Machine.close()` Python `unrealize()` never runs and the binding
   leaks. U28/U29 must document this or add a close-time unbind that
   releases the Python ref and record the lifetime rule (section 4).
-- **U230 — IRQ path contradiction.** The example used `irq_out[0]`,
-  but the shim never calls `sysbus_init_irq` and the wrapper cannot set
-  IRQs; the callback rules forbid QEMU calls while reset hold was said
-  to drive IRQ levels. U28/U30 must choose an allowed IRQ path (e.g. a
-  Cython `qemu_set_irq` helper marked `noexcept with gil`) or drop
-  `irq_out` from v0; the example omits `irq_out` until chosen (sections
-  4, 5 and 7).
+- **U230 — IRQ path contradiction (resolved 2026-12-18, option B).**
+  Historical finding: the example used `irq_out[0]`, but the shim never
+  calls `sysbus_init_irq` and the wrapper cannot set IRQs; the callback
+  rules forbid QEMU calls while reset hold was said to drive IRQ levels.
+  Alternatives considered: U28/U30 must choose an allowed IRQ path (e.g.
+  a Cython `qemu_set_irq` helper marked `noexcept with gil`, plus shim
+  `sysbus_init_irq` outputs) or drop `irq_out` from v0; the example
+  omits `irq_out` until chosen. Resolution: the user chose option B on
+  2026-12-18 — a Python `Peripheral`-hosted device has no IRQ outputs
+  and no IRQ path in v0; `pyqemu-peripheral` does not call
+  `sysbus_init_irq`, there is no Python IRQ-set helper, and the
+  callback rule stays strict (no QEMU/QOM/memory/wrapper calls, no IRQ
+  helper exception, reset does not drive IRQ levels). `Device.irq_out`
+  remains for existing C qdev/sysbus devices; a Python peripheral cannot
+  expose `irq_out` in v0. Revisit the IRQ path when an IRQ-producing
+  Python peripheral or U217 needs it; no code change was in scope for
+  this decision (sections 4, 5 and 7).
 - **U231 — MMIO region count.** `sysbus_init_mmio()` asserts
   `num_mmio < QDEV_MAX_MMIO` (32) (`hw/core/sysbus.c:186`,
   `include/hw/core/sysbus.h:10`); `add_peripheral` rejects more than 32
@@ -1116,8 +1141,10 @@ scenarios, also meson `pyqemu-peripheral-<target>`).
 - Still U28/U29/U30: Python realize/reset/unrealize callbacks,
   resettable hold, unmigratable vmsd, `hotpluggable=false`,
   finalize-time release (U228), close-time unbind (U229), `vm_stop` GIL
-  release (U224), the IRQ path (U230), the callback re-entry guard and
-  a direct test of the `!bql_locked()` refusal.
+  release (U224), the callback re-entry guard and a direct test of the
+  `!bql_locked()` refusal. The IRQ path (U230) was later resolved by the
+  user's 2026-12-18 option B decision: Python peripherals have no
+  `irq_out` or IRQ path in v0.
 
 ### U28 implementation notes (2026-12-17)
 
@@ -1154,7 +1181,9 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
   `pyqemu.peripheral.ResetType` (`COLD`=0 .. `S390_CPU_NORMAL`=4); an
   unknown QEMU type is `COLD` (`pp_reset_kind()`). Python `reset()` runs
   only while `realize_ok` and with the BQL; a raise is logged and
-  dropped. No IRQ is driven (U230 stays open). The machine-ready reset
+  dropped. No IRQ is driven; U230 was later resolved by the user's
+  2026-12-18 option B decision (Python peripherals have no `irq_out` or
+  IRQ path in v0). The machine-ready reset
   of `qdev_machine_creation_done()` (`hw/core/machine.c:1787`) now calls
   every peripheral's `reset(COLD)` during construction, after `build`;
   it also runs when the hook failed (the hook's error is taken after
@@ -1224,9 +1253,10 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
 - **Deviation:** the reset enum is named `ResetType` (QEMU's name, as
   U28's scope says), not the sketch's `ResetKind`; `Peripheral.realize()`
   and `unrealize()` default to doing nothing.
-- Still open: U230 (IRQ path), U224 (`vm_stop()` with the GIL), U225
-  (`accepts`), the callback re-entry guard (U29), U30's example and cost
-  baseline.
+- Still open at U28: U224 (`vm_stop()` with the GIL), U225 (`accepts`),
+  the callback re-entry guard (U29), U30's example and cost baseline;
+  U230 (IRQ path) was later resolved by the user's 2026-12-18 option B
+  decision.
 
 ### U29 implementation notes (2026-12-18)
 
@@ -1307,13 +1337,14 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
 - **U233/U30.** Each callback now adds one `bql_locked()` call and a
   thread-local increment/decrement; U30's D4 callback-cost baseline
   should include that.
-- **Still open/untouched:** U230 (IRQ path, user choice), U225
-  (`accepts` deferred), D32; new low follow-ups: the main-thread
-  assumption above, the guard covering `pyqemu.board` only (raw
-  low-level extension and `SpawnedMachine` unguarded), and the
-  pre-existing stale `_qemu.pyx` module docstring
+- **Still open/untouched at U29:** U225 (`accepts` deferred), D32; new
+  low follow-ups: the main-thread assumption above, the guard covering
+  `pyqemu.board` only (raw low-level extension and `SpawnedMachine`
+  unguarded), and the pre-existing stale `_qemu.pyx` module docstring
   (`pyqemu/qemu/_qemu.pyx:77-81`) / `_Construction` P2 comment
-  (`pyqemu/qemu/_qemu.pyx:2487-2490`) about the GIL.
+  (`pyqemu/qemu/_qemu.pyx:2487-2490`) about the GIL. U230 (IRQ path)
+  was later resolved by the user's 2026-12-18 option B decision (no
+  Python peripheral `irq_out` or IRQ path in v0).
 
 ### U30 implementation notes (2026-12-18)
 
@@ -1330,8 +1361,10 @@ and the U233 baseline; no C or extension code changed.
   events, destroys a `temp0` instance inside the hook and creates a
   replacement on the same name and address (`:121-130`), writes and
   masks `COUNT`, resets the machine (`:160`), and closes through the
-  context manager (`:133,172`). It uses no `irq_out` (U230 stays open,
-  `:9-10`).
+  context manager (`:133,172`). It uses no `irq_out`: U230 is resolved
+  by the user's 2026-12-18 option B decision (no Python peripheral
+  `irq_out` or IRQ path in v0), and the example header (`:9-10`) records
+  the resolved wording.
 - **Tests** (`tests/pyqemu/test_peripheral.py`). Two new fresh-child
   scenarios bring the file to 22 scenarios:
   `test_example_peripheral` (`:1539-1628`) covers the example's
@@ -1376,8 +1409,8 @@ and the U233 baseline; no C or extension code changed.
   `vcpu-c` checks only guest status, not the PL011 read value
   (`:153-154`); and the example header's bare invocation (`:18-19`) needs
   the ASan preload on sanitizer builds.
-- **Still open/untouched:** U230 (IRQ path, user choice), U225
-  (`accepts` deferred), D32.
+- **Still open/untouched:** U225 (`accepts` deferred), D32; U230 (IRQ
+  path) was resolved by the user's 2026-12-18 option B decision.
 
 ## Pitfalls
 
@@ -1437,10 +1470,10 @@ and the U233 baseline; no C or extension code changed.
 
 ## Verification
 
-- This change is documentation only: `scripts/checkpatch.pl` is
-  `skipped` (no C code), build/tests/sanitizers are `skipped` (no code
-  or build changes). The note was checked for path existence, line
-  citations and internal links against this worktree;
+- This change is documentation and comment-only: `scripts/checkpatch.pl`
+  is `skipped` (no functional code change), build/tests/sanitizers are
+  `skipped` (no code or build changes). The note was checked for path
+  existence, line citations and internal links against this worktree;
   `git diff --cached --check` is clean.
 - The U27 MMIO bridge, the U28 lifecycle, the U29 error/GIL boundary and
   the U30 example, tests and callback-cost baseline exist
@@ -1459,8 +1492,8 @@ and the U233 baseline; no C or extension code changed.
   ninja rc=0, ASan/UBSan pytest 22 passed and the same meson result;
   U224/U240 were reproduced by the tests' old-order/forced-synchronous
   checks as reported. The U233 baseline is a debug ASan/UBSan
-  measurement, not release-representative; open items remain U230, U225
-  and D32.
+  measurement, not release-representative; open items remain U225 and
+  D32 (U230 resolved by the user's 2026-12-18 option B decision).
 - Known skipped gates: no unit/qtest/functional/TCG run; the pre-patch
   base was not built; no aarch64 run.
 
