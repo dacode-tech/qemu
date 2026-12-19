@@ -712,6 +712,68 @@ common device/peripheral/register/field metadata, `addressBlock`,
 - `<cpu>` metadata is diagnostic only; CPU props come from DTS/alias.
 - No SVD feature creates a clock, pin mux, DMA or memory-size node.
 
+### 3.1.1 Real-file rules (resolved 2026-12-19)
+
+The pinned STM32F405 SVD (D22) exercised the importer gaps below; the
+user resolved them on 2026-12-19 from the U22 (`qemu:U22`) findings
+`qemu:U263` and `qemu:U264` (D3, D22). They extend, not replace, the
+section 3.1 mapping and OC5.
+
+- **Access from fields** (`qemu:U263`): when no `<access>` exists
+  anywhere in the device→peripheral→cluster→register cascade, the
+  register access is inferred from the fields' explicit access: a
+  uniform field access takes that access, a mixed set (without a
+  write-once access) becomes `RW`, and each field keeps its own access.
+  The inference records warning `SVD-ACCESS-FROM-FIELDS`; if any field
+  states no access either (or the mix involves `writeOnce`/
+  `read-writeOnce`), the import raises `RegisterSchemaError` — no
+  silent default. The pinned STM32F405 SVD has 90 register definitions
+  (118 with derived copies) in this state, all mixed (inferred `RW`).
+- **Alternate views** (`qemu:U264`): registers carrying
+  `alternateRegister`/`alternateGroup` stay out of the normal-form
+  `RegisterBlock.registers` and are listed in `SvdPeripheral.alternates`
+  with warning `SVD-ALTERNATE-REGISTER` (an L3 override selects one).
+  An `alternateRegister` must resolve to a normal-form register of the
+  same cluster and overlap it; an `alternateGroup`-only register that
+  overlaps no normal-form register is `SvdSchemaError`. The pinned file
+  has 16 alternate views (23 with derived copies).
+- **Duplicate interrupts** (`qemu:U264`): an exact repeat (same name
+  and value) is dropped with warning `SVD-DUPLICATE-INTERRUPT` (as
+  STM32F405 lists `EXTI9_5` twice); the same name with a different
+  value is `DuplicateNameError`.
+- **Derived elements** (`qemu:U264`): a derived element copies the
+  base's elements/attributes (including `dim`/`dimIncrement`/`dimIndex`
+  and `alternateRegister`/`alternateGroup`), then applies local
+  overrides (a local tag replaces the base children of that tag);
+  diagnostics for a derived element locate the local element. A `dim`
+  element whose name has no `%s` placeholder expands as `name[index]`
+  with warning `SVD-DIM-NO-PLACEHOLDER`. Derived peripherals copy
+  register blocks but do not inherit the base's `<interrupt>` elements;
+  when the base declares interrupts and the derived peripheral declares
+  none, warning `SVD-INTERRUPTS-NOT-INHERITED` is recorded.
+- **Endianness is never guessed**: `RegisterBlock.endian` comes from
+  `<cpu>/<endian>` or a device-level `<endianness>`; the two
+  disagreeing is `SvdSchemaError`, as is a `<cpu>` with no `<endian>` or
+  a file stating no endianness anywhere, unless the caller passes an
+  explicit `default_endian` (recorded with warning `SVD-ENDIAN-CALLER`;
+  an invalid `default_endian` argument is `SchemaError`).
+  `selectable`/`other` are `UnsupportedSvdFeature` and any other unknown
+  endian value is `SvdSchemaError`.
+- **Actions needing hooks** (`qemu:U264`): `readAction`
+  `set`/`modify`/`modifyExternal` and write actions outside
+  MODIFY/W1C (and the write-once accesses) are recorded in the IR with
+  warning `SVD-ACTION-NEEDS-HOOK`/`SVD-ACCESS-NEEDS-HOOK`, not an
+  error; the consumer (U23/U257) attaches a hook or override or
+  refuses. An unknown action token is `SvdSchemaError`. An explicit
+  write action or `writeConstraint` on a read-only register or field,
+  and an explicit read action on a write-only element, raise
+  `RegisterSchemaError`.
+- **`writeConstraint` is metadata only**: it is validated and recorded
+  with warning `SVD-WRITE-CONSTRAINT` on a field (a register-level
+  constraint has no IR slot and is dropped with
+  `SVD-WRITE-CONSTRAINT-DROPPED`), and is never reported as enforced
+  (section 3.1, OC5).
+
 ### 3.2 Cross-check policy (D18, D22, R3)
 
 Join DTS/SVD/alias by **base address** (R3: match by base, mismatch
@@ -1051,6 +1113,8 @@ for follow-on work are recorded in the tracker.
   typed error resolved by an explicit override (never silent zero);
   `.svd.gz` is unsupported in v0 unless the fixtures require it. U25
   builds fixture coverage for each gap.
+
+Real-file rules resolved 2026-12-19: see 3.1.1.
 
 ### OC6 — Runtime per-register Python hooks vs D18 (resolved 2026-12-19)
 
