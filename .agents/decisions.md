@@ -388,6 +388,17 @@ into the tree; record per-file licence and provenance (D9) before any
 exception.
 On sign-off: U21/U22 create the catalog and hashes; the importer reads
 only the pinned inputs.
+Note (2026-12-19, user): the catalogue is TOML (stdlib tomllib) at
+`pyqemu/machines/catalogue.toml` in the fork; it carries metadata only
+(URL, revision, sha256, size, licence/provenance record), never input
+bytes, which live only in hash-keyed project or user-state caches. The
+first pinned entry is `stm32f405-svd` from cmsis-svd-data commit
+`c65f8551e57c770344d229dcaa0bf838fa29aff4`, sha256
+`261c70ebbeb17bc982abc7d3c8e257b78e5a89457ddf2d9655bf2f2502f95134`,
+whose per-file licence is `data/STMicro/License.html` (STMicroelectronics
+End User License Agreement v1.0: use/copy to develop tools for ST
+devices, no redistribution grant). The user approved recording the
+metadata only, with no vendoring.
 
 ## D23 — U33 shared-library shape: C1 (shared TI core plus per-target modules)
 Store: qemu:D23
