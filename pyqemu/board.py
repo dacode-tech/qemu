@@ -480,6 +480,31 @@ class Region(_Wrapper):
         return self._info()['container'] is not None
 
     @property
+    def readonly(self) -> bool:
+        """Whether the guest cannot write the region (ROM)."""
+        return self._info()['readonly']
+
+    @property
+    def alias_of(self) -> Optional[str]:
+        """The canonical QOM path of an alias's target, else None."""
+        return self._info()['alias_of']
+
+    @property
+    def alias_offset(self) -> int:
+        """The offset of an alias in its target (0 for other regions)."""
+        return self._info()['alias_offset']
+
+    @property
+    def priority(self) -> int:
+        """The priority of the region in its container."""
+        return self._info()['priority']
+
+    @property
+    def container(self) -> Optional[str]:
+        """The canonical QOM path of the region's container, or None."""
+        return self._info()['container']
+
+    @property
     def addr(self) -> Optional[int]:
         """The address in its container, None if it is not mapped."""
         info = self._info()
@@ -1475,6 +1500,106 @@ class Machine:
             raise ValueError(f'RAM {name} at {base:#x}+{size:#x} overlaps '
                              f'the region {other or "(unnamed)"}')
         path = self._ext._board_add_ram(self.handle, name, base, size)
+        return Region(self, path)
+
+    def add_rom(self, name: str, base: int, size: int,
+                priority: Optional[int] = None,
+                container: Optional[Region] = None) -> Region:
+        """
+        Allocate size bytes of ROM, owned by the machine, and map it at
+        base in the system memory, or at offset base in the container
+        `Region` container.  ROM is RAM the guest cannot write
+        (memory_region_init_rom()); it starts zeroed, keeps its contents
+        over a reset and migrates like RAM; QEMU's loaders write it
+        (address_space_write_rom()).  priority and container as for
+        `add_container`; base and size are multiples of 4 KiB as for
+        `add_ram`.  The region lives as long as the machine.
+        """
+        self._check_hook('add_rom()')
+        _check_range(base, size)
+        if base % _REGION_ALIGN or size % _REGION_ALIGN:
+            raise ValueError(f'ROM {name}: base and size must be multiples '
+                             f'of {_REGION_ALIGN:#x}')
+        return self._add_region('rom', name, base, size, priority,
+                                container)
+
+    def add_container(self, name: str, base: int, size: int,
+                      priority: Optional[int] = None,
+                      container: Optional[Region] = None) -> Region:
+        """
+        Create an empty container region of size bytes, owned by the
+        machine, and map it at base in the system memory, or at offset
+        base in the container `Region` container.  It holds the regions
+        mapped into it: `add_rom`, `add_alias` or `add_container` with
+        container=, `MMIO.map` and `add_register_block` with container=,
+        at offsets relative to it; an access that hits none of them is
+        unassigned.  Without priority, ValueError for an overlap with a
+        mapped region of the same container (QEMU accepts one silently);
+        with priority, the region may overlap.  ValueError for a bad
+        name, a wrapping range, a range that does not fit in container
+        or a container that is an alias.  The region lives as long as
+        the machine (U256).
+        """
+        self._check_hook('add_container()')
+        return self._add_region('container', name, base, size, priority,
+                                container)
+
+    def add_alias(self, name: str, base: int, target: Region,
+                  offset: int = 0, size: Optional[int] = None,
+                  priority: Optional[int] = None,
+                  container: Optional[Region] = None) -> Region:
+        """
+        Map a window on [offset, offset + size) of the `Region` target
+        (size defaults to the rest of target) at base in the system
+        memory, or at offset base in the container `Region` container
+        (memory_region_init_alias()); the alias is owned by the machine
+        and a ROM stays read-only through it.  priority and container
+        as for `add_container`.  The target must be a region of this
+        machine (`add_ram`, `add_rom`, `add_container`, `add_alias`, or
+        `Machine.ram`): the alias holds no reference on it and is never
+        removed, so a device's region (whose device can be destroyed)
+        is refused (QEMUError), as is a target that contains container
+        (QEMU would recurse rendering it).  ValueError for a window
+        outside target.  The region lives as long as the machine.
+        """
+        self._check_hook('add_alias()')
+        if not isinstance(target, Region):
+            raise TypeError('target must be a Region')
+        for what, value in (('offset', offset), ('size', size)):
+            if value is not None and (isinstance(value, bool) or
+                                      not isinstance(value, int)):
+                raise TypeError(f'{what} must be an int')
+        tsize = target.size
+        if offset < 0 or offset >= tsize:
+            raise ValueError(f'alias {name}: offset {offset:#x} is outside '
+                             f'the target {target.path} (size {tsize:#x})')
+        if size is None:
+            size = tsize - offset
+        _check_range(base, size)
+        if offset + size > tsize:
+            raise ValueError(f'alias {name}: window {offset:#x}+{size:#x} '
+                             f'is outside the target {target.path} '
+                             f'(size {tsize:#x})')
+        return self._add_region('alias', name, base, size, priority,
+                                container, target.path, offset)
+
+    def _add_region(self, kind: str, name: str, base: int, size: int,
+                    priority: Any, container: Any,
+                    alias_of: Optional[str] = None,
+                    offset: int = 0) -> Region:
+        """The common checks and the C call of add_rom/_container/_alias."""
+        if not isinstance(name, str) or not _NAME.match(name):
+            raise ValueError(f'invalid {kind} name {name!r}')
+        self._check_peripheral_map(_Span(name, size), base, priority,
+                                   container)
+        cpath = None
+        if container is not None and not isinstance(container, Memory):
+            cpath = container.path
+            if cpath == self._ext.system_memory_path():
+                cpath = None
+        path = self._ext._board_add_region(self.handle, kind, name, size,
+                                           cpath, base, priority, alias_of,
+                                           offset)
         return Region(self, path)
 
     def clock(self, name: str, hz: int) -> Clock:

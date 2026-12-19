@@ -137,7 +137,9 @@ QEMU's Register API in C, without Python.  _regblock_stats() returns its
 uncovered-access counts; _regblock_peek() (tests) a stored value.
 _mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
 sysbus device's MMIO region into a container named by its canonical QOM
-path.  All need the BQL and a created machine.
+path.  _board_add_region() (U256) creates the machine's RAM, ROM,
+container and alias regions; _address_space_write_rom() (tests) writes
+ROM as QEMU's loaders do.  All need the BQL and a created machine.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -221,6 +223,16 @@ cdef extern from "pyqemu-board.h":
     c_bool pyqemu_board_overlap_in(memory.MemoryRegion *container,
                                    uint64_t base, uint64_t size,
                                    const char **name)
+    ctypedef enum PyqemuBoardRegionKind:
+        PYQEMU_BOARD_RAM
+        PYQEMU_BOARD_ROM
+        PYQEMU_BOARD_CONTAINER
+        PYQEMU_BOARD_ALIAS
+    memory.MemoryRegion *pyqemu_board_add_region(
+        MachineState *ms, PyqemuBoardRegionKind kind, const char *name,
+        uint64_t size, memory.MemoryRegion *alias_of, uint64_t alias_offset,
+        memory.MemoryRegion *container, uint64_t base, c_bool overlap,
+        int priority, Error **errp)
 
 # The pyqemu-peripheral device type and its MemoryRegion bridge (U27),
 # from the shared core (pyqemu-peripheral.c).  hwaddr and MemTxResult
@@ -1815,9 +1827,11 @@ def memory_region_ref(str path):
 
 def memory_region_info(str path):
     """
-    The region at path: name, size, whether it is RAM, whether it is an
-    alias, its address in its container and the container's path (None
-    if it is not mapped).
+    The region at path: name, size, whether it is RAM, whether the guest
+    cannot write it (ROM), whether it is an alias with the path of its
+    target (None if not in the QOM tree) and its offset in it, its
+    priority and address in its container and the container's path
+    (None if it is not mapped).
     """
     _check_bql('memory_region_info()')
     cdef memory.MemoryRegion *mr = _region(path)
@@ -1825,7 +1839,12 @@ def memory_region_info(str path):
         'name': memory.memory_region_name(mr).decode(),
         'size': memory.memory_region_size(mr),
         'ram': mr.ram,
+        'readonly': mr.readonly,
         'alias': mr.alias != NULL,
+        'alias_of': (None if mr.alias == NULL
+                     else _region_path_or_none(mr.alias)),
+        'alias_offset': mr.alias_offset,
+        'priority': mr.priority,
         'addr': mr.addr,
         'container': (None if mr.container == NULL
                       else _region_path(mr.container)),
@@ -1950,6 +1969,68 @@ def _board_add_ram(ObjectHandle machine not None, str name, uint64_t base,
     if mr == NULL:
         _raise_error(err)
     return _region_path(mr)
+
+
+_BOARD_REGION_KINDS = {
+    'ram': PYQEMU_BOARD_RAM,
+    'rom': PYQEMU_BOARD_ROM,
+    'container': PYQEMU_BOARD_CONTAINER,
+    'alias': PYQEMU_BOARD_ALIAS,
+}
+
+
+def _board_add_region(ObjectHandle machine not None, str kind, str name,
+                      uint64_t size, str container, uint64_t base,
+                      priority=None, str alias_of=None,
+                      uint64_t alias_offset=0):
+    """
+    Create a region of kind ('ram', 'rom', 'container' or 'alias')
+    owned by the pyqemu-board machine, inside the construction hook, and
+    map it at base in the region at the canonical QOM path container
+    (the system memory if None), at priority if it is not None (it may
+    then overlap); an alias shows [alias_offset, alias_offset + size) of
+    the region at the path alias_of.  The canonical QOM path of the new
+    region, which lives as long as the machine (U256).
+    """
+    _check_machine('_board_add_region()')
+    if kind not in _BOARD_REGION_KINDS:
+        raise ValueError(f'unknown region kind {kind!r}')
+    cdef MachineState *ms = _get_board(machine)
+    cdef memory.MemoryRegion *c = NULL
+    cdef memory.MemoryRegion *target = NULL
+    cdef int prio = 0
+    cdef Error *err = NULL
+    if container is not None:
+        c = _region(container)
+    if alias_of is not None:
+        target = _region(alias_of)
+    if priority is not None:
+        prio = priority
+    cdef memory.MemoryRegion *mr = pyqemu_board_add_region(
+        ms, _BOARD_REGION_KINDS[kind], name.encode(), size, target,
+        alias_offset, c, base, priority is not None, prio, &err)
+    if mr == NULL:
+        _raise_error(err)
+    return _region_path(mr)
+
+
+def _address_space_write_rom(uint64_t addr, data):
+    """
+    Tests only: address_space_write_rom() of the bytes-like data at addr
+    in the system address space, which writes ROM as QEMU's loaders do;
+    the MemTxResult.
+    """
+    _check_machine('_address_space_write_rom()')
+    if isinstance(data, (int, str)):
+        raise TypeError('data must be bytes-like')
+    cdef bytes b = bytes(data)
+    cdef Py_ssize_t size = len(b)
+    cdef const char *p = b
+    if size == 0:
+        return MEMTX_OK
+    return memory.address_space_write_rom(
+        <memory.AddressSpace *>&address_spaces.address_space_memory,
+        addr, MEMTXATTRS_UNSPECIFIED, p, size)
 
 
 def _board_ram(ObjectHandle machine not None):

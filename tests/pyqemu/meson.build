@@ -201,6 +201,22 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+# The ROM, alias and container helpers (U256): a U21 memory map built
+# with Machine.add_rom/add_alias/add_container (ROM read-only, alias
+# windows, a register block in a container, priorities, refusals); one
+# machine in a fresh child process.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-memory-' + target, python,
+         args: [files('test_memory.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach
 # The RTC policy (U48, D5): pyqemu.rtc.RTCPolicy, its validation before
 # launch, and the guest PL031 of spawned and local pyqemu-board machines
 # under the emulated (non-zero epoch offset, reset, restart, shared

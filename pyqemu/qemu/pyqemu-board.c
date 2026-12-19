@@ -167,56 +167,175 @@ bool pyqemu_board_overlap(uint64_t base, uint64_t size, const char **name)
     return pyqemu_board_overlap_in(get_system_memory(), base, size, name);
 }
 
-MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
-                                   uint64_t base, uint64_t size,
-                                   Error **errp)
+static const char *const pyqemu_board_region_kinds[] = {
+    [PYQEMU_BOARD_RAM] = "RAM",
+    [PYQEMU_BOARD_ROM] = "ROM",
+    [PYQEMU_BOARD_CONTAINER] = "container",
+    [PYQEMU_BOARD_ALIAS] = "alias",
+};
+
+/*
+ * Whether rendering @from reaches @to through its subregions and alias
+ * targets: an alias of @from mapped in @to would make the memory core's
+ * rendering recurse forever.  The existing graph is acyclic.
+ */
+static bool pyqemu_board_region_reaches(MemoryRegion *from, MemoryRegion *to)
 {
+    MemoryRegion *sub;
+
+    if (from == to) {
+        return true;
+    }
+    if (from->alias) {
+        return pyqemu_board_region_reaches(from->alias, to);
+    }
+    QTAILQ_FOREACH(sub, &from->subregions, subregions_link) {
+        if (pyqemu_board_region_reaches(sub, to)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+MemoryRegion *pyqemu_board_add_region(MachineState *ms,
+                                      PyqemuBoardRegionKind kind,
+                                      const char *name, uint64_t size,
+                                      MemoryRegion *alias_of,
+                                      uint64_t alias_offset,
+                                      MemoryRegion *container, uint64_t base,
+                                      bool overlap, int priority,
+                                      Error **errp)
+{
+    const char *what;
     MemoryRegion *mr;
     const char *other;
     bool exists;
 
     assert(bql_locked());
+    assert((unsigned)kind < ARRAY_SIZE(pyqemu_board_region_kinds));
+    what = pyqemu_board_region_kinds[kind];
     /* the init sets hook_ran before it calls the hook */
     if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
         !PYQEMU_BOARD(ms)->hook_ran ||
         phase_check(PHASE_MACHINE_INITIALIZED)) {
-        error_setg(errp, "RAM is added inside the pyqemu-board "
-                   "construction hook only");
+        error_setg(errp, "%s is added inside the pyqemu-board "
+                   "construction hook only", what);
+        return NULL;
+    }
+    if (!name) {
+        error_setg(errp, "a %s needs a name", what);
         return NULL;
     }
     if (!size || base + size - 1 < base) {
-        error_setg(errp, "RAM %s: empty or wrapping range", name);
+        error_setg(errp, "%s %s: empty or wrapping range", what, name);
         return NULL;
     }
-    if (pyqemu_board_overlap(base, size, &other)) {
-        error_setg(errp, "RAM %s overlaps the region %s", name,
+    if (!container) {
+        container = get_system_memory();
+    }
+    if (container->alias) {
+        error_setg(errp, "%s %s: the container %s is an alias, whose "
+                   "subregions are not rendered", what, name,
+                   memory_region_name(container));
+        return NULL;
+    }
+    if (int128_gt(int128_add(int128_make64(base), int128_make64(size)),
+                  container->size)) {
+        error_setg(errp, "%s %s does not fit in the container %s", what,
+                   name, memory_region_name(container));
+        return NULL;
+    }
+    if ((kind == PYQEMU_BOARD_ALIAS) != (alias_of != NULL)) {
+        error_setg(errp, "%s %s: an alias, and only an alias, has a target",
+                   what, name);
+        return NULL;
+    }
+    if (alias_of) {
+        /*
+         * The alias holds no reference on its target and is never
+         * removed: the target must live as long as the machine.  A
+         * device's region does not (Device.destroy() unrealizes it).
+         */
+        if (alias_of->owner != OBJECT(ms) && alias_of != ms->ram) {
+            error_setg(errp, "alias %s: the target %s is not owned by the "
+                       "machine", name, memory_region_name(alias_of));
+            return NULL;
+        }
+        if (int128_gt(int128_add(int128_make64(alias_offset),
+                                 int128_make64(size)),
+                      alias_of->size)) {
+            error_setg(errp, "alias %s: offset 0x%" PRIx64 " size 0x%"
+                       PRIx64 " is outside the target %s", name,
+                       alias_offset, size, memory_region_name(alias_of));
+            return NULL;
+        }
+        if (pyqemu_board_region_reaches(alias_of, container)) {
+            error_setg(errp, "alias %s: the target %s contains the "
+                       "container %s", name, memory_region_name(alias_of),
+                       memory_region_name(container));
+            return NULL;
+        }
+    }
+    if (!overlap && pyqemu_board_overlap_in(container, base, size, &other)) {
+        error_setg(errp, "%s %s overlaps the region %s", what, name,
                    other ? other : "(unnamed)");
         return NULL;
     }
-    /* qemu_ram_set_idstr() aborts on a duplicate RAM block name */
-    WITH_RCU_READ_LOCK_GUARD() {
-        exists = qemu_ram_block_by_name(name) != NULL;
+    if (kind == PYQEMU_BOARD_RAM || kind == PYQEMU_BOARD_ROM) {
+        /* qemu_ram_set_idstr() aborts on a duplicate RAM block name */
+        WITH_RCU_READ_LOCK_GUARD() {
+            exists = qemu_ram_block_by_name(name) != NULL;
+        }
+        if (exists) {
+            error_setg(errp, "a RAM block %s exists", name);
+            return NULL;
+        }
     }
-    if (exists) {
-        error_setg(errp, "a RAM block %s exists", name);
-        return NULL;
-    }
-    /*
-     * Owned by the machine's QOM tree from here on; never freed.
-     * memory_region_init_ram() takes a device owner only, so the
-     * region is registered for migration under its global name, as
-     * machine_consume_memdev() does for the main RAM.
-     */
+
+    /* Owned by the machine's QOM tree from here on; never freed. */
     mr = g_new0(MemoryRegion, 1);
-    if (!memory_region_init_ram_flags_nomigrate(mr, OBJECT(ms), name, size,
-                                                0, errp)) {
-        /* the failed init unparented and finalized the region */
-        g_free(mr);
-        return NULL;
+    switch (kind) {
+    case PYQEMU_BOARD_RAM:
+    case PYQEMU_BOARD_ROM:
+        if (!memory_region_init_ram_flags_nomigrate(mr, OBJECT(ms), name,
+                                                    size, 0, errp)) {
+            /* the failed init unparented and finalized the region */
+            g_free(mr);
+            return NULL;
+        }
+        /* as memory_region_init_rom(), before the region is mapped */
+        mr->readonly = kind == PYQEMU_BOARD_ROM;
+        /*
+         * memory_region_init_ram() and _rom() take a device owner only,
+         * so the region is registered for migration under its global
+         * name, as machine_consume_memdev() does for the main RAM.
+         */
+        vmstate_register_ram_global(mr);
+        break;
+    case PYQEMU_BOARD_CONTAINER:
+        memory_region_init(mr, OBJECT(ms), name, size);
+        break;
+    case PYQEMU_BOARD_ALIAS:
+        memory_region_init_alias(mr, OBJECT(ms), name, alias_of,
+                                 alias_offset, size);
+        break;
+    default:
+        g_assert_not_reached();
     }
-    vmstate_register_ram_global(mr);
-    memory_region_add_subregion(get_system_memory(), base, mr);
+    if (overlap) {
+        memory_region_add_subregion_overlap(container, base, mr, priority);
+    } else {
+        memory_region_add_subregion(container, base, mr);
+    }
     return mr;
+}
+
+MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
+                                   uint64_t base, uint64_t size,
+                                   Error **errp)
+{
+    return pyqemu_board_add_region(ms, PYQEMU_BOARD_RAM, name, size, NULL, 0,
+                                   NULL, base, false, 0, errp);
 }
 
 MemoryRegion *pyqemu_board_ram(MachineState *ms)

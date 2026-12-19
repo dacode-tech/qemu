@@ -116,7 +116,11 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `m.ram` (`machine->ram` from `-m`, `default_ram_id`),
   `m.add_ram(name, base, size)`, `m.memory.read(addr, n)` /
   `.write(addr, data)` (`address_space_read/write`,
-  `MEMTXATTRS_UNSPECIFIED`).
+  `MEMTXATTRS_UNSPECIFIED`). U256 adds `m.add_rom(name, base, size,
+  priority=None, container=None)`, `m.add_container(...)` (same
+  arguments) and `m.add_alias(name, base, target, offset=0, size=None,
+  priority=None, container=None)`, and `Region.readonly`, `.alias_of`,
+  `.alias_offset`, `.priority`, `.container`.
 - **Construction:** a fork C helper (`pyqemu_board_add_ram`) allocates
   the region, calls `memory_region_init_ram_flags_nomigrate(mr,
   OBJECT(machine), name, size, 0, &err)` and
@@ -128,6 +132,26 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   overlap first (QEMU does not reject an unprioritized overlap); the
   helper rejects a duplicate RAM block name, on which
   `qemu_ram_set_idstr()` aborts.
+- **ROM/alias/container (U256):** one fork helper,
+  `pyqemu_board_add_region()` (`pyqemu_board_add_ram()` is its RAM
+  case), creates a machine-owned region of the kind and maps it in the
+  system memory or a container `Region` (`add_subregion`, or
+  `_overlap` at `priority`). ROM is the RAM allocation with
+  `mr->readonly` set before mapping (as `memory_region_init_rom()`,
+  whose device-owner registration the machine cannot use); guest writes
+  fail with `MemoryAccessError`, loaders write it with
+  `address_space_write_rom()` (`_address_space_write_rom()` is
+  test-only). A container is `memory_region_init()`; an alias is
+  `memory_region_init_alias()`, which holds no reference on its
+  target, so the target must be owned by the machine (or be `m.ram`):
+  a device's region is refused (`QEMUError`), because `Device.destroy`
+  can unrealize it under the alias. A target that reaches the
+  container through subregions or alias targets is refused
+  (`QEMUError`): QEMU's rendering would recurse forever. Python checks
+  name, range, 4 KiB ROM alignment, window, fit, alias container and
+  overlap first (`ValueError`), as `add_register_block` does for its
+  mapping. None of these regions is unmapped or freed: they live as
+  long as the machine.
 - **Lifetime:** a region lives as long as its owner
   (`docs/devel/memory.rst:138-197`); a `Region` wrapper holds a ref on
   the owner (`memory_region_ref`), never on a free-standing region.

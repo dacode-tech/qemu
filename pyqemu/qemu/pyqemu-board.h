@@ -77,6 +77,47 @@ MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
                                    uint64_t base, uint64_t size,
                                    Error **errp);
 
+/* The kinds of region pyqemu_board_add_region() creates (U256). */
+typedef enum PyqemuBoardRegionKind {
+    PYQEMU_BOARD_RAM,
+    PYQEMU_BOARD_ROM,
+    PYQEMU_BOARD_CONTAINER,
+    PYQEMU_BOARD_ALIAS,
+} PyqemuBoardRegionKind;
+
+/*
+ * Create a region of @kind named @name, @size bytes, owned by @ms, and
+ * map it at @base in @container (the system memory if NULL); with
+ * @overlap, at @priority with memory_region_add_subregion_overlap(),
+ * else at priority 0 after a check that it overlaps no enabled
+ * subregion of @container.  Only inside the machine's init (the
+ * construction hook), with the BQL held.
+ *
+ * RAM and ROM are allocated as pyqemu_board_add_ram() does; ROM is RAM
+ * that the guest cannot write (memory_region_init_rom()).  A container
+ * is an empty region (memory_region_init()) for subregions.  An alias
+ * shows [@alias_offset, @alias_offset + @size) of @alias_of
+ * (memory_region_init_alias()); it holds no reference on @alias_of, so
+ * @alias_of must be owned by @ms or be its main RAM, and it must not
+ * contain @container (the rendering would not terminate).  @alias_of
+ * is given for an alias only.
+ *
+ * Every region lives as long as the machine: it is never unmapped or
+ * freed.  NULL with @errp set, before anything is allocated, if @size
+ * is 0, the range wraps or does not fit in @container, @container is
+ * an alias, the region overlaps without @overlap, a RAM block @name
+ * exists (RAM, ROM), or the alias target is refused; or if the
+ * allocation fails.  The returned pointer is borrowed.
+ */
+MemoryRegion *pyqemu_board_add_region(MachineState *ms,
+                                      PyqemuBoardRegionKind kind,
+                                      const char *name, uint64_t size,
+                                      MemoryRegion *alias_of,
+                                      uint64_t alias_offset,
+                                      MemoryRegion *container, uint64_t base,
+                                      bool overlap, int priority,
+                                      Error **errp);
+
 /* The main RAM of @ms (from -m), or NULL; borrowed. */
 MemoryRegion *pyqemu_board_ram(MachineState *ms);
 

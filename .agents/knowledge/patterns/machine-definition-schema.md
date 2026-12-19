@@ -1415,8 +1415,8 @@ The alternative whole-container alias maps `st,stm32f405` to
 `hw/arm/stm32f405_soc.c:124-298`); its memory map is compared with the
 IR for U24's equality check. The existing C container also shows why the
 IR needs explicit `MemoryNode`/`RegisterBlock` construction helpers:
-the high-level API currently exposes `add_ram` but no ROM/alias helper
-(`high-level-api.md:112-139`; finding below).
+the high-level API had `add_ram` only until U256 added `add_rom`,
+`add_alias` and `add_container` (finding below).
 
 ### 6.2 Example B — Python peripheral, construction hook, SVD stub and warning
 
@@ -1833,9 +1833,12 @@ there.
 - Memory overlaps without an explicit priority are rejected by the
   high-level `MMIO.map` (`pyqemu/board.py:790-798`); equal-priority
   overlaps are a schema error, not a first-wins guess.
-- The high-level API currently exposes `add_ram` but no ROM/alias/
-  container construction helper (`high-level-api.md:112-139`); U23/U24
-  need one for a full IR memory map. The generic C register-block
+- ROM/alias/container nodes are built with `Machine.add_rom`,
+  `add_alias` and `add_container` (U256, `high-level-api.md` Memory);
+  an alias target must be machine-owned (a device MMIO target is
+  refused), and `MemoryNode` has no parent field, so a region is put in
+  a container only through the helpers' `container=` or
+  `MMIOMapping.container`. The generic C register-block
   construction helper is `Machine.add_register_block` (U257, section 7).
 - No `derivedFrom` cycle or `dim` stride is silently repaired; both are
   `NormalizeError` and fixtures belong to U25 (R15).
@@ -1846,10 +1849,12 @@ there.
   as `pyqemu-regblock` (section 7, "U257 generic register block"); its
   VMState table (OC7-A), rate-limited sink (OC2) and per-register hooks
   (OC6-B) remain `qemu:U261`, `qemu:U259` and `qemu:U266`.
-- **ROM/alias/container memory construction gap**: the U16-U18 high-level
-  surface has `add_ram` only (`high-level-api.md:112-139`); a full IR
-  memory map (flash ROM, alias, container) needs a construction helper
-  or an explicit use of the C SoC container for U24.
+- **ROM/alias/container memory construction gap**: delivered by
+  `qemu:U256` (`Machine.add_rom`/`add_alias`/`add_container`,
+  `tests/pyqemu/test_memory.py`). Open: an alias of a device MMIO region
+  (`alias_of` naming an MMIO, allowed by section 2.2) and
+  `MemoryNode.owner` naming a device are not built; `MemoryNode` has
+  no container field; `ram` nodes take no priority (`add_ram`).
 - **Per-register/field runtime Python hooks**: accepted by the user
   under OC6-B as an explicit D18 exception (store finding `qemu:U258`
   resolved); the C implementation and callback-cost measurement are
