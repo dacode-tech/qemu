@@ -1615,6 +1615,63 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   extension build for E5 code; no real DTS import (the catalogue has no
   DTS entries yet).
 
+### U23 implementation (2026-12-19)
+
+- Commit `d926372970` `pyqemu: add U23 machine overrides, hook validation
+  and register dispatch`: `pyqemu/overrides.py` (1346 lines),
+  `tests/pyqemu/test_overrides.py` (1067 lines, 50 tests) and
+  `tests/pyqemu/meson.build:358-361` (`pyqemu-overrides`, suite
+  `pyqemu`, timeout 60); 3 files changed, 2423 insertions.
+- User-approved option A scope: pure-Python override application and
+  merge report, hook validation, and Python-level register dispatch. The
+  C `svd_stub` per-register/field hook path, its no-hook C fast path and
+  the callback-cost measurement are deferred to store debt `qemu:U266`
+  after `qemu:U257`.
+- `apply_overrides` (`pyqemu/overrides.py:817-862`): targets `node`,
+  `node.REG`, `node.registers.REG`, `node.REG.FIELD` and
+  `node.registers.REG.FIELD` (`pyqemu/overrides.py:32-39`,
+  `pyqemu/overrides.py:381-417`); `replace` (`:745-757`), `merge`
+  restricted to the OC8 allowlist and refusing identity keys
+  (`:224-233`, `:575-619`), `delete` (`:741-744`) and `add`
+  (`:650-727`); explicit `SourceSelection` resolution for importer
+  `SourceMismatch`es (`:82-99`, `:240-283`, `:771-814`); full
+  `MergeReport` with prior provenance and per-path supersession
+  (`:296-345`, `:843-862`).
+- `validate_hooks` (`pyqemu/overrides.py:962-975`, binding
+  `pyqemu/overrides.py:890-959`): machine-level hooks are
+  construction-time only (`:915-918`), Python device runtime hooks must
+  name a `Peripheral` method of the device's `python.class_ref` class
+  (`:934-951`), and C/`svd_stub` register/field hooks are accepted under
+  OC6-B (`:952-957`).
+- `RegisterDispatcher` (`pyqemu/overrides.py:1123-1346`): field masks
+  win over the register masks on the bits fields cover
+  (`pyqemu/overrides.py:1067-1101`); non-native accesses or actions
+  raise `RegisterSchemaError` unless a replace hook covers them
+  (`:1085-1096`); reset restores `reset` masked to width and clears hook
+  state (`:1185-1194`); the no-hook fast path invokes no Python callback
+  (`:1243-1249`); hook order is before, default, replace, after, observe
+  (`:1307-1346`); the callback boundary catches `BaseException` and
+  returns a `MemTxResult`/`HookFailure` (`:1104-1120`, `:1273-1298`).
+- Verification actually run (canonical after integration):
+  `PYTHONPATH=.:python:python/wheels/qemu_qmp-0.0.6-py3-none-any.whl
+  python3 -B tests/pyqemu/test_overrides.py` -> Ran 50 tests OK;
+  `test_ir.py` 21 OK; `test_svd.py` 66 OK (skipped=6);
+  `test_catalogue.py` 30 OK (skipped=1); `git diff --cached --check`
+  clean; `scripts/checkpatch.pl --no-signoff` -> 0 errors, 1 expected
+  `MAINTAINERS` warning (no `pyqemu/` entry); meson `--no-rebuild
+  pyqemu-overrides pyqemu-ir pyqemu-svd pyqemu-catalogue` -> 4/4 OK in
+  `/tmp/opencode/qemu-cfg-u23` (worktree). Dual review
+  (`qemu-reviewer-heavy-primary`, `qemu-reviewer-secondary`) both
+  APPROVE WITH COMMENTS after one REQUEST CHANGES round; low notes
+  applied.
+- Open user choices pending sign-off: `qemu:D38` (v0 override target
+  scope against the section 2.5 wiring/memory prose), `qemu:D39`
+  (`reset_mask` treated as validation metadata vs applied on reset),
+  and `qemu:D40` (`SourceMismatch` placement, add-only hooks, no delete
+  cascade, whole-block `RegisterSchemaError`); see
+  `pyqemu/overrides.py:52-60,73-80,98-99,131-132,148-149`. Sections 2-5
+  and `.agents/decisions.md` are unchanged.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -1688,6 +1745,11 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   resolved in section 5, tracked as store debt, implemented by U22/U24.
 - **Catalog hashes/licences and `U105` cross-check** remain U22 work
   (D22; D24 amendment `.agents/decisions.md:393-417`).
+- **U23 deferred C path and open choices**: the C `svd_stub`
+  per-register/field hook path, its no-hook C fast path and the
+  callback-cost measurement are deferred to store debt `qemu:U266`
+  after `qemu:U257`; the U23 v0 scope and semantics questions are open
+  as `qemu:D38`, `qemu:D39` and `qemu:D40`.
 
 ## References
 
