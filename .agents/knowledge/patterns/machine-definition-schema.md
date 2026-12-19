@@ -1547,7 +1547,9 @@ Behaviour and validation:
 
 ## 7. Verification state
 
-Checked in the task worktree (branch `qemu/u21`; original base
+### U21 schema review state
+
+Checked in the U21 review worktree (branch `qemu/u21`; original base
 `06e4f07c8f`, OC1-OC11 resolution edits on `490c3c3b86`):
 
 - User review and OC1-OC11 resolution: 2026-12-19 (section 5).
@@ -1567,13 +1569,51 @@ Checked in the task worktree (branch `qemu/u21`; original base
   `include/hw/core/clock.h`, `hw/core/clock.c`,
   `include/hw/core/sysbus.h`, `include/hw/core/qdev-clock.h` and the
   local `pyqemu/board.py`/`pyqemu/peripheral.py`.
-- No input DTS or SVD file was fetched or parsed; no `dtc`, `pylibfdt`
-  or SVD library was used; catalogue hashes and licences are placeholders
-  only. U22 fills and verifies them (D22).
-- No code was written, no QEMU build or test was run, no `checkpatch.pl`
-  run (documentation-only change), and no Renode/QEMU machine was run.
+- At the U21 review, no input DTS or SVD file had been fetched or
+  parsed; no `dtc`, `pylibfdt` or SVD library was used; catalogue hashes
+  and licences were placeholders only. That was true for the U21 review:
+  since U22/U260, the STM32F405 SVD is pinned as metadata (no bytes
+  vendored) and fetched only into temporary caches; DTS inputs are still
+  unpinned.
+- No code was written in U21, no QEMU build or test was run, no
+  `checkpatch.pl` run (documentation-only change), and no Renode/QEMU
+  machine was run.
 - The two worked examples are declarative illustrations; their register
   values marked illustrative were not checked against a pinned SVD.
+
+### U22/U260/U262 implementation (2026-12-19)
+
+- U262 `c6868cf0af`: `pyqemu/ir.py` frozen IR value types and flat
+  `IRError` taxonomy; the `FrozenValue` helper was added in
+  `adf9caf5b2`; `tests/pyqemu/test_ir.py`; standalone run 21 tests OK.
+- U22 `adf9caf5b2`: `pyqemu/svd.py` strict CMSIS-SVD 1.3
+  importer/normalizer with cross-check and `pyqemu.ir` output; frozen
+  fixtures `tests/pyqemu/data/svd/{rich,missing_reset,malformed}.svd`;
+  `tests/pyqemu/test_svd.py`. Synthetic run 66 tests OK (6 real-SVD
+  cases skipped); real STM32F405 run with `PYQEMU_STM32F405_SVD` 66 OK,
+  pinned `sha256`
+  `261c70ebbeb17bc982abc7d3c8e257b78e5a89457ddf2d9655bf2f2502f95134`
+  matched, 91 peripherals, diagnostics 118 `SVD-ACCESS-FROM-FIELDS`, 23
+  `SVD-ALTERNATE-REGISTER`, 2 `SVD-INTERRUPTS-NOT-INHERITED`, 2
+  `SVD-DUPLICATE-INTERRUPT`.
+- U260 `2db7c2e978`: `pyqemu/catalogue.py`,
+  `pyqemu/machines/catalogue.toml` (metadata-only STM32F405 entry, no
+  vendored bytes) and `tests/pyqemu/test_catalogue.py`; offline run 30
+  tests OK (1 online test skipped); online run with
+  `PYQEMU_ONLINE_TEST=1` fetched the SVD into a temporary cache with
+  matching `sha256` and size 2164865.
+- Meson wiring verified in a fresh configure tree
+  `/tmp/opencode/qemu-cfg` (arm-softmmu, docs/tools/guest-agent
+  disabled): `./run meson test --no-rebuild pyqemu-ir pyqemu-svd
+  pyqemu-catalogue` -> 3/3 OK.
+- Checkpatch on each patch: 0 errors, 1 warning (no `pyqemu/` entry in
+  `MAINTAINERS`).
+- Still unverified / out of scope: real `dtc -@` run (system `dtc`
+  absent; a stub `dtc` is used in the U260 tests; QEMU's `dtc` subproject
+  is present but was not built); the C-side `svd_stub` register block,
+  VMState table and rate-limited warning sink (U257/U259/U261); no QEMU
+  extension build for E5 code; no real DTS import (the catalogue has no
+  DTS entries yet).
 
 ## Pitfalls
 
