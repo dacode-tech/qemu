@@ -38,6 +38,16 @@ implements SVD parsing and register-map generation. The design input is
 already recorded in `.agents/knowledge/patterns/renode-model.md`
 ("User intent for SVD") and in the `qemu:U22` body. U21 remains gated
 by U3 (user review) and U5 (synthesis) in the store.
+Note (2026-12-19, user): the U21 schema and the OC1-OC11 resolutions
+are recorded in
+`.agents/knowledge/patterns/machine-definition-schema.md` section 5:
+stateful fallback registers with generated VMState migration
+(OC1-A/OC7-A), LOG_GUEST_ERROR/LOG_UNIMP with a format-string-keyed
+rate-limited warning sink (OC2), model-wins precedence (OC3-A),
+construction-time SVD/DTS preprocessing with hash-keyed resolve/cache
+(OC4-B, sections 3.3-3.4), the strict common CMSIS-SVD 1.3 subset
+(OC5), per-register/field Python hooks allowed (OC6-B, see the D18
+note), and the recommended OC8-OC11 choices.
 
 ## D10 — pxdgen target, generation policy and refactor shape
 Store: qemu:D10
@@ -327,6 +337,13 @@ declarative-schema wording.
 On sign-off: U21 writes the IR/alias/precedence schema; the 1P track
 builds the DTS/SVD importers; U24 proves the IR-built machine equals
 the C-built one.
+Note (2026-12-19, user): OC6-B is an explicit D18 exception —
+per-register/field Python hooks on C/`svd_stub` register blocks are
+allowed at runtime, using the same BQL/GIL/no-exception boundary as
+`pyqemu/peripheral.py`, with the no-hook C fast path unchanged and a
+callback-cost measurement in the implementation. See
+`.agents/knowledge/patterns/machine-definition-schema.md` section 5
+(OC6).
 
 ## D19 — DTS toolchain
 Store: qemu:D19

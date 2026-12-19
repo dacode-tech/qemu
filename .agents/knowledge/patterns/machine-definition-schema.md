@@ -1,15 +1,15 @@
 # Machine-definition schema and override precedence
 
-Store: `qemu:U21` · Epic: E5 · Decisions: D3 (gating), D18, D22,
-D20/D25, D8/D11/D17/D23, D1, D4, D5/D6 interface, D9, D24 amendment ·
-Status: design note; awaiting user review; no code.
+Store: `qemu:U21` · Epic: E5 · Decisions: D3 (gating), D18 (+ OC6-B
+exception), D22, D20/D25, D8/D11/D17/D23, D1, D4, D5/D6 interface, D9,
+D24 amendment · Status: design note reviewed 2026-12-19; OC1-OC11
+resolved in section 5; no code.
 
 **Validated** bullets cite a source line or a signed decision in
 [`.agents/decisions.md`](../../decisions.md). **Recommended** bullets are
-this note's proposal for U22-U25; the unsigned choices are collected in
-section 5 and marked **awaiting user sign-off** there. No production or
-importable code is in this note; the snippets are declarative
-illustrations of the schema.
+this note's proposal for U22-U25; the choices resolved by the user on
+2026-12-19 are recorded in section 5. No production or importable code is
+in this note; the snippets are declarative illustrations of the schema.
 
 ## When to Use
 
@@ -36,15 +36,16 @@ to the IR (D18, `.agents/decisions.md:318-329`).
 
 | Layer | Owner | Inputs | Output | Runs where |
 |---|---|---|---|---|
-| L1 DTS importer | E5 / 1P | pinned DTS sources + overlays, `cpp`, `dtc -@` DTB | partial `MachineIR` topology (D19), diagnostics | pure Python, no QEMU |
+| L1 DTS importer | E5 / 1P | pinned DTS sources/includes + overlays, user flags/includes/defines, `cpp`, `dtc -@` DTB (cached, section 3.4) | partial `MachineIR` topology (D19), diagnostics | pure Python, no QEMU |
 | L2 SVD importer | E5 / U22 | pinned SVD files (D22) | `RegisterBlock`s + peripheral address/IRQ cross-check | pure Python, no QEMU |
 | L3 Python machine/components | U21-U24 | IR + alias table + user overrides | a constructed machine inside one QEMU process | inside the M1 construction hook |
 | L4 composition | E7/E8 | component specs, ports, links, process placement | a running multi-process simulation | coordinator; never imports QEMU |
 
 The IR/DTS/SVD layers are construction-time only. They establish the
 low-level QEMU objects; once built, runtime execution is C. The only
-runtime Python is a Python peripheral (E6/D4) and connector/medium
-communication (E8). This is D18's performance boundary
+runtime Python is a Python peripheral (E6/D4), per-register/field hooks
+on C/`svd_stub` blocks (OC6-B, an explicit D18 exception), and
+connector/medium communication (E8). This is D18's performance boundary
 (`.agents/decisions.md:321-326`; `pyqemu-adoption-plan.md:219-223`).
 
 Ownership rules (from `pyqemu-adoption-plan.md:225-240`):
@@ -74,7 +75,9 @@ Ownership rules (from `pyqemu-adoption-plan.md:225-240`):
 
 Construction sequence (recommended; no code in this note):
 
-1. Load pinned inputs through the catalogue, verify hashes (D22).
+1. Load pinned inputs through the catalogue, verify hashes (D22);
+   resolve/compile DTS to a DTB and reuse or rebuild the caches
+   (OC4, sections 3.3 and 3.4).
 2. Import DTS and SVD into partial IR and cross-check
    (section 3).
 3. Resolve aliases and validate the IR (section 2).
@@ -454,7 +457,8 @@ Register validation rules:
   silent first-match); duplicate expanded names are rejected.
 - `reset` and `reset_mask` are required in the normal form. The importer
   resolves SVD's device/peripheral/cluster/register cascade; missing
-  reset values are an open policy choice (OC5) and never silently zero.
+  reset values are a typed error resolved by an explicit override (OC5)
+  and are never silently zero.
 - `fields` are non-overlapping (`lsb + width <= register width`); field
   names are unique within a register; `access` and actions are explicit.
 - `dim`/`dim_increment` are the raw-import array form. `normalize()`
@@ -521,13 +525,14 @@ an alias table entry (that is a schema/alias file edit).
   data or call the high-level API to construct objects; it never runs
   at runtime. Callables are import paths and config is scalar/JSON-like
   so `Machine.spawn` can pass them (`high-level-api.md:357-361`).
-- **runtime**: in v0 only valid when the target device has
-  `impl=="python"`; it names a method on the `PyPeripheral` class
-  (`read`, `write`, `reset`, `realize`, `unrealize`; see
-  `pyqemu/peripheral.py:248-279` and `python-peripheral-api.md:734-812`).
-  A runtime Python hook on a `qom` or `svd_stub` node is
-  `UnsupportedHookError` in v0 because D18 limits runtime Python to
-  Python peripherals (OC6). Python peripheral callbacks run with the
+- **runtime**: valid when the target device has `impl=="python"` (a
+  `PyPeripheral` method: `read`, `write`, `reset`, `realize`,
+  `unrealize`; `pyqemu/peripheral.py:248-279` and
+  `python-peripheral-api.md:734-812`) or when it targets a register or
+  field on a C/`svd_stub` block (OC6-B, an explicit D18 exception).
+  Per-register/field hooks use the same boundary and must leave the
+  no-hook C fast path unchanged; their implementation includes a
+  callback-cost measurement. Python peripheral callbacks run with the
   BQL and GIL held, may touch only their own instance state and pure
   Python helpers, never call QEMU/wrappers, catch `BaseException` at the
   C boundary, and return `MemTxResult` errors
@@ -539,8 +544,9 @@ an alias table entry (that is a schema/alias file edit).
   is called once after a successful realize; the device is not
   migratable in v0 (`pyqemu/peripheral.py:35-56`).
 - `mode` on a runtime hook is `replace`/`observe`/`before`/`after` for
-  method-level behaviour; per-register runtime Python hooks inside a
-  C/SVD block are not part of v0 (OC6).
+  method-level behaviour; per-register/field runtime Python hooks inside
+  a C/`svd_stub` block are allowed under OC6-B, using the same
+  BQL/GIL/no-exception boundary and a callback-cost measurement.
 
 ### 2.6 Alias table schema
 
@@ -616,9 +622,10 @@ silent defaults:
 | bad `Override` target/op, merge conflict, duplicate add, invalid delete | `OverrideError` |
 | DTS/SVD/alias base, size, IRQ or name mismatch | `ImportMismatchError` |
 | malformed/unsupported SVD structure or semantic feature | `SvdSchemaError` / `UnsupportedSvdFeature` |
+| malformed DTS input, `cpp`/`dtc` failure or invalid FDT | `DtsCompileError` |
 | unresolved `derived_from`, cycle, missing `dim_increment` | `NormalizeError` |
 | missing or mismatched input hash/licence metadata | `ProvenanceError` |
-| runtime hook on non-Python implementation, Python `irq_out` in v0 | `UnsupportedHookError` |
+| runtime hook on an `unimp`/unsupported target, Python `irq_out` in v0 | `UnsupportedHookError` |
 | missing resolved reset/reset_mask or illegal field/action combination | `RegisterSchemaError` |
 
 `Diagnostic(severity, code, at, message)` records warnings and errors with
@@ -739,15 +746,45 @@ The per-file licence/provenance record required before any exception
 `licence_source`/URL, `copyright`, `provenance` (upstream project, path,
 revision) and `reviewed_by`/`reviewed_date`. The U22 fetch step verifies
 the hash before the importer sees a file; a mismatch or missing record
-is `ProvenanceError`. Where the catalogue metadata is stored (harness
-knowledge vs the pyqemu package outside QEMU) is OC10.
+is `ProvenanceError`. OC4 resolves the resolve/cache rule: when the SVD
+file is not available locally, U22 resolves it from the pinned URL and
+verifies the pinned `sha256`; every run with a local SVD verifies its
+`sha256` and reuses the pre-processed cache only when the cache records
+the same SVD `sha256`, otherwise it rebuilds the cache. The source SVD
+and its cache may live in the current project or the per-user state
+cache (e.g. `~/.local/state/qemu/...`), never in the QEMU tree
+(D22/OC10). Catalogue metadata lives with the pyqemu machine/harness
+distribution outside the QEMU tree (OC10).
+
+### 3.4 DTS preprocessing and DTB cache (OC4 extension)
+
+D19 fixed P1 for the DTS importer: `cpp` + `dtc -@` + a Python FDT
+reader. Like the SVD path (OC4), DTS is preprocessed/compiled first and
+the result is cached; this is a construction-time step and L3 still
+consumes only `MachineIR` (D18).
+
+- Preprocess and compile the pinned DTS sources/includes/overlays with
+  the user's extra flags, include paths and defines
+  (`cpp -I... -D...`), then `dtc -@` to a DTB and read it with the
+  Python FDT reader into partial `MachineIR` (D19).
+- Hash the pinned DTS sources, includes and overlays; each run verifies
+  their `sha256`s and checks the cache. The cache is keyed by the input
+  hashes, the preprocessing/compile flags (includes, defines, extra
+  user flags) and the `cpp`/`dtc` tool identity/version; any difference
+  rebuilds the cache file. A compile or parse failure is a typed
+  `DtsCompileError`.
+- When DTS sources are not local, resolve them from the pinned catalogue
+  URLs and verify the pinned hash first (D22), as for SVD.
+- Users may keep the source DTS/includes and the compiled DTB cache in
+  the current project (for check-in) or in the per-user state cache
+  (e.g. `~/.local/state/qemu/...`), never in the QEMU tree (D22/OC10).
 
 ## 4. Override precedence and fallback behaviour
 
 ### 4.1 Recommended precedence chain
 
-The chain below is this note's recommendation; the sub-choices marked
-in section 5 are **awaiting user sign-off**. Highest precedence first
+The chain below is the user-resolved contract of 2026-12-19 (section 5).
+Highest precedence first
 (expanding the adoption-plan chain, `pyqemu-adoption-plan.md:233-239`):
 
 1. **Explicit L3 override** (`Override` in the machine file): can
@@ -761,7 +798,7 @@ in section 5 are **awaiting user sign-off**. Highest precedence first
 3. **SVD-backed register block** (`svd_stub`): generated from the SVD
    register map for a node without a higher-priority model or where the
    model defers registers; register access/reset semantics follow SVD;
-   stateful-vs-POR-only is OC1.
+   stateful (OC1-A) with a generated VMState migration table (OC7-A).
 4. **Lower-priority `unimp` fallback overlay**: `create_unimplemented_device`
    at priority `-1000` (`include/hw/misc/unimp.h:58-60,72`), logging
    `LOG_UNIMP` and returning 0/ignoring writes
@@ -779,7 +816,7 @@ warning policy (OC2/OC9), not a silent QEMU unassigned access.
 | Device implementation | explicit L3 override (`qom`/`python`/`svd_stub`/`unimp`) → alias-table QOM/Python model → SVD-backed stub → `unimp` overlay |
 | Register definition (existence, offset, width, fields, reset) | L3 override → (for `svd_stub`) SVD block; for `qom`/`python` the model's own definitions are authoritative; SVD metadata is cross-check only |
 | Register runtime behaviour | L3 override replacing the implementation → QOM/Python model implementation → SVD generated semantics (masks/pre/post hooks) → `unimp` (only if the whole address is unmapped) |
-| Hook attachment | L3 explicit hook → alias mapper/hook → generated/framework defaults; runtime Python hooks only on `impl=="python"` (v0) |
+| Hook attachment | L3 explicit hook → alias mapper/hook → generated/framework defaults; runtime Python hooks on `impl=="python"` or per-register/field on C/`svd_stub` under OC6-B (D18 exception, no-hook fast path) |
 | IRQ wiring | L3 explicit wiring → DTS `interrupts` mapped by the alias table → SVD `<interrupt>` (metadata/cross-check; controller topology needs DTS/alias) → unconnected warning/required-link error |
 | Clock wiring | L3 explicit wiring → DTS `clocks`/`clock-names` mapped by the alias table → SVD has no clock tree → unconnected (device realize may fail, e.g. `hw/arm/stm32f405_soc.c:105-113`) |
 | Bus attachment | L3 explicit → DTS/alias mapper → unconnected system bus |
@@ -833,15 +870,21 @@ stateful and needs allocated backing storage (`register_init_block32/64`
 takes a data array, `include/hw/core/register.h:188-210`).
 `register_reset` writes `access->reset` into that data
 (`hw/core/register.c:160-177`). A POR-only stateless fallback needs a
-custom `MemoryRegionOps` (or no storage), not a null `reg->data`. This
-is OC1; migration semantics are OC7.
+custom `MemoryRegionOps` (or no storage), not a null `reg->data`.
+OC1-A resolves stateful writes; migration follows OC7-A (a generated or
+declared VMState table).
 
 Warning policy is OC2: the existing primitives differ — the Register
 API uses `LOG_GUEST_ERROR` for unimplemented registers
 (`hw/core/register.c:195-197,224-226`), `unimp` uses `LOG_UNIMP`
-(`hw/misc/unimp.c:25,36`), and neither rate-limits. Any rate limiter
-must avoid a new mutable global (D1); per-machine/per-device state is
-effective only if it survives reset/migration as decided.
+(`hw/misc/unimp.c:25,36`), and neither rate-limits. The 2026-12-19
+resolution keeps those channels and adds a rate-limited warning sink
+that de-duplicates by log format string (not expanded message content),
+shows the first and last message of a suppressed group with
+suppressed/total counts, and engages only when the rate is too high.
+The original format string must survive the error/exception object path
+(or be walkable through the original error chain); suppression state is
+per-machine/per-device (D1), never a new mutable global.
 
 ### 4.5 Python hooks and the D18 runtime boundary
 
@@ -857,9 +900,11 @@ effective only if it survives reset/migration as decided.
   (`pyqemu/peripheral.py:23-56,83-113`; `python-peripheral-api.md:528-654`).
 - A node with `impl=="python"` may carry an SVD register map as
   metadata/scaffolding/validation; at runtime its Python methods own
-  behaviour, not a C generated table. A per-register Python hook on a
-  C/`svd_stub` register would put Python on the runtime path outside
-  E6; v0 rejects it as `UnsupportedHookError` (OC6).
+  behaviour, not a C generated table. Per-register/field runtime Python
+  hooks on C/`svd_stub` blocks are allowed under the OC6-B D18
+  exception; they use the same BQL/GIL/no-exception boundary and must
+  leave the no-hook C fast path unchanged. The implementation includes
+  a callback-cost measurement.
 - Python peripherals expose no `irq_out` in v0 (user option B, U230,
   `python-peripheral-api.md:10-12,448-456`); the schema rejects such a
   link in v0. They are not migratable in v0
@@ -883,14 +928,14 @@ effective only if it survives reset/migration as decided.
   state or Python peripheral instance state. No IR cache keyed by
   machine and no mutable module global is introduced.
 
-## 5. Open choices for user sign-off
+## 5. Resolved choices (user sign-off 2026-12-19)
 
-Every item below is **awaiting user sign-off**. Store nodes / D-ids are
-not yet allocated; the orchestrator records the decisions/work order
-after review. Each lists alternatives, a recommendation and the
-smallest-contract impact.
+The user reviewed this note and resolved every open choice on
+2026-12-19. The resolutions below are the normative contract for
+U22-U25; the alternatives remain as rationale. Store nodes and D-ids
+for follow-on work are recorded in the tracker.
 
-### OC1 — Fallback register statefulness (awaiting user sign-off)
+### OC1 — Fallback register statefulness (resolved 2026-12-19)
 
 - **A. Stateful writes** (stored in allocated backing storage, reset via
   `register_reset`, explicit migration rule). Matches the QEMU Register
@@ -900,25 +945,34 @@ smallest-contract impact.
 - **B. POR-only stateless fallback** (read returns reset value, write
   logs, no storage; needs a custom `MemoryRegionOps`). Smaller, no
   migration, but a guest that writes then reads back sees reset values.
-- **Recommendation: A**, with backing storage, reset support, and the
-  migration rule in OC7 (v0 unmigratable unless a VMState table is
-  generated). B is acceptable only for explicit "SVD metadata only"
-  stubs. Unblocks U22/U24 register tables.
+- **Resolution: A.** Stateful writes with allocated backing storage and
+  reset via `register_reset`; migration follows OC7-A (a generated or
+  declared VMState table). B remains available only for explicit "SVD
+  metadata only" stubs.
 
-### OC2 — Warning channel and rate (awaiting user sign-off)
+### OC2 — Warning channel and rate (resolved 2026-12-19)
 
-- Channel alternatives: `LOG_GUEST_ERROR` (Register API's unknown-register
-  path, `hw/core/register.c:195-197,224-226`), `LOG_UNIMP` (`unimp`,
-  `hw/misc/unimp.c:25,36`), or a machine-level warning sink.
-- Rate alternatives: no limit (current QEMU primitives), once per
-  register/device, or token-bucket with a per-machine counter.
-- **Recommendation:** `LOG_GUEST_ERROR` for an unknown register inside
-  an SVD-backed block (matches the Register API), `LOG_UNIMP` for a
-  whole `unimp` device; no rate limit in v0 (avoid new mutable globals
-  and keep logs complete for tests); rate limiting deferred until a
-  measurement justifies per-machine state. Unblocks U22/U25 fixtures.
+- **Channel:** `LOG_GUEST_ERROR` for an unknown register inside an
+  SVD-backed block (matches the Register API,
+  `hw/core/register.c:195-197,224-226`); `LOG_UNIMP` for a whole `unimp`
+  device (`hw/misc/unimp.c:25,36`).
+- **Resolution:** keep those channels and add a **rate-limited warning
+  sink** with suppression and total counts. Events are de-duplicated by
+  their **log format string**, not by expanded message content or
+  address: accesses to many different unmapped addresses that produce
+  the same log-event format collapse into one suppressed group. When a
+  format string's rate is too high, the sink shows the **first and the
+  last message** of that group plus the suppressed and total counts.
+  The walk/suppression machinery engages only when the rate is too high;
+  below the threshold the normal logging path is unchanged. The original
+  format string must survive the error/exception object path (or be
+  walkable through the original error chain) so the sink can group by
+  format string rather than reconstructed text; formatting arguments are
+  rendered for the first and last emitted messages. Suppression state is
+  per-machine/per-device (D1), never a new mutable global.
+  Implementation is owed by U22/U24 and tracked as store debt.
 
-### OC3 — Precedence where device model and SVD/override disagree (awaiting user sign-off)
+### OC3 — Precedence where device model and SVD/override disagree (resolved 2026-12-19)
 
 - **A. QOM/Python model wins** for registers it implements; SVD is
   cross-check metadata and differences are reported (warning/error).
@@ -926,65 +980,76 @@ smallest-contract impact.
   explicit value; model behaviour wins only where coded.
 - **C. Alias entry declares per-register deferral** (`defer_to_svd`)
   explicitly; otherwise A.
-- **Recommendation: A with explicit per-node opt-in (C later)**. A QOM
-  device's C methods own runtime MMIO; a lower-priority overlay cannot
-  intercept inside its region (`renode-model.md:254-257`). An override
-  must select `svd_stub` (or a hook) to change behaviour, and the merge
-  report names the disagreement. This is the smallest honest rule;
-  hidden partial merges of C behaviour and SVD values are rejected.
+- **Resolution: A with explicit per-node opt-in**; C (per-register
+  deferral) is deferred to a later extension. A QOM device's C methods
+  own runtime MMIO; a lower-priority overlay cannot intercept inside its
+  region (`renode-model.md:254-257`). An override must select `svd_stub`
+  (or a hook) to change behaviour, and the merge report names the
+  disagreement. Hidden partial merges of C behaviour and SVD values are
+  rejected.
 
-### OC4 — Build-time generated register tables vs construction-time preprocessing (awaiting user sign-off)
+### OC4 — Build-time generated register tables vs construction-time preprocessing (resolved 2026-12-19)
 
 - **A. Build-time generated C tables** (`RegisterAccessInfo` arrays
   compiled into the fork, like pxdgen's generated outputs). Fast
   startup, no SVD parse per run; requires a per-board/SVD build step and
   Meson integration, and cannot cover an arbitrary runtime-defined board.
-- **B. Construction-time preprocessing** (Python reads pinned SVD and
+- **B. Construction-time preprocessing** (Python reads the pinned SVD and
   builds a compact descriptor consumed by a generic C register-block
   device; overrides applied before C; runtime MMIO is C). No per-board
   compile; supports L3 overrides and hand-written IR; one-time
   construction cost; keeps D18's construction-time boundary.
 - **C. Runtime SVD parsing/stateless ApplySVD** — rejected by D3/D18
   and the user intent (`renode-model.md:244-261`).
-- **Recommendation: B now**, with A as an optional cache artifact later
-  for a fixed board. No SVD file is parsed at runtime; the generic C
-  register-block device and descriptor format are the U22/U24 work
-  item (finding below). Unblocks U22-U25.
+- **Resolution: B, extended with SVD resolve/hash/cache handling (and
+  the same for DTS/DTB, section 3.4):**
+  - When a machine first runs the SVD cache may not exist yet, and the
+    SVD file may not be available locally. Resolve it from the pinned
+    catalogue URL (Renode-style fetch for a specific SoC), then verify
+    its pinned `sha256` (D22) before use.
+  - Each run with a local SVD verifies its `sha256sum`, then checks the
+    pre-processed cache, which records the SVD `sha256` it was built
+    from. A matching cache is reused; a cache from a different SVD
+    `sha256` is rebuilt.
+  - The same resolve/hash/cache rule applies to DTS/DTB: preprocess
+    with the user's extra flags/includes/defines, compile with
+    `dtc -@`, then cache keyed by input hashes, flags and tool
+    version, rebuilding on any difference (section 3.4).
+  - Users may keep the source inputs and their caches in the current
+    project (for check-in) or in a per-user state cache (e.g.
+    `~/.local/state/qemu/...`). Neither location is the QEMU tree
+    (D22/OC10).
+  - No SVD is parsed at runtime; the generic C register-block device and
+    descriptor format are the U22/U24 work item (finding below). A
+    build-time generated table (A) remains an optional cache artifact
+    later for a fixed board.
 
-### OC5 — SVD dialect scope, validation strictness and missing resets (awaiting user sign-off)
+### OC5 — SVD dialect scope, validation strictness and missing resets (resolved 2026-12-19)
 
-- Dialect alternatives: CMSIS-SVD 1.3.x common subset (recommended) vs
-  accept 1.1-1.3 all features vs vendor-specific extensions.
-- Strictness alternatives: strict structural errors with warnings for
-  optional metadata (recommended) vs lenient best-effort import
-  (R15 vendor bugs would be hidden) vs reject any unknown element.
-- Missing reset alternatives: require resolved `resetValue`/`resetMask`
-  in the normal form (typed `RegisterSchemaError` unless an override
-  supplies one) vs warn and default to zero (forbidden by "no silent
-  defaulting" unless explicitly marked by policy).
-- **Recommendation:** accept the common CMSIS-SVD 1.3 subset listed in
+- **Resolution:** accept the common CMSIS-SVD 1.3 subset listed in
   section 3.1; structural/semantic errors are typed errors
   (`SvdSchemaError`/`UnsupportedSvdFeature`), optional metadata and
-  name-only drift are warnings; missing reset/resetMask is a typed error
-  resolved by an explicit override (never silent zero); `.svd.gz`
-  unsupported in v0 unless the fixtures require it. U25 builds the
-  fixtures for each gap.
+  name-only drift are warnings; missing `resetValue`/`resetMask` is a
+  typed error resolved by an explicit override (never silent zero);
+  `.svd.gz` is unsupported in v0 unless the fixtures require it. U25
+  builds fixture coverage for each gap.
 
-### OC6 — Runtime per-register Python hooks vs D18 (awaiting user sign-off)
+### OC6 — Runtime per-register Python hooks vs D18 (resolved 2026-12-19)
 
-- **A. Python peripheral only** (recommended): runtime Python lives in
-  a `Peripheral` subclass (`impl=="python"`); per-register Python hooks
-  on C/`svd_stub` nodes are rejected in v0 (`UnsupportedHookError`).
-- **B. Per-register/field Python hooks** on generated C blocks: useful
-  for small behavioural overrides (Renode's partial methods are a
-  behavioural reference, `renode-model.md:144-163`), but puts Python on
-  a runtime MMIO path outside E6 and requires a D18 exception plus a
-  callback-cost measurement.
-- **Recommendation: A in v0**; revisit B only with a written D18
-  exception and measurement. If B is ever taken, it must use the same
-  BQL/GIL/no-exception boundary as `pyqemu/peripheral.py`.
+- **A. Python peripheral only**: runtime Python lives in a `Peripheral`
+  subclass (`impl=="python"`).
+- **B. Per-register/field Python hooks** on generated C blocks: puts
+  Python on a runtime MMIO path outside E6 and requires a D18 exception
+  plus a callback-cost measurement.
+- **Resolution: B.** Supported on C/`svd_stub` register blocks as an
+  explicit D18 exception for per-register/field Python hooks. The user
+  accepted the extra work and the small risk, with the constraint that
+  the C fast path must not regress when no hook is registered. Hooks use
+  the same BQL/GIL/no-exception boundary as `pyqemu/peripheral.py`
+  (`pyqemu/peripheral.py:23-56,83-113`). The implementing work includes
+  a callback-cost measurement.
 
-### OC7 — Reset and migration semantics for generated stateful blocks (awaiting user sign-off)
+### OC7 — Reset and migration semantics for generated stateful blocks (resolved 2026-12-19)
 
 - **A. Generate/declare a VMState table** so fallback register state
   migrates with the machine.
@@ -992,78 +1057,69 @@ smallest-contract impact.
   Python peripheral shim does for Python state,
   `python-peripheral-api.md:469-477`; `pyqemu/peripheral.py:54-56`), so
   savevm/migration fails loudly rather than silently losing state.
-- **Recommendation: B in v0**, with generation of a per-block VMState
-  as a follow-up; reset is always implemented (`register_reset`,
-  `hw/core/register.c:160-177`). This keeps U22/U24 smaller and safe.
+- **Resolution: A.** Generate or declare a VMState table for the
+  generated stateful blocks so their state migrates; reset remains
+  always implemented (`register_reset`, `hw/core/register.c:160-177`).
+  The earlier recommendation (B) is superseded.
 
-### OC8 — Override merge/delete semantics and mismatch source selection (awaiting user sign-off)
+### OC8 — Override merge/delete semantics and mismatch source selection (resolved 2026-12-19)
 
-- Alternatives for `merge`: merge only declared attributes with an
-  explicit allowed-attribute table vs deep merge any dataclass field;
-  `delete` as a tombstone requiring an existing target vs allowing
-  deletion of absent names; ordering: tuple order last-wins vs one
-  override per target.
-- **Recommendation:** tuple order, last-wins, with `replace`/`merge`/
-  `delete`/`add` as in 2.5; `merge` accepts only an explicit allowlist
-  (`props`, `mmio`, `clock_in`, `irq` wiring, register/field
-  access/reset/fields) and rejects identity changes; delete requires an
-  existing target; source-selection overrides for DTS/SVD mismatches
-  must name the source explicitly (`source="dts"|"svd"|"alias"|"override"`).
-  Record every operation in the merge report.
+- **Resolution (as recommended):** tuple order, last-wins, with
+  `replace`/`merge`/`delete`/`add` as in 2.5; `merge` accepts only an
+  explicit allowlist (`props`, `mmio`, `clock_in`, `irq` wiring,
+  register/field access/reset/fields) and rejects identity changes;
+  `delete` requires an existing target; source-selection overrides for
+  DTS/SVD mismatches must name the source explicitly
+  (`source="dts"|"svd"|"alias"|"override"`). Record every operation in
+  the merge report.
 
-### OC9 — Unknown compatible/alias fallback policy (awaiting user sign-off)
+### OC9 — Unknown compatible/alias fallback policy (resolved 2026-12-19)
 
-- Alternatives: strict `AliasLookupError` unless an alias entry exists
-  vs fallback to an SVD-backed stub if a register block exists vs
-  fallback to `unimp` with `LOG_UNIMP` warning (adoption-plan chain,
-  `pyqemu-adoption-plan.md:233-239`; Renode's unknown-node stub
-  precedent, `renode-model.md:230,414-419`).
-- **Recommendation:** explicit alias table entry or explicit L3 override
-  is required for a node that must be modelled; an unmatched compatible
-  becomes `unimp` with a diagnostic only when the board definition opts
-  into `allow_fallback=True` (default false in strict validation), and
-  an SVD-only peripheral is created only with an explicit `svd_only`
-  import/source flag. No silent device creation; tests can assert the
-  diagnostic. Record the policy in the alias table/definition schema.
+- **Resolution (as recommended):** an explicit alias-table entry or
+  explicit L3 override is required for a node that must be modelled; an
+  unmatched compatible becomes `unimp` with a diagnostic only when the
+  board definition opts into `allow_fallback=True` (default false in
+  strict validation), and an SVD-only peripheral is created only with an
+  explicit `svd_only` import/source flag. No silent device creation;
+  tests can assert the diagnostic. Record the policy in the alias
+  table/definition schema.
 
-### OC10 — Catalogue storage, cache location and licence review gate (awaiting user sign-off)
+### OC10 — Catalogue storage, cache location and licence review gate (resolved 2026-12-19)
 
-- Alternatives: catalogue metadata in `.agents/knowledge/` vs in the
-  pyqemu package outside the QEMU tree; cache under a user cache dir vs
-  a configured directory.
-- **Recommendation:** catalogue metadata with the pyqemu machine/harness
-  distribution outside the QEMU tree; input bytes in a hash-keyed local
-  cache outside the tree; the importer refuses any input without a
+- **Resolution (as recommended):** catalogue metadata lives with the
+  pyqemu machine/harness distribution outside the QEMU tree; input bytes
+  live in a hash-keyed local cache outside the tree (project-local or
+  per-user state cache per OC4); the importer refuses any input without a
   verified `sha256` and a per-file licence/provenance record (D22/D9).
   U21 does not fetch or vendor inputs; U22 fills and verifies entries.
 
-### OC11 — IR ownership and per-machine state details (awaiting user sign-off)
+### OC11 — IR ownership and per-machine state details (resolved 2026-12-19)
 
-- Alternatives: frozen IR values copied per construction vs a mutable
-  builder with a freeze step; alias/catalogue tables as module constants
-  (read-only) vs loaded per machine.
-- **Recommendation:** immutable frozen IR handed to construction; any
-  working copy is owned by the construction object and never mutated
-  after validation; alias/catalogue tables are read-only data (no
-  per-machine mutation), and per-machine state lives only in QOM
-  objects/Python peripherals. Any warning-rate or cache state is per
+- **Resolution (as recommended):** immutable frozen IR handed to
+  construction; any working copy is owned by the construction object and
+  never mutated after validation; alias/catalogue tables are read-only
+  data (no per-machine mutation), and per-machine state lives only in
+  QOM objects/Python peripherals. Any warning-rate or cache state is per
   construction/machine, satisfying D1; no new mutable global is added.
-  This is the implementation rule U23/U24 should follow.
 
 ### 5.1 Smallest contract that unblocks U22-U25
 
 Freeze the IR value types and names in section 2, the alias/override
 shapes and the validation error taxonomy; accept the SVD mapping and
-strict common-subset rules in section 3 with catalogue metadata; adopt
-the recommended precedence chain (override → QOM/Python model →
-`svd_stub` → `unimp`), stateful `svd_stub` storage with reset and v0
-unmigratable status, warn-not-fault on uncovered registers
-(`LOG_GUEST_ERROR`/`LOG_UNIMP`), construction-time SVD preprocessing into
-a generic C register-block device, construction-time hooks and
-Python-peripheral-only runtime hooks. That contract is enough for U22 to
-parse/generate/verify registers, U23 to apply overrides/hooks, U24 to
-build the 1P SoC from IR and compare with the C board, and U25 to build
-fixtures; all other listed alternatives are extensions.
+strict common-subset rules in section 3 with catalogue metadata and the
+OC4 SVD and DTS/DTB resolve/hash/cache stage; adopt the precedence chain (override →
+QOM/Python model → `svd_stub` → `unimp`), stateful `svd_stub` storage
+with reset and a generated VMState migration table (OC1-A, OC7-A),
+warn-not-fault on uncovered registers through the channel policy with a
+format-string-keyed rate-limited sink (OC2), construction-time SVD
+preprocessing into a generic C register-block device, construction-time
+hooks, Python-peripheral runtime hooks, and per-register/field runtime
+Python hooks allowed under the D18 exception with a callback-cost
+measurement (OC6-B). That contract is enough for U22 to
+parse/generate/verify registers and manage the cache, U23 to apply
+overrides/hooks, U24 to build the 1P SoC from IR and compare with the C
+board, and U25 to build fixtures; all other listed alternatives are
+extensions.
 
 ## 6. Worked examples
 
@@ -1244,8 +1300,8 @@ Register access and reset walkthrough:
 2. **Write/read**: a guest write to `I2C1` offset `0x00` finds `CR1` by
    address, applies the `ro`/`w1c`/`rsvd`/write-enable mask and stores it
    (`hw/core/register.c:187-204`). Under OC1-A (stateful) a read returns
-   the stored value; under OC1-B the read returns the reset value and
-   the write is only logged.
+   the stored value, and the generated VMState table (OC7-A) migrates
+   it.
 3. **Read-only**: a write to `SR1` (`Access.RO`) is masked by the `ro`
    mask (`hw/core/register.c:103-108,119`) and does not change state.
 4. **Uncovered register**: an access to `I2C1` offset `0x40` (not in the
@@ -1387,8 +1443,8 @@ Behaviour and validation:
   in v0 (`UnsupportedHookError`; U230 option B,
   `python-peripheral-api.md:10-12,448-456`).
 - **SVD-backed stub**: after reset `wdt.CTRL` reads `0x0000`; a write to
-  `LOCK` is stored under OC1-A (or only logged under OC1-B); a write to
-  `STATUS` is masked by `Access.RO`. An access at offset `0x40` (not in
+  `LOCK` is stored (OC1-A) and migrated by the generated VMState table
+  (OC7-A); a write to `STATUS` is masked by `Access.RO`. An access at offset `0x40` (not in
   the block) logs `LOG_GUEST_ERROR` and returns 0 / ignores the write
   (`hw/core/register.c:194-198,223-227`) — the required uncovered
   register warning, not a fault.
@@ -1397,22 +1453,26 @@ Behaviour and validation:
   return 0 (`hw/misc/unimp.c:21-40`). If the board later adds a real
   device at `0x4000_3000` at priority `0`, the higher-priority region
   hides the overlay there (`docs/devel/memory.rst:200-219`).
-- **Rejected shapes** (typed errors): a runtime hook targeting `wdt` is
-  `UnsupportedHookError`; a Python peripheral with an `irq_out` link is
-  `UnsupportedHookError`; a missing `resetMask`/`reset` is
+- **Rejected shapes** (typed errors): a runtime hook on an `unimp` node
+  is `UnsupportedHookError`; a Python peripheral with an `irq_out` link
+  is `UnsupportedHookError`; a missing `resetMask`/`reset` is
   `RegisterSchemaError` under the strict policy (OC5); duplicate
   register names or overlapping ranges are `RegisterConflictError`; an
   alias with no matching `compatible` is `AliasLookupError` unless OC9
-  explicitly allows fallback.
+  explicitly allows fallback. Per-register/field runtime hooks on
+  C/`svd_stub` blocks are allowed under OC6-B with a callback-cost
+  measurement.
 
 ## 7. Verification state
 
-Checked in the task worktree (branch `qemu/u21`, base `06e4f07c8f`):
+Checked in the task worktree (branch `qemu/u21`; original base
+`06e4f07c8f`, OC1-OC11 resolution edits on `490c3c3b86`):
 
+- User review and OC1-OC11 resolution: 2026-12-19 (section 5).
 - Every `path:line` citation and every relative markdown link in this
   note resolves to an existing file and an in-range line range: a
-  scripted scan found 16 relative links, 107 full `path:line` citations
-  (35 shorthand `:line` follow-ups) and 0 errors; the staged diff passed
+  scripted scan found 16 relative links, 108 full `path:line` citations
+  (35 shorthand `:line` follow-ups) and 0 errors; the diff passed
   `git diff --cached --check`.
 - All QEMU source paths were read from this worktree's layout, including
   `include/hw/core/register.h`, `hw/core/register.c`, `hw/misc/unimp.c`,
@@ -1487,15 +1547,20 @@ Checked in the task worktree (branch `qemu/u21`, base `06e4f07c8f`):
 - **Generic SVD-backed register-block device not designed**: the schema
   requires a `svd_stub` implementation backed by the QEMU Register API
   (`RegisterAccessInfo` tables; `include/hw/core/register.h:45-60,188-210`)
-  with construction-time descriptor input (OC4). U22/U24 must design or
-  add that device/helper; no code exists yet.
+  with construction-time descriptor input (OC4) and a generated/declared
+  VMState table (OC7-A). U22/U24 must design or add that device/helper;
+  no code exists yet (store debt `qemu:U257`).
 - **ROM/alias/container memory construction gap**: the U16-U18 high-level
   surface has `add_ram` only (`high-level-api.md:112-139`); a full IR
   memory map (flash ROM, alias, container) needs a construction helper
   or an explicit use of the C SoC container for U24.
-- **Per-register/field runtime Python hooks**: rejected in v0 by the
-  D18 boundary (OC6); if wanted later, a separate signed decision is
-  needed with a callback-cost measurement.
+- **Per-register/field runtime Python hooks**: accepted by the user
+  under OC6-B as an explicit D18 exception (store finding `qemu:U258`
+  resolved); implementation and callback-cost measurement are U23/U257
+  work, with the no-hook C fast path preserved.
+- **OC2 rate-limited warning sink** and **OC4 SVD/DTS resolve/hash/cache**
+  (including the `cpp` + `dtc -@` pre-compile step with user flags):
+  resolved in section 5, tracked as store debt, implemented by U22/U24.
 - **Catalog hashes/licences and `U105` cross-check** remain U22 work
   (D22; D24 amendment `.agents/decisions.md:393-417`).
 
