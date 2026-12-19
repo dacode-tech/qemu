@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Pinned DTS/SVD inputs of pyqemu machine definitions (D22, D9, OC10).
+# Metadata only: no input file is vendored into the QEMU tree.  Inputs
+# are fetched from the pinned URL into a cache outside the tree and
+# checked against size and sha256 by pyqemu.catalogue.  Each entry is
+# the per-file licence and provenance record; see pyqemu/catalogue.py
+# for the schema.
+
+catalogue_version = 1
+
+[[inputs]]
+id = "stm32f405-svd"
+kind = "svd"
+url = "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/c65f8551e57c770344d229dcaa0bf838fa29aff4/data/STMicro/STM32F405.svd"
+revision = "c65f8551e57c770344d229dcaa0bf838fa29aff4"
+sha256 = "261c70ebbeb17bc982abc7d3c8e257b78e5a89457ddf2d9655bf2f2502f95134"
+size = 2164865
+licence = "STMicroelectronics End User License Agreement v1.0: non-transferable, non-exclusive licence to use and copy for development tools and derived representations for ST devices; copies keep the notices; no grant to redistribute the file itself; do not vendor"
+licence_source = "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/c65f8551e57c770344d229dcaa0bf838fa29aff4/data/STMicro/License.html"
+copyright = "STMicroelectronics International N.V."
+provenance = "cmsis-svd-data repository, commit c65f8551e57c770344d229dcaa0bf838fa29aff4, path data/STMicro/STM32F405.svd"
+reviewed_by = "user"
+reviewed_date = "2026-12-19"
+notes = "Fetched per user into a cache outside the QEMU tree; never committed."

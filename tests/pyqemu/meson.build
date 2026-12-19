@@ -328,3 +328,13 @@ test('pyqemu-ir', python,
      args: [files('test_ir.py')],
      suite: 'pyqemu',
      timeout: 30)
+
+# The SVD/DTS resolve, hash and cache stage (U260, OC4): pyqemu.catalogue
+# with synthetic inputs behind file:// URLs, temporary caches and stub
+# cpp/dtc scripts.  Pure Python, no extension, no emulator, no network
+# and no system dtc; PYQEMU_ONLINE_TEST=1 adds a fetch of the pinned
+# STM32F405 SVD.
+test('pyqemu-catalogue', python,
+     args: [files('test_catalogue.py')],
+     suite: 'pyqemu',
+     timeout: 60)
