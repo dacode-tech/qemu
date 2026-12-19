@@ -338,3 +338,14 @@ test('pyqemu-catalogue', python,
      args: [files('test_catalogue.py')],
      suite: 'pyqemu',
      timeout: 60)
+
+# The CMSIS-SVD importer (U22): pyqemu.svd parsing, normalization into
+# pyqemu.ir register blocks, typed errors and the cross-check, on the
+# synthetic fixtures under data/svd.  Pure Python, no extension, no
+# emulator, no protoc and no network; the pinned STM32F405 case runs
+# only when PYQEMU_STM32F405_SVD names a local copy (D22) and is skipped
+# otherwise.
+test('pyqemu-svd', python,
+     args: [files('test_svd.py')],
+     suite: 'pyqemu',
+     timeout: 60)

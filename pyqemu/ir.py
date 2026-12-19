@@ -62,7 +62,7 @@ __all__ = (
     'SvdSchemaError', 'UnsupportedSvdFeature', 'DtsCompileError',
     'ProvenanceError',
     # helpers
-    'FrozenMap', 'Diagnostic',
+    'FrozenMap', 'FrozenValue', 'Diagnostic',
     # 2.1
     'Provenance', 'SourceRef', 'FirmwareImage', 'MachineIR',
     # 2.2
@@ -259,6 +259,19 @@ class _Frozen:
 
     def __post_init__(self) -> None:
         _freeze(self)
+
+
+class FrozenValue(_Frozen):
+    """
+    Public base of frozen dataclasses built on the IR (e.g. `pyqemu.svd`).
+
+    Subclass it with ``@dataclass(frozen=True)``: after ``__init__`` its
+    tuple fields become tuples and its ``Mapping`` fields `FrozenMap`s,
+    frozen recursively, and a mutable leaf raises `SchemaError`, exactly
+    as for the IR value types of this module.
+    """
+
+    __slots__ = ()
 
 
 def _map() -> Any:

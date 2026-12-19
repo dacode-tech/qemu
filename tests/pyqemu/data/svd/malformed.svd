@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-2.0-or-later
+-->
+<!-- Synthetic fixture: the <peripherals> element is never closed. -->
+<device schemaVersion="1.3">
+  <name>PYQEMU_BROKEN</name>
+  <addressUnitBits>8</addressUnitBits>
+  <width>32</width>
+  <peripherals>
+    <peripheral>
+      <name>P</name>
+      <baseAddress>0x50000000</baseAddress>
+    </peripheral>
+</device>

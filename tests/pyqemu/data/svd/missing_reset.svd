@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-2.0-or-later
+-->
+<!-- Synthetic fixture: R1 has a resetValue but no resetMask anywhere in
+     its cascade, which OC5 makes a RegisterSchemaError. -->
+<device schemaVersion="1.3">
+  <name>PYQEMU_NORESET</name>
+  <cpu>
+    <name>CM0</name>
+    <endian>little</endian>
+  </cpu>
+  <addressUnitBits>8</addressUnitBits>
+  <width>32</width>
+  <size>32</size>
+  <access>read-write</access>
+  <peripherals>
+    <peripheral>
+      <name>P</name>
+      <baseAddress>0x50000000</baseAddress>
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x10</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>R0</name>
+          <addressOffset>0x0</addressOffset>
+          <resetValue>0x0</resetValue>
+          <resetMask>0xFFFFFFFF</resetMask>
+        </register>
+        <register>
+          <name>R1</name>
+          <addressOffset>0x4</addressOffset>
+          <resetValue>0x0</resetValue>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
