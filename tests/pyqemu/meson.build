@@ -349,3 +349,13 @@ test('pyqemu-svd', python,
      args: [files('test_svd.py')],
      suite: 'pyqemu',
      timeout: 60)
+
+# Overrides, hook validation and Python register hooks (U23):
+# pyqemu.overrides applying overrides with a merge report, explicit
+# DTS/SVD source selection, hook validation and the pure-Python register
+# hook dispatcher, on register maps generated from data/svd.  Pure
+# Python, no extension, no emulator and no network.
+test('pyqemu-overrides', python,
+     args: [files('test_overrides.py')],
+     suite: 'pyqemu',
+     timeout: 60)
