@@ -319,3 +319,12 @@ if pyqemu_protoc.found()
        suite: 'pyqemu',
        timeout: 120)
 endif
+
+# The machine IR value types and error taxonomy (U262, U21): pyqemu.ir
+# frozen dataclasses, immutable mappings and the typed errors.  Pure
+# Python, no extension, no emulator and no protoc; the script puts the
+# vendored qemu.qmp wheel on its path for the pyqemu package import.
+test('pyqemu-ir', python,
+     args: [files('test_ir.py')],
+     suite: 'pyqemu',
+     timeout: 30)
