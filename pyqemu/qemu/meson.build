@@ -50,6 +50,25 @@ foreach kind : ['common', 'system']
     endif
   endforeach
 endforeach
+# pyqemu-regblock.c (U257, below) is core code on the Register API, but
+# hw/core/register.c is in a target's selection only when its devices
+# select CONFIG_REGISTER (hw/core/meson.build).  The core always takes
+# it, once: added to the shared set here (libsystem compiles every
+# system_ss source), it is left out of every target's rest below.  A
+# target without CONFIG_REGISTER then also registers the QOM type
+# qemu-register-array, which its qemu-system binary does not.
+pyqemu_register_src = []
+foreach src : system_ss.all_sources()
+  if src.full_path() == meson.project_source_root() / 'hw/core/register.c'
+    pyqemu_register_src += src
+  endif
+endforeach
+if pyqemu_register_src.length() != 1
+  error('pyqemu: hw/core/register.c not found once in system_ss')
+endif
+if pyqemu_register_src[0] not in pyqemu_shared['system']
+  pyqemu_shared += {'system': pyqemu_shared['system'] + pyqemu_register_src}
+endif
 foreach target, info : pyqemu_ext_targets
   rest = {'common': [], 'system': []}
   foreach kind : ['common', 'system']
@@ -93,9 +112,13 @@ endforeach
 # is the generic Python peripheral device type and its MemoryRegion bridge
 # (U27), core code for the same reason.  pyqemu-vclock.c is the
 # per-machine virtual-clock hook for lockstep grant boundaries (U216,
-# virtual-clock-hook.md), core code beside them.
+# virtual-clock-hook.md), core code beside them.  pyqemu-regblock.c is
+# the generic SVD-backed register block of the svd_stub implementation
+# (U257), on the Register API, whose hw/core/register.c the shared set
+# above always contains.
 pyqemu_core_objs = static_library('pyqemu-core-objs',
-  files('pyqemu-board.c', 'pyqemu-peripheral.c', 'pyqemu-vclock.c') + genh,
+  files('pyqemu-board.c', 'pyqemu-peripheral.c', 'pyqemu-regblock.c',
+        'pyqemu-vclock.c') + genh,
   objects: pyqemu_core_objects,
   pic: true,
   build_by_default: false)

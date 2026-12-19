@@ -130,6 +130,11 @@ Python with the BQL held only, and mark the thread for the callback's
 duration (_in_peripheral_callback(), which pyqemu.board checks before
 every call: U29).  _peripheral_dispatch(), _peripheral_reset() and
 _peripheral_dispatch_without_bql() are test-only helpers.
+The generic SVD-backed register block (U257): _regblock_configure()
+gives an unrealized pyqemu-regblock device (pyqemu-regblock.c) its
+construction-time descriptor (pyqemu.regblock); guest accesses then run
+QEMU's Register API in C, without Python.  _regblock_stats() returns its
+uncovered-access counts; _regblock_peek() (tests) a stored value.
 _mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
 sysbus device's MMIO region into a container named by its canonical QOM
 path.  All need the BQL and a created machine.
@@ -273,6 +278,35 @@ cdef extern from "pyqemu-peripheral.h":
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
     c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
+
+# The pyqemu-regblock device type (U257), from the shared core
+# (pyqemu-regblock.c): the generic SVD-backed register block.
+cdef extern from "pyqemu-regblock.h":
+    ctypedef struct PyqemuRegSpec:
+        const char *name
+        uint64_t offset
+        unsigned width
+        uint64_t reset
+        uint64_t ro
+        uint64_t wo
+        uint64_t w1c
+        uint64_t cor
+        uint32_t flags
+    ctypedef struct PyqemuRegBlockSpec:
+        const char *name
+        const char *prefix
+        uint64_t size
+        int endianness
+        unsigned nregs
+        const PyqemuRegSpec *regs
+    c_bool pyqemu_regblock_configure(qdev.DeviceState *dev,
+                                     const PyqemuRegBlockSpec *spec,
+                                     Error **errp)
+    c_bool pyqemu_regblock_stats(qdev.DeviceState *dev,
+                                 uint64_t *uncovered_reads,
+                                 uint64_t *uncovered_writes, Error **errp)
+    c_bool pyqemu_regblock_peek(qdev.DeviceState *dev, unsigned index,
+                                uint64_t *value, Error **errp)
 
 # The pyqemu-vclock object (U216), from the shared core
 # (pyqemu-vclock.c): lockstep grant boundaries on the virtual clock.
@@ -2693,6 +2727,102 @@ def _peripheral_dispatch_without_bql(ObjectHandle dev not None,
     if not ok:
         _raise_error(err)
     return result, data
+
+
+def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
+                        int endianness, regs, prefix):
+    """
+    Give the unrealized pyqemu-regblock dev its descriptor: one MMIO
+    region name (a non-empty str) of size bytes, endianness 1 (big) or
+    2 (little), the registers regs, each (name, offset, width, reset,
+    ro, wo, w1c, cor), width in bits, and the log prefix prefix (a
+    non-empty str: the device id) (pyqemu.regblock.RegBlockDescriptor).
+    The device copies everything.  TypeError, ValueError or
+    OverflowError for a bad argument; QEMUError if the device refuses.
+    """
+    _check_machine('_regblock_configure()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef PyqemuRegBlockSpec spec
+    cdef PyqemuRegSpec *cregs
+    cdef Error *err = NULL
+    cdef Py_ssize_t i, n
+    cdef bytes bname
+    cdef bytes bprefix
+    cdef bytes breg
+    if not isinstance(name, str) or not isinstance(prefix, str):
+        raise TypeError('name and prefix must be str')
+    if not name or not prefix:
+        raise ValueError('name and prefix must not be empty')
+    bname = name.encode()
+    bprefix = prefix.encode()
+    # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
+    checked = []
+    names = []
+    for reg in regs:
+        reg = tuple(reg)
+        if len(reg) != 8:
+            raise ValueError('a register spec has 8 fields')
+        if not isinstance(reg[0], str) or not reg[0]:
+            raise ValueError('a register needs a name')
+        checked.append(reg)
+        names.append(reg[0].encode())
+    n = len(checked)
+    if n > 0x7fffffff:
+        raise ValueError('too many registers')
+    cregs = <PyqemuRegSpec *>PyMem_Malloc((n if n else 1) *
+                                          sizeof(PyqemuRegSpec))
+    if cregs == NULL:
+        raise MemoryError()
+    try:
+        for i in range(n):
+            reg = checked[i]
+            # names keeps every encoded name alive past the call
+            breg = names[i]
+            cregs[i].name = breg
+            cregs[i].offset = reg[1]
+            cregs[i].width = reg[2]
+            cregs[i].reset = reg[3]
+            cregs[i].ro = reg[4]
+            cregs[i].wo = reg[5]
+            cregs[i].w1c = reg[6]
+            cregs[i].cor = reg[7]
+            cregs[i].flags = 0
+        spec.name = bname
+        spec.prefix = bprefix
+        spec.size = size
+        spec.endianness = endianness
+        spec.nregs = n
+        spec.regs = cregs
+        if not pyqemu_regblock_configure(d, &spec, &err):
+            _raise_error(err)
+    finally:
+        PyMem_Free(cregs)
+
+
+def _regblock_stats(ObjectHandle dev not None):
+    """
+    The uncovered-access counts of the pyqemu-regblock dev: a dict with
+    uncovered_reads and uncovered_writes (D3: warned, not faulted).
+    """
+    _check_bql('_regblock_stats()')
+    cdef uint64_t reads = 0, writes = 0
+    cdef Error *err = NULL
+    if not pyqemu_regblock_stats(_get_device(dev), &reads, &writes, &err):
+        _raise_error(err)
+    return {'uncovered_reads': reads, 'uncovered_writes': writes}
+
+
+def _regblock_peek(ObjectHandle dev not None, unsigned int index):
+    """
+    For tests: the stored value of register index (descriptor order) of
+    the configured pyqemu-regblock dev, without a read side effect.
+    """
+    _check_bql('_regblock_peek()')
+    cdef uint64_t value = 0
+    cdef Error *err = NULL
+    if not pyqemu_regblock_peek(_get_device(dev), index, &value, &err):
+        _raise_error(err)
+    return value
 
 
 def _in_peripheral_callback():

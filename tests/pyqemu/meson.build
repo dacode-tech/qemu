@@ -184,6 +184,23 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+# The generic SVD-backed register block (U257): pyqemu.regblock's
+# descriptor and the pyqemu-regblock device through
+# Machine.add_register_block (reset, read/write, byte lanes, an
+# uncovered access warned, not faulted), compared with the Python model
+# RegisterDispatcher; one machine in a fresh child process.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-regblock-' + target, python,
+         args: [files('test_regblock.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach
 # The RTC policy (U48, D5): pyqemu.rtc.RTCPolicy, its validation before
 # launch, and the guest PL031 of spawned and local pyqemu-board machines
 # under the emulated (non-zero epoch offset, reset, restart, shared

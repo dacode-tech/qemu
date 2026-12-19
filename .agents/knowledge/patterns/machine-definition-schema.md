@@ -1100,7 +1100,7 @@ for follow-on work are recorded in the tracker.
     `~/.local/state/qemu/...`). Neither location is the QEMU tree
     (D22/OC10).
   - No SVD is parsed at runtime; the generic C register-block device and
-    descriptor format are the U22/U24 work item (finding below). A
+    descriptor format were delivered by `qemu:U257` (section 7). A
     build-time generated table (A) remains an optional cache artifact
     later for a fixed board.
 
@@ -1672,6 +1672,122 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   `pyqemu/overrides.py:52-60,73-80,98-99,131-132,148-149`. Sections 2-5
   and `.agents/decisions.md` are unchanged.
 
+### U257 generic register block (2026-12-19)
+
+The `svd_stub` implementation is the fork's `pyqemu-regblock` sysbus
+device, in the shared core next to `pyqemu-peripheral`
+(`pyqemu/qemu/pyqemu-regblock.c`, `pyqemu/qemu/meson.build:115-122`).
+
+- **Descriptor (OC4-B, D18).** `pyqemu.regblock.descriptor(source,
+  size=, origin=)` (`pyqemu/regblock.py:135-202`) turns frozen IR into a
+  frozen `RegBlockDescriptor`. It holds the region name (`block.id`),
+  size, endianness, the log prefix `device` (the device id, as in
+  `RegisterDispatcher` diagnostics), and one `RegSpec` per register
+  (name, offset, width, reset, `ro`/`wo`/`w1c`/`cor` masks). Sources:
+  - an `svd_stub` `DeviceNode` (preferred). Another `impl` is
+    `SchemaError`; a runtime hook is `UnsupportedHookError` (U266).
+  - a `pyqemu.svd.SvdPeripheral`.
+  - a bare `RegisterBlock`. The caller then guarantees `svd_stub` and no
+    runtime hook, because a block carries neither.
+- **Region size.** By default the region ends at the furthest register
+  or address block (`_extent`, `pyqemu/regblock.py:118-132`).
+  `AddressBlock.base` is absolute (`pyqemu/svd.py:1115-1135`), so
+  address blocks count relative to an origin: `origin=`, or an
+  `SvdPeripheral`'s `base`. The origin is never guessed. A block that has
+  address blocks but no origin needs `size=`, and an address block below
+  the origin is `RegisterSchemaError`.
+- **Masks.** The masks come from `pyqemu.overrides.register_masks`
+  (`pyqemu/overrides.py:1106-1168`), which shares `_block_regs`/`_Reg`
+  with `RegisterDispatcher`, so there is one rule set. A non-native
+  access or action is `RegisterSchemaError` and an overlap is
+  `RegisterConflictError`; either fails the whole block, as in the
+  dispatcher (D40 open). `reset` is masked to the register width and
+  `reset_mask` is not applied (D39 open, same as the dispatcher). No SVD
+  is parsed at runtime.
+- **Construction.** `Machine.add_register_block(block, name=, base=,
+  priority=, container=, size=, origin=)` (`pyqemu/board.py:1686-1777`)
+  creates the device and calls `_regblock_configure`
+  (`pyqemu/qemu/_qemu.pyx:2732`) before realize. It then attaches and
+  maps the device. If a later step fails, `_discard_device` destroys or
+  closes the device, so the name can be reused.
+- **C checks.** `pyqemu_regblock_configure`
+  (`pyqemu/qemu/pyqemu-regblock.c:319`) re-checks the descriptor
+  (`:230-298`: names, widths, bounds, masks inside the width, endianness
+  and flags; overlaps at `:351`) and copies it. Realize maps sysbus
+  MMIO 0 and resets the registers.
+- **Register API mapping.** Each register is a `RegisterInfo` with its
+  own `RegisterAccessInfo` (`name`, `addr`, `reset`, `ro`, `w1c`,
+  `cor`; `rsvd`, `unimp` and the callbacks are zero) and backing storage
+  of its width (OC1-A). `register_init_block*` and `register_*_memory`
+  are not used: they need one data size per block (with no 16-bit
+  variant) and an exact address match. Instead, the device's own
+  `MemoryRegionOps` (valid/impl 1-8 bytes, unaligned) finds the one
+  register that contains the access (`prb_find`, `:118`). It builds the
+  byte-lane mask for the block's endianness and calls
+  `register_read`/`register_write` with it (`:172-206`). Write-only bits
+  are masked to 0 after the read. This reproduces the lane semantics of
+  `RegisterDispatcher`.
+- **Reset.** `register_reset` runs for every register at realize and in
+  the resettable hold phase (`:485-537`).
+- **Uncovered access (D3, OC2).** An access that falls inside no
+  register (a hole, or an access that straddles two registers) reads 0
+  or is ignored. `prb_uncovered` (`:158-170`) counts it per device and
+  logs `LOG_GUEST_ERROR` with the device-id prefix and a
+  `PRB_FMT_UNCOVERED_*` format string (`:63-67`).
+- **Link.** `hw/core/register.c` is in a target's selection only under
+  `CONFIG_REGISTER` (for example, x86_64-softmmu does not select it).
+  `pyqemu/qemu/meson.build:53-71` therefore adds it to the shared-core
+  set once and keeps it out of each target's rest. A target without
+  `CONFIG_REGISTER` then also registers `qemu-register-array`. Without
+  this, the register functions would be missing from the core and would
+  be left to the extension's symbol resolution (`pyqemu-symbols`,
+  import). The core link itself does not fail, because it uses
+  `b_lundef=false`.
+- **D1.** All state lives in the device instance: the descriptor copy,
+  tables, storage and counters. Only the `TypeInfo`, the class's saved
+  parent reset phases and the const vmsd are static.
+
+Attachment points provided here, and the follow-on work they leave:
+
+- **U259** (rate-limited sink): `prb_uncovered` is the only call site.
+  The format strings are the grouping keys, and the per-device counters
+  are the totals (`pyqemu_regblock_stats`, `_regblock_stats`). The sink
+  itself, its per-device suppression state and the first/last-message
+  reporting are U259.
+- **U261** (VMState, OC7-A): storage is one typed array per width
+  (`data8/16/32/64` with counts `n8..n64`; `:106-110`), ready for
+  `VMSTATE_VARRAY_UINT32` entries plus a descriptor check. Until U261
+  the vmsd is `unmigratable` (`:550-553`), so savevm and migration fail
+  loudly. This interim is a scaffold choice, not the OC7-A outcome.
+- **U266** (OC6-B hooks): `PYQEMU_REG_HOOKED`
+  (`pyqemu/qemu/pyqemu-regblock.h:27`) is reserved and refused
+  (`pyqemu/qemu/pyqemu-regblock.c:286`). `descriptor()` also refuses a
+  `DeviceNode` that has runtime hooks (`pyqemu/regblock.py:154`). U266
+  will set the `RegisterAccessInfo` `pre_write`/`post_write`/`post_read`
+  callbacks on hooked registers only, add a branch in `prb_read` for a
+  "before" read hook, and add the callback-cost measurement. Today every
+  `RegisterAccessInfo` has NULL callbacks, so no access leaves the
+  Register API and no Python runs.
+
+Verification: `tests/pyqemu/test_regblock.py` (meson
+`pyqemu-regblock-arm-softmmu`) ran in the ASan+UBSan arm-softmmu tree
+`qemu-wt-u257-build`. It covers:
+
+- the descriptor sources, the absolute-address-block size rule
+  (including the `rich.svd` import), and the `impl`/hook refusals;
+- a little-endian block of mixed widths and a big-endian block, with
+  reset values, RO/W1C/COR/WO, byte lanes and three uncovered accesses
+  (logged with the device-id prefix and counted);
+- device and machine reset, the unmigratable vmsd and the device's own
+  descriptor checks;
+- `Device.destroy` and a re-add under the same name, plus rollback after
+  a map or attach failure;
+- a comparison of every access with `RegisterDispatcher`.
+
+The x86_64-softmmu tree `qemu-wt-u257-build-x86` (no `CONFIG_REGISTER`)
+builds `pyqemu-x86_64-softmmu`, and `pyqemu-smoke`/`pyqemu-symbols` pass
+there.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -1719,27 +1835,26 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   overlaps are a schema error, not a first-wins guess.
 - The high-level API currently exposes `add_ram` but no ROM/alias/
   container construction helper (`high-level-api.md:112-139`); U23/U24
-  need one for a full IR memory map, and U22/U24 need a generic C
-  register-block construction helper (findings below).
+  need one for a full IR memory map. The generic C register-block
+  construction helper is `Machine.add_register_block` (U257, section 7).
 - No `derivedFrom` cycle or `dim` stride is silently repaired; both are
   `NormalizeError` and fixtures belong to U25 (R15).
 
 ## Findings and debts for the orchestrator
 
-- **Generic SVD-backed register-block device not designed**: the schema
-  requires a `svd_stub` implementation backed by the QEMU Register API
-  (`RegisterAccessInfo` tables; `include/hw/core/register.h:45-60,188-210`)
-  with construction-time descriptor input (OC4) and a generated/declared
-  VMState table (OC7-A). U22/U24 must design or add that device/helper;
-  no code exists yet (store debt `qemu:U257`).
+- **Generic SVD-backed register-block device**: delivered by `qemu:U257`
+  as `pyqemu-regblock` (section 7, "U257 generic register block"); its
+  VMState table (OC7-A), rate-limited sink (OC2) and per-register hooks
+  (OC6-B) remain `qemu:U261`, `qemu:U259` and `qemu:U266`.
 - **ROM/alias/container memory construction gap**: the U16-U18 high-level
   surface has `add_ram` only (`high-level-api.md:112-139`); a full IR
   memory map (flash ROM, alias, container) needs a construction helper
   or an explicit use of the C SoC container for U24.
 - **Per-register/field runtime Python hooks**: accepted by the user
   under OC6-B as an explicit D18 exception (store finding `qemu:U258`
-  resolved); implementation and callback-cost measurement are U23/U257
-  work, with the no-hook C fast path preserved.
+  resolved); the C implementation and callback-cost measurement are
+  `qemu:U266` (U23 delivered the Python model, U257 the attachment
+  point), with the no-hook C fast path preserved.
 - **OC2 rate-limited warning sink** and **OC4 SVD/DTS resolve/hash/cache**
   (including the `cpp` + `dtc -@` pre-compile step with user flags):
   resolved in section 5, tracked as store debt, implemented by U22/U24.

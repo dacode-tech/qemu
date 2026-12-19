@@ -14,10 +14,11 @@ a `RegisterDispatcher` is built.  There is no module level mutable state
 (D1, OC11): every result is a frozen `pyqemu.ir` value and every piece
 of runtime state belongs to one dispatcher.
 
-The C ``svd_stub`` runtime hook path, its no-hook fast path in C and the
-callback-cost measurement wait for the generic register block
-(``qemu:U257``); `RegisterDispatcher` is the Python model of the same
-contract and does not run inside QEMU.
+The generic C register block (``pyqemu-regblock``, ``qemu:U257``) takes
+its masks from `register_masks`, the same rules as `RegisterDispatcher`
+without hooks; `RegisterDispatcher` is the Python model of that contract
+and does not run inside QEMU.  The C ``svd_stub`` runtime hook path and
+the callback-cost measurement are ``qemu:U266``.
 
 Overrides
 =========
@@ -210,6 +211,7 @@ __all__ = (
     'MergeReport', 'OverrideResult', 'apply_overrides',
     'HookBinding', 'validate_hooks', 'import_callable',
     'HookContext', 'HookFailure', 'AccessResult', 'RegisterDispatcher',
+    'RegisterMasks', 'register_masks',
 )
 
 _OPS = ('replace', 'merge', 'delete', 'add')
@@ -1101,6 +1103,71 @@ class _Reg:
         self.hooks = None
 
 
+def _block_regs(blk: RegisterBlock, device: str,
+                replaced: frozenset = frozenset()) -> list:
+    """
+    The `_Reg` views of ``blk``'s registers, sorted by offset: overlap
+    is `RegisterConflictError`, a non-native rule not covered by a
+    ``replace`` hook (``replaced``: (register, field) keys) is
+    `RegisterSchemaError`.  The one rule set of `RegisterDispatcher`
+    and `register_masks` (the C register block, U257).
+    """
+    regs = []
+    end, prev = -1, None
+    for r in sorted(blk.registers, key=lambda r: r.offset):
+        if r.offset < end:
+            raise RegisterConflictError(
+                f'{device}: register {_qname(r)} overlaps '
+                f'{_qname(prev)}', at=f'{device}.{_REGS}{_qname(r)}')
+        end, prev = r.offset + r.width // 8, r
+        qn = _qname(r)
+        names = frozenset(f for (rn, f) in replaced if rn == qn)
+        regs.append(_Reg(r, device, names))
+    return regs
+
+
+@dataclass(frozen=True)
+class RegisterMasks(FrozenValue):
+    """
+    The Register API view of one register without hooks (U257): what
+    the generic C register block gets for it.
+
+    ``name`` is the qualified name, ``path`` the canonical register
+    path; ``reset`` is ``reset`` masked to ``width`` (``reset_mask`` is
+    not applied, as in `RegisterDispatcher.reset`); ``ro``, ``wo``,
+    ``w1c`` and ``cor`` are the bit masks of `RegisterDispatcher`'s
+    default access.
+    """
+
+    name: str
+    path: str
+    offset: int
+    width: int
+    reset: int
+    ro: int
+    wo: int
+    w1c: int
+    cor: int
+
+
+def register_masks(block: RegisterBlock,
+                   device: str | None = None) -> tuple[RegisterMasks, ...]:
+    """
+    The `RegisterMasks` of every register of ``block`` (``device``
+    defaults to ``block.peripheral``), sorted by offset, by the rules of
+    `RegisterDispatcher` without hooks: `RegisterConflictError` for an
+    overlap and `RegisterSchemaError` for an access or action that has
+    no Register API mask (the whole block fails, as for the dispatcher).
+    """
+    if not isinstance(block, RegisterBlock):
+        raise TypeError('block must be a pyqemu.ir.RegisterBlock')
+    dev = block.peripheral if device is None else device
+    return tuple(RegisterMasks(_qname(x.reg), x.path, x.reg.offset,
+                               x.reg.width, x.reg.reset & x.wmask, x.ro,
+                               x.wo, x.w1c, x.cor)
+                 for x in _block_regs(block, dev))
+
+
 def _failure(hook: Hook, exc: BaseException) -> tuple:
     """(MemTxResult, HookFailure) for ``exc``; never raises."""
     try:
@@ -1148,17 +1215,7 @@ class RegisterDispatcher:
                     raise UnsupportedHookError(
                         f'two replace hooks on {b.path}', at=b.path)
                 replaced[key] = b
-        self._regs = []
-        end, prev = -1, None
-        for r in sorted(blk.registers, key=lambda r: r.offset):
-            if r.offset < end:
-                raise RegisterConflictError(
-                    f'{device}: register {_qname(r)} overlaps '
-                    f'{_qname(prev)}', at=f'{device}.{_REGS}{_qname(r)}')
-            end, prev = r.offset + r.width // 8, r
-            qn = _qname(r)
-            names = frozenset(f for (rn, f) in replaced if rn == qn)
-            self._regs.append(_Reg(r, device, names))
+        self._regs = _block_regs(blk, device, frozenset(replaced))
         by_name = {_qname(x.reg): x for x in self._regs}
         self._state = {}
         for b in bindings:

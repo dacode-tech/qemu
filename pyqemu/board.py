@@ -117,6 +117,12 @@ container=region)`` maps any sysbus MMIO region into a container
 removes a mapping the wrapper made.  Inside a peripheral callback, every
 call of this module that would reach QEMU raises RuntimeError first
 (U29).
+
+Register blocks (U257), inside ``build``: `Machine.add_register_block`
+hosts the register block of an ``svd_stub`` device (a `pyqemu.ir`
+`RegisterBlock`) in the generic ``pyqemu-regblock`` sysbus device, from
+a construction-time descriptor (`pyqemu.regblock`); its guest accesses
+run QEMU's Register API in C, without Python.
 """
 
 import datetime
@@ -163,6 +169,8 @@ from .process import (
     MachineExited,
     loaded_extensions,
 )
+from .regblock import RegBlockDescriptor
+from .regblock import descriptor as _regblock_descriptor
 from .rtc import RTCPolicy, struct_tm_to_datetime
 from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
 
@@ -897,6 +905,16 @@ class _Ports:
     def __iter__(self) -> Any:
         for n in range(len(self)):
             yield self._make(self._device, n)
+
+
+class _Span:
+    """The name and size of a region to map (add_register_block)."""
+
+    __slots__ = ('name', 'size')
+
+    def __init__(self, name: str, size: int):
+        self.name = name
+        self.size = size
 
 
 class Device(_Wrapper):
@@ -1658,6 +1676,99 @@ class Machine:
         for failure in failures:
             note = (f'pyqemu: add_peripheral() cleanup after '
                     f'{type(exc).__name__} failed: {failure}')
+            try:
+                sys.stderr.write(note + '\n')
+                if hasattr(exc, 'add_note'):
+                    exc.add_note(note)
+            except BaseException:  # pylint: disable=broad-except
+                pass
+
+    def add_register_block(self, block: Any, name: Optional[str] = None,
+                           base: Optional[int] = None,
+                           priority: Optional[int] = None,
+                           container: Optional[Region] = None,
+                           size: Optional[int] = None,
+                           origin: Optional[int] = None) -> Device:
+        """
+        Host the register block of an ``svd_stub`` device (U257) in a new
+        pyqemu-regblock sysbus device: block is an ``svd_stub``
+        `pyqemu.ir.DeviceNode` (preferred: its impl and hooks are
+        checked), a `pyqemu.svd.SvdPeripheral`, a bare `RegisterBlock`
+        (the caller guarantees svd_stub and no runtime hook), or a ready
+        `pyqemu.regblock.RegBlockDescriptor`; size= and origin= go to
+        `pyqemu.regblock.descriptor` (the region size rule).  The
+        device is configured with the descriptor, attached as
+        /machine/<name> (see `attach`) and returned; ``mmio[0]`` is its
+        one region, which base= maps (with priority=, in container=) as
+        `add_peripheral` does.
+
+        Guest accesses run QEMU's Register API in C, with per-device
+        backing storage reset to each register's ``reset`` (masked to
+        its width) by realize and every device reset; no Python runs on
+        an access.  An access that lies inside no register reads 0 or
+        is ignored, logged as a guest error and counted (D3); the device
+        is not migratable yet (U261).
+
+        Checked before QEMU is called: the descriptor's own errors
+        (`SchemaError`, `RegisterSchemaError`, `RegisterConflictError`,
+        `UnsupportedHookError` for a runtime hook, U266), a bad name, and
+        the mapping's checks (range, overlap, alias container).  If a
+        later step fails, the device is removed again before the error
+        is raised; a failed realize is a construction failure (D26).
+        """
+        self._check_hook('add_register_block()')
+        if isinstance(block, RegBlockDescriptor):
+            if size is not None or origin is not None:
+                raise ValueError('size= and origin= do not go with a '
+                                 'descriptor')
+            desc = block
+        else:
+            desc = _regblock_descriptor(block, size=size, origin=origin)
+        if name is not None and (not isinstance(name, str) or
+                                 not _NAME.match(name)):
+            raise ValueError(f'invalid device name {name!r}')
+        if name is not None and name in self.props:
+            raise ValueError(f'the machine has a property {name!r} already')
+        if base is None:
+            if priority is not None or container is not None:
+                raise ValueError('priority= and container= go with base=')
+        else:
+            self._check_peripheral_map(_Span(desc.name, desc.size), base,
+                                       priority, container)
+        dev = Device('pyqemu-regblock')
+        try:
+            self._ext._regblock_configure(dev.handle, desc.name, desc.size,
+                                          desc.endianness, desc.c_specs(),
+                                          desc.device)
+        except BaseException:
+            dev.close()
+            raise
+        try:
+            self.attach(dev, name=name)
+            if base is not None:
+                dev.mmio[0].map(base, priority, container)
+        except BaseException as exc:
+            self._discard_device(dev, exc, 'add_register_block()')
+            raise
+        return dev
+
+    def _discard_device(self, dev: Device, exc: BaseException,
+                        what: str) -> None:
+        """
+        Remove the device of a failed add_register_block(), as
+        `_discard_peripheral` does without a binding: destroy it if it
+        is realized, close the wrapper otherwise; a cleanup failure is
+        written to stderr and noted on exc, which the caller raises.
+        """
+        try:
+            if not dev.closed:
+                if dev.realized:
+                    dev.destroy()
+                else:
+                    dev.close()
+        except BaseException as cleanup:  # pylint: disable=broad-except
+            note = (f'pyqemu: {what} cleanup after {type(exc).__name__} '
+                    f'failed: {type(cleanup).__name__}: {cleanup}')
             try:
                 sys.stderr.write(note + '\n')
                 if hasattr(exc, 'add_note'):
