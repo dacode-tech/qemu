@@ -165,6 +165,14 @@ class SourceRef:
     kind: Literal["dts", "svd", "overlay"]
 
 @dataclass(frozen=True)
+class FirmwareImage:
+    path: str                      # host path, validated before construction
+    format: Literal["elf", "raw"]
+    provenance: Provenance
+    cpu: str | None = None         # keyword-only; optional CPU id
+    load_address: int | None = None  # keyword-only; required for raw, not elf
+
+@dataclass(frozen=True)
 class MachineIR:
     name: str                      # board/machine id, QOM-safe name
     target: str                    # QEMU target, e.g. "arm"
@@ -315,6 +323,16 @@ class IRQLink:
     source: IRQRef                   # device output line
     target: IRQRef                   # controller or device input line
     provenance: Provenance | None = None
+
+@dataclass(frozen=True)
+class IRQOutput:
+    name: str                        # local output name
+    line: int | str                  # numbered output or named line
+
+@dataclass(frozen=True)
+class IRQInput:
+    name: str                        # local input name
+    line: int | str                  # numbered input or named line
 
 @dataclass(frozen=True)
 class PortDecl:
@@ -1469,6 +1487,9 @@ Checked in the task worktree (branch `qemu/u21`; original base
 `06e4f07c8f`, OC1-OC11 resolution edits on `490c3c3b86`):
 
 - User review and OC1-OC11 resolution: 2026-12-19 (section 5).
+- U262 follow-up: `FirmwareImage` (2.1) and `IRQOutput`/`IRQInput` (2.3)
+  declarations added to match `pyqemu/ir.py`;
+  `git diff --check` passed.
 - Every `path:line` citation and every relative markdown link in this
   note resolves to an existing file and an in-range line range: a
   scripted scan found 16 relative links, 108 full `path:line` citations
