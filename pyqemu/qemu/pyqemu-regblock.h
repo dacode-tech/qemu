@@ -79,7 +79,8 @@ bool pyqemu_regblock_configure(DeviceState *dev,
  * The per-device statistics of @dev (BQL held): the number of guest
  * reads and writes that hit no register (warned, not faulted: D3).
  * False with @errp set if @dev is not a pyqemu-regblock.  These are the
- * total counts that the rate-limited sink of qemu:U259 reports.
+ * total counts that the rate-limited sink of qemu:U259 reports; its
+ * suppression only limits the log and never changes them.
  */
 bool pyqemu_regblock_stats(DeviceState *dev, uint64_t *uncovered_reads,
                            uint64_t *uncovered_writes, Error **errp);

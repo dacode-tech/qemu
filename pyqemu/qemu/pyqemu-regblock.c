@@ -7,7 +7,8 @@
  * descriptor (pyqemu-regblock.h, built by pyqemu.regblock from the
  * frozen IR: OC4-B, D18).  All state is per instance (D1): the
  * descriptor copy, the RegisterInfo/RegisterAccessInfo tables, the
- * backing storage and the uncovered-access counters.  The class only
+ * backing storage, the uncovered-access counters and the warning sink's
+ * suppression state.  The class only
  * saves the parent's reset phases, once, in class_init.
  *
  * Register API (include/hw/core/register.h): every register is a
@@ -23,12 +24,17 @@
  * lanes of its endianness, as pyqemu.overrides.RegisterDispatcher does;
  * write-only bits read as 0 (the Register API has no such mask).
  *
+ * Uncovered accesses (D3, OC2, qemu:U259): every access that hits no
+ * register goes through prb_uncovered(), which counts it per device
+ * and passes it to prb_warn(), the rate-limited LOG_GUEST_ERROR sink.
+ * The sink groups by format string (PRB_FMT_UNCOVERED_*, the key, never
+ * the expanded text or the address); below the rate it logs exactly as
+ * before, above it it logs the first and last message of the group with
+ * the suppressed and total counts (policy at PRB_WARN_BURST).  Its state
+ * is per device (PyqemuRegBlock.warn and its exit notifier, D1) and
+ * holds no allocation.
+ *
  * Attachment points for the follow-on debts (not implemented here):
- * - qemu:U259, the OC2 rate-limited warning sink: every access that hits
- *   no register goes through prb_uncovered(), which counts it per device
- *   and logs LOG_GUEST_ERROR with one of the PRB_FMT_UNCOVERED_* format
- *   strings, the sink's grouping key.  The sink replaces the
- *   qemu_log_mask() call there; its state belongs in PyqemuRegBlock.
  * - qemu:U261, the OC7-A VMState table: the storage is one typed array
  *   per register width (data8/16/32/64, counts n8/16/32/64), which a
  *   VMSTATE_VARRAY_UINT32 entry each can declare, plus a descriptor
@@ -48,6 +54,7 @@
 #include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 #include "hw/core/qdev.h"
 #include "hw/core/register.h"
@@ -55,6 +62,7 @@
 #include "hw/core/sysbus.h"
 #include "migration/vmstate.h"
 #include "system/memory.h"
+#include "system/system.h"
 #include "pyqemu-regblock.h"
 
 OBJECT_DECLARE_TYPE(PyqemuRegBlock, PyqemuRegBlockClass, PYQEMU_REGBLOCK)
@@ -66,6 +74,46 @@ OBJECT_DECLARE_TYPE(PyqemuRegBlock, PyqemuRegBlockClass, PYQEMU_REGBLOCK)
     "%s: write of %u bytes at 0x%" HWADDR_PRIx " hits no register " \
     "(value 0x%" PRIx64 ")\n"
 
+/*
+ * The sink's key: one value per format string above, so a group is
+ * one format string; prb_warn_log() maps each back to its literal, which
+ * -Wformat checks at the call.
+ */
+typedef enum PrbWarnKey {
+    PRB_WARN_READ,              /* PRB_FMT_UNCOVERED_READ */
+    PRB_WARN_WRITE,             /* PRB_FMT_UNCOVERED_WRITE */
+    PRB_WARN_NKEYS
+} PrbWarnKey;
+
+/*
+ * The OC2 sink's policy (U259, signed 2026-12-20): per device and per
+ * format string, the normal path logs at most PRB_WARN_BURST messages
+ * in a window of PRB_WARN_WINDOW_NS of host time (QEMU_CLOCK_REALTIME);
+ * the window starts at its first message.  Past that budget a group
+ * logs, in full, only its first message (with a notice) and its last
+ * message (with the counts, if any was suppressed).  The next message
+ * of that format in the window starts the group: it is logged,
+ * followed by PRB_FMT_RATE_LIMITED; later ones are only counted, and
+ * the arguments of the last are kept.  The group ends at the first
+ * message of the format after the window (which then opens a new
+ * window and is logged in full), at device reset (which also restarts
+ * the window), at unrealize, at finalize and at QEMU exit (an exit
+ * notifier).  At its end, a group of two or more messages logs its last
+ * message, and a group of three or more then logs PRB_FMT_SUPPRESSED:
+ * the suppressed messages (the group minus its first and last), the
+ * group's size, and the per-device count of the format (as
+ * pyqemu_regblock_stats() reports it) right after the group's last
+ * message, so a message that ends a group by the window is not
+ * included.  Every group ends once: a later end logs nothing.
+ */
+#define PRB_WARN_BURST 10
+#define PRB_WARN_WINDOW_NS NANOSECONDS_PER_SECOND
+#define PRB_FMT_RATE_LIMITED \
+    "%s: more than %u similar messages per second; suppressing\n"
+#define PRB_FMT_SUPPRESSED \
+    "%s: %" PRIu64 " similar messages suppressed (%" PRIu64 " in the " \
+    "group, %" PRIu64 " in total)\n"
+
 typedef struct PyqemuReg {
     RegisterInfo info;
     RegisterAccessInfo access;
@@ -74,6 +122,22 @@ typedef struct PyqemuReg {
     unsigned nbytes;
     char *name;
 } PyqemuReg;
+
+/* The OC2 sink's state of one format string (U259) */
+typedef struct PrbWarnGroup {
+    /* the current window: its start and the messages logged in full */
+    int64_t window_start;
+    unsigned in_window;
+    /*
+     * the suppressed group: its messages (0: none), the arguments of
+     * its last message and the format's per-device count after it
+     */
+    uint64_t count;
+    unsigned size;
+    hwaddr addr;
+    uint64_t value;
+    uint64_t total;
+} PrbWarnGroup;
 
 struct PyqemuRegBlockClass {
     SysBusDeviceClass parent_class;
@@ -112,6 +176,11 @@ struct PyqemuRegBlock {
     /* D3 warn-not-fault totals (U259) */
     uint64_t uncovered_reads;
     uint64_t uncovered_writes;
+    /* OC2 rate-limited sink state, one group per format string (U259) */
+    PrbWarnGroup warn[PRB_WARN_NKEYS];
+    /* ends the open groups at QEMU exit; added from realize on */
+    Notifier exit;
+    bool exit_added;
 };
 
 /* The register that holds [addr, addr + size), or NULL. */
@@ -150,22 +219,111 @@ static unsigned prb_shift(PyqemuRegBlock *p, PyqemuReg *r, hwaddr addr,
     return 8 * (p->big_endian ? r->nbytes - rel - size : rel);
 }
 
+static void prb_warn_log(PyqemuRegBlock *p, PrbWarnKey key, unsigned size,
+                         hwaddr addr, uint64_t value)
+{
+    switch (key) {
+    case PRB_WARN_READ:
+        qemu_log_mask(LOG_GUEST_ERROR, PRB_FMT_UNCOVERED_READ, p->prefix,
+                      size, addr);
+        break;
+    case PRB_WARN_WRITE:
+        qemu_log_mask(LOG_GUEST_ERROR, PRB_FMT_UNCOVERED_WRITE, p->prefix,
+                      size, addr, value);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/* End @key's suppressed group (policy above PRB_WARN_BURST) and window */
+static void prb_warn_flush(PyqemuRegBlock *p, PrbWarnKey key)
+{
+    PrbWarnGroup *g = &p->warn[key];
+
+    if (g->count >= 2) {
+        prb_warn_log(p, key, g->size, g->addr, g->value);
+    }
+    if (g->count >= 3) {
+        qemu_log_mask(LOG_GUEST_ERROR, PRB_FMT_SUPPRESSED, p->prefix,
+                      g->count - 2, g->count, g->total);
+    }
+    g->count = 0;
+    g->in_window = 0;
+}
+
+static void prb_warn_flush_all(PyqemuRegBlock *p)
+{
+    unsigned k;
+
+    for (k = 0; k < PRB_WARN_NKEYS; k++) {
+        prb_warn_flush(p, k);
+    }
+}
+
+/* Exit notifier: QEMU exits (BQL held); end every open group. */
+static void prb_warn_exit(Notifier *n, void *data)
+{
+    prb_warn_flush_all(container_of(n, PyqemuRegBlock, exit));
+}
+
+/*
+ * The OC2 sink: log one message of the format string @key with the
+ * arguments (prefix, @size, @addr, @value), under the policy above
+ * PRB_WARN_BURST; @total is the per-device count of the format, this
+ * message included.
+ */
+static void prb_warn(PyqemuRegBlock *p, PrbWarnKey key, uint64_t total,
+                     unsigned size, hwaddr addr, uint64_t value)
+{
+    PrbWarnGroup *g = &p->warn[key];
+    int64_t now;
+
+    if (!qemu_loglevel_mask(LOG_GUEST_ERROR)) {
+        return;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (g->in_window && (now < g->window_start ||
+                         now - g->window_start >= PRB_WARN_WINDOW_NS)) {
+        prb_warn_flush(p, key);
+    }
+    if (!g->in_window) {
+        g->window_start = now;
+    }
+    if (g->in_window < PRB_WARN_BURST) {
+        /* under the rate: the normal path */
+        g->in_window++;
+        prb_warn_log(p, key, size, addr, value);
+        return;
+    }
+    if (!g->count) {
+        /* the first message of a suppressed group */
+        prb_warn_log(p, key, size, addr, value);
+        qemu_log_mask(LOG_GUEST_ERROR, PRB_FMT_RATE_LIMITED, p->prefix,
+                      PRB_WARN_BURST);
+    }
+    g->count++;
+    g->size = size;
+    g->addr = addr;
+    g->value = value;
+    g->total = total;
+}
+
 /*
  * D3: an access that hits no register is warned, never faulted: a read
- * returns 0 and a write is ignored.  The U259 rate-limited sink replaces
- * the qemu_log_mask() calls; the counters stay the totals.
+ * returns 0 and a write is ignored.  The counters are the totals; the
+ * OC2 sink only decides what is logged.
  */
 static void prb_uncovered(PyqemuRegBlock *p, bool is_write, hwaddr addr,
                           unsigned size, uint64_t value)
 {
     if (is_write) {
         p->uncovered_writes++;
-        qemu_log_mask(LOG_GUEST_ERROR, PRB_FMT_UNCOVERED_WRITE, p->prefix,
-                      size, addr, value);
+        prb_warn(p, PRB_WARN_WRITE, p->uncovered_writes, size, addr,
+                 value);
     } else {
         p->uncovered_reads++;
-        qemu_log_mask(LOG_GUEST_ERROR, PRB_FMT_UNCOVERED_READ, p->prefix,
-                      size, addr);
+        prb_warn(p, PRB_WARN_READ, p->uncovered_reads, size, addr, 0);
     }
 }
 
@@ -512,12 +670,27 @@ static void prb_realize(DeviceState *dev, Error **errp)
     p->regions_init = true;
     /* the storage holds the reset values from realize on */
     prb_reset_regs(p);
+    /* removed by unrealize, or by finalize if unrealize never ran */
+    p->exit.notify = prb_warn_exit;
+    qemu_add_exit_notifier(&p->exit);
+    p->exit_added = true;
+}
+
+static void prb_warn_exit_remove(PyqemuRegBlock *p)
+{
+    if (p->exit_added) {
+        qemu_remove_exit_notifier(&p->exit);
+        p->exit_added = false;
+    }
 }
 
 static void prb_unrealize(DeviceState *dev)
 {
     PyqemuRegBlock *p = PYQEMU_REGBLOCK(dev);
 
+    /* the end of every suppressed group (OC2); no exit callback after */
+    prb_warn_flush_all(p);
+    prb_warn_exit_remove(p);
     /* the wrapper unmaps first; this is the defensive, idempotent net */
     if (p->regions_init && p->mr.container) {
         memory_region_del_subregion(p->mr.container, &p->mr);
@@ -533,13 +706,20 @@ static void prb_reset_hold(Object *obj, ResetType type)
     if (pc->parent_phases.hold) {
         pc->parent_phases.hold(obj, type);
     }
+    /* reset ends every suppressed group and restarts its window (OC2) */
+    prb_warn_flush_all(p);
     prb_reset_regs(p);
 }
 
 static void prb_finalize(Object *obj)
 {
+    PyqemuRegBlock *p = PYQEMU_REGBLOCK(obj);
+
+    /* a group that unrealize ended logs nothing here */
+    prb_warn_flush_all(p);
+    prb_warn_exit_remove(p);
     /* the region, a QOM child, was finalized before */
-    prb_free(PYQEMU_REGBLOCK(obj));
+    prb_free(p);
 }
 
 /*

@@ -14,6 +14,18 @@ CPU_TYPE = 'cortex-a15-arm-cpu'
 BASE = 0x4000_0000
 BE_BASE = 0x4000_1000
 TMP_BASE = 0x4000_2000
+# U259: HOT_BLOCK at HOT_BASE in a 4 KiB region; everything from 0x18 on
+# is an uncovered hole, so every access below has its own address.
+HOT_BASE = 0x4000_3000
+HOT_SIZE = 0x1000
+# two more such blocks, for the per-device isolation of the sink
+ISOA_BASE = 0x4000_4000
+ISOB_BASE = 0x4000_5000
+# The OC2 sink's budget, PRB_WARN_BURST in pyqemu-regblock.c: messages
+# of one format string logged in full per window of 1 s of host time.
+WARN_BURST = 10
+# a wait past the window (PRB_WARN_WINDOW_NS)
+WARN_WAIT = 1.1
 
 
 def reg(name, offset, width, access, reset, **kw):
@@ -59,6 +71,36 @@ BE_OPS = (
     ('r', 0x0, 4), ('r', 0x0, 1), ('r', 0x3, 1),
     ('w', 0x1, 1, 0xaa), ('r', 0x0, 4),
 )
+
+
+# U259: the registers of LE_BLOCK under the device id (log prefix) 'hot'
+HOT_BLOCK = RegisterBlock('HOT', 'hot', 'little', 32,
+                          registers=LE_BLOCK.registers)
+ISOA_BLOCK = RegisterBlock('ISOA', 'isoa', 'little', 32,
+                           registers=LE_BLOCK.registers)
+ISOB_BLOCK = RegisterBlock('ISOB', 'isob', 'little', 32,
+                           registers=LE_BLOCK.registers)
+
+# U259 (OC2): 40 reads, one format string at 40 distinct addresses (over
+# the budget), and 3 writes (the other format string, under it); after
+# the device reset, 16 more reads (a second, shorter group); after a
+# wait past the window, 13 more (they end that group, then a third).
+HOT_READS = tuple(('r', 0x100 + 4 * i, 4) for i in range(40))
+HOT_WRITES = tuple(('w', 0x800 + 4 * i, 4, i) for i in range(3))
+HOT_READS2 = tuple(('r', 0x400 + 4 * i, 4) for i in range(16))
+HOT_READS3 = tuple(('r', 0x600 + 4 * i, 4) for i in range(13))
+# 13 reads on each of two devices, interleaved: each over its own budget
+ISO_READS = tuple(('r', 0x100 + 4 * i, 4) for i in range(13))
+# then 11 on the first: one over the budget, a group of one
+ISO_READS2 = tuple(('r', 0x200 + 4 * i, 4) for i in range(11))
+# then 12: a group of two (first and last, nothing suppressed)
+ISO_PAIR = tuple(('r', 0x300 + 4 * i, 4) for i in range(12))
+# then 13 writes over the write budget, with 3 reads (the other format
+# string) between the first ones: the two groups stay apart
+ISO_WRITES = tuple(('w', 0x900 + 4 * i, 4, i) for i in range(13))
+ISO_MIXED = tuple(op for i, w in enumerate(ISO_WRITES)
+                  for op in ((w, ('r', 0x380 + 4 * i, 4)) if i < 3
+                             else (w,)))
 
 
 def machine_ir(block):

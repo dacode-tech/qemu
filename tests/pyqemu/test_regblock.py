@@ -12,7 +12,9 @@
 # device's own descriptor checks.  Every guest access result is compared
 # with pyqemu.overrides.RegisterDispatcher, the Python model of the same
 # rules (.agents/knowledge/patterns/machine-definition-schema.md
-# section 7).
+# section 7).  The U259 tests check the OC2 rate-limited sink of the
+# uncovered-access log: per device and format string, the window (a
+# real 1.1 s wait), reset, unrealize and the QEMU exit notifier.
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -194,7 +196,7 @@ def test_descriptor_errors():
 # --- The device, in a child process ----------------------------------------
 
 CHILD = r'''
-import json, sys
+import json, sys, time
 import regblock_build as rb
 from pyqemu.board import *
 target = sys.argv[1]
@@ -307,12 +309,65 @@ def build(m):
         Machine.attach = real_attach
     ok = m.add_register_block(rb.BE_BLOCK, name='rolled', base=rb.TMP_BASE)
     out['rolled'] = [ok.path, run(m, rb.TMP_BASE, (('r', 0, 4),), 'big')]
+    # U259 (OC2): the rate-limited sink, on its own devices; the markers
+    # split stderr into the phases
+    hot = m.add_register_block(rb.HOT_BLOCK, name='hot', base=rb.HOT_BASE,
+                               size=rb.HOT_SIZE)
+    isoa = m.add_register_block(rb.ISOA_BLOCK, name='isoa',
+                                base=rb.ISOA_BASE, size=rb.HOT_SIZE)
+    isob = m.add_register_block(rb.ISOB_BLOCK, name='isob',
+                                base=rb.ISOB_BASE, size=rb.HOT_SIZE)
+    mark('U259 accesses')
+    run(m, rb.HOT_BASE, rb.HOT_READS)
+    run(m, rb.HOT_BASE, rb.HOT_WRITES)
+    out['hot_stats'] = ext._regblock_stats(hot.handle)
+    mark('U259 reset')
+    hot.reset()
+    mark('U259 again')
+    run(m, rb.HOT_BASE, rb.HOT_READS2)
+    mark('U259 window')
+    time.sleep(rb.WARN_WAIT)
+    run(m, rb.HOT_BASE, rb.HOT_READS3)
+    out['hot_stats2'] = ext._regblock_stats(hot.handle)
+    mark('U259 destroy')
+    hot.destroy()
+    keep['iso'] = (isoa, isob)
+
+
+def mark(text):
+    print(text, file=sys.stderr, flush=True)
 
 
 m = Machine._local(target, build, {}, ['-d', 'guest_errors'])
 # the machine-ready reset ran after build: the reset values again
 out['ready'] = run(m, rb.BASE, (('r', 0x0, 4), ('r', 0x8, 2)))
 out['savevm'] = m._ext._savevm_blocked()
+# U259, after the machine-ready reset (which would end every group):
+# two devices over their own budgets, interleaved
+isoa, isob = keep['iso']
+mark('U259 iso')
+for op in rb.ISO_READS:
+    run(m, rb.ISOA_BASE, (op,))
+    run(m, rb.ISOB_BASE, (op,))
+out['iso_stats'] = [m._ext._regblock_stats(d.handle) for d in keep['iso']]
+mark('U259 iso reset')
+isoa.reset()
+mark('U259 iso again')
+run(m, rb.ISOA_BASE, rb.ISO_READS2)
+mark('U259 iso reset2')
+isoa.reset()
+mark('U259 iso pair')
+run(m, rb.ISOA_BASE, rb.ISO_PAIR)
+mark('U259 iso pair reset')
+isoa.reset()
+mark('U259 iso writes')
+run(m, rb.ISOA_BASE, rb.ISO_MIXED)
+out['iso_stats2'] = m._ext._regblock_stats(isoa.handle)
+mark('U259 iso writes reset')
+isoa.reset()
+# isob's group stays open: QEMU's exit notifiers (atexit, after
+# qemu_cleanup() and this process's last output) end it
+mark('U259 end')
 m.close()
 print(json.dumps(out))
 '''
@@ -335,11 +390,21 @@ def run_child(timeout=180):
     return out
 
 
+_CHILD = []
+
+
+def child():
+    """The child's result, run once for every machine test."""
+    if not _CHILD:
+        _CHILD.append(run_child())
+    return _CHILD[0]
+
+
 def test_device():
     """The stored verify of U257: map, reset value, read/write, warning."""
     le_model, le_disp = model(rb.LE_BLOCK, rb.LE_OPS)
     be_model, _ = model(rb.BE_BLOCK, rb.BE_OPS)
-    out = run_child()
+    out = child()
     assert out['dev'] == ['/machine/blk', 'pyqemu-regblock', 1, rb.BASE,
                           rb.LE_SIZE], out['dev']
     assert out['peek_reset'] == [0x12345678, 0xff, 0xbeef, 0x5a,
@@ -406,6 +471,146 @@ def test_device():
 
 
 test_device.machine = True
+
+
+PHASES = ('U259 accesses', 'U259 reset', 'U259 again', 'U259 window',
+          'U259 destroy', 'U259 iso', 'U259 iso reset', 'U259 iso again',
+          'U259 iso reset2', 'U259 iso pair', 'U259 iso pair reset',
+          'U259 iso writes', 'U259 iso writes reset', 'U259 end')
+
+
+def _phases(err, prefix):
+    """The log lines of device prefix in each U259 phase of the child."""
+    lines = err.splitlines()
+    pos = [lines.index(n) for n in PHASES] + [len(lines)]
+    return {n: [ln for ln in lines[a + 1:b] if ln.startswith(prefix + ': ')]
+            for n, a, b in zip(PHASES, pos, pos[1:])}
+
+
+def _read_line(dev, op):
+    return f'{dev}: read of {op[2]} bytes at {op[1]:#x} hits no register'
+
+
+def _notice(dev):
+    return f'{dev}: more than {rb.WARN_BURST} similar messages per ' \
+        'second; suppressing'
+
+
+def _write_line(dev, op):
+    return f'{dev}: write of {op[2]} bytes at {op[1]:#x} hits no ' \
+        f'register (value {op[3]:#x})'
+
+
+def _summary(dev, group, total):
+    return f'{dev}: {group - 2} similar messages suppressed ({group} in ' \
+        f'the group, {total} in total)'
+
+
+def test_rate_limit():
+    """The stored verify of U259: the OC2 format-string-keyed sink."""
+    out = child()
+    burst = rb.WARN_BURST
+    hot = _phases(out['_stderr'], 'hot')
+    reads, reads2, reads3 = rb.HOT_READS, rb.HOT_READS2, rb.HOT_READS3
+    # 40 reads at 40 addresses, one format string: the budget in full,
+    # then the first message of the group and the notice; the 3 writes
+    # (the other format string) stay under the budget: logged in full
+    assert hot['U259 accesses'] == [
+        _read_line('hot', op) for op in reads[:burst + 1]] + [
+        _notice('hot')] + [
+        f'hot: write of 4 bytes at {op[1]:#x} hits no register '
+        f'(value {op[3]:#x})' for op in rb.HOT_WRITES], hot['U259 accesses']
+    # the device reset ends the group: its last message and the counts
+    group = len(reads) - burst
+    assert hot['U259 reset'] == [
+        _read_line('hot', reads[-1]),
+        _summary('hot', group, len(reads))], hot['U259 reset']
+    # suppression leaves the totals alone
+    assert out['hot_stats'] == {'uncovered_reads': len(reads),
+                                'uncovered_writes': len(rb.HOT_WRITES)}
+    # reset also restarts the window: the budget in full again
+    assert hot['U259 again'] == [
+        _read_line('hot', op) for op in reads2[:burst + 1]] + [
+        _notice('hot')], hot['U259 again']
+    # past the window, the next message of the format ends the group
+    # (the total excludes it) and opens a new window, logged in full
+    group = len(reads2) - burst
+    total = len(reads) + len(reads2)
+    assert hot['U259 window'] == [
+        _read_line('hot', reads2[-1]), _summary('hot', group, total)] + [
+        _read_line('hot', op) for op in reads3[:burst + 1]] + [
+        _notice('hot')], hot['U259 window']
+    # unrealize ends the third group; nothing after it
+    group = len(reads3) - burst
+    total += len(reads3)
+    assert hot['U259 destroy'] == [
+        _read_line('hot', reads3[-1]), _summary('hot', group, total)], \
+        hot['U259 destroy']
+    assert not any(hot[n] for n in PHASES[5:]), hot
+    assert out['hot_stats2'] == {'uncovered_reads': total,
+                                 'uncovered_writes': len(rb.HOT_WRITES)}
+
+
+test_rate_limit.machine = True
+
+
+def test_rate_limit_devices():
+    """U259: per-device groups (D1), groups of one and two, writes over
+    the budget beside reads under it, the exit notifier."""
+    out = child()
+    burst, iso = rb.WARN_BURST, rb.ISO_READS
+    a = _phases(out['_stderr'], 'isoa')
+    b = _phases(out['_stderr'], 'isob')
+    # interleaved, each device has its own budget and group
+    for dev, ph in (('isoa', a), ('isob', b)):
+        assert ph['U259 iso'] == [
+            _read_line(dev, op) for op in iso[:burst + 1]] + [
+            _notice(dev)], ph['U259 iso']
+    group = len(iso) - burst
+    assert out['iso_stats'] == [{'uncovered_reads': len(iso),
+                                 'uncovered_writes': 0}] * 2
+    # isoa's reset ends its group only
+    assert a['U259 iso reset'] == [_read_line('isoa', iso[-1]),
+                                   _summary('isoa', group, len(iso))]
+    assert b['U259 iso reset'] == []
+    # one message over the budget: the first message and the notice,
+    # and at its end (reset) neither a last message nor counts
+    assert a['U259 iso again'] == [
+        _read_line('isoa', op) for op in rb.ISO_READS2] + [_notice('isoa')]
+    assert a['U259 iso reset2'] == [] and a['U259 end'] == []
+    # a group of two: its last message at the end, but no counts
+    pair = rb.ISO_PAIR
+    assert a['U259 iso pair'] == [
+        _read_line('isoa', op) for op in pair[:burst + 1]] + [
+        _notice('isoa')], a['U259 iso pair']
+    assert a['U259 iso pair reset'] == [_read_line('isoa', pair[-1])], \
+        a['U259 iso pair reset']
+    # the write format over its budget; the reads between the writes
+    # (the read format, under its budget) are logged in full
+    writes, expect = rb.ISO_WRITES, []
+    for op in rb.ISO_MIXED:
+        if op[0] == 'r':
+            expect.append(_read_line('isoa', op))
+        elif writes.index(op) <= burst:
+            expect.append(_write_line('isoa', op))
+            if writes.index(op) == burst:
+                expect.append(_notice('isoa'))
+    assert a['U259 iso writes'] == expect, a['U259 iso writes']
+    total = len(writes)
+    assert a['U259 iso writes reset'] == [
+        _write_line('isoa', writes[-1]),
+        _summary('isoa', total - burst, total)], a['U259 iso writes reset']
+    reads = len(iso) + len(rb.ISO_READS2) + len(pair) + 3
+    assert out['iso_stats2'] == {'uncovered_reads': reads,
+                                 'uncovered_writes': total}
+    # isob's open group is ended by the exit notifier, once
+    assert not any(b[n] for n in PHASES[6:-1]), b
+    assert b['U259 end'] == [_read_line('isob', iso[-1]),
+                             _summary('isob', group, len(iso))], \
+        b['U259 end']
+
+
+test_rate_limit_devices.machine = True
 
 
 def main():

@@ -1053,7 +1053,9 @@ for follow-on work are recorded in the tracker.
   format string rather than reconstructed text; formatting arguments are
   rendered for the first and last emitted messages. Suppression state is
   per-machine/per-device (D1), never a new mutable global.
-  Implementation is owed by U22/U24 and tracked as store debt.
+  Implementation is owed by U22/U24 and tracked as store debt; the
+  `svd_stub` register block's sink is delivered by U259 (section 7,
+  "U259 rate-limited warning sink", with the threshold policy).
 
 ### OC3 — Precedence where device model and SVD/override disagree (resolved 2026-12-19)
 
@@ -1740,7 +1742,8 @@ device, in the shared core next to `pyqemu-peripheral`
   register (a hole, or an access that straddles two registers) reads 0
   or is ignored. `prb_uncovered` (`:158-170`) counts it per device and
   logs `LOG_GUEST_ERROR` with the device-id prefix and a
-  `PRB_FMT_UNCOVERED_*` format string (`:63-67`).
+  `PRB_FMT_UNCOVERED_*` format string (`:63-67`). Since U259 the log
+  goes through the rate-limited sink (below).
 - **Link.** `hw/core/register.c` is in a target's selection only under
   `CONFIG_REGISTER` (for example, x86_64-softmmu does not select it).
   `pyqemu/qemu/meson.build:53-71` therefore adds it to the shared-core
@@ -1758,9 +1761,8 @@ Attachment points provided here, and the follow-on work they leave:
 
 - **U259** (rate-limited sink): `prb_uncovered` is the only call site.
   The format strings are the grouping keys, and the per-device counters
-  are the totals (`pyqemu_regblock_stats`, `_regblock_stats`). The sink
-  itself, its per-device suppression state and the first/last-message
-  reporting are U259.
+  are the totals (`pyqemu_regblock_stats`, `_regblock_stats`). Delivered
+  by U259 (next subsection).
 - **U261** (VMState, OC7-A): storage is one typed array per width
   (`data8/16/32/64` with counts `n8..n64`; `:106-110`), ready for
   `VMSTATE_VARRAY_UINT32` entries plus a descriptor check. Until U261
@@ -1794,6 +1796,147 @@ Verification: `tests/pyqemu/test_regblock.py` (meson
 The x86_64-softmmu tree `qemu-wt-u257-build-x86` (no `CONFIG_REGISTER`)
 builds `pyqemu-x86_64-softmmu`, and `pyqemu-smoke`/`pyqemu-symbols` pass
 there.
+
+The `:NNN` references in this subsection are to
+`pyqemu/qemu/pyqemu-regblock.c` as committed by U257 (`e72ccc9527`);
+U259 shifted the lines below the format strings.
+
+### U259 rate-limited warning sink (2026-12-20)
+
+OC2 for the `svd_stub` register block, in
+`pyqemu/qemu/pyqemu-regblock.c`: formats, key enum and policy comment
+at `:70-115`, sink at `:222-328`, exit notifier at `:673-685` (realize,
+removal) and `:687-720` (unrealize, reset, finalize). The user signed
+the policy choices on 2026-12-20: host realtime window, flush at QEMU
+exit, reset re-arms, and no summary line when nothing was suppressed.
+
+- **Key.** Each format string (`PRB_FMT_UNCOVERED_READ`/`_WRITE`) has
+  one `PrbWarnKey` (`PRB_WARN_READ`/`_WRITE`). `prb_uncovered` passes
+  that key to `prb_warn()`, and `prb_warn_log()` maps it back to the
+  literal format in its own `qemu_log_mask()` call, so `-Wformat` checks
+  every call. A group is one format string, never the expanded text or
+  the address: many addresses with one format collapse into one group.
+  The group table is `warn[PRB_WARN_NKEYS]`, sized by the enum.
+- **Policy.** Per device and per format, the normal path logs at most
+  `PRB_WARN_BURST` (10) messages in a window of `PRB_WARN_WINDOW_NS`
+  (1 s) of host time (`QEMU_CLOCK_REALTIME`). The window starts at its
+  first message. Within that budget, the log is exactly the pre-U259
+  output. Past the budget, a group logs only its first message, with a
+  notice, and its last message, with the counts if any message was
+  suppressed. Both are logged in full like the normal path.
+  - The next message of the format in the window starts the group. It
+    is logged, then `<dev>: more than 10 similar messages per second;
+    suppressing`.
+  - Later messages are counted, and only the arguments of the last one
+    are kept.
+- **End of a group.** A group ends at any of these points:
+  - the first message of the format after the window. It ends the old
+    group, opens a new window and is logged in full.
+  - device reset (`prb_reset_hold`), which also restarts the window.
+    This includes the machine-ready system reset after `build()`.
+  - unrealize, then finalize.
+  - QEMU exit. A per-device exit notifier, added at the end of realize
+    and removed in unrealize (or finalize), runs from QEMU's `atexit`
+    handler with the BQL.
+
+  At its end, a group of G >= 2 messages logs its last message,
+  rendered from the saved arguments. When G >= 3 it then logs
+  `<dev>: S similar messages suppressed (G in the group, T in total)`,
+  where S = G - 2. A group of one (first message and notice) logs
+  nothing more. T is the per-device count of the format
+  (`uncovered_reads`/`_writes`) just after the group's last message. A
+  message that ends a group by the window is therefore not included in
+  T. An ended group is cleared, so a later end point logs nothing: no
+  line is logged twice.
+- **Totals.** Suppression never changes the counters that
+  `pyqemu_regblock_stats()`/`_regblock_stats` report.
+- **Cost.** With `LOG_GUEST_ERROR` off, the sink returns after the
+  counters are updated. With it on, it reads the realtime clock once.
+- **D1.** The state is `PyqemuRegBlock.warn[]` (one `PrbWarnGroup` per
+  key, with no allocation) plus the device's own `Notifier`. There is no
+  global, no new exported symbol and no new accessor: the tests check
+  the log text and the existing stats.
+
+Verification, in the ASan+UBSan arm-softmmu tree `qemu-wt-u259-build`,
+with the meson test environment (`ASAN_OPTIONS=detect_leaks=0:
+abort_on_error=1`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`):
+
+| Command | Result |
+|---|---|
+| `scripts/checkpatch.pl --no-signoff <staged diff>` | 0 errors, 0 warnings |
+| `git diff --cached --check` | clean |
+| `ninja -C qemu-wt-u259-build pyqemu-arm-softmmu qemu-system-arm` | rc 0, no compiler warnings |
+| `qemu-wt-u259-build/run meson test --no-rebuild pyqemu-regblock-arm-softmmu` | 1 OK (1.73 s); 6/6 test functions PASS |
+| `qemu-wt-u259-build/run meson test --no-rebuild --suite pyqemu` | 18 Ok, 0 Fail, 4 Skipped |
+
+The 4 skipped tests (performance, lockstep, link and link-net, exit 77)
+lack the protobuf runtime. The isolation and subprocess tests launch
+`qemu-system-arm`. With `--no-rebuild`, build that target first, as
+above; without it, those two tests fail with `FileNotFoundError`.
+
+`tests/pyqemu/test_regblock.py` covers the sink with two tests. They
+share one child process of about 2 s, which includes a real 1.1 s
+`time.sleep`.
+
+`test_rate_limit` uses the device `hot`:
+
+- 40 reads at 40 addresses and 3 writes. The log holds 10 full reads,
+  the group's first message and the notice, then the 3 writes
+  unchanged.
+- A device reset logs the last read (`0x19c`) and `28 ... (30 in the
+  group, 40 in total)`. The stats are `{40, 3}`.
+- 16 more reads log a full window again.
+- After the 1.1 s sleep come 13 more reads. The first of them ends the
+  group, with `4 ... (6 in the group, 56 in total)`, and opens a new
+  window. In that window, 10 reads are logged in full, then the first
+  message and the notice.
+- `Device.destroy` (unrealize) logs `1 ... (3 in the group, 69 in
+  total)`. Nothing about `hot` is logged after it.
+
+`test_rate_limit_devices` runs after the machine-ready reset, so that
+reset cannot end the groups early. It uses the devices `isoa` and
+`isob`:
+
+- 13 interleaved reads on each device. Each device has its own budget,
+  group and notice.
+- A reset of `isoa` ends only its group.
+- A group of one (11 reads): the reset logs nothing more.
+- A group of two (12 reads): the reset logs the last read and no
+  summary.
+- 13 writes on `isoa`, with 3 reads between the first ones. The write
+  format crosses its budget: 10 full writes, then the first message and
+  the notice. The 3 reads, which use the other format, are logged in
+  full. The reset logs the last write and `1 ... (3 in the group, 13 in
+  total)`. The stats are `{39 reads, 13 writes}`.
+- The open group of `isob` is logged exactly once after the last
+  marker, by the exit notifier, after `m.close()`.
+
+Evidence:
+
+- Before U259, the first `test_rate_limit` ran against the old C code
+  and failed (`FAIL test_rate_limit`): that code logged all 40 reads.
+- Each mutant below was built and run with the
+  `pyqemu-regblock-arm-softmmu` command above, then reverted:
+
+| Mutant | Failing tests |
+|---|---|
+| no `qemu_add_exit_notifier` | `test_rate_limit_devices` (no exit tail) |
+| a static shared `PrbWarnGroup` table | `test_rate_limit_devices` |
+| a 10 s window | `test_rate_limit` (window phase) |
+| summary for any group (`count >= 1`) | `test_rate_limit_devices` (groups of one and two) |
+| last message only from G >= 3 | `test_rate_limit_devices` (group of two) |
+| writes keyed as `PRB_WARN_READ` | `test_device`, `test_rate_limit`, `test_rate_limit_devices` |
+
+- Dropping the notifier removal in unrealize/finalize is not detected.
+  The harness never finalizes a destroyed device before exit, because
+  the handles leak at `qemu_cleanup()`, so the stale notifier does not
+  read freed memory under ASan. The removal follows the
+  `hw/usb/host-libusb.c` pattern.
+
+Residual: the burst phases assume that each group's accesses fit inside
+1 s of host time. The whole child runs in about 2 s under ASan,
+including the 1.1 s wait; the phase durations were not measured. A host
+stalled for more than 1 s would split a group and fail the test.
 
 ## Pitfalls
 
@@ -1866,8 +2009,9 @@ there.
 
 - **Generic SVD-backed register-block device**: delivered by `qemu:U257`
   as `pyqemu-regblock` (section 7, "U257 generic register block"); its
-  VMState table (OC7-A), rate-limited sink (OC2) and per-register hooks
-  (OC6-B) remain `qemu:U261`, `qemu:U259` and `qemu:U266`.
+  rate-limited sink (OC2) is delivered by `qemu:U259` (section 7); its
+  VMState table (OC7-A) and per-register hooks (OC6-B) remain
+  `qemu:U261` and `qemu:U266`.
 - **ROM/alias/container memory construction gap**: delivered by
   `qemu:U256` (`Machine.add_rom`/`add_alias`/`add_container`,
   `tests/pyqemu/test_memory.py`). An alias of a device MMIO region
