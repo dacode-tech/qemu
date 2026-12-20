@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-2.0-or-later
+-->
+<!-- Synthetic fixture: peripheral A derives from B and B from A.  The
+     derivedFrom cycle is not repaired; it is a NormalizeError (R15). -->
+<device schemaVersion="1.3">
+  <name>PYQEMU_CYCLE</name>
+  <cpu>
+    <name>CM0</name>
+    <endian>little</endian>
+  </cpu>
+  <addressUnitBits>8</addressUnitBits>
+  <width>32</width>
+  <size>32</size>
+  <access>read-write</access>
+  <resetValue>0x0</resetValue>
+  <resetMask>0xFFFFFFFF</resetMask>
+  <peripherals>
+    <peripheral derivedFrom="B">
+      <name>A</name>
+      <baseAddress>0x50000000</baseAddress>
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x10</size>
+        <usage>registers</usage>
+      </addressBlock>
+    </peripheral>
+    <peripheral derivedFrom="A">
+      <name>B</name>
+      <baseAddress>0x50001000</baseAddress>
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x10</size>
+        <usage>registers</usage>
+      </addressBlock>
+    </peripheral>
+  </peripherals>
+</device>

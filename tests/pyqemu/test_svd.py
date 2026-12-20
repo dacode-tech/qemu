@@ -737,6 +737,15 @@ class TestDim(unittest.TestCase):
             with self.assertRaises(exc, msg=xml):
                 parse(doc(xml))
 
+    def test_stride_overlap_fixture(self):
+        # the same overlap as a synthetic SVD file (R15 fixture)
+        data = fixture('dim_overlap.svd')
+        with self.assertRaises(ir.RegisterConflictError) as cm:
+            svd.parse_svd(data, source_id='dim-overlap',
+                          catalog_sha256=sha(data),
+                          origin='dim_overlap.svd')
+        self.assertIn('dim_overlap.svd:', cm.exception.at)
+
     def test_field_no_placeholder(self):
         xml = reg('R', '0', fields(fld('F', bits(0) + '<dim>2</dim>'
                                        '<dimIncrement>2</dimIncrement>')))
@@ -825,6 +834,16 @@ class TestDerive(unittest.TestCase):
         ok = periph('P0', '0x40000000', '<registers/>') + \
             periph('P1', '0x40001000', attrs=' derivedFrom="P0"')
         self.assertEqual(len(parse(doc(peripherals=ok)).peripherals), 2)
+
+    def test_cycle_fixture(self):
+        # the same cycle as a synthetic SVD file (R15 fixture)
+        data = fixture('derived_cycle.svd')
+        with self.assertRaises(ir.NormalizeError) as cm:
+            svd.parse_svd(data, source_id='derived-cycle',
+                          catalog_sha256=sha(data),
+                          origin='derived_cycle.svd')
+        self.assertIn('cycle', str(cm.exception))
+        self.assertIn('derived_cycle.svd:', cm.exception.at)
 
     def test_register_and_field_targets(self):
         with self.assertRaises(ir.NormalizeError):

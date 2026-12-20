@@ -2950,6 +2950,98 @@ and `qemu:U285` validation pass, following signed `qemu:D42` and
   `test_svd.py` OK; ASan/UBSan child 22 PASS with no sanitizer reports;
   checkpatch 0 errors and 1 expected `MAINTAINERS` warning.
 
+### U25 fixtures and tests (2026-12-21)
+
+`qemu:U25` added test coverage only; no production module or C binding
+changed. The U22-U24 suites already covered most acceptance criteria,
+so the work was an audit mapping each criterion to existing
+tests/fixtures, plus the two malformed-fixture files the Pitfalls note
+left to U25 (R15): `tests/pyqemu/data/svd/derived_cycle.svd` (peripherals
+A and B derive from each other) and
+`tests/pyqemu/data/svd/dim_overlap.svd` (a 2-byte stride for the 32-bit
+`R%s` array), with `TestDim.test_stride_overlap_fixture`
+(`tests/pyqemu/test_svd.py:740`) and
+`TestDerive.test_cycle_fixture` (`tests/pyqemu/test_svd.py:838`). Both
+assert the typed error and the fixture origin in `at`.
+
+Criterion-to-test/fixture mapping:
+
+- **(a) valid SVD**: `TestRich` (`test_svd.py:120`) over
+  `data/svd/rich.svd` (device, peripherals, clusters, dim expansion,
+  derived elements, fields/actions/enums, diagnostics, provenance);
+  `TestProvenance`; `test_ir.py` value types;
+  `test_regblock.py` `test_descriptor_absolute_address_blocks` parses
+  `rich.svd`.
+- **(b) malformed SVD**: fixtures `malformed.svd`
+  (`test_malformed_xml`) and `missing_reset.svd`
+  (`test_missing_reset_mask`), plus inline missing `resetValue`,
+  out-of-range reset and invalid ranges in `TestSchemaErrors`;
+  dialect gaps in `TestSchemaErrors`, `TestFieldsAndActions`, `TestDim`,
+  `TestDerive`, `TestPeripherals` (gzip, width/unit/endian, unknown
+  access/action tokens, writeConstraint, alternates, unknown elements
+  as warnings, dim/derived/overlap errors); source mismatch and
+  warnings in `TestCrossCheck` (`test_svd.py:965`) over `rich.svd`;
+  provenance/hash in `TestProvenance`; added `derived_cycle.svd` and
+  `dim_overlap.svd`.
+- **(c) override precedence**: `test_overrides.py` `TestOverrideOps`
+  (replace/merge/delete/add, allowlists, ambiguity),
+  `TestOrderAndReport` (last-wins and report), `TestSourceSelection`
+  (explicit DTS/SVD selection, OC8), `TestHookDelete` and
+  `TestMachineTargets` (D40/D38 shapes), `TestDispatch`
+  (override-generated register semantics); `test_construct.py`
+  `test_overrides_split`, `test_plan` (overrides before validation and
+  build) and `test_machine` (`wdt.CH[0].CFG` reset and `clocks.sysclk`
+  overrides observed in the built machine).
+- **(d) unknown peripheral/register access**: pre-QEMU references in
+  `TestRich.test_peripherals`, `TestCrossCheck.test_svd_only_names`,
+  `TestOverrideOps.test_unresolved_and_ambiguous`,
+  `TestHookValidation.test_targets`, `test_regblock.py`
+  `test_descriptor_errors`, `test_construct.py` `test_aliases`
+  (`AliasLookupError`, `ALIAS-FALLBACK`) and `test_hook_rules`;
+  runtime unmodelled read/warn in `TestDispatch.test_default_semantics`
+  (hole `REG-UNCOVERED`), `TestDispatch.test_non_native_rules`
+  (`REG-UNMODELLED`, read 0/write ignored), `test_regblock.py`
+  `test_device`/`test_rate_limit` (C block uncovered warnings and
+  stats), and `test_construct.py` `test_machine` (guest touches
+  unmodelled `wdt.CNT` and the all-unmodelled `ghost` block, stats
+  asserted).
+- **(e) machine construction path**: `test_construct.py` pure-Python
+  validation/prepare/plan tests and the `construct_build.py` machine in
+  child processes (`test_machine`, `test_bad_clock_out`,
+  `test_bus_address_machine`): ELF boot through the loader, clocks,
+  IRQ/GPIO wiring, memory map, aliases, hooks, Python peripheral,
+  SVD-backed block and PSCI power-off; `pyqemu-construct-arm-softmmu`
+  in meson.
+
+Verification (worktree `/media/2TB/mouse/qemu/qemu-wt-u25`, branch
+`qemu/u25`, base `77a6335f53`; fresh ASan+UBSan arm-softmmu build
+`/media/2TB/mouse/qemu/qemu-wt-u25-build`, configured like the sibling
+trees and with `ninja` plus `ninja
+pyqemu/qemu/_qemu_arm.cpython-314-x86_64-linux-gnu.so`):
+
+- Standalone with `PYTHONPATH=.:python:python/wheels/qemu_qmp-0.0.6-py3-none-any.whl`:
+  `test_ir.py` 24 OK; `test_overrides.py` 76 OK; `test_svd.py` 68 OK
+  (skipped=6, STM32F405 env-gated); `test_construct.py` 19 PASS + 3
+  SKIP (no `PYQEMU_PKGDIR`); `test_regblock.py` 4 PASS + 11 SKIP (no
+  `PYQEMU_PKGDIR`).
+- `./run meson test --no-rebuild pyqemu-svd pyqemu-overrides pyqemu-ir
+  pyqemu-construct-arm-softmmu`: 4/4 OK.
+- `./run meson test --no-rebuild --suite pyqemu`: 20 OK, 0 fail, 4
+  skipped (protobuf runtime absent: `pyqemu-performance`, `pyqemu-link`,
+  `pyqemu-link-net`, `pyqemu-lockstep`).
+- `scripts/checkpatch.pl --no-signoff`: 0 errors, 1 expected
+  `MAINTAINERS` warning for the two new fixtures under `tests/pyqemu`;
+  `git diff --cached --check` clean.
+
+Residual gaps: the acceptance wording says "pytest suite", but these
+suites are unittest scripts and the meson `pyqemu` suite (the construct
+and regblock scenarios use their own script runners), not pytest
+modules. The six `TestSTM32F405` cases stay env-gated on
+`PYQEMU_STM32F405_SVD` and were skipped. Unknown *unimplemented*
+peripheral access is asserted to return 0 at ready (`test_machine`
+reads the `misc` unimp region) but its `LOG_UNIMP` log line is not
+asserted; the register-block uncovered warning path is asserted.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -3014,8 +3106,10 @@ and `qemu:U285` validation pass, following signed `qemu:D42` and
   region); a device region is refused (`ValueError`, C backstop). The
   generic C register-block construction helper is
   `Machine.add_register_block` (U257, section 7).
-- No `derivedFrom` cycle or `dim` stride is silently repaired; both are
-  `NormalizeError` and fixtures belong to U25 (R15).
+- No `derivedFrom` cycle is silently repaired (`NormalizeError`); a
+  `dim` without an explicit `dimIncrement` is `NormalizeError`, while
+  an overlapping `dim` stride is `RegisterConflictError`. Fixtures
+  belong to U25 (R15) and are present (section 7).
 
 ## Findings and debts for the orchestrator
 
