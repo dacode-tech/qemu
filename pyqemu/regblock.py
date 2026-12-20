@@ -13,12 +13,21 @@ per-register/field runtime hooks (OC6-B, the explicit D18 exception,
 ``qemu:U266``; see "Runtime hooks" below).
 
 The rules are those of `pyqemu.overrides.RegisterDispatcher`, through
-`pyqemu.overrides.register_masks`: the C block and the Python model
+`pyqemu.overrides.register_rules`: the C block and the Python model
 share one rule set.  Read-only, write-only, one-to-clear
-and clear-on-read bits are Register API masks; any other access or
-action is `RegisterSchemaError` at construction time; registers must not
-overlap (`RegisterConflictError`); ``reset`` is masked to the register
-width and ``reset_mask`` is not applied (open as ``qemu:D39``).
+and clear-on-read bits are Register API masks; registers must not
+overlap (`RegisterConflictError`, the whole block); ``reset`` is masked
+to the register width and ``reset_mask`` is not applied (``qemu:D39``
+option A).  A register with any other access or action on bits no
+``replace`` hook covers is *unmodelled* (``qemu:D40`` option B): it is
+left out of `RegBlockDescriptor.registers`, so the C block answers an
+access to it as an uncovered one (D3: reads 0, ignores the write, the
+OC2 rate-limited ``LOG_GUEST_ERROR`` warning, ``MEMTX_OK``), exactly as
+`RegisterDispatcher` models it; its hooks are left out too.  The rest
+of the block is built as usual.  `RegBlockDescriptor.diagnostics` lists
+one ``REG-UNMODELLED`` warning per field or register remainder at
+fault (``at`` its canonical path) and one ``REG-HOOK-UNBOUND`` warning
+per dropped hook; the C device needs no change for this.
 
 Sources
 -------
@@ -93,12 +102,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .ir import (
-    DeviceNode, Field, FrozenValue, Hook, MachineIR, Register,
+    DeviceNode, Diagnostic, Field, FrozenValue, Hook, MachineIR, Register,
     RegisterBlock, RegisterSchemaError, SchemaError, UnsupportedHookError,
 )
 from .overrides import (
     HookFailure, _put_hook, _qname, _run_hook, import_callable,
-    register_masks, replace_keys, validate_hooks,
+    register_rules, replace_keys, unbound_hooks, validate_hooks,
 )
 from .peripheral import MEMTX_ERROR, MEMTX_OK
 from .svd import SvdPeripheral
@@ -164,7 +173,12 @@ class RegBlockDescriptor(FrozenValue):
     ``device``, the device id that prefixes the device's log messages
     (as `RegisterDispatcher`'s diagnostics), and ``hooks``, its runtime
     register/field hooks in validation order (U266; empty: no register
-    has ``flags``, the device's no-hook fast path).
+    has ``flags``, the device's no-hook fast path).  ``diagnostics``
+    are the construction warnings of the block (D40 B, module doc):
+    ``REG-UNMODELLED`` for every field or register remainder that left
+    its register out of ``registers``, then ``REG-HOOK-UNBOUND`` for
+    every hook left out with it; empty when every register is modelled.
+    They are not passed to the device.
     """
 
     name: str
@@ -173,6 +187,7 @@ class RegBlockDescriptor(FrozenValue):
     registers: tuple[RegSpec, ...]
     device: str
     hooks: tuple[RegHook, ...] = ()
+    diagnostics: tuple[Diagnostic, ...] = ()
 
     def c_specs(self) -> list:
         """The register tuples of the extension's _regblock_configure()."""
@@ -219,8 +234,10 @@ def descriptor(source: DeviceNode | SvdPeripheral | RegisterBlock, *,
     (`UnsupportedHookError`, `UnknownReferenceError`,
     `DuplicateNameError`) and `UnsupportedHookError` for two
     ``replace`` hooks on one target; `RegisterSchemaError`
-    for a bad width, endianness, size or origin, or a non-native rule;
-    `RegisterConflictError` for overlapping registers.
+    for a bad width, endianness, size or origin, or a register (modelled
+    or not) outside the region; `RegisterConflictError` for overlapping
+    registers.  A non-native rule is no error (D40 B): its register is
+    left out with a diagnostic (module doc).
     """
     bindings = ()
     if isinstance(source, DeviceNode):
@@ -264,21 +281,25 @@ def descriptor(source: DeviceNode | SvdPeripheral | RegisterBlock, *,
         if r.offset < 0:
             raise RegisterSchemaError(f'{at}.{r.name}: negative offset',
                                       at=at)
-    masks = register_masks(block, device, replaced=replace_keys(bindings))
+    rules = register_rules(block, device, replaced=replace_keys(bindings))
+    masks = rules.masks
     if size is None:
         size = _extent(block, origin, at)
     if not _uint(size) or not 0 < size < (1 << 64) - 1:
         raise RegisterSchemaError(f'{at}: region size {size!r} is not a '
                                   f'positive int below 2**64 - 1', at=at)
-    for m in masks:
-        if m.offset + m.width // 8 > size:
-            raise RegisterSchemaError(f'{m.path}: lies outside the region '
-                                      f'(size {size:#x})', at=m.path)
+    for r in sorted(block.registers, key=lambda r: r.offset):
+        if r.offset + r.width // 8 > size:
+            path = f'{at}.{_qname(r)}'
+            raise RegisterSchemaError(f'{path}: lies outside the region '
+                                      f'(size {size:#x})', at=path)
     index = {m.name: i for i, m in enumerate(masks)}
     irregs = {_qname(r): r for r in block.registers}
     flags = [0] * len(masks)
     hooks = []
     for b in bindings:
+        if b.register not in index:
+            continue    # an unmodelled register: REG-HOOK-UNBOUND
         i = index[b.register]
         flags[i] |= REG_HOOKED | _MODE_FLAG[b.hook.mode]
         reg = irregs[b.register]
@@ -291,7 +312,9 @@ def descriptor(source: DeviceNode | SvdPeripheral | RegisterBlock, *,
         registers=tuple(RegSpec(m.name, m.offset, m.width, m.reset, m.ro,
                                 m.wo, m.w1c, m.cor, flags[i])
                         for i, m in enumerate(masks)),
-        device=device, hooks=tuple(hooks))
+        device=device, hooks=tuple(hooks),
+        diagnostics=rules.diagnostics + unbound_hooks(
+            bindings, frozenset(rules.unmodelled)))
 
 
 class RegisterHooks:

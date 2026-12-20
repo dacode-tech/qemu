@@ -32,6 +32,15 @@ rule of ``props``, ``init`` and ``config`` (int, bool or str, section
 2.2 and 2.5) and every Literal, range and reference rule are the
 validation contract of U22/U23.  Only the containers are frozen.
 
+One exception: the OC8 source-selection values `SourceSelection` and
+`SourceMismatch` (section 2.5, moved here from `pyqemu.overrides` by
+``qemu:D40`` option B; `pyqemu.overrides` re-exports the same classes)
+check their own shape when built, because an importer and an override
+file build them directly: a selection must name its source explicitly
+(`OverrideError`), and a mismatch needs two or more import candidates
+(`ImportMismatchError`).  `pyqemu.overrides.apply_overrides` resolves
+them.
+
 Values are hashable when their contents are.  There is no module or
 class level mutable state (D1, OC11): alias tables and catalogues built
 from these types are read-only data, and per-machine state lives in QOM
@@ -74,7 +83,7 @@ __all__ = (
     'Access', 'WriteAction', 'ReadAction', 'AddressBlock', 'EnumValue',
     'EnumSet', 'WriteConstraint', 'Field', 'Register', 'RegisterBlock',
     # 2.5
-    'Override', 'PythonImpl', 'Hook',
+    'Override', 'PythonImpl', 'Hook', 'SourceSelection', 'SourceMismatch',
     # 2.6
     'PropExpr', 'MMIOMapper', 'IRQMapper', 'ClockMapper', 'AliasEntry',
 )
@@ -498,6 +507,64 @@ class Hook(_Frozen):
     mode: Literal['replace', 'merge', 'before', 'after', 'observe']
     config: Mapping[str, Scalar] = _map()
     provenance: Provenance | None = None
+
+
+_SELECT_SOURCES = ('dts', 'svd', 'alias', 'override')
+_IMPORT_SOURCES = _SELECT_SOURCES[:3]
+
+
+@dataclass(frozen=True)
+class SourceSelection(_Frozen):
+    """
+    The ``value`` of an override that resolves a `SourceMismatch` (OC8,
+    section 4.3; D40).
+
+    ``source`` names the winning source explicitly (``dts``, ``svd``,
+    ``alias`` or ``override``), else `OverrideError`; ``value`` is
+    required for, and only allowed with, ``source="override"`` (else
+    `OverrideError`) and is frozen recursively, as ``Override.value``.
+    """
+
+    attribute: str
+    source: Literal['dts', 'svd', 'alias', 'override']
+    value: Any = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.source not in _SELECT_SOURCES:
+            raise OverrideError(f'source selection needs an explicit source '
+                                f'{_SELECT_SOURCES}, got {self.source!r}')
+        if (self.value is not None) != (self.source == 'override'):
+            raise OverrideError('a source selection carries a value only '
+                                'for source="override"')
+        object.__setattr__(self, 'value',
+                           _deep_freeze(self.value, 'SourceSelection.value'))
+
+
+@dataclass(frozen=True)
+class SourceMismatch(_Frozen):
+    """
+    An importer's irreconcilable disagreement on ``target``.``attribute``
+    (OC8, section 4.3; D40).
+
+    ``candidates`` maps two or more of ``dts``/``svd``/``alias`` to that
+    source's value (a `FrozenMap`), else `ImportMismatchError`; ``at``
+    locates the disagreement in the input.
+    """
+
+    target: str
+    attribute: str
+    candidates: Mapping[str, Any]
+    at: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        bad = [k for k in self.candidates if k not in _IMPORT_SOURCES]
+        if bad or len(self.candidates) < 2:
+            raise ImportMismatchError(
+                f'a mismatch needs two or more candidates among '
+                f'{_IMPORT_SOURCES}, got {sorted(self.candidates)}',
+                at=self.at)
 
 
 # 2.3 Clocks, interrupts and ports

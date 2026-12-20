@@ -32,6 +32,9 @@
 # children, the state the release leaves (hooked access refused without
 # a hook, reset without a hook) and a Python finalizer that runs inside
 # the close loop and tears down a block the loop has still to reach.
+# U279 (D40 B): a register whose rule has no Register API mask is left
+# out of the descriptor with a per-register/field diagnostic, and the
+# model answers it as the C block answers an uncovered access.
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -178,21 +181,92 @@ def test_descriptor_absolute_address_blocks():
     assert regblock.descriptor(rb.LE_BLOCK).size == 0x18
 
 
+def test_descriptor_mixed():
+    # D40 B: one unmodelled register among good ones.  The C block gets
+    # the descriptor of the block without it, so it answers the
+    # register as an uncovered access; the model answers it the same.
+    bad = rb.reg('ONCE', 0x8, 32, Access.RW_ONCE, 0x77)
+    flags = rb.reg('FLG', 0x14, 32, Access.RW, 0, fields=(
+        Field('A', 0, 1, Access.RW),
+        Field('S', 1, 1, Access.RW, on_write=WriteAction.W1S)))
+    regs = rb.LE_BLOCK.registers
+    mixed = RegisterBlock('BLK', 'blk', 'little', 32,
+                          registers=regs[:2] + (bad,) + regs[3:4] +
+                          (flags,))
+    good = RegisterBlock('BLK', 'blk', 'little', 32,
+                         registers=regs[:2] + regs[3:4])
+    desc = regblock.descriptor(mixed, size=0x20)
+    ref = regblock.descriptor(good, size=0x20)
+    assert desc.registers == ref.registers
+    assert [r.name for r in desc.registers] == ['CTRL', 'STAT', 'KEY']
+    assert [(d.severity, d.code, d.at) for d in desc.diagnostics] == [
+        ('warning', 'REG-UNMODELLED', 'blk.registers.ONCE'),
+        ('warning', 'REG-UNMODELLED', 'blk.FLG.S')]
+    assert 'rw_once' in desc.diagnostics[0].message
+    assert desc.c_specs() == ref.c_specs()
+    # the model: same values and warnings as the block without them
+    ops = (('r', 0x0, 4), ('w', 0x0, 4, 0xffffffff), ('r', 0x0, 4),
+           ('r', 0x4, 4), ('w', 0x4, 4, 0x0f), ('r', 0x4, 4),
+           ('r', 0x8, 4), ('w', 0x8, 4, 0x1), ('r', 0x8, 4),
+           ('r', 0xc, 1), ('w', 0x14, 4, 3), ('r', 0x14, 4))
+    got, d = model(mixed, ops)
+    want, _ = model(good, ops)
+    assert got == want, (got, want)
+    assert d.read(0x8, 4).diagnostic.code == 'REG-UNMODELLED'
+    assert d.diagnostics == desc.diagnostics
+    # hooks: indices follow the modelled registers; the unmodelled
+    # register's hooks are left out with a REG-HOOK-UNBOUND warning
+    node = DeviceNode('blk', impl='svd_stub', registers=mixed, hooks=(
+        Hook('k', 'runtime', 'blk.KEY', 'mod:fn', 'before'),
+        Hook('o', 'runtime', 'blk.ONCE', 'mod:fn', 'observe'),
+        Hook('s', 'runtime', 'blk.FLG.A', 'mod:fn', 'after')))
+    desc = regblock.descriptor(node, size=0x20)
+    assert [(h.hook.id, h.index) for h in desc.hooks] == [('k', 2)]
+    assert [r.flags for r in desc.registers] == [
+        0, 0, regblock.REG_HOOKED | regblock.REG_HOOK_BEFORE]
+    assert [(d.code, d.at) for d in desc.diagnostics] == [
+        ('REG-UNMODELLED', 'blk.registers.ONCE'),
+        ('REG-UNMODELLED', 'blk.FLG.S'),
+        ('REG-HOOK-UNBOUND', 'blk.registers.ONCE'),
+        ('REG-HOOK-UNBOUND', 'blk.FLG.A')]
+    # a replace hook on S models FLG again
+    node = DeviceNode('blk', impl='svd_stub', registers=mixed, hooks=(
+        Hook('s', 'runtime', 'blk.FLG.S', 'mod:fn', 'replace'),))
+    desc = regblock.descriptor(node, size=0x20)
+    assert [r.name for r in desc.registers] == ['CTRL', 'STAT', 'KEY',
+                                                'FLG']
+    assert [(d.code, d.at) for d in desc.diagnostics] == [
+        ('REG-UNMODELLED', 'blk.registers.ONCE')]
+    assert [(h.hook.id, h.index) for h in desc.hooks] == [('s', 3)]
+
+
 def test_descriptor_errors():
     def block(*regs, endian='little'):
         return RegisterBlock('B', 'b', endian, 32, registers=regs)
 
-    # a non-native action: the same rule (and error) as the dispatcher
+    # a non-native action (D40 B): the register is left out with a
+    # per-field diagnostic, the same rule as the dispatcher
     w1s = block(rb.reg('R', 0, 32, Access.RW, 0, fields=(
         Field('F', 0, 1, Access.RW, on_write=WriteAction.W1S),)))
-    assert raises(RegisterSchemaError, regblock.descriptor, w1s)
-    assert raises(RegisterSchemaError, RegisterDispatcher,
-                  rb.machine_ir(w1s), 'b')
+    desc = regblock.descriptor(w1s)
+    assert desc.registers == () and desc.size == 4
+    assert [(d.code, d.at) for d in desc.diagnostics] == [
+        ('REG-UNMODELLED', 'b.R.F')]
+    assert RegisterDispatcher(rb.machine_ir(w1s),
+                              'b').diagnostics == desc.diagnostics
     once = block(rb.reg('R', 0, 32, Access.WRITE_ONCE, 0))
-    assert raises(RegisterSchemaError, regblock.descriptor, once)
-    # overlapping registers
+    desc = regblock.descriptor(once)
+    assert desc.registers == () and desc.c_specs() == []
+    assert [(d.code, d.at) for d in desc.diagnostics] == [
+        ('REG-UNMODELLED', 'b.registers.R')]
+    # an unmodelled register must still lie inside the region
+    assert raises(RegisterSchemaError, regblock.descriptor, once, size=2)
+    # overlapping registers: the whole block, native or not
     overlap = block(rb.reg('A', 0, 32, Access.RW, 0),
                     rb.reg('B', 2, 16, Access.RW, 0))
+    assert raises(RegisterConflictError, regblock.descriptor, overlap)
+    overlap = block(rb.reg('A', 0, 32, Access.RW, 0),
+                    rb.reg('B', 2, 16, Access.RW_ONCE, 0))
     assert raises(RegisterConflictError, regblock.descriptor, overlap)
     # a register outside the region, a bad size, width or endianness
     assert raises(RegisterSchemaError, regblock.descriptor, rb.LE_BLOCK,
@@ -237,16 +311,21 @@ def test_descriptor_errors():
                        hook('r2', 'b.R', 'replace')))
     assert raises(UnsupportedHookError, regblock.descriptor,
                   node(hook('m', 'b.R', 'merge')))
-    # a non-native rule needs a replace hook on its bits (as the model)
+    # a non-native rule needs a replace hook on its bits (as the model);
+    # without one the register and its hooks are left out (D40 B)
     w1s = (rb.reg('R', 0, 32, Access.RW, 0, fields=(
         Field('F', 0, 1, Access.RW, on_write=WriteAction.W1S),)),)
-    assert raises(RegisterSchemaError, regblock.descriptor,
-                  node(hook('o', 'b.R', 'observe'), regs=w1s))
+    desc = regblock.descriptor(node(hook('o', 'b.R', 'observe'), regs=w1s))
+    assert desc.registers == () and desc.hooks == ()
+    assert [(d.code, d.at) for d in desc.diagnostics] == [
+        ('REG-UNMODELLED', 'b.R.F'),
+        ('REG-HOOK-UNBOUND', 'b.registers.R')]
     desc = regblock.descriptor(node(hook('f', 'b.R.F', 'replace'),
                                     regs=w1s))
     assert desc.registers[0].flags == (regblock.REG_HOOKED |
                                        regblock.REG_HOOK_REPLACE)
     assert desc.hooks[0].field.name == 'F'
+    assert desc.diagnostics == ()
     # construction hooks alone leave the block unhooked
     desc = regblock.descriptor(node(hook('c', 'b', 'merge', 'construct')))
     assert desc.hooks == () and desc.registers[0].flags == 0

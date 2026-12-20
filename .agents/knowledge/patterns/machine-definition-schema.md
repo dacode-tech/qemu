@@ -525,6 +525,20 @@ class Hook:
     mode: Literal["replace", "merge", "before", "after", "observe"]
     config: Mapping[str, int | bool | str] = field(default_factory=dict)
     provenance: Provenance | None = None
+
+@dataclass(frozen=True)
+class SourceSelection:               # qemu:D40 B: an IR type (pyqemu.ir)
+    attribute: str
+    source: Literal["dts", "svd", "alias", "override"]   # else OverrideError
+    value: Any = None                # required for, only with, "override"
+
+@dataclass(frozen=True)
+class SourceMismatch:                # qemu:D40 B: an IR type (pyqemu.ir)
+    target: str
+    attribute: str
+    # 2+ of dts/svd/alias, else ImportMismatchError
+    candidates: Mapping[str, Any]
+    at: str | None = None
 ```
 
 `Override` operations: `replace` replaces the target value; `merge`
@@ -537,6 +551,70 @@ may select a different implementation (`qom` type, `python`, `svd_stub`,
 `unimp`), a property, a register/field/reset/access value, a hook
 attachment, IRQ/clock/bus wiring, or a memory mapping; it cannot invent
 an alias table entry (that is a schema/alias file edit).
+
+`SourceSelection` and `SourceMismatch` (OC8, section 4.3) are IR value
+types of `pyqemu.ir` (signed `qemu:D40` option B, implemented by
+`qemu:U279`); `pyqemu.overrides` re-exports the same class objects.
+They are frozen like every IR value (`SourceSelection.value` recursively,
+`SourceMismatch.candidates` a `FrozenMap`) and check their own shape when
+built, as the comments above say.
+
+Hook deletion and the delete cascade (signed `qemu:D40` option B,
+implemented by `qemu:U279`; `pyqemu/overrides.py` module docstring):
+
+- A hook is an override target of `delete` only. Its path is
+  `DEVICE#HOOK_ID` for a hook in `DeviceNode.hooks` and `#HOOK_ID` for
+  a machine-level hook (`MachineIR.hooks`); the same form is its
+  merge-report path (and that of a device hook `add`, which still
+  targets the device id). A missing device or hook, a path without a
+  hook id, and a path that names several hooks (an IR that repeats an
+  id in one owner) are `OverrideError`; `replace`/`merge` of a hook and
+  a machine-level hook `add` stay refused in v0 (delete and re-add a
+  device hook instead). The entry has `kind="hook"`, `prior` the hook,
+  `prior_provenance` the hook's own, else its owning device's (none for
+  a machine hook), and `result=None`.
+- Deleting a device, register or field cascades to hooks only. Every
+  hook of the machine or of any device whose target, resolved before
+  the delete, is the deleted element or lies inside it is deleted with
+  it; for a device, every hook it owns goes too. A hook whose target is
+  ambiguous goes when any reading is affected, so no hook silently binds
+  to another element afterwards (a bare register name can match a
+  clustered register once the exact one is gone). Each cascaded hook
+  gets its own merge-report entry right after the delete's entry, with
+  the same `index`, `target`, `reason` and `provenance`, `op="delete"`,
+  `kind="hook"`, its hook path, and `cascade` set to the canonical path
+  of the deleted element (`None` on every other entry). The order is
+  fixed: machine-level hooks in tuple order, then device hooks in
+  device and tuple order.
+- IRQ links, clock and bus references, controllers and memory mappings
+  (`alias_of`, containers) do not cascade: a dangling link stays for the
+  validation pass to report. A `replace` cascades nothing.
+- Supersession compares the path and the `kind`, because a selection
+  entry path (`node#attribute`) and a hook path share one form.
+
+Per-register diagnostics for non-native register rules (signed
+`qemu:D40` option B, implemented by `qemu:U279`): a register or field
+whose access or action has no QEMU Register API mask and no runtime
+`replace` hook over its bits is no longer one whole-block
+`RegisterSchemaError`. It gets a `Diagnostic("warning",
+"REG-UNMODELLED", at, message)` with `at` the field path
+(`node.REG.FIELD`) or, for the bits no field covers, the register path
+(`node.registers.REG`); the register becomes *unmodelled* and the rest
+of the block is built. The register is the unit of the fallback,
+because the C block applies its masks per register: the descriptor
+leaves it out, so the C block answers it as an uncovered access (D3/OC2:
+read 0, write ignored, rate-limited `LOG_GUEST_ERROR`, `MEMTX_OK`), and
+`RegisterDispatcher` answers it the same way with an `AccessResult`
+carrying a `REG-UNMODELLED` warning at the register path. An unmodelled
+register stores no value and runs none of its runtime hooks; each such
+hook gets a `REG-HOOK-UNBOUND` warning (at the hook's target path) and
+is not imported. Overlapping registers stay one whole-block
+`RegisterConflictError`. The diagnostics are
+`RegisterDispatcher.diagnostics`, `pyqemu.overrides.register_rules(...)`
+(`RegisterRules.masks`, `.diagnostics`, `.unmodelled`; `register_masks`
+keeps its signature and returns the modelled masks only) and
+`RegBlockDescriptor.diagnostics`, in register offset order (fields in
+declaration order, then the uncovered bits), hook warnings last.
 
 `Hook` phases:
 
@@ -647,12 +725,16 @@ silent defaults:
 | unresolved `derived_from`, cycle, missing `dim_increment` | `NormalizeError` |
 | missing or mismatched input hash/licence metadata | `ProvenanceError` |
 | runtime hook on an `unimp`/unsupported target, Python `irq_out` in v0 | `UnsupportedHookError` |
-| missing resolved reset/reset_mask or illegal field/action combination | `RegisterSchemaError` |
+| missing resolved reset/reset_mask or illegal field/action combination | `RegisterSchemaError` (an access/action with no Register API mask is a per-register `REG-UNMODELLED` diagnostic instead, `qemu:D40` B, section 2.5) |
 
 `Diagnostic(severity, code, at, message)` records warnings and errors with
 a locator (DTS path/label, SVD XML path or override locator). Warnings
 do not change guest-visible state; anything that would change it is an
-error unless an explicit override supplies the value. Construction-time
+error unless an explicit override supplies the value (exception: the D3
+warn-not-fault fallback of section 4.4 — an uncovered or unmodelled
+register reads 0 and ignores writes, which a `REG-UNMODELLED` warning
+reports, section 2.5; whether `build(m)` should fail on it is open,
+section 7). Construction-time
 failures follow the existing high-level error model: a `build(m)` error
 becomes `ConstructionError`, and a realize failure is `RealizeError`/D26
 (`high-level-api.md:240-291,451-478`). No path calls `error_fatal` or
@@ -1164,6 +1246,18 @@ Real-file rules resolved 2026-12-19: see 3.1.1.
   DTS/SVD mismatches must name the source explicitly
   (`source="dts"|"svd"|"alias"|"override"`). Record every operation in
   the merge report.
+- **Amended by `qemu:D40` option B (signed 2026-12-20, implemented by
+  `qemu:U279`; section 2.5):** `SourceSelection`/`SourceMismatch` are
+  `pyqemu.ir` value types (re-exported unchanged by
+  `pyqemu.overrides`); `delete` also takes a hook path (`DEVICE#HOOK_ID`,
+  `#HOOK_ID`), and deleting a device, register or field cascades to the
+  hooks that target it or lie inside it, one merge-report entry per
+  hook with `cascade` naming the deleted path, while IRQ/clock/bus
+  links and memory mappings do not cascade; a register access or action
+  with no Register API mask is a per-register/field `REG-UNMODELLED`
+  diagnostic that leaves the register unmodelled (answered as uncovered)
+  and the rest of the block usable, not a whole-block
+  `RegisterSchemaError`. Overlaps stay `RegisterConflictError`.
 
 ### OC9 — Unknown compatible/alias fallback policy (resolved 2026-12-19)
 
@@ -1661,8 +1755,9 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
 - `RegisterDispatcher` (`pyqemu/overrides.py:1123-1346`): field masks
   win over the register masks on the bits fields cover
   (`pyqemu/overrides.py:1067-1101`); non-native accesses or actions
-  raise `RegisterSchemaError` unless a replace hook covers them
-  (`:1085-1096`); reset restores `reset` masked to width and clears hook
+  raised `RegisterSchemaError` unless a replace hook covers them
+  (`:1085-1096`; per-register diagnostics since `qemu:U279`); reset
+  restores `reset` masked to width and clears hook
   state (`:1185-1194`); the no-hook fast path invokes no Python callback
   (`:1243-1249`); hook order is before, default, replace, after, observe
   (`:1307-1346`); the callback boundary catches `BaseException` and
@@ -1679,8 +1774,9 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   (`qemu-reviewer-heavy-primary`, `qemu-reviewer-secondary`) both
   APPROVE WITH COMMENTS after one REQUEST CHANGES round; low notes
   applied.
-- Resolved by the user on 2026-12-20 (signed work orders, not yet
-  implemented): `qemu:D38` option B extends the v0 override target
+- Resolved by the user on 2026-12-20 (signed work orders; D40 is
+  implemented by `qemu:U279`, subsection "U279 D40 B implementation"
+  below): `qemu:D38` option B extends the v0 override target
   grammar to machine memory, clocks, buses and irq_links, controllers,
   and device clock_out/bus/bus_address, in addition to the OC8 merge
   allowlist (work order `qemu:U278` extends schema/IR validation and
@@ -1692,9 +1788,9 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   `pyqemu.ir`, extends hook/override deletion, and reports per-register
   diagnostics instead of one whole-block `RegisterSchemaError` (work
   order `qemu:U279` with tests, updating sections 2.5 and 5; `qemu:U24`
-  consumes it). The U23 implementation and its tests still follow the
-  pre-sign-off shapes (`pyqemu/overrides.py:52-60,73-80,98-99,131-132,148-149`);
-  see `.agents/decisions.md` D38-D40.
+  consumes it). U279 replaced the U23 pre-sign-off shapes for D40; the
+  D38 target grammar still follows them (`qemu:U278`); see
+  `.agents/decisions.md` D38-D40.
 
 ### U257 generic register block (2026-12-19)
 
@@ -1721,13 +1817,19 @@ device, in the shared core next to `pyqemu-peripheral`
   `SvdPeripheral`'s `base`. The origin is never guessed. A block that has
   address blocks but no origin needs `size=`, and an address block below
   the origin is `RegisterSchemaError`.
-- **Masks.** The masks come from `pyqemu.overrides.register_masks`
-  (`pyqemu/overrides.py:1106-1168`), which shares `_block_regs`/`_Reg`
-  with `RegisterDispatcher`, so there is one rule set. A non-native
-  access or action is `RegisterSchemaError` and an overlap is
-  `RegisterConflictError`; either fails the whole block, as in the
-  dispatcher (D40 option B signed 2026-12-20: per-register diagnostics,
-  work order `qemu:U279`, not yet implemented). `reset` is masked to
+- **Masks.** The masks and diagnostics come from
+  `pyqemu.overrides.register_rules` (`pyqemu/overrides.py:1310-1334`,
+  called at `pyqemu/regblock.py:284`); `register_masks`
+  (`pyqemu/overrides.py:1337-1346`) is its `.masks` view. Both share
+  `_block_regs`/`_Reg` (`pyqemu/overrides.py:1245-1267`, `:1180-1242`)
+  with `RegisterDispatcher`, so there is one rule set. An overlap is
+  `RegisterConflictError` and fails the whole block. A non-native
+  access or action was `RegisterSchemaError` for the whole block until
+  `qemu:U279` implemented D40 option B (signed 2026-12-20): now it is a
+  per-register/field `REG-UNMODELLED` diagnostic
+  (`RegBlockDescriptor.diagnostics`), its register is left out of the
+  descriptor (the C block answers it as uncovered) and the rest of the
+  block is built, as in the dispatcher (section 2.5). `reset` is masked to
   the register width and `reset_mask` is validation metadata, not
   applied (D39 option A signed 2026-12-20, same as the dispatcher). No
   SVD is parsed at runtime.
@@ -2088,7 +2190,9 @@ as signed (section 2.5); U266 changes no override target, reset rule,
 `SourceMismatch` placement or hook attachment shape. Those choices were
 signed by the user on 2026-12-20 as `qemu:D38` option B (work order
 `qemu:U278`), `qemu:D39` option A (no code change) and `qemu:D40`
-option B (work order `qemu:U279`), none yet implemented. Semantics are
+option B (work order `qemu:U279`, implemented since: an unmodelled
+register and its hooks are left out of the descriptor with
+`REG-UNMODELLED`/`REG-HOOK-UNBOUND` diagnostics). Semantics are
 those of `RegisterDispatcher`
 (U23): order before, default, replace, after, observe, register hooks
 before field hooks; same `HookContext`, same result checks.
@@ -2427,6 +2531,57 @@ Residuals:
 - The measurement is one host, a sanitizer/-O0 build, and a loaded
   machine; a release-build figure was not taken.
 
+### U279 D40 B implementation (2026-12-20)
+
+Implements the signed `qemu:D40` option B (section 2.5, OC8 amendment
+in section 5). Pure Python; no C change.
+
+- **IR types.** `SourceSelection` and `SourceMismatch` moved to
+  `pyqemu/ir.py:517-567` (section 2.5, in `ir.__all__`) with the same
+  fields, freezing and errors; `pyqemu.overrides` imports and re-exports
+  the same class objects (`overrides.SourceSelection is
+  ir.SourceSelection`). Their base is now the IR's private `_Frozen`
+  mixin, not `FrozenValue` (same freezing).
+- **Hook delete and cascade** (`pyqemu/overrides.py` module docstring;
+  `_find_hook`, `_inside`, `_apply_one` at `:771-892`). Hook paths
+  `DEVICE#HOOK_ID` and `#HOOK_ID`; `MergeEntry.cascade` (`:330`) marks
+  cascaded hook entries; `apply_overrides` now also returns the edited
+  `MachineIR.hooks`; supersession compares path and kind.
+- **Per-register diagnostics** (`_Reg`, `register_rules`,
+  `register_masks`, `unbound_hooks`, `RegisterDispatcher.diagnostics`,
+  `_unmodelled`; `pyqemu/overrides.py:1180-1366,1511-1553`):
+  `REG-UNMODELLED` per field/remainder, `REG-HOOK-UNBOUND` per dropped
+  hook; `RegBlockDescriptor.diagnostics` (`pyqemu/regblock.py:190`);
+  `descriptor` leaves unmodelled registers and their hooks out and
+  still checks every register against the region size.
+- **C block unchanged.** An omitted register is the D3 uncovered case
+  of `pyqemu-regblock.c` (`prb_find` miss, `prb_uncovered`), which the
+  dispatcher already models; `test_descriptor_mixed` checks that the
+  descriptor of a mixed block equals the one of the block without the
+  unmodelled registers and that the model's answers match. A
+  descriptor with no register (every register unmodelled) gives
+  `nregs == 0`, which `prb_spec_ok` accepts; that machine path was not
+  run.
+- **Tests.** `tests/pyqemu/test_ir.py` (`test_source_selection`,
+  `test_source_mismatch`; 24 tests), `tests/pyqemu/test_overrides.py`
+  (`TestHookDelete`, `test_compat_reexport`, `test_non_native_rules`,
+  `test_register_rules`, `test_field_masks_win`; 59 tests),
+  `tests/pyqemu/test_regblock.py` (`test_descriptor_mixed`,
+  `test_descriptor_errors`). Run standalone with
+  `PYTHONPATH=.:python:python/wheels/qemu_qmp-0.0.6-py3-none-any.whl`:
+  test_ir 24 OK, test_overrides 59 OK, test_svd 66 OK (skipped=6),
+  test_regblock 4 pure-Python PASS with the machine scenarios skipped
+  (no build tree in the worktree). Targeted mutants (no cascade, no
+  ambiguous cascade, path-only supersession, unmodelled acting native,
+  binding unmodelled hooks, unrecorded own hooks, field cascade too
+  wide, size check on masks only, unfrozen selection value, no
+  provenance fallback, a copied re-export, hook replace accepted,
+  value on hook delete) each fail at least one test.
+- **Open.** `Machine.add_register_block` does not report the
+  descriptor's diagnostics (U24); the severity is `warning` per D3
+  (the section 2.7 exception for the D3 fallback). Whether `build(m)`
+  should fail on `REG-UNMODELLED` is left to U24/the user.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -2532,8 +2687,12 @@ Residuals:
   `qemu:U257`, are delivered by U266; the U23 v0 scope and semantics
   questions were signed by the user on 2026-12-20 as `qemu:D38` option
   B (work order `qemu:U278`), `qemu:D39` option A (no code change) and
-  `qemu:D40` option B (work order `qemu:U279`), none yet implemented;
-  U266 follows the current shapes and settles none of them.
+  `qemu:D40` option B (work order `qemu:U279`, implemented: section 7,
+  "U279 D40 B implementation"); U266 settles none of them.
+- **Open from U279** (for `qemu:U24`): `Machine.add_register_block`
+  does not surface `RegBlockDescriptor.diagnostics` yet (the C block
+  still warns on every access to an unmodelled register through the
+  OC2 sink); whether `build(m)` reports or fails on them is U24's.
 
 ## References
 

@@ -36,11 +36,10 @@ sys.path[:0] = [SRCDIR, os.path.join(SRCDIR, 'python'), WHEEL]
 from pyqemu import ir, overrides, svd  # noqa: E402
 from pyqemu.ir import (  # noqa: E402
     Access, DeviceNode, Field, Hook, MachineIR, MMIOMapping, Override,
-    Provenance, Register,
+    Provenance, Register, SourceMismatch, SourceSelection,
 )
 from pyqemu.overrides import (  # noqa: E402
-    RegisterDispatcher, SourceMismatch, SourceSelection, apply_overrides,
-    validate_hooks,
+    RegisterDispatcher, apply_overrides, validate_hooks,
 )
 from pyqemu.peripheral import (  # noqa: E402
     MEMTX_ACCESS_ERROR, MEMTX_DECODE_ERROR, MEMTX_ERROR, MEMTX_OK,
@@ -439,12 +438,246 @@ class TestOrderAndReport(unittest.TestCase):
             apply_overrides(base_machine(), (ov('uart0', 'add', h),))
 
 
+class TestHookDelete(unittest.TestCase):
+    """D40 B: hook deletion and the hook cascade of a delete."""
+
+    def mk(self, mhooks=None, dhooks=None, **kw):
+        if dhooks is None:
+            dhooks = (
+                Hook('d1', 'construct', 'timer0.registers.CTRL', 'm:f',
+                     'observe'),
+                Hook('d2', 'runtime', 'timer0.CTRL.EN', 'm:f', 'after'),
+                Hook('d3', 'construct', 'timer0', 'm:f', 'merge'),
+                Hook('d4', 'runtime', 'timer0.STATUS', 'm:f', 'observe'),
+            )
+        if mhooks is None:
+            mhooks = (
+                Hook('m1', 'construct', 'timer0.CTRL', 'm:f', 'observe',
+                     provenance=OVR2),
+                Hook('m2', 'construct', 'timer0.CTRL.MODE', 'm:f', 'merge'),
+                Hook('m3', 'construct', 'uart0', 'm:f', 'merge'),
+                Hook('m4', 'construct', 'timer0.STATUS.BUSY', 'm:f',
+                     'observe'),
+            )
+        return MachineIR('m', 'arm', devices=(
+            device('TIMER0', 'timer0', hooks=dhooks),
+            device('UART0', 'uart0')), hooks=mhooks, **kw)
+
+    @staticmethod
+    def ids(m):
+        return ([h.id for h in m.hooks],
+                {d.id: [h.id for h in d.hooks] for d in m.devices})
+
+    def test_delete_hooks(self):
+        m = self.mk()
+        validate_hooks(m)
+        res = apply_overrides(m, (ov('#m1', 'delete', reason='drop m1'),
+                                  ov('timer0#d2', 'delete')))
+        self.assertEqual(self.ids(res.machine), (
+            ['m2', 'm3', 'm4'], {'timer0': ['d1', 'd3', 'd4'],
+                                 'uart0': []}))
+        e0, e1 = res.report.entries
+        self.assertEqual((e0.op, e0.kind, e0.path, e0.target, e0.reason),
+                         ('delete', 'hook', '#m1', '#m1', 'drop m1'))
+        self.assertEqual((e0.prior, e0.result, e0.cascade),
+                         (m.hooks[0], None, None))
+        # a hook's own provenance, else its owning device's
+        self.assertEqual((e0.prior_source, e0.prior_provenance),
+                         ('override', OVR2))
+        self.assertEqual((e1.path, e1.prior), ('timer0#d2',
+                                               m.devices[0].hooks[1]))
+        self.assertEqual(e1.prior_provenance, m.devices[0].provenance)
+        self.assertEqual(e1.prior_source, 'svd')
+        # a machine hook without provenance records none
+        (e,) = apply_overrides(m, (ov('#m3', 'delete'),)).report.entries
+        self.assertEqual((e.prior_source, e.prior_provenance), (None, None))
+        validate_hooks(res.machine)
+        self.assertEqual(m, self.mk())                  # input intact
+
+    def test_delete_hook_refused(self):
+        m = self.mk()
+        bad = ['#nope', 'timer0#nope', 'nope#d1', '#d1', 'uart0#d1',
+               'timer0#', '#', 'timer0#d1#x']
+        for t in bad:
+            with self.subTest(t=t), \
+                    self.assertRaises(ir.OverrideError) as cm:
+                apply_overrides(m, (ov(t, 'delete'),))
+            self.assertNotIn('ambiguous', str(cm.exception))
+        # an IR that repeats a hook id in one owner: ambiguous
+        h = Hook('x', 'construct', 'timer0', 'm:f', 'merge')
+        for mh, dh, t in (((h, h), (), '#x'), ((), (h, h), 'timer0#x')):
+            with self.subTest(t=t), \
+                    self.assertRaises(ir.OverrideError) as cm:
+                apply_overrides(self.mk(mhooks=mh, dhooks=dh),
+                                (ov(t, 'delete'),))
+            self.assertIn('ambiguous', str(cm.exception))
+        # a hook is deleted only: no replace or merge, no value
+        hook = m.devices[0].hooks[0]
+        for o in (ov('timer0#d1', 'replace', hook),
+                  ov('timer0#d1', 'merge', {'mode': 'after'}),
+                  ov('#m1', 'replace', hook)):
+            with self.subTest(op=o.op), \
+                    self.assertRaises(ir.OverrideError) as cm:
+                apply_overrides(m, (o,))
+            self.assertIn('can only be deleted', str(cm.exception))
+        with self.assertRaises(ir.OverrideError) as cm:
+            apply_overrides(m, (ov('timer0#d1', 'delete', 1),))
+        self.assertIn('no value', str(cm.exception))
+        with self.assertRaises(ir.OverrideError):    # twice: now missing
+            apply_overrides(m, (ov('#m1', 'delete'), ov('#m1', 'delete')))
+
+    def test_cascade_field(self):
+        m = self.mk()
+        res = apply_overrides(m, (ov('timer0.registers.CTRL.EN', 'delete',
+                                     reason='no EN'),))
+        self.assertEqual(self.ids(res.machine), (
+            ['m1', 'm2', 'm3', 'm4'], {'timer0': ['d1', 'd3', 'd4'],
+                                       'uart0': []}))
+        main, hook = res.report.entries
+        self.assertEqual((main.kind, main.path, main.cascade),
+                         ('field', 'timer0.CTRL.EN', None))
+        self.assertEqual((hook.index, hook.op, hook.kind, hook.path,
+                          hook.target, hook.reason, hook.provenance,
+                          hook.cascade, hook.result),
+                         (0, 'delete', 'hook', 'timer0#d2',
+                          'timer0.registers.CTRL.EN', 'no EN', OVR,
+                          'timer0.CTRL.EN', None))
+        self.assertEqual(hook.prior, m.devices[0].hooks[1])
+        self.assertEqual(hook.prior_provenance, m.devices[0].provenance)
+        validate_hooks(res.machine)
+
+    def test_cascade_register(self):
+        m = self.mk()
+        res = apply_overrides(m, (ov('timer0.CTRL', 'delete'),))
+        self.assertEqual(self.ids(res.machine), (
+            ['m3', 'm4'], {'timer0': ['d3', 'd4'], 'uart0': []}))
+        got = [(e.kind, e.path, e.cascade) for e in res.report.entries]
+        c = 'timer0.registers.CTRL'
+        self.assertEqual(got, [('register', c, None),
+                               ('hook', '#m1', c), ('hook', '#m2', c),
+                               ('hook', 'timer0#d1', c),
+                               ('hook', 'timer0#d2', c)])
+        self.assertEqual(res.report.entries[1].prior_provenance, OVR2)
+        self.assertEqual(res.report.for_path('#m2')[0].prior_source, None)
+        validate_hooks(res.machine)
+        # an ambiguous hook target is deleted when any reading is gone
+        amb = Hook('a', 'construct', 'timer0.registers.CFG', 'm:f',
+                   'observe')
+        res = apply_overrides(self.mk(mhooks=(amb,), dhooks=()),
+                              (ov('timer0.CH[0].CFG', 'delete'),))
+        self.assertEqual(res.machine.hooks, ())
+        self.assertEqual(res.report.entries[1].cascade,
+                         'timer0.registers.CH[0].CFG')
+        # a delete that touches no hook adds no entry
+        res = apply_overrides(m, (ov('timer0.CC0', 'delete'),))
+        self.assertEqual(len(res.report.entries), 1)
+        self.assertEqual(self.ids(res.machine), self.ids(m))
+
+    def test_cascade_no_rebind(self):
+        # a hook on Y must not move to CL.Y when Y goes: a bare name
+        # matches a clustered register once no exact one is left
+        m = self.mk(mhooks=(Hook('y', 'construct', 'timer0.Y', 'm:f',
+                                 'observe'),), dhooks=())
+        blk = m.devices[0].registers
+        y = Register('Y', 0x60, 32, Access.RW, 0, 0xFFFFFFFF)
+        cly = Register('Y', 0x64, 32, Access.RW, 0, 0xFFFFFFFF,
+                       cluster_path=('CL',))
+        dev = dataclasses.replace(m.devices[0], registers=dataclasses.replace(
+            blk, registers=blk.registers + (y, cly)))
+        m = dataclasses.replace(m, devices=(dev,) + m.devices[1:])
+        (b,) = validate_hooks(m)
+        self.assertEqual(b.path, 'timer0.registers.Y')
+        res = apply_overrides(m, (ov('timer0.registers.Y', 'delete'),))
+        self.assertEqual(res.machine.hooks, ())
+        self.assertEqual(res.report.entries[1].path, '#y')
+        # without the cascade the hook would now bind to CL.Y
+        kept = dataclasses.replace(res.machine, hooks=m.hooks)
+        (b,) = validate_hooks(kept)
+        self.assertEqual(b.path, 'timer0.registers.CL.Y')
+
+    def test_cascade_device_and_links(self):
+        links = dict(
+            irq_links=(ir.IRQLink(None, ir.IRQRef('timer0', 0),
+                                  ir.IRQRef('uart0', 1)),),
+            controllers=(ir.InterruptController('ic', 'timer0', 4),),
+            buses=(ir.BusNode('i2c0', 'i2c', provider='timer0'),),
+            memory=(ir.MemoryNode('a', 'alias', 0x1000, 0x100,
+                                  alias_of='timer0'),),
+        )
+        m = self.mk(**links)
+        uart = dataclasses.replace(m.devices[1], clock_in={
+            'clk': ir.ClockRef(device='timer0', output='out')})
+        m = dataclasses.replace(m, devices=(m.devices[0], uart))
+        res = apply_overrides(m, (ov('timer0', 'delete'),))
+        self.assertEqual(self.ids(res.machine), (['m3'], {'uart0': []}))
+        got = [(e.kind, e.path, e.cascade) for e in res.report.entries]
+        self.assertEqual(got, [('device', 'timer0', None)] + [
+            ('hook', p, 'timer0') for p in (
+                '#m1', '#m2', '#m4', 'timer0#d1', 'timer0#d2', 'timer0#d3',
+                'timer0#d4')])
+        self.assertEqual(res.report.entries[0].prior, m.devices[0])
+        # links do not cascade: left for the validation pass
+        for k, v in links.items():
+            self.assertEqual(getattr(res.machine, k), v, k)
+        self.assertEqual(res.machine.devices[0].clock_in['clk'].device,
+                         'timer0')
+        validate_hooks(res.machine)
+        # every hook the device owns goes with it and is recorded, even
+        # one whose (invalid) target lies outside it
+        out = Hook('o', 'construct', 'uart0', 'm:f', 'merge')
+        res = apply_overrides(self.mk(mhooks=(), dhooks=(out,)),
+                              (ov('timer0', 'delete'),))
+        self.assertEqual([(e.path, e.cascade) for e in res.report.entries],
+                         [('timer0', None), ('timer0#o', 'timer0')])
+
+    def test_cascade_order_and_supersede(self):
+        m = self.mk()
+        d2 = m.devices[0].hooks[1]
+        # a cascaded hook added back is superseded, like any path
+        res = apply_overrides(m, (ov('timer0.CTRL.EN', 'delete'),
+                                  ov('timer0.CTRL.EN', 'add',
+                                     Field('EN', 0, 1, Access.RW)),
+                                  ov('timer0', 'add', d2)))
+        self.assertEqual(self.ids(res.machine)[1]['timer0'],
+                         ['d1', 'd3', 'd4', 'd2'])
+        flags = [(e.path, e.superseded) for e in res.report.entries]
+        self.assertEqual(flags, [('timer0.CTRL.EN', True),
+                                 ('timer0#d2', True),
+                                 ('timer0.CTRL.EN', False),
+                                 ('timer0#d2', False)])
+        # a hook path and a selection path of one form stay apart
+        h = Hook('base', 'construct', 'uart0', 'm:f', 'merge')
+        mm = SourceMismatch('uart0', 'base', {'dts': 1, 'svd': 2})
+        res = apply_overrides(self.mk(mhooks=(), dhooks=()), (
+            ov('uart0', 'replace', SourceSelection('base', 'dts')),
+            ov('uart0', 'add', h), ov('uart0#base', 'delete')),
+            mismatches=(mm,))
+        got = [(e.kind, e.path, e.superseded) for e in res.report.entries]
+        self.assertEqual(got, [('selection', 'uart0#base', False),
+                               ('hook', 'uart0#base', True),
+                               ('hook', 'uart0#base', False)])
+
+
 class TestSourceSelection(unittest.TestCase):
     """OC8: a DTS/SVD mismatch needs an explicit source selection."""
 
     MM = SourceMismatch('uart0', 'base', {'dts': 0x4000_1000,
                                           'svd': 0x4000_1400},
                         at='board.dts:/soc/uart@40001000')
+
+    def test_compat_reexport(self):
+        # D40 B: the IR types, re-exported unchanged by pyqemu.overrides
+        self.assertIs(overrides.SourceSelection, ir.SourceSelection)
+        self.assertIs(overrides.SourceMismatch, ir.SourceMismatch)
+        for name in ('SourceSelection', 'SourceMismatch'):
+            self.assertIn(name, overrides.__all__)
+            self.assertIn(name, ir.__all__)
+        # a selection built through the old name resolves as before
+        res = apply_overrides(base_machine(), (ov(
+            'uart0', 'replace', overrides.SourceSelection('base', 'svd')),),
+            mismatches=(overrides.SourceMismatch(
+                'uart0', 'base', {'dts': 1, 'svd': 2}),))
+        self.assertEqual(res.report.selections[0].value, 2)
 
     def test_explicit_selection(self):
         m = base_machine()
@@ -947,12 +1180,18 @@ class TestDispatch(unittest.TestCase):
                          Field('B', 4, 4, Access.RO),
                          Field('C', 12, 1, Access.RW,
                                on_write=ir.WriteAction.W1S)))
-        with self.assertRaises(ir.RegisterSchemaError) as cm:
-            RegisterDispatcher(hand(r), 'h')
-        self.assertEqual(cm.exception.at, 'h.R.C')
-        self.assertIn('one_to_set', str(cm.exception))
+        # D40 B: C unhooked leaves R unmodelled, with a field diagnostic
+        d = RegisterDispatcher(hand(r), 'h')
+        (diag,) = d.diagnostics
+        self.assertEqual((diag.severity, diag.code, diag.at),
+                         ('warning', 'REG-UNMODELLED', 'h.R.C'))
+        self.assertIn('one_to_set', diag.message)
+        res = d.write(0, 0x0F35, 4)
+        self.assertEqual((res.value, res.result, res.diagnostic.at),
+                         (0, MEMTX_OK, 'h.registers.R'))
         h = self.hook('c', 'h.R.C', 'one', 'replace')
         d = RegisterDispatcher(hand(r, hooks=(h,)), 'h')
+        self.assertEqual(d.diagnostics, ())
         self.assertEqual(d.write(0, 0x0F35, 4).result, MEMTX_OK)
         self.assertEqual(d.peek('R'), 0x1005)
         # RO register with a RW field: only the field is writable
@@ -998,31 +1237,111 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(d.read(0x04, 4).value, 0)
 
     def test_non_native_rules(self):
+        # D40 B: one diagnostic per register/field, the rest usable
         raw = machine(device('TIMER0', 'timer0'))
-        with self.assertRaises(ir.RegisterSchemaError) as cm:
-            RegisterDispatcher(raw, 'timer0')
-        self.assertEqual(cm.exception.at, 'timer0.registers.CNT')
-        self.assertIn('rw_once', str(cm.exception))
+        d = RegisterDispatcher(raw, 'timer0')
+        self.assertEqual([(x.code, x.at) for x in d.diagnostics], [
+            ('REG-UNMODELLED', 'timer0.registers.CNT'),
+            ('REG-UNMODELLED', 'timer0.FLAGS.A'),
+            ('REG-UNMODELLED', 'timer0.FLAGS.B'),
+            ('REG-UNMODELLED', 'timer0.FLAGS.C'),
+            ('REG-UNMODELLED', 'timer0.FLAGS.D'),
+            ('REG-UNMODELLED', 'timer0.registers.KEY')])
+        self.assertTrue(all(x.severity == 'warning' for x in d.diagnostics))
+        self.assertIn('rw_once', d.diagnostics[0].message)
+        self.assertIn('zero_to_clear', d.diagnostics[2].message)
+        self.assertIn('read action set', d.diagnostics[3].message)
+        # the modelled registers behave as in the fixed block
+        ref = self.disp()
+        for op in ((0x00, 0x12345678), (0x04, 0xFFFFFFFF), (0x10, 0xAB)):
+            self.assertEqual(d.write(op[0], op[1], 4), ref.write(*op, 4))
+        for off in (0x00, 0x04, 0x04, 0x08, 0x10, 0x40, 0x3C):
+            self.assertEqual(d.read(off, 4), ref.read(off, 4), hex(off))
+        # an unmodelled one reads 0, ignores the write, stores nothing
+        for off, path in ((0x0C, 'timer0.registers.CNT'),
+                          (0x28, 'timer0.registers.FLAGS'),
+                          (0x31, 'timer0.registers.KEY')):
+            for res in (d.read(off, 1), d.write(off, 0xFF, 1)):
+                self.assertEqual((res.value, res.result, res.failure),
+                                 (0, MEMTX_OK, None))
+                self.assertEqual((res.diagnostic.code, res.diagnostic.at),
+                                 ('REG-UNMODELLED', path))
+            with self.assertRaises(KeyError):
+                d.peek(path.rsplit('.', 1)[1])
+        self.assertIn('timer0.FLAGS.D', d.read(0x28, 4).diagnostic.message)
+        self.assertEqual(d.read(0x29, 2).value, 0)
+        # an override that fixes the rule makes the register modelled
         no_flags = apply_overrides(raw, FIX[:2]).machine
-        with self.assertRaises(ir.RegisterSchemaError) as cm:
-            RegisterDispatcher(no_flags, 'timer0')
-        self.assertEqual(cm.exception.at, 'timer0.FLAGS.A')
-        # a field replace hook covers only its field: B is next
-        h = self.hook('a', 'timer0.FLAGS.A', 'one', 'replace')
-        m = apply_overrides(machine(device('TIMER0', 'timer0', hooks=(h,))),
+        d = RegisterDispatcher(no_flags, 'timer0')
+        self.assertEqual({x.at.rsplit('.', 1)[0] for x in d.diagnostics},
+                         {'timer0.FLAGS'})
+        self.assertEqual(d.read(0x0C, 2).value, 0xFFFF)
+        # a field replace hook covers only its field: FLAGS stays
+        # unmodelled, its hooks are not bound (nor imported) nor run
+        hooks = (self.hook('a', 'timer0.FLAGS.A', 'one', 'replace'),
+                 self.hook('o', 'timer0.FLAGS', 'never', 'observe'),
+                 self.hook('c', 'timer0.CTRL', 'count', 'replace'))
+        m = apply_overrides(machine(device('TIMER0', 'timer0', hooks=hooks)),
                             FIX[:2]).machine
-        with self.assertRaises(ir.RegisterSchemaError) as cm:
-            RegisterDispatcher(m, 'timer0')
-        self.assertEqual(cm.exception.at, 'timer0.FLAGS.B')
-        self.assertIn('zero_to_clear', str(cm.exception))
+        seen = []
+        d = RegisterDispatcher(m, 'timer0', resolver=lambda p: seen.append(
+            p) or overrides.import_callable(p))
+        self.assertEqual(seen, [hooks[2].callable])
+        self.assertEqual([(x.code, x.at) for x in d.diagnostics], [
+            ('REG-UNMODELLED', 'timer0.FLAGS.B'),
+            ('REG-UNMODELLED', 'timer0.FLAGS.C'),
+            ('REG-UNMODELLED', 'timer0.FLAGS.D'),
+            ('REG-HOOK-UNBOUND', 'timer0.FLAGS.A'),
+            ('REG-HOOK-UNBOUND', 'timer0.registers.FLAGS')])
+        self.assertEqual(d.read(0x28, 4).diagnostic.code, 'REG-UNMODELLED')
+        d.write(0x28, 1, 4)
+        self.assertEqual(self.calls.log, [])
+        with self.assertRaises(KeyError):
+            d.hook_state('a')
+        self.assertEqual([d.read(0, 4).value for _ in range(2)], [1, 2])
         # register replace hooks cover CNT, KEY and FLAGS entirely
         hooks = tuple(self.hook(n, f'timer0.{n}', 'one', 'replace')
                       for n in ('CNT', 'KEY', 'FLAGS'))
         d = RegisterDispatcher(machine(device('TIMER0', 'timer0',
                                               hooks=hooks)), 'timer0')
+        self.assertEqual(d.diagnostics, ())
         self.assertEqual(d.read(0x28, 4).value, 1)
         d.write(0x30, 0xDEAD, 4)
         self.assertEqual(d.peek('KEY'), 1)
+
+    def test_register_rules(self):
+        # the shared rule set of the C block (U257): the same split
+        blk = ir.RegisterBlock('h-block', 'h', 'little', 32, registers=(
+            Register('B', 0x4, 32, Access.WRITE_ONCE, 0, 0xFFFFFFFF),
+            Register('A', 0x0, 32, Access.RW, 5, 0xFFFFFFFF),
+            Register('C', 0x8, 16, Access.RW, 0, 0xFFFF, fields=(
+                Field('X', 0, 4, Access.RW),
+                Field('Y', 4, 1, Access.RW,
+                      on_read=ir.ReadAction.MODIFY)))))
+        rules = overrides.register_rules(blk)
+        self.assertEqual([m.name for m in rules.masks], ['A'])
+        self.assertEqual(rules.unmodelled, ('h.registers.B',
+                                            'h.registers.C'))
+        self.assertEqual([(x.code, x.at) for x in rules.diagnostics], [
+            ('REG-UNMODELLED', 'h.registers.B'),
+            ('REG-UNMODELLED', 'h.C.Y')])
+        self.assertEqual(overrides.register_masks(blk), rules.masks)
+        # the uncovered bits of C (5-15) are native: only Y counts
+        self.assertIn('read action modify', rules.diagnostics[1].message)
+        # a replace hook key covers Y; B stays unmodelled
+        rules = overrides.register_rules(blk, replaced=frozenset(
+            {('C', 'Y')}))
+        self.assertEqual([m.name for m in rules.masks], ['A', 'C'])
+        self.assertEqual(rules.unmodelled, ('h.registers.B',))
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            rules.masks = ()
+        # an overlap still fails the whole block, non-native or not
+        bad = dataclasses.replace(blk, registers=blk.registers + (
+            Register('D', 0x6, 32, Access.RW_ONCE, 0, 0xFFFFFFFF),))
+        with self.assertRaises(ir.RegisterConflictError):
+            overrides.register_rules(bad)
+        with self.assertRaises(ir.RegisterConflictError):
+            RegisterDispatcher(hand(*bad.registers), 'h')
 
     def test_overlap_refused(self):
         r = Register('OVL', 0x02, 32, Access.RW, 0, 0xFFFFFFFF)

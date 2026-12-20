@@ -40,7 +40,7 @@ VALUE_TYPES = (
     'PortDecl', 'AddressBlock', 'EnumValue', 'EnumSet', 'WriteConstraint',
     'Field', 'Register', 'RegisterBlock', 'Override', 'PythonImpl', 'Hook',
     'PropExpr', 'MMIOMapper', 'IRQMapper', 'ClockMapper', 'AliasEntry',
-    'Diagnostic',
+    'Diagnostic', 'SourceSelection', 'SourceMismatch',
 )
 ENUMS = ('Access', 'WriteAction', 'ReadAction')
 ERRORS = (
@@ -61,6 +61,8 @@ REQUIRED = {
     'MachineIR': ('name', 'target'),
     'FirmwareImage': ('path', 'format', 'provenance'),
     'Diagnostic': ('severity', 'code', 'at', 'message'),
+    'SourceSelection': ('attribute', 'source'),
+    'SourceMismatch': ('target', 'attribute', 'candidates'),
 }
 # All fields of the same types, in section 2 order.
 FIELDS = {
@@ -86,6 +88,8 @@ FIELDS = {
                   'ports'),
     'FirmwareImage': ('path', 'format', 'cpu', 'load_address',
                       'provenance'),
+    'SourceSelection': ('attribute', 'source', 'value'),
+    'SourceMismatch': ('target', 'attribute', 'candidates', 'at'),
 }
 
 PROV = ir.Provenance('svd', 'stm32f405', '/device/peripherals/USART2',
@@ -285,6 +289,65 @@ class TestValues(unittest.TestCase):
             node.container = None  # type: ignore[misc]
         with self.assertRaises(dataclasses.FrozenInstanceError):
             node.priority = 0  # type: ignore[misc]
+
+    def test_source_selection(self):
+        # D40 B: an IR value type of section 2.5
+        for src in ('dts', 'svd', 'alias'):
+            sel = ir.SourceSelection('base', src)
+            self.assertEqual((sel.attribute, sel.source, sel.value),
+                             ('base', src, None))
+        value = {'base': 0x4000_2000, 'l': [1, {'a': [2]}]}
+        sel = ir.SourceSelection('base', 'override', value)
+        value['base'] = 0
+        value['l'][1]['a'].append(3)
+        self.assertIsInstance(sel.value, ir.FrozenMap)
+        self.assertEqual(sel.value['base'], 0x4000_2000)
+        self.assertEqual(sel.value['l'], (1, ir.FrozenMap({'a': (2,)})))
+        self.assertEqual(ir.SourceSelection('size', 'override', [1]).value,
+                         (1,))
+        self.assertEqual(sel, ir.SourceSelection('base', 'override', {
+            'base': 0x4000_2000, 'l': (1, {'a': (2,)})}))
+        hash(sel)
+        self.assertEqual(pickle.loads(pickle.dumps(sel)), sel)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            sel.source = 'dts'  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            sel.value['base'] = 1  # type: ignore[index]
+        for src in (None, '', 'newest', 'DTS'):
+            with self.subTest(src=src), \
+                    self.assertRaises(ir.OverrideError):
+                ir.SourceSelection('base', src)  # type: ignore[arg-type]
+        with self.assertRaises(ir.OverrideError):
+            ir.SourceSelection('base', 'override')       # no value
+        with self.assertRaises(ir.OverrideError):
+            ir.SourceSelection('base', 'svd', 5)         # value not allowed
+        with self.assertRaises(ir.SchemaError):
+            ir.SourceSelection('base', 'override', bytearray(b'x'))
+
+    def test_source_mismatch(self):
+        cand = {'dts': 0x4000_1000, 'svd': 0x4000_1400}
+        mm = ir.SourceMismatch('uart0', 'base', cand, at='b.dts:/uart')
+        cand['alias'] = 1
+        self.assertIsInstance(mm.candidates, ir.FrozenMap)
+        self.assertEqual(dict(mm.candidates),
+                         {'dts': 0x4000_1000, 'svd': 0x4000_1400})
+        self.assertIsNone(ir.SourceMismatch(
+            'u', 'irq', {'svd': 1, 'alias': 2}).at)
+        hash(mm)
+        self.assertEqual(pickle.loads(pickle.dumps(mm)), mm)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            mm.target = 'x'  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            mm.candidates['dts'] = 0  # type: ignore[index]
+        bad = ({'dts': 1}, {}, {'dts': 1, 'override': 2},
+               {'dts': 1, 'newest': 2})
+        for c in bad:
+            with self.subTest(c=c), \
+                    self.assertRaises(ir.ImportMismatchError) as cm:
+                ir.SourceMismatch('uart0', 'base', c, at='loc')
+            self.assertEqual(cm.exception.at, 'loc')
+        with self.assertRaises(ir.SchemaError):
+            ir.SourceMismatch('uart0', 'base', [('dts', 1)])
 
     def test_diagnostic(self):
         diag = ir.Diagnostic('warning', 'unmapped-register', 'usart2.CR4',

@@ -39,6 +39,10 @@ dots (``CH[0].CFG``); a bare name is accepted when it is unique in the
 block.  Every reading of the target is tried; one that matches no
 element, or more than one, is `OverrideError`.  Report paths are
 canonical: ``node``, ``node.registers.REG``, ``node.REG.FIELD``.
+A hook is named ``node#HOOK`` (a hook in ``node``'s ``hooks``) or
+``#HOOK`` (a machine-level hook), ``HOOK`` its ``Hook.id``; that is
+also its report path.  A hook path is a target of ``delete`` only
+(``add`` targets the owning device, below).
 
 - ``replace``: ``value`` is an element of the target's type
   (`DeviceNode`, `Register`, `Field`).  It may rename the element
@@ -51,15 +55,32 @@ canonical: ``node``, ``node.registers.REG``, ``node.REG.FIELD``.
   field's ``access``.  An identity attribute (``id``, ``name``,
   ``cluster_path``, ``array_index``) or any other key is
   `OverrideError`.
-- ``delete``: removes an existing element; a missing one is
-  `OverrideError`.  It does not cascade: links and hooks that named the
-  element are left for the validation pass to report.
+- ``delete``: removes an existing element: a device, register or field,
+  or a hook (``node#HOOK``, ``#HOOK``; ``qemu:D40`` option B).  A
+  missing element, a hook path whose device or hook does not exist, and
+  one that names several hooks (an IR that repeats a hook id in one
+  owner) are `OverrideError`.  Deleting a device, register or field
+  cascades to the hooks only (D40 B): every hook of the machine or of
+  any device whose target, resolved before the delete, is the deleted
+  element or lies inside it - and, for a device, every hook the device
+  owns - is deleted with it (a hook whose target is ambiguous is
+  deleted when any of its readings is affected, so that no hook
+  silently binds to another element afterwards).  Each such hook gets
+  its own `MergeEntry` (``op`` ``delete``, ``kind`` ``hook``, its hook
+  path, ``cascade`` the canonical path of the deleted element), right
+  after the entry of the delete, in a fixed order: machine-level hooks
+  first in tuple order, then the devices' hooks in device and tuple
+  order.  Nothing else cascades: IRQ links, clock and bus references,
+  controllers and memory mappings (``alias_of``, containers) that name
+  the deleted element are left dangling for the validation pass to
+  report.  A ``replace`` cascades nothing either (a device ``replace``
+  drops the device's hooks with the old value, as before).
 - ``add``: ``value`` is a `DeviceNode` (target its id), a `Register`
   (``node.REG``), a `Field` (``node.REG.NAME``) or a `Hook` attached to
   a device (target the device id; the hook's own target must lie inside
-  it).  An existing name is `OverrideError`.  A hook element cannot
-  itself be replaced or deleted by an override in v0 (a device
-  ``replace`` or ``delete`` still drops the device's hooks with it).
+  it).  An existing name is `OverrideError`.  A hook cannot be replaced
+  or merged by an override, nor added at machine level, in v0: a device
+  hook is changed by a delete and an add.
 
 Every changed or added element gets the override's ``provenance``,
 including the fields and MMIO mappings a merge brings in and every
@@ -98,7 +119,9 @@ mismatch, or names a source the mismatch does not have, is
 `OverrideError`.  The chosen values are returned in
 ``MergeReport.selections`` for the importer to build the IR with;
 selections do not edit the IR themselves.  `SourceMismatch` and
-`SourceSelection` live here, not in `pyqemu.ir` (open for the user).
+`SourceSelection` are IR value types of `pyqemu.ir` (section 2.5,
+``qemu:D40`` option B); this module re-exports the same classes for
+its existing importers.
 
 Hooks
 =====
@@ -140,15 +163,30 @@ clear after a read of their lane, and ``WO`` bits read as 0.  A
 field's bits follow the field's own access and actions (the SVD
 importer cascades them); the register's apply only to the bits no field
 covers.  Any other access (``write_once``, ``rw_once``) or action is
-not modelled: building the dispatcher raises `RegisterSchemaError`
-(``at`` the register or field path) unless a ``replace`` hook covers
-those bits - a register-level one the whole register, a field one its
-field - or an override changes the rule.  An access must lie inside
-one register; anything else is not a fault (D3): it reads 0, ignores
-the write and returns a ``REG-UNCOVERED`` warning.  Registers may be
-given in any order; overlapping ones are `RegisterConflictError`.
-Open for the user: one non-native rule fails the whole block; the
-alternative is a per-register diagnostic that leaves the rest usable.
+not modelled unless a ``replace`` hook covers those bits - a
+register-level one the whole register, a field one its field - or an
+override changes the rule.  Per ``qemu:D40`` option B this is a
+per-register diagnostic, not a whole-block error: each field, and the
+bits of a register no field covers, with such a rule gets one
+``warning`` `Diagnostic` with code ``REG-UNMODELLED`` (``at`` the field
+path ``node.REG.FIELD`` or the register path ``node.registers.REG``,
+the message naming every rule it lacks), and its register is
+*unmodelled*.  The register is the unit of the fallback, because the C
+register block (U257) applies its masks per register: an unmodelled
+register is left out of `register_masks` (so the C block treats it as
+the D3/OC2 uncovered case), and the dispatcher answers an access to it
+as the C block does - it reads 0, ignores the write, returns
+``MEMTX_OK`` and an ``REG-UNMODELLED`` warning at the register path,
+stores nothing and runs none of its hooks; each runtime hook on it gets
+a ``REG-HOOK-UNBOUND`` warning (``at`` the hook's target path) and is
+not imported.  Every other register keeps its default behaviour and its
+hooks.  ``RegisterDispatcher.diagnostics`` and `register_rules` list
+the diagnostics in register offset order (fields in declaration order,
+then the uncovered bits), hook diagnostics last in binding order.  An
+access must lie inside one register; anything else is not a fault
+(D3): it reads 0, ignores the write and returns a ``REG-UNCOVERED``
+warning.  Registers may be given in any order; overlapping ones are
+`RegisterConflictError`, which still fails the whole block.
 
 On an access to a register the hooks run in this order, register hooks
 before field hooks, and in declaration order within each:
@@ -194,29 +232,32 @@ import importlib
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from .ir import (
     Access, ClockRef, Diagnostic, DeviceNode, DuplicateNameError, Field,
     FrozenMap, FrozenValue, Hook, ImportMismatchError, IRQInput, IRQOutput,
     MachineIR, MMIOMapping, Override, OverrideError, Provenance, ReadAction,
-    Register, RegisterBlock, RegisterConflictError, RegisterSchemaError,
-    UnknownReferenceError, UnsupportedHookError, WriteAction,
+    Register, RegisterBlock, RegisterConflictError, SourceMismatch,
+    SourceSelection, UnknownReferenceError, UnsupportedHookError,
+    WriteAction,
 )
 from .peripheral import (
     MEMTX_ACCESS_ERROR, MEMTX_ERROR, MEMTX_OK, PeripheralAccessError,
 )
 
 __all__ = (
-    'SourceSelection', 'SourceMismatch', 'Selection', 'MergeEntry',
-    'MergeReport', 'OverrideResult', 'apply_overrides',
+    # re-exported from pyqemu.ir (D40 B): the same classes
+    'SourceSelection', 'SourceMismatch',
+    'Selection', 'MergeEntry', 'MergeReport', 'OverrideResult',
+    'apply_overrides',
     'HookBinding', 'validate_hooks', 'import_callable',
     'HookContext', 'HookFailure', 'AccessResult', 'RegisterDispatcher',
-    'RegisterMasks', 'register_masks', 'replace_keys',
+    'RegisterMasks', 'RegisterRules', 'register_masks', 'register_rules',
+    'replace_keys', 'unbound_hooks',
 )
 
 _OPS = ('replace', 'merge', 'delete', 'add')
-_SOURCES = ('dts', 'svd', 'alias', 'override')
 _PHASES = ('construct', 'runtime')
 _MODES = ('replace', 'merge', 'before', 'after', 'observe')
 _RUNTIME_MODES = ('replace', 'before', 'after', 'observe')
@@ -238,53 +279,7 @@ _CALLABLE = re.compile(r'[A-Za-z_]\w*(\.[A-Za-z_]\w*)*'
                        r':[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$')
 
 
-# Value types
-
-@dataclass(frozen=True)
-class SourceSelection(FrozenValue):
-    """
-    The ``value`` of an override that resolves a `SourceMismatch`.
-
-    ``source`` names the winning source; ``value`` is required for, and
-    only allowed with, ``source="override"``.
-    """
-
-    attribute: str
-    source: Literal['dts', 'svd', 'alias', 'override']
-    value: Any = None
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.source not in _SOURCES:
-            raise OverrideError(f'source selection needs an explicit source '
-                                f'{_SOURCES}, got {self.source!r}')
-        if (self.value is not None) != (self.source == 'override'):
-            raise OverrideError('a source selection carries a value only '
-                                'for source="override"')
-        object.__setattr__(self, 'value', _freeze_value(self.value))
-
-
-@dataclass(frozen=True)
-class SourceMismatch(FrozenValue):
-    """
-    An importer's irreconcilable disagreement on ``target``.``attribute``.
-
-    ``candidates`` maps ``dts``/``svd``/``alias`` to that source's value.
-    """
-
-    target: str
-    attribute: str
-    candidates: Mapping[str, Any]
-    at: str | None = None
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        bad = [k for k in self.candidates if k not in _SOURCES[:3]]
-        if bad or len(self.candidates) < 2:
-            raise ImportMismatchError(
-                f'a mismatch needs two or more candidates among '
-                f'{_SOURCES[:3]}, got {sorted(self.candidates)}', at=self.at)
-
+# Value types (`SourceSelection` and `SourceMismatch` are in pyqemu.ir)
 
 @dataclass(frozen=True)
 class Selection(FrozenValue):
@@ -307,10 +302,16 @@ class MergeEntry(FrozenValue):
     before the operation (None for ``add``), ``prior_source`` and
     ``prior_provenance`` its provenance (None when it had none);
     the provenance falls back to the nearest enclosing element's when
-    the element records none (an imported field); ``result`` the
-    element after it (None for ``delete``).  ``keys``
-    are the merged attributes.  ``superseded`` is True when a later
-    entry changed the same path (last wins).
+    the element records none (an imported field, a hook: its owning
+    device's); ``result`` the element after it (None for ``delete``).
+    ``keys`` are the merged attributes.  ``superseded`` is True when a
+    later entry of the same ``kind`` changed the same path (last wins;
+    a ``selection`` path ``node#attribute`` and a hook path
+    ``node#HOOK`` share a form and are told apart by ``kind``).  ``cascade`` is
+    None for the element an override names, and for a hook deleted by
+    the cascade of a ``delete`` (D40 B) the canonical path of the
+    deleted device, register or field; such an entry shares the
+    ``index``, ``target``, ``reason`` and ``provenance`` of its delete.
     """
 
     index: int
@@ -326,6 +327,7 @@ class MergeEntry(FrozenValue):
     reason: str
     provenance: Provenance
     superseded: bool = False
+    cascade: str | None = None
 
 
 @dataclass(frozen=True)
@@ -346,10 +348,6 @@ class OverrideResult(FrozenValue):
 
     machine: MachineIR
     report: MergeReport
-
-
-def _freeze_value(value: Any) -> Any:
-    return FrozenMap({'v': value})['v']
 
 
 # Target resolution
@@ -730,9 +728,125 @@ def _add(devices: list, machine_hooks: tuple, o: Override,
                         f'got {type(v).__name__}', at=at)
 
 
-def _apply_one(devices: list, machine_hooks: tuple, o: Override,
-               index: int, at: str) -> MergeEntry:
+def _hook_path(devices: list, owner: int | None, hook: Any) -> str:
+    """``node#HOOK`` for a hook of ``devices[owner]``, ``#HOOK`` else."""
+    dev = '' if owner is None else devices[owner].id
+    return f'{dev}#{getattr(hook, "id", "?")}'
+
+
+def _hook_origin(devices: list, owner: int | None,
+                 hook: Any) -> Provenance | None:
+    """A hook's provenance, else its owning device's (None: machine)."""
+    prov = getattr(hook, 'provenance', None)
+    if isinstance(prov, Provenance):
+        return prov
+    return None if owner is None else devices[owner].provenance
+
+
+def _all_hooks(machine_hooks: list, devices: list) -> list:
+    """
+    Every hook as (owner, position, hook), owner None for a machine
+    hook: machine hooks in tuple order, then each device's in device and
+    tuple order (the cascade order of the merge report).
+    """
+    out = [(None, k, h) for k, h in enumerate(machine_hooks)]
+    for i, d in enumerate(devices):
+        out += [(i, k, h) for k, h in enumerate(d.hooks)]
+    return out
+
+
+def _drop_hooks(machine_hooks: list, devices: list, victims: list) -> None:
+    """Remove the (owner, position, hook) ``victims`` in place."""
+    for owner in dict.fromkeys(v[0] for v in victims):
+        gone = {k for o, k, _ in victims if o == owner}
+        if owner is None:
+            machine_hooks[:] = [h for k, h in enumerate(machine_hooks)
+                                if k not in gone]
+        else:
+            dev = devices[owner]
+            devices[owner] = dataclasses.replace(dev, hooks=tuple(
+                h for k, h in enumerate(dev.hooks) if k not in gone))
+
+
+def _find_hook(devices: list, machine_hooks: list, target: str,
+               at: str) -> tuple:
+    """
+    The hook ``node#HOOK`` or ``#HOOK`` names, as (owner, position,
+    hook); `OverrideError` when it names none or several.
+    """
+    name, _, hid = target.partition('#')
+    if not hid:
+        raise OverrideError(f'hook path {target!r} has no hook id after '
+                            '"#"', at=at)
+    if name:
+        owners = [i for i, d in enumerate(devices) if d.id == name]
+        if not owners:
+            raise OverrideError(f'hook path {target!r} does not resolve: '
+                                f'no device {name!r}', at=at)
+        if len(owners) > 1:
+            raise OverrideError(f'hook path {target!r} is ambiguous: '
+                                f'{len(owners)} devices {name!r}', at=at)
+        owner, pool = owners[0], devices[owners[0]].hooks
+    else:
+        owner, pool = None, machine_hooks
+    hits = [k for k, h in enumerate(pool) if getattr(h, 'id', None) == hid]
+    if not hits:
+        raise OverrideError(f'hook path {target!r} does not resolve',
+                            at=at)
+    if len(hits) > 1:
+        raise OverrideError(f'hook path {target!r} is ambiguous: '
+                            f'{len(hits)} hooks {hid!r}', at=at)
+    return owner, hits[0], pool[hits[0]]
+
+
+def _inside(devices: list, loc: _Loc, target: Any) -> bool:
+    """
+    Whether the hook target ``target``, resolved now, names the element
+    at ``loc`` or one inside it (any reading of an ambiguous target).
+    """
+    if not isinstance(target, str):
+        return False
+    for x in _locate(devices, target):
+        if x.dev != loc.dev:
+            continue
+        if loc.kind == 'device':
+            return True
+        if x.kind == 'device' or x.reg != loc.reg:
+            continue
+        if loc.kind == 'register' or (x.kind == 'field' and
+                                      x.fld == loc.fld):
+            return True
+    return False
+
+
+def _entry(index: int, o: Override, path: str, kind: str, prior: Any,
+           prov: Provenance | None, result: Any, keys: tuple = (),
+           cascade: str | None = None) -> MergeEntry:
+    return MergeEntry(index=index, target=o.target, path=path, op=o.op,
+                      kind=kind, prior=prior,
+                      prior_source=prov.source if prov else None,
+                      prior_provenance=prov, result=result, keys=keys,
+                      reason=o.reason, provenance=o.provenance,
+                      cascade=cascade)
+
+
+def _apply_one(devices: list, machine_hooks: list, o: Override,
+               index: int, at: str) -> list:
+    """Apply one override; returns its `MergeEntry`s (module doc)."""
     keys = ()
+    cascaded = []
+    if o.op != 'add' and '#' in o.target:
+        if o.op != 'delete':
+            raise OverrideError(f'a hook ({o.target!r}) can only be deleted '
+                                'by an override (or added to its device)',
+                                at=at)
+        if o.value is not None:
+            raise OverrideError('delete takes no value', at=at)
+        owner, k, hook = _find_hook(devices, machine_hooks, o.target, at)
+        path = _hook_path(devices, owner, hook)
+        prov = _hook_origin(devices, owner, hook)
+        _drop_hooks(machine_hooks, devices, [(owner, k, hook)])
+        return [_entry(index, o, path, 'hook', hook, prov, None)]
     if o.op == 'add':
         kind, path, result = _add(devices, machine_hooks, o, at)
         prior = prov = None
@@ -745,6 +859,15 @@ def _apply_one(devices: list, machine_hooks: tuple, o: Override,
             if o.value is not None:
                 raise OverrideError('delete takes no value', at=at)
             result = None
+            victims = [
+                (w, k, h) for w, k, h in _all_hooks(machine_hooks, devices)
+                if (loc.kind == 'device' and w == loc.dev)
+                or _inside(devices, loc, getattr(h, 'target', None))]
+            cascaded = [_entry(index, o, _hook_path(devices, w, h), 'hook',
+                               h, _hook_origin(devices, w, h), None,
+                               cascade=path)
+                        for w, k, h in victims]
+            _drop_hooks(machine_hooks, devices, victims)
         elif o.op == 'replace':
             typ = _type_of(kind)
             if not isinstance(o.value, typ):
@@ -764,11 +887,8 @@ def _apply_one(devices: list, machine_hooks: tuple, o: Override,
         if result is not None and o.op == 'replace':
             path = _renamed(devices, loc, result)
         _store(devices, loc, result)
-    return MergeEntry(index=index, target=o.target, path=path, op=o.op,
-                      kind=kind, prior=prior,
-                      prior_source=prov.source if prov else None,
-                      prior_provenance=prov, result=result, keys=keys,
-                      reason=o.reason, provenance=o.provenance)
+    return [_entry(index, o, path, kind, prior, prov, result, keys)] + \
+        cascaded
 
 
 def _select(mismatches: tuple, selections: list) -> tuple:
@@ -846,21 +966,25 @@ def apply_overrides(machine: MachineIR, extra: tuple = (), *,
     entries = {}
     for n, sel in every:
         o = sel.override
-        entries[n] = MergeEntry(
+        entries[n] = [MergeEntry(
             index=n, target=o.target,
             path=f'{o.target}#{sel.mismatch.attribute}', op=o.op,
             kind='selection', prior=sel.mismatch.candidates,
             prior_source=None, prior_provenance=None, result=sel.value,
             keys=(sel.mismatch.attribute,), reason=o.reason,
-            provenance=o.provenance)
+            provenance=o.provenance)]
+    machine_hooks = list(machine.hooks)
     for n, o, at in plain:
-        entries[n] = _apply_one(devices, machine.hooks, o, n, at)
-    ordered = [entries[n] for n in sorted(entries)]
+        entries[n] = _apply_one(devices, machine_hooks, o, n, at)
+    ordered = [e for n in sorted(entries) for e in entries[n]]
     final = []
     for i, e in enumerate(ordered):
-        later = any(x.path == e.path for x in ordered[i + 1:])
+        # a hook path and a selection path share the "node#name" form
+        later = any((x.path, x.kind) == (e.path, e.kind)
+                    for x in ordered[i + 1:])
         final.append(dataclasses.replace(e, superseded=later))
-    out = dataclasses.replace(machine, devices=tuple(devices), overrides=())
+    out = dataclasses.replace(machine, devices=tuple(devices),
+                              hooks=tuple(machine_hooks), overrides=())
     return OverrideResult(out, MergeReport(
         tuple(final), tuple(winners)))
 
@@ -1061,11 +1185,14 @@ class _Reg:
     actions; the register's apply only to the bits no field covers.
     ``replaced`` holds the field names with a ``replace`` hook, and
     None for a register-level one: such bits do not use the default
-    path, so a non-native rule on them is allowed.
+    path, so a non-native rule on them is allowed.  ``diagnostics``
+    holds one ``REG-UNMODELLED`` `Diagnostic` per field (or uncovered
+    remainder) with a non-native rule no ``replace`` hook covers; the
+    register is unmodelled when there is any (D40 B, module doc).
     """
 
     __slots__ = ('reg', 'path', 'nbytes', 'wmask', 'ro', 'wo', 'w1c',
-                 'cor', 'hooks')
+                 'cor', 'hooks', 'diagnostics')
 
     def __init__(self, reg: Register, device: str, replaced: frozenset):
         qn = _qname(reg)
@@ -1082,36 +1209,49 @@ class _Reg:
         if self.wmask & ~covered:
             units.append((reg, self.wmask & ~covered, self.path))
         self.ro = self.wo = self.w1c = self.cor = 0
+        diags = []
         for el, m, at in units:
             if None in replaced or (el is not reg and el.name in replaced):
                 continue
+            bad = []
             if el.access not in _NATIVE_ACCESS:
-                raise RegisterSchemaError(
-                    f'{at}: access {el.access.value} needs a replace hook '
-                    'or an override (no Register API mask)', at=at)
+                bad.append(f'access {el.access.value}')
             if el.on_write not in _NATIVE_WRITE:
-                raise RegisterSchemaError(
-                    f'{at}: write action {el.on_write.value} needs a '
-                    'replace hook or an override', at=at)
+                bad.append(f'write action {el.on_write.value}')
             if el.on_read not in _NATIVE_READ:
-                raise RegisterSchemaError(
-                    f'{at}: read action {el.on_read.value} needs a replace '
-                    'hook or an override', at=at)
+                bad.append(f'read action {el.on_read.value}')
+            if bad:
+                what = 'bits' if el is reg else 'field'
+                diags.append(Diagnostic(
+                    'warning', 'REG-UNMODELLED', at,
+                    f'{at}: {", ".join(bad)} has no Register API mask and '
+                    f'no replace hook covers the {what}: register '
+                    f'{self.path} is not modelled (reads 0, writes '
+                    'ignored)'))
+                continue
             self.ro |= m if el.access == Access.RO else 0
             self.wo |= m if el.access == Access.WO else 0
             self.w1c |= m if el.on_write == WriteAction.W1C else 0
             self.cor |= m if el.on_read == ReadAction.CLEAR else 0
+        self.diagnostics = tuple(diags)
         self.hooks = None
+
+    @property
+    def modelled(self) -> bool:
+        """False when a non-native rule leaves the register unmodelled."""
+        return not self.diagnostics
 
 
 def _block_regs(blk: RegisterBlock, device: str,
                 replaced: frozenset = frozenset()) -> list:
     """
     The `_Reg` views of ``blk``'s registers, sorted by offset: overlap
-    is `RegisterConflictError`, a non-native rule not covered by a
-    ``replace`` hook (``replaced``: (register, field) keys) is
-    `RegisterSchemaError`.  The one rule set of `RegisterDispatcher`
-    and `register_masks` (the C register block, U257).
+    is `RegisterConflictError` (the whole block); a non-native rule not
+    covered by a ``replace`` hook (``replaced``: (register, field) keys)
+    leaves its register unmodelled with a ``REG-UNMODELLED`` diagnostic
+    (`_Reg.diagnostics`, D40 B).  The one rule set of
+    `RegisterDispatcher` and `register_rules` (the C register block,
+    U257).
     """
     regs = []
     end, prev = -1, None
@@ -1151,26 +1291,79 @@ class RegisterMasks(FrozenValue):
     cor: int
 
 
-def register_masks(block: RegisterBlock, device: str | None = None, *,
-                   replaced: frozenset = frozenset()
-                   ) -> tuple[RegisterMasks, ...]:
+@dataclass(frozen=True)
+class RegisterRules(FrozenValue):
     """
-    The `RegisterMasks` of every register of ``block`` (``device``
-    defaults to ``block.peripheral``), sorted by offset, by the rules of
-    `RegisterDispatcher`: `RegisterConflictError` for an overlap and
-    `RegisterSchemaError` for an access or action that has no Register
-    API mask (the whole block fails, as for the dispatcher).
-    ``replaced`` holds the (register, field) keys of the ``replace``
-    hooks (`replace_keys`, U266): their bits get no mask and may carry a
-    non-native rule, as in the dispatcher; empty without hooks.
+    The Register API view of a block (D40 B): ``masks``, the
+    `RegisterMasks` of its modelled registers sorted by offset, and
+    ``diagnostics``, one ``REG-UNMODELLED`` `Diagnostic` per field or
+    register remainder whose rule has no mask (in register offset
+    order); its register is left out of ``masks``.  ``unmodelled`` are
+    the canonical paths of those registers, in offset order.
+    """
+
+    masks: tuple[RegisterMasks, ...]
+    diagnostics: tuple[Diagnostic, ...] = ()
+    unmodelled: tuple[str, ...] = ()
+
+
+def register_rules(block: RegisterBlock, device: str | None = None, *,
+                   replaced: frozenset = frozenset()) -> RegisterRules:
+    """
+    The `RegisterRules` of ``block`` (``device`` defaults to
+    ``block.peripheral``) by the rules of `RegisterDispatcher`:
+    `RegisterConflictError` for an overlap (the whole block fails); a
+    register with an access or action that has no Register API mask is
+    left out of the masks with a per-register/field ``REG-UNMODELLED``
+    diagnostic, so the C block answers it as an uncovered access (D3,
+    OC2), exactly as the dispatcher does.  ``replaced`` holds the
+    (register, field) keys of the ``replace`` hooks (`replace_keys`,
+    U266): their bits get no mask and may carry a non-native rule, as
+    in the dispatcher; empty without hooks.
     """
     if not isinstance(block, RegisterBlock):
         raise TypeError('block must be a pyqemu.ir.RegisterBlock')
     dev = block.peripheral if device is None else device
-    return tuple(RegisterMasks(_qname(x.reg), x.path, x.reg.offset,
-                               x.reg.width, x.reg.reset & x.wmask, x.ro,
-                               x.wo, x.w1c, x.cor)
-                 for x in _block_regs(block, dev, replaced))
+    regs = _block_regs(block, dev, replaced)
+    return RegisterRules(
+        tuple(RegisterMasks(_qname(x.reg), x.path, x.reg.offset,
+                            x.reg.width, x.reg.reset & x.wmask, x.ro, x.wo,
+                            x.w1c, x.cor)
+              for x in regs if x.modelled),
+        tuple(d for x in regs for d in x.diagnostics),
+        tuple(x.path for x in regs if not x.modelled))
+
+
+def register_masks(block: RegisterBlock, device: str | None = None, *,
+                   replaced: frozenset = frozenset()
+                   ) -> tuple[RegisterMasks, ...]:
+    """
+    ``register_rules(block, device, replaced=replaced).masks``: the
+    `RegisterMasks` of the modelled registers only.  An unmodelled
+    register is left out without an error (D40 B); use `register_rules`
+    for its diagnostics.
+    """
+    return register_rules(block, device, replaced=replaced).masks
+
+
+def unbound_hooks(bindings, unmodelled) -> tuple[Diagnostic, ...]:
+    """
+    One ``REG-HOOK-UNBOUND`` warning per runtime register/field hook
+    among the `HookBinding`s ``bindings`` whose register path is in
+    ``unmodelled`` (`RegisterRules.unmodelled`), in binding order: the
+    hook is not bound and never runs (D40 B, module doc).
+    """
+    out = []
+    for b in bindings:
+        if b.hook.phase != 'runtime' or b.register is None:
+            continue
+        rpath = f'{b.device}.{_REGS}{b.register}'
+        if rpath in unmodelled:
+            out.append(Diagnostic(
+                'warning', 'REG-HOOK-UNBOUND', b.path,
+                f'{b.path}: {b.hook.mode} hook {b.hook.id!r} is not bound: '
+                f'register {rpath} is not modelled'))
+    return tuple(out)
 
 
 def _failure(hook: Hook, exc: BaseException) -> tuple:
@@ -1257,6 +1450,8 @@ class RegisterDispatcher:
 
     Built from a `MachineIR` (validated with `validate_hooks`) and a
     device id; ``resolver`` turns a callable path into a callable.
+    ``diagnostics`` are the construction diagnostics of the block
+    (``REG-UNMODELLED``, then ``REG-HOOK-UNBOUND``; D40 B, module doc).
     """
 
     def __init__(self, machine: MachineIR, device: str, *,
@@ -1273,9 +1468,15 @@ class RegisterDispatcher:
         self._big = blk.endian == 'big'
         self._regs = _block_regs(blk, device, replace_keys(bindings))
         by_name = {_qname(x.reg): x for x in self._regs}
+        unmodelled = frozenset(x.path for x in self._regs if not x.modelled)
+        self._diagnostics = tuple(
+            d for x in self._regs for d in x.diagnostics) + \
+            unbound_hooks(bindings, unmodelled)
         self._state = {}
         for b in bindings:
             entry = by_name[b.register]
+            if not entry.modelled:
+                continue
             if entry.hooks is None:
                 entry.hooks = {m: [] for m in _RUNTIME_MODES}
             fld = None
@@ -1302,12 +1503,21 @@ class RegisterDispatcher:
         validation metadata and not applied) and give every hook a
         fresh, empty ``state`` dict: hook state is model state.
         """
-        self._values = {x.path: x.reg.reset & x.wmask for x in self._regs}
+        self._values = {x.path: x.reg.reset & x.wmask for x in self._regs
+                        if x.modelled}
         for k in self._state:
             self._state[k] = {}
 
+    @property
+    def diagnostics(self) -> tuple[Diagnostic, ...]:
+        """The construction diagnostics (D40 B; empty: all modelled)."""
+        return self._diagnostics
+
     def peek(self, register: str) -> int:
-        """The stored value of the register named (qualified) ``register``."""
+        """
+        The stored value of the register named (qualified) ``register``;
+        `KeyError` for an unknown or unmodelled one (it stores nothing).
+        """
         return self._values[f'{self.device.id}.{_REGS}{register}']
 
     def hook_state(self, hook_id: str) -> dict:
@@ -1327,6 +1537,21 @@ class RegisterDispatcher:
             'warning', 'REG-UNCOVERED', f'{self.device.id}+{offset:#x}',
             f'{what} of {size} bytes at {offset:#x} hits no register'))
 
+    @staticmethod
+    def _unmodelled(x: _Reg, offset: int, size: int,
+                    write: bool) -> AccessResult:
+        """
+        An access to an unmodelled register (D40 B): the C block's
+        uncovered case - reads 0, the write is ignored, ``MEMTX_OK`` -
+        with a ``REG-UNMODELLED`` warning at the register path.
+        """
+        what = 'write' if write else 'read'
+        units = ', '.join(d.at for d in x.diagnostics)
+        return AccessResult(0, MEMTX_OK, diagnostic=Diagnostic(
+            'warning', 'REG-UNMODELLED', x.path,
+            f'{what} of {size} bytes at {offset:#x}: {x.path} is not '
+            f'modelled ({units}); reads 0, writes ignored'))
+
     def read(self, offset: int, size: int) -> AccessResult:
         """Read ``size`` bytes at block offset ``offset``."""
         return self._access(offset, size, None)
@@ -1345,6 +1570,8 @@ class RegisterDispatcher:
         x = self._find(offset, size)
         if x is None:
             return self._uncovered(offset, size, data is not None)
+        if not x.modelled:
+            return self._unmodelled(x, offset, size, data is not None)
         rel = offset - x.reg.offset
         shift = 8 * (x.nbytes - rel - size if self._big else rel)
         lane = _mask(8 * size, shift)
