@@ -644,6 +644,42 @@ hooked register block, and updates
 `.agents/knowledge/patterns/machine-definition-schema.md` sections
 2.5, 5 and 7; heavy roster and dual review.
 
+## D42 — U282/U284 review points: REG-UNMODELLED warning-only, error-class rule, clock_out meaning, IRQ link ids, `#` reservation
+Store: qemu:D42
+Signed: 2026-12-20, user
+Resolution: Option A for all five points (`qemu:U282`, `qemu:U284`).
+(`qemu:U282`)
+`REG-UNMODELLED` stays warning-only per D3 (warn-not-fault); `build(m)`
+must surface `RegBlockDescriptor.diagnostics` (return or attach,
+`qemu:U283`) and must not fail on them. (U284(1)) Keep the `qemu:U278`
+error-class split: override target/op/allowlist mistakes and
+anonymous-link/empty-id misuse are `OverrideError`; a value that
+produces invalid machine IR is `SchemaError`, even when it came from an
+override. (U284(2)) `DeviceNode.clock_out` maps the device's local
+output name to its QOM output clock name (the name passed to
+`Device.clock_out()`/`qdev_get_clock_out`); lowering resolves and
+validates it at construction with `dev.clock_out(value)`, and
+`ClockRef.output` names the local output resolved through this map,
+defaulting to the same string when no map entry exists. (U284(3))
+Importers assign deterministic stable ids to generated IRQ links
+(derived from the DTS source node path/label and line, unique, no
+ordering dependence); `IRQLink(id=None)` is transient raw-importer
+output only, the normalized definition rejects an anonymous link as
+`SchemaError`, and an anonymous link is not override-addressable
+(`add`/`replace` with no id stays `OverrideError`). (U284(4)) `#` is
+reserved and rejected in every element id, including device, register
+and field ids, so every element is addressable; importers sanitize any
+`#` at import and record provenance.
+On sign-off: `qemu:U24` records the settled rules and implements
+validation/construction (`qemu:U283` surfaces
+`RegBlockDescriptor.diagnostics`; U284(2) resolves/validates
+`clock_out`; U284(3) assigns importer IRQ-link ids; U284(4) validates
+`#` in device/register/field ids). The documentation update in
+`.agents/knowledge/patterns/machine-definition-schema.md` sections
+2.2, 2.3, 2.5, 2.7, 4.4, 7 and the findings list is done in this
+change. U24 also implements the remaining deferred alias rules
+(self-alias, `alias_of` cycles, an alias containing its own container).
+
 Format for a signed decision:
 
 ```

@@ -279,7 +279,8 @@ class DeviceNode:
 | `DeviceNode.props` | no | scalar values only for spawn serialization; type/name checked by the Device wrapper before realize (`high-level-api.md:153-191`) |
 | `mmio.region` | yes | non-negative int; must be < device MMIO count after realize; `size` matches the actual region |
 | `registers.peripheral` | yes | equals the owning `DeviceNode.id`; duplicate register names after expansion are `SchemaError` |
-| `clock_in/out`, `irq_out/irq_in` | no | every reference resolves; `impl=="python"` has no `irq_out` in v0 (U230 option B, `python-peripheral-api.md:10-12,448-456`) |
+| `clock_in`, `irq_out/irq_in` | no | every reference resolves; `impl=="python"` has no `irq_out` in v0 (U230 option B, `python-peripheral-api.md:10-12,448-456`) |
+| `DeviceNode.clock_out` | no | mapping from the device's local output name (key) to its QOM output clock name (value, the name passed to `Device.clock_out()`/`qdev_get_clock_out`; `high-level-api.md:283,308`; `include/hw/core/qdev-clock.h:59-66`). Lowering validates/resolves it at construction with `dev.clock_out(value)` (U24). A `ClockRef.output` names the local output, resolved through this map and defaulting to the same string when no map entry exists (parallels `IRQOutput(name, line)`; signed `qemu:D42`, U284(2)) |
 | `enabled` | no (true) | false nodes are skipped; an override cannot silently re-enable without an explicit override |
 
 `DeviceNode.mmio` is the construction mapping; `RegisterBlock.address_blocks`
@@ -322,7 +323,8 @@ class IRQRef:
 
 @dataclass(frozen=True)
 class IRQLink:
-    id: str | None
+    id: str | None                   # None only in transient raw importer output;
+                                     # normalized IR requires a unique stable id (qemu:D42)
     source: IRQRef                   # device output line
     target: IRQRef                   # controller or device input line
     provenance: Provenance | None = None
@@ -351,7 +353,10 @@ resolving `source`, `period_mul >= 0`, `period_div > 0` (`clock_set_mul_div`
 asserts a nonzero divider, `hw/core/clock.c:144-146`; the multiplier is
 applied to the period, `include/hw/core/clock.h:347-371`), and no cycle.
 `ClockRef` sets exactly one of `clock` or `device`; a device form
-requires `output`. Clock wiring maps to `m.clock`/`Device.clock_in().connect`
+requires `output`, which names the providing device's local output and
+resolves through its `DeviceNode.clock_out` map, defaulting to the same
+string when no map entry exists (parallels `IRQOutput(name, line)`; signed
+`qemu:D42`, U284(2)). Clock wiring maps to `m.clock`/`Device.clock_in().connect`
 (`pyqemu/board.py:612-683,1462-1478`) and is qdev's clock tree only.
 
 Interrupt rules: every `IRQLink` source and target resolves to a device
@@ -567,10 +572,15 @@ docstring):
   `controller` or `irq_link`. Machine `props`, `firmware`, `ports`,
   `hooks` (except a machine hook `delete`) and a device's `enabled`
   are not targets.
-- **Anonymous IRQ links.** An `IRQLink` with `id=None` has no path: no
-  target names it, and an `add` or `replace` whose link has no id is
-  `OverrideError`. An anonymous imported link is changed at its source,
-  or through the devices' `irq_out`/`irq_in` merge.
+- **Anonymous IRQ links.** An `IRQLink` with `id=None` is transient
+  raw-importer output only. Importers assign deterministic stable ids to
+  generated links, derived from the DTS source node path/label and line,
+  unique and with no ordering dependence; the normalized definition
+  rejects an anonymous link as `SchemaError` (signed `qemu:D42`,
+  U284(3)). An anonymous link is not override-addressable: an `add` or
+  `replace` whose link has no id stays `OverrideError` (as implemented by
+  `qemu:U278`), and a link is changed by its stable id, in its DTS
+  source, or through the devices' `irq_out`/`irq_in` merge.
 - **No precedence between namespaces.** Every reading of a target
   (device, register, field, machine element) is tried, as for
   registers; a target with two readings (a device `clocks` with a
@@ -583,11 +593,15 @@ docstring):
   `bus_address` (plain values; None means the system bus or no
   address) are device `merge` keys, or part of a device `replace`/
   `add`; there is no sub-target (`#` stays the hook separator).
-- **`#` is reserved.** A machine-level element an `add`/`replace`/
-  `merge` produces with `#` in its id is `SchemaError` (no target could
-  name it: a non-`add` target with `#` is a hook path). Device ids are
-  not checked for `#` (a pre-existing limit, as before U278: such a
-  device is addable but not targetable afterwards); left to U24.
+- **`#` is reserved.** `#` is rejected in every element id — device,
+  register, field and machine-level ids — so every element is
+  addressable; importers sanitize any `#` at import and record
+  provenance (signed `qemu:D42`, U284(4)). A machine-level element an
+  `add`/`replace`/`merge` produces with `#` in its id is `SchemaError`
+  (no target could name it: a non-`add` target with `#` is a hook path).
+  The schema rule is settled; `qemu:U24` implements the validation for
+  device, register and field ids (the `qemu:U278` override check enforces
+  it only for machine-level ids).
 - **Operations.** `replace` (an element of the section's type, which
   may rename it unless the new id exists in the section), `merge`,
   `delete` (no cascade: no hook targets a machine element, and
@@ -614,11 +628,18 @@ docstring):
   `superseded` by path and kind, `cascade=None`).
 - **Errors.** Override shape, unresolved/ambiguous target, wrong element
   type, identity or non-allowlisted key, duplicate add, missing delete,
-  anonymous link or empty id on `add`: `OverrideError`. The value of
+  anonymous link or empty id on `add`: `OverrideError`. The error class
+  follows what is wrong, not where it was caught (signed `qemu:D42`,
+  U284(1); implemented by `qemu:U278`): override target/op/allowlist
+  mistakes and anonymous-link or empty-id misuse are `OverrideError`; a
+  value that produces invalid machine IR is `SchemaError`, even when it
+  came from an override (bad values of the OC8 keys stay `OverrideError`,
+  those of the D38 targets are `SchemaError`). The value of
   every machine element an
   `add`/`replace`/`merge` produces, and the wiring of a device an
   `add`/`replace`/wiring merge produces, is checked at once against the
-  rules of sections 2.2/2.3 (no `#` in a machine-level id; memory
+  rules of sections 2.2/2.3 (no `#` in a machine-level id at this check —
+  the schema rule bans `#` in every element id, section above; memory
   `kind`, `base >= 0`, `size > 0`, no uint64 wrap, int `priority`,
   `container` None or an id, `owner` None in v0, `alias_of` iff
   `alias` (then an id), `alias_offset >= 0`, bool `read_only`; clock
@@ -627,7 +648,8 @@ docstring):
   without `hz`, `period_mul >= 0`, `period_div > 0`; `sysbus` without
   and other buses with a provider; `num_lines > 0`, names in
   `line_names`; `IRQRef` device id, line `>= 0` or a name,
-  `irq`/`gpio`; `clock_out` names to names, `bus` an id or None,
+  `irq`/`gpio`; `clock_out` local output names to QOM output clock names
+  (section 2.2), `bus` an id or None,
   `bus_address` None or uint64): a violation is `SchemaError`. After
   the last override, the references of each such element that still
   exists are resolved against the final machine (so the order of the
@@ -651,8 +673,12 @@ docstring):
   references (`clock_in`, `mmio.container`), line numbers against a
   controller's `num_lines` or a device's outputs, the 4 KiB RAM/ROM
   alignment (the board helpers check it), container fit, overlaps,
-  duplicate ids, and the meaning of a `clock_out` value (the schema
-  types it `Mapping[str, str]` but does not say what the value names).
+  duplicate ids; the rejection of an anonymous `IRQLink` (section above;
+  importers must assign stable ids); the `#` check for device, register
+  and field ids (importers sanitize at import); and the resolution of
+  `DeviceNode.clock_out` values (defined in section 2.2; resolved with
+  `dev.clock_out(value)` at construction). These rules are signed in
+  `qemu:D42`; `qemu:U24` implements the validation.
 - **`RegisterSchemaError`.** No D38 target carries a register block, so
   none raises it: a wiring merge leaves `registers` untouched and
   unvalidated, and a bad block (for example a 12-bit register) is still
@@ -827,7 +853,7 @@ silent defaults:
 | unresolved device/bus/clock/IRQ/register/alias reference | `UnknownReferenceError` |
 | overlapping memory/MMIO mapping or register byte range at equal priority | `AddressOverlapError` / `RegisterConflictError` |
 | unknown `compatible`, unresolved alias, ambiguous alias match | `AliasLookupError` |
-| bad `Override` target/op, merge conflict, duplicate add, invalid delete | `OverrideError` |
+| bad `Override` target/op, merge conflict, duplicate add, invalid delete, anonymous-link or empty-id misuse | `OverrideError` |
 | DTS/SVD/alias base, size, IRQ or name mismatch | `ImportMismatchError` |
 | malformed/unsupported SVD structure or semantic feature | `SvdSchemaError` / `UnsupportedSvdFeature` |
 | malformed DTS input, `cpp`/`dtc` failure or invalid FDT | `DtsCompileError` |
@@ -836,14 +862,24 @@ silent defaults:
 | runtime hook on an `unimp`/unsupported target, Python `irq_out` in v0 | `UnsupportedHookError` |
 | missing resolved reset/reset_mask or illegal field/action combination | `RegisterSchemaError` (an access/action with no Register API mask is a per-register `REG-UNMODELLED` diagnostic instead, `qemu:D40` B, section 2.5) |
 
+Error-class rule (signed `qemu:D42`, U284(1); implemented by
+`qemu:U278` for overrides): the class follows what is wrong, not where
+it was caught. An override's bad target, operation or allowlist key, and
+anonymous-link or empty-id misuse, are `OverrideError`; a value that
+produces invalid machine IR is `SchemaError`, even when it came from an
+override (bad values of the OC8 keys stay `OverrideError`, those of the
+D38 targets are `SchemaError`).
+
 `Diagnostic(severity, code, at, message)` records warnings and errors with
 a locator (DTS path/label, SVD XML path or override locator). Warnings
 do not change guest-visible state; anything that would change it is an
-error unless an explicit override supplies the value (exception: the D3
-warn-not-fault fallback of section 4.4 — an uncovered or unmodelled
-register reads 0 and ignores writes, which a `REG-UNMODELLED` warning
-reports, section 2.5; whether `build(m)` should fail on it is open,
-section 7). Construction-time
+error unless an explicit override supplies the value. The D3
+warn-not-fault fallback of section 4.4 is an explicit exception: an
+uncovered or unmodelled register reads 0 and ignores writes, reported as
+a `REG-UNMODELLED` warning (section 2.5), and it does not fail
+construction. `build(m)` must surface `RegBlockDescriptor.diagnostics`
+(return or attach, `qemu:U283`) and must not fail on them (signed
+`qemu:D42`, U282; section 7). Construction-time
 failures follow the existing high-level error model: a `build(m)` error
 becomes `ConstructionError`, and a realize failure is `RealizeError`/D26
 (`high-level-api.md:240-291,451-478`). No path calls `error_fatal` or
@@ -1159,6 +1195,11 @@ suppressed/total counts, and engages only when the rate is too high.
 The original format string must survive the error/exception object path
 (or be walkable through the original error chain); suppression state is
 per-machine/per-device (D1), never a new mutable global.
+
+Settled (`qemu:D42`, U282): `REG-UNMODELLED` stays warning-only.
+`build(m)` must surface `RegBlockDescriptor.diagnostics` (return or
+attach, `qemu:U283`) and must not fail on them; the C block continues to
+warn on access through the OC2 sink.
 
 ### 4.5 Python hooks and the D18 runtime boundary
 
@@ -2699,10 +2740,12 @@ in section 5). Pure Python; no C change.
   wide, size check on masks only, unfrozen selection value, no
   provenance fallback, a copied re-export, hook replace accepted,
   value on hook delete) each fail at least one test.
-- **Open.** `Machine.add_register_block` does not report the
-  descriptor's diagnostics (U24); the severity is `warning` per D3
-  (the section 2.7 exception for the D3 fallback). Whether `build(m)`
-  should fail on `REG-UNMODELLED` is left to U24/the user.
+- **Settled by `qemu:D42` (`qemu:U282`); implementation remains in
+  `qemu:U24`/`qemu:U283`.** `Machine.add_register_block` does not report
+  the descriptor's diagnostics yet. `REG-UNMODELLED` stays warning-only
+  per D3 (the section 2.7 exception for the D3 fallback); `build(m)`
+  must surface `RegBlockDescriptor.diagnostics` (return or attach,
+  `qemu:U283`) and must not fail on them.
 
 ### U278 D38 B implementation (2026-12-20)
 
@@ -2729,11 +2772,21 @@ Pure Python; no C change and no IR type change.
   later), the `#` reservation in machine-level ids, the `RegisterSchemaError` path through
   `pyqemu.regblock.descriptor`, interaction with device/register/hook
   overrides and supersession, immutability. Existing tests unchanged.
-- **Open for `qemu:U24`/the user.** The meaning of a `clock_out` value
-  is undefined in section 2.2; anonymous IRQ links have no override
-  path (an index or content address was not added); bad values of the
-  OC8 keys stay `OverrideError` while those of the D38 targets are
-  `SchemaError`.
+- **Settled by `qemu:D42` (`qemu:U284`); implementation remains in
+  `qemu:U24`.**
+  The error-class split in the implementation stands: override
+  target/op/allowlist mistakes and anonymous-link/empty-id misuse are
+  `OverrideError`; a value that produces invalid machine IR is
+  `SchemaError`, even from an override (U284(1)). `DeviceNode.clock_out`
+  value semantics are defined in section 2.2; U24 resolves and validates
+  them at construction with `dev.clock_out(value)` (U284(2)). Importers
+  assign deterministic stable ids to generated IRQ links; the normalized
+  definition rejects an anonymous link (`SchemaError`), and an anonymous
+  link stays override-refused (`OverrideError`) (U284(3)). `#` is
+  reserved and rejected in every element id, including device, register
+  and field ids; U24 implements that validation (U284(4)). The deferred
+  alias rules (self-alias, `alias_of` cycles, an alias containing its
+  own container) remain for U24.
 
 ## Pitfalls
 
@@ -2843,18 +2896,27 @@ Pure Python; no C change and no IR type change.
   implementation"), `qemu:D39` option A (no code change) and
   `qemu:D40` option B (work order `qemu:U279`, implemented: section 7,
   "U279 D40 B implementation"); U266 settles none of them.
-- **Open from U279** (for `qemu:U24`): `Machine.add_register_block`
-  does not surface `RegBlockDescriptor.diagnostics` yet (the C block
-  still warns on every access to an unmodelled register through the
-  OC2 sink); whether `build(m)` reports or fails on them is U24's.
-- **Open from U278** (for `qemu:U24`/the user): the error class split
-  (bad values of the OC8 keys stay `OverrideError`, those of the D38
-  targets are `SchemaError`); the undefined meaning of a `clock_out`
-  value (section 2.2); anonymous IRQ links have no override path (no
-  index, content address or stable id); the deferred alias rules
-  (self-alias, `alias_of` cycles, an alias containing its own
-  container); and the `#` reservation (machine-level ids refuse it,
-  device ids are not checked).
+- **Settled from U279 by `qemu:D42` (`qemu:U282`); for
+  `qemu:U24`/`qemu:U283`**:
+  `REG-UNMODELLED` stays warning-only per D3; `build(m)` must surface
+  `RegBlockDescriptor.diagnostics` (return or attach, `qemu:U283`) and
+  must not fail on them. `Machine.add_register_block` does not surface
+  them yet (the C block still warns on access through the OC2 sink).
+- **Settled from U278 by `qemu:D42` (`qemu:U284`); for `qemu:U24`**: the
+  error-class split stands (class follows what is wrong, not where it
+  was caught: override target/op/allowlist and anonymous-link/empty-id
+  mistakes are `OverrideError`; an override value that produces invalid
+  machine IR is `SchemaError`, bad values of the OC8 keys stay
+  `OverrideError` while those of the D38 targets are `SchemaError`);
+  `DeviceNode.clock_out` value semantics are defined in section 2.2 and
+  resolved at construction with `dev.clock_out(value)`; importers assign
+  deterministic stable ids to generated IRQ links and the normalized
+  definition rejects an anonymous link (`SchemaError`, not
+  override-addressable); `#` is rejected in every element id, including
+  device, register and field ids (importers sanitize at import); and the
+  deferred alias rules (self-alias, `alias_of` cycles, an alias
+  containing its own container) remain. U24 implements the
+  validation/construction for these.
 
 ## References
 
