@@ -140,8 +140,11 @@ sysbus device's MMIO region into a container named by its canonical QOM
 path.  _board_add_region() (U256) creates the machine's RAM, ROM,
 container and alias regions; an alias of a device's region holds a
 reference on the device, which _board_alias_holding() reports (U268).
-_address_space_write_rom() (tests) writes ROM as QEMU's loaders do.
-All need the BQL and a created machine.
+_board_unmap_region() takes such a region out of its container and
+_board_remove_region() destroys an alias or a container of them,
+releasing the alias's reference (U270).  address_space_write_rom()
+writes ROM as QEMU's loaders do.  All need the BQL and a created
+machine.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -240,6 +243,10 @@ cdef extern from "pyqemu-board.h":
                                            qom.Object *obj)
     c_bool pyqemu_board_alias_release(MachineState *ms,
                                       memory.MemoryRegion *alias)
+    c_bool pyqemu_board_unmap_region(MachineState *ms,
+                                     memory.MemoryRegion *mr, Error **errp)
+    c_bool pyqemu_board_remove_region(MachineState *ms,
+                                      memory.MemoryRegion *mr, Error **errp)
 
 # The pyqemu-peripheral device type and its MemoryRegion bridge (U27),
 # from the shared core (pyqemu-peripheral.c).  hwaddr and MemTxResult
@@ -1843,7 +1850,8 @@ def memory_region_info(str path):
     (None if it is not mapped), and whether it lives as long as the
     machine ("machine_lifetime": the system memory, the machine's main
     RAM or a region the machine owns, which may contain other regions;
-    a device's region may not, U268).
+    a device's region may not, U268), and whether a mapped alias shows
+    it ("aliased", mr->mapped_via_alias; U270).
     """
     _check_bql('memory_region_info()')
     cdef memory.MemoryRegion *mr = _region(path)
@@ -1861,6 +1869,7 @@ def memory_region_info(str path):
         'container': (None if mr.container == NULL
                       else _region_path(mr.container)),
         'machine_lifetime': pyqemu_board_machine_lifetime(mr),
+        'aliased': mr.mapped_via_alias != 0,
     }
 
 
@@ -2051,23 +2060,58 @@ def _board_alias_holding(ObjectHandle machine not None,
 
 def _board_alias_release(ObjectHandle machine not None, str alias):
     """
-    Tests only, until an alias can be removed (U270): drop the reference
-    that the alias at the canonical QOM path alias, made by
-    _board_add_region(), holds for its target
+    Tests only: drop the reference that the alias at the canonical QOM
+    path alias, made by _board_add_region(), holds for its target
     (pyqemu_board_alias_release()); whether it held one.  The alias
     stays mapped: the caller keeps its target alive otherwise.
+    _board_remove_region() releases it as part of the removal (U270).
     """
     _check_machine('_board_alias_release()')
     return pyqemu_board_alias_release(_get_board(machine), _region(alias))
 
 
-def _address_space_write_rom(uint64_t addr, data):
+def _board_unmap_region(ObjectHandle machine not None, str path):
     """
-    Tests only: address_space_write_rom() of the bytes-like data at addr
-    in the system address space, which writes ROM as QEMU's loaders do;
-    the MemTxResult.
+    Take the region at the canonical QOM path path, made by
+    _board_add_region() on the pyqemu-board machine, out of its
+    container (pyqemu_board_unmap_region(), U270); it stays the
+    machine's and its path resolves.  QEMUError for another region, one
+    that is not mapped or the target of a mapped alias.
     """
-    _check_machine('_address_space_write_rom()')
+    _check_machine('_board_unmap_region()')
+    cdef Error *err = NULL
+    if not pyqemu_board_unmap_region(_get_board(machine), _region(path),
+                                     &err):
+        _raise_error(err)
+
+
+def _board_remove_region(ObjectHandle machine not None, str path):
+    """
+    Destroy the alias or container at the canonical QOM path path, made
+    by _board_add_region() on the pyqemu-board machine: unmap it,
+    release the reference an alias holds on its target's owner, unparent
+    and free it (pyqemu_board_remove_region(), U270); path no longer
+    resolves.  QEMUError, changing nothing, for RAM or ROM, another
+    region than the machine's, a container with subregions, the target
+    of an alias, or a region something else references.
+    """
+    _check_machine('_board_remove_region()')
+    cdef Error *err = NULL
+    if not pyqemu_board_remove_region(_get_board(machine), _region(path),
+                                      &err):
+        _raise_error(err)
+
+
+def address_space_write_rom(uint64_t addr, data):
+    """
+    Write the bytes-like data at addr in the system address space
+    (unspecified attributes) with address_space_write_rom(), QEMU's
+    loader path: it writes RAM and ROM alike (the guest's read-only
+    check of ROM does not apply) and silently skips the bytes that land
+    on a region that is not RAM or ROM (MMIO, unassigned).  The
+    MemTxResult, which is always MEMTX_OK (0) in QEMU today.
+    """
+    _check_machine('address_space_write_rom()')
     if isinstance(data, (int, str)):
         raise TypeError('data must be bytes-like')
     cdef bytes b = bytes(data)

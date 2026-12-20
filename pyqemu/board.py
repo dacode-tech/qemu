@@ -432,7 +432,9 @@ class Region(_Wrapper):
     A MemoryRegion, named by its canonical QOM path.  The wrapper holds a
     reference on the region's owner (memory_region_ref()), which keeps
     the region alive; a region without owner (the system memory) is
-    never freed and holds none.  RAM is never unmapped or freed.
+    never freed and holds none.  RAM and ROM are never freed; a region
+    the machine created may be taken out of its container (`unmap`),
+    and an alias or container of it destroyed (`remove`, U270).
     """
 
     def __init__(self, machine: 'Machine', path: str):
@@ -481,7 +483,12 @@ class Region(_Wrapper):
 
     @property
     def readonly(self) -> bool:
-        """Whether the guest cannot write the region (ROM)."""
+        """
+        The region's own readonly flag (mr->readonly): True for a ROM.
+        It is not what the guest sees through an alias: an alias of a
+        ROM reports its own flag (False), while a guest write through it
+        still reaches the ROM and fails.
+        """
         return self._info()['readonly']
 
     @property
@@ -509,6 +516,70 @@ class Region(_Wrapper):
         """The address in its container, None if it is not mapped."""
         info = self._info()
         return None if info['container'] is None else info['addr']
+
+    def _check_change(self, what: str) -> Dict[str, Any]:
+        """
+        unmap()'s and remove()'s common checks, as for `MMIO.map`: the
+        machine's thread, in its construction hook or ready (RuntimeError
+        otherwise), an open wrapper (ValueError) and a region that no
+        mapped alias shows (ValueError); the region's info.
+        """
+        m = self._machine
+        m._check_thread(what)
+        if m._phase not in ('hook', 'ready'):
+            raise RuntimeError(f'{what} needs a machine in its construction '
+                               f'hook or ready; it is {m._phase}')
+        info = self._info()
+        if info['aliased']:
+            raise ValueError(f'{what}: the region {self.path} is the target '
+                             f'of a mapped alias; unmap or remove the alias '
+                             f'first')
+        return info
+
+    def unmap(self) -> None:
+        """
+        Take the region out of its container (memory_region_del_subregion())
+        inside the construction hook or on a ready machine.  The region
+        stays the machine's: its path resolves, `container` is None, and
+        an alias keeps its reference on its target's owner (so
+        `Device.destroy` of the target's device stays refused until the
+        alias is removed).  Only a region the machine created (`add_ram`,
+        `add_rom`, `add_container`, `add_alias`): QEMUError for another
+        (a device's region, `Machine.ram`, the system memory); ValueError
+        if it is not mapped or is the target of a mapped alias.  Nothing
+        maps it again in v0.
+        """
+        info = self._check_change('Region.unmap()')
+        if info['container'] is None:
+            raise ValueError(f'Region.unmap(): the region {self.path} is not '
+                             f'mapped')
+        self._machine._ext._board_unmap_region(self._machine.handle,
+                                               self.path)
+
+    def remove(self) -> None:
+        """
+        Destroy an alias or a container the machine created
+        (`add_alias`, `add_container`), inside the construction hook or
+        on a ready machine: unmap it if it is mapped, release the
+        reference an alias holds on its target's owner (so
+        `Device.destroy` of that device is no longer refused for it),
+        unparent and free it, then close this wrapper.  Other wrappers of
+        the same path go stale: their path no longer resolves (KeyError),
+        or resolves to a later region created under the same name.
+        ValueError for RAM or ROM (never destroyed while the machine
+        lives, docs/devel/memory.rst) or the target of a mapped alias;
+        QEMUError, changing nothing, for a region the machine did not
+        create, a container with subregions, the target of an unmapped
+        alias, or a region something else references (a link property).
+        """
+        info = self._check_change('Region.remove()')
+        if info['ram']:
+            raise ValueError(f'Region.remove(): the region {self.path} is RAM '
+                             f'or ROM, which is never removed; unmap() takes '
+                             f'it out of the memory map')
+        self._machine._ext._board_remove_region(self._machine.handle,
+                                                self.path)
+        self.close()
 
     def __repr__(self) -> str:
         if self.closed:
@@ -552,6 +623,29 @@ class Memory(Region):
         if result:
             raise ext.MemoryAccessError(f'memory write of {len(data)} bytes '
                                         f'at {addr:#x} failed: MemTxResult '
+                                        f'{result:#x}', addr, len(data),
+                                        result)
+
+    def write_rom(self, addr: int, data: bytes) -> None:
+        """
+        Load data at addr as QEMU's loaders do (address_space_write_rom()):
+        it writes RAM and ROM alike, ROM included (the guest's read-only
+        check does not apply), the way to fill an `add_rom` region; the
+        bytes that land on a region that is not RAM or ROM (MMIO, a
+        register block, unassigned space) are skipped silently, without
+        an error.  MemoryAccessError if QEMU reports a failure (it never
+        does today).
+        """
+        ext = self._machine._ext
+        self.path  # pylint: disable=pointless-statement
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError('data must be bytes-like')
+        data = bytes(data)
+        _check_range(addr, max(len(data), 1))
+        result = ext.address_space_write_rom(addr, data)
+        if result:
+            raise ext.MemoryAccessError(f'ROM load of {len(data)} bytes at '
+                                        f'{addr:#x} failed: MemTxResult '
                                         f'{result:#x}', addr, len(data),
                                         result)
 
@@ -1533,10 +1627,12 @@ class Machine:
         `Region` container.  ROM is RAM the guest cannot write
         (memory_region_init_rom()); it starts zeroed, keeps its contents
         over a reset and migrates like RAM; QEMU's loaders write it
-        (address_space_write_rom()).  priority and container as for
-        `add_container` (a device's region is refused as container);
-        base and size are multiples of 4 KiB as for `add_ram`.  The
-        region lives as long as the machine.
+        (address_space_write_rom(), `Memory.write_rom`).  priority and
+        container as for `add_container` (a device's region is refused
+        as container); base and size are multiples of 4 KiB as for
+        `add_ram`.  The region lives as long as the machine
+        (`Region.unmap` takes it out of the memory map; it is never
+        removed).
         """
         self._check_hook('add_rom()')
         _check_range(base, size)
@@ -1565,7 +1661,8 @@ class Machine:
         region of this machine (`add_ram`, `add_rom`, `add_container`);
         a device's region is refused, since its device's finalize would
         drop the new region from it silently (U268).  The region lives
-        as long as the machine (U256).
+        as long as the machine (U256), or until `Region.remove` once it
+        is empty (U270).
         """
         self._check_hook('add_container()')
         return self._add_region('container', name, base, size, priority,
@@ -1588,18 +1685,21 @@ class Machine:
         memory) is refused (QEMUError), as is a target that contains
         container (QEMU would recurse rendering it).  An alias of a
         region the machine does not own holds a reference on the
-        target's owner until the machine is finalized, and
-        `Device.destroy` of an aliased device is refused while the alias
-        exists.  ValueError for a window outside target.  The region
-        lives as long as the machine.
+        target's owner until the alias is removed (`Region.remove`) or
+        the machine is finalized, and `Device.destroy` of an aliased
+        device is refused while the alias exists.  TypeError for an
+        offset that is not an int, or a size that is not an int or
+        None; ValueError for a window outside target.  The region
+        lives as long as the machine, or until `Region.remove` (U270).
         """
         self._check_hook('add_alias()')
         if not isinstance(target, Region):
             raise TypeError('target must be a Region')
-        for what, value in (('offset', offset), ('size', size)):
-            if value is not None and (isinstance(value, bool) or
-                                      not isinstance(value, int)):
-                raise TypeError(f'{what} must be an int')
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            raise TypeError('offset must be an int')
+        if size is not None and (isinstance(size, bool) or
+                                 not isinstance(size, int)):
+            raise TypeError('size must be an int')
         tsize = target.size
         if offset < 0 or offset >= tsize:
             raise ValueError(f'alias {name}: offset {offset:#x} is outside '

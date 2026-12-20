@@ -1833,17 +1833,25 @@ there.
 - Memory overlaps without an explicit priority are rejected by the
   high-level `MMIO.map` (`pyqemu/board.py:790-798`); equal-priority
   overlaps are a schema error, not a first-wins guess.
-- ROM/alias/container nodes are built with `Machine.add_rom`,
-  `add_alias` and `add_container` (U256, `high-level-api.md` Memory);
-  an alias target may be machine-owned, `m.ram` or a device's region
+- Schema level: a `MemoryNode` of kind `rom`, `alias` or `container`
+  carries `id`, `kind`, `base`, `size`, `priority`, `owner`,
+  `read_only` and, for an alias, `alias_of`/`alias_offset`; it has no
+  container (parent) field, so the schema cannot place a memory node
+  inside a container today, and only `MMIOMapping.container` places a
+  device mapping in one. The container field, `owner` naming a device
+  and an MMIO `alias_of` are open schema work (`qemu:U269`, findings
+  below).
+- High-level helper wiring (what a lowering would call): `Machine.add_rom`,
+  `add_alias` and `add_container` (U256, `high-level-api.md` Memory)
+  take a `container=` `Region` that the schema has no field for. An
+  alias target may be machine-owned, `m.ram` or a device's region
   (U268: the alias holds a reference on the device, and
-  `Device.destroy()` of an aliased device is refused until the alias is
-  removed). A container must be machine-lifetime (the system memory,
-  `m.ram` or a machine-owned region); a device region as container is
-  refused (`ValueError`, C backstop). `MemoryNode` has no parent field,
-  so a region is put in a container only through the helpers'
-  `container=` or `MMIOMapping.container`. The generic C register-block
-  construction helper is `Machine.add_register_block` (U257, section 7).
+  `Device.destroy()` of an aliased device is refused until
+  `Region.remove()` removes the alias, U270). A `container=` must be
+  machine-lifetime (the system memory, `m.ram` or a machine-owned
+  region); a device region is refused (`ValueError`, C backstop). The
+  generic C register-block construction helper is
+  `Machine.add_register_block` (U257, section 7).
 - No `derivedFrom` cycle or `dim` stride is silently repaired; both are
   `NormalizeError` and fixtures belong to U25 (R15).
 

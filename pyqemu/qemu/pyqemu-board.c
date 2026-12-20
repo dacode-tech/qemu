@@ -62,6 +62,11 @@ struct PyqemuBoardState {
     bool hook_ran;
     /* the aliases that hold a reference on their target's owner */
     QTAILQ_HEAD(, PyqemuBoardAliasRef) alias_refs;
+    /*
+     * The regions pyqemu_board_add_region() allocated (g_new0()), until
+     * pyqemu_board_remove_region() frees one: a set of MemoryRegion *.
+     */
+    GHashTable *regions;
 };
 
 static void pyqemu_board_init(MachineState *ms)
@@ -376,7 +381,10 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
         }
     }
 
-    /* Owned by the machine's QOM tree from here on; never freed. */
+    /*
+     * Owned by the machine's QOM tree from here on; freed only by
+     * pyqemu_board_remove_region() (an alias or a container).
+     */
     mr = g_new0(MemoryRegion, 1);
     switch (kind) {
     case PYQEMU_BOARD_RAM:
@@ -421,6 +429,7 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
     default:
         g_assert_not_reached();
     }
+    g_hash_table_add(PYQEMU_BOARD(ms)->regions, mr);
     if (overlap) {
         memory_region_add_subregion_overlap(container, base, mr, priority);
     } else {
@@ -482,11 +491,127 @@ const char *pyqemu_board_alias_holding(MachineState *ms, Object *obj)
     return NULL;
 }
 
+/*
+ * The checks that pyqemu_board_unmap_region() and _remove_region() share:
+ * @ms is a pyqemu-board whose init ran, @mr is a region that
+ * pyqemu_board_add_region() created on it and still exists, and no
+ * mapped alias shows @mr (taking it out of the memory map, or freeing
+ * it, would change what that alias renders, or leave it dangling).
+ */
+static PyqemuBoardState *pyqemu_board_region_check(MachineState *ms,
+                                                   MemoryRegion *mr,
+                                                   const char *what,
+                                                   Error **errp)
+{
+    PyqemuBoardState *s;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran) {
+        error_setg(errp, "a region is %s from an initialized pyqemu-board "
+                   "only", what);
+        return NULL;
+    }
+    s = PYQEMU_BOARD(ms);
+    if (!g_hash_table_contains(s->regions, mr)) {
+        error_setg(errp, "the region %s is not one the machine created "
+                   "(a device's region, the main RAM or the system memory "
+                   "is not %s)", memory_region_name(mr), what);
+        return NULL;
+    }
+    if (mr->mapped_via_alias) {
+        error_setg(errp, "the region %s is the target of a mapped alias; "
+                   "it is not %s", memory_region_name(mr), what);
+        return NULL;
+    }
+    return s;
+}
+
+bool pyqemu_board_unmap_region(MachineState *ms, MemoryRegion *mr,
+                               Error **errp)
+{
+    if (!pyqemu_board_region_check(ms, mr, "unmapped", errp)) {
+        return false;
+    }
+    if (!mr->container) {
+        error_setg(errp, "the region %s is not mapped",
+                   memory_region_name(mr));
+        return false;
+    }
+    memory_region_del_subregion(mr->container, mr);
+    return true;
+}
+
+/* object_child_foreach_recursive(): whether @obj is an alias of @opaque */
+static int pyqemu_board_is_alias_of(Object *obj, void *opaque)
+{
+    MemoryRegion *mr = (MemoryRegion *)object_dynamic_cast(obj,
+                                                           TYPE_MEMORY_REGION);
+
+    return mr && mr->alias == opaque;
+}
+
+bool pyqemu_board_remove_region(MachineState *ms, MemoryRegion *mr,
+                                Error **errp)
+{
+    PyqemuBoardState *s = pyqemu_board_region_check(ms, mr, "removed", errp);
+
+    if (!s) {
+        return false;
+    }
+    if (mr->ram || mr->terminates) {
+        /* docs/devel/memory.rst, "Region lifecycle" */
+        error_setg(errp, "the region %s is RAM or ROM, which is never "
+                   "destroyed while the machine lives; only an alias or a "
+                   "container is removed", memory_region_name(mr));
+        return false;
+    }
+    if (!QTAILQ_EMPTY(&mr->subregions)) {
+        error_setg(errp, "the container %s has subregions; removing it "
+                   "would drop them", memory_region_name(mr));
+        return false;
+    }
+    /* an unmapped alias still points at its target */
+    if (object_child_foreach_recursive(object_get_root(),
+                                       pyqemu_board_is_alias_of, mr)) {
+        error_setg(errp, "the region %s is the target of an alias; remove "
+                   "the alias first", memory_region_name(mr));
+        return false;
+    }
+    /*
+     * The machine's child property holds the one reference: anything
+     * else (a link property, a handle) would outlive the g_free() below.
+     */
+    if (OBJECT(mr)->ref != 1) {
+        error_setg(errp, "the region %s is referenced by something else "
+                   "than the machine", memory_region_name(mr));
+        return false;
+    }
+    assert(!OBJECT(mr)->free);
+
+    /*
+     * Unmap first, then drop the reference the alias held on its
+     * target's owner: the target is not finalized while it is mapped
+     * through the alias.  No flat view refers to an alias or container
+     * (memory.rst), so the region can go right after the transaction.
+     */
+    if (mr->container) {
+        memory_region_del_subregion(mr->container, mr);
+    }
+    pyqemu_board_alias_release(ms, mr);
+    g_hash_table_remove(s->regions, mr);
+    /* the last reference: memory_region_finalize() runs here */
+    object_unparent(OBJECT(mr));
+    g_free(mr);
+    return true;
+}
+
 static void pyqemu_board_instance_init(Object *obj)
 {
     PyqemuBoardState *s = PYQEMU_BOARD(obj);
 
     QTAILQ_INIT(&s->alias_refs);
+    s->regions = g_hash_table_new(NULL, NULL);
 }
 
 static void pyqemu_board_finalize(Object *obj)
@@ -504,6 +629,8 @@ static void pyqemu_board_finalize(Object *obj)
         object_unref(ref->holder);
         g_free(ref);
     }
+    /* the regions are the machine's children, finalized already */
+    g_hash_table_destroy(s->regions);
     error_free(s->hook_err);
 }
 

@@ -120,7 +120,11 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   priority=None, container=None)`, `m.add_container(...)` (same
   arguments) and `m.add_alias(name, base, target, offset=0, size=None,
   priority=None, container=None)`, and `Region.readonly`, `.alias_of`,
-  `.alias_offset`, `.priority`, `.container`.
+  `.alias_offset`, `.priority`, `.container`. `Region.readonly` is the
+  region's own `mr->readonly`, not the effective view: an alias of a ROM
+  reports its own flag (False) while guest writes through it still fail.
+  U270 adds `m.memory.write_rom(addr, data)`, `Region.unmap()` and
+  `Region.remove()` (below).
 - **Construction:** a fork C helper (`pyqemu_board_add_ram`) allocates
   the region, calls `memory_region_init_ram_flags_nomigrate(mr,
   OBJECT(machine), name, size, 0, &err)` and
@@ -140,8 +144,7 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `mr->readonly` set before mapping (as `memory_region_init_rom()`,
   whose device-owner registration the machine cannot use); guest writes
   fail with `MemoryAccessError`, loaders write it with
-  `address_space_write_rom()` (`_address_space_write_rom()` is
-  test-only). A container is `memory_region_init()`; an alias is
+  `address_space_write_rom()`. A container is `memory_region_init()`; an alias is
   `memory_region_init_alias()`, which takes no reference on its
   target. The target is machine-owned, `m.ram`, or owned by a device
   (U268: a sysbus MMIO region or another region the device owns, as
@@ -159,8 +162,8 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `PyqemuBoardState`; the machine's finalize drops the remaining
   references after its QOM children are finalized, and
   `pyqemu_board_alias_release()` drops one alias's reference exactly
-  once (for U270's alias removal; `_board_alias_release()` is the
-  test seam). A machine-owned target is never referenced (a
+  once (`Region.remove()` calls it after unmapping;
+  `_board_alias_release()` is the test seam). A machine-owned target is never referenced (a
   self-reference cycle). This reference is separate from the owner
   reference `memory_region_add_subregion()` takes on a subregion whose
   owner differs from its container's. `Device.destroy` refuses, before
@@ -188,13 +191,47 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `_mmio_map_in()` (`ValueError`). Python checks name, range, 4 KiB ROM
   alignment, window, fit, alias or device-region container and overlap
   first (`ValueError`), as `add_register_block` does for its mapping.
-  None of these regions is unmapped or freed: they live as long as the
-  machine.
+  These regions live as long as the machine unless U270's
+  `Region.remove()` destroys one (below).
+- **ROM loading (U270):** `m.memory.write_rom(addr, data)` mirrors
+  `Memory.write` (bytes-like `data` or `TypeError`, `_check_range`,
+  `MemoryAccessError` on a non-zero `MemTxResult`) over the low-level
+  `address_space_write_rom()`: QEMU's loader path, which writes RAM and
+  ROM (no read-only check) and silently skips bytes on a non-direct
+  region (MMIO, a register block, unassigned). It always returns
+  `MEMTX_OK` today.
+- **Unmap/remove (U270):** `Region.unmap()` takes a region the machine
+  created (`pyqemu_board_add_region()` records each one in a per-machine
+  set on `PyqemuBoardState`) out of its container with
+  `memory_region_del_subregion()`; it stays the machine's, its path
+  resolves, and an alias keeps its holder reference. `Region.remove()`
+  destroys an alias or a container: unmap if mapped, *then*
+  `pyqemu_board_alias_release()`, `object_unparent()` (the region's
+  only reference is the machine's child property, so it is finalized
+  there) and `g_free()` (it was `g_new0()` + `memory_region_init*()`,
+  `obj->free == NULL`); the wrapper closes, and other wrappers of the
+  path go stale. Both run in the hook or on a ready machine, on the
+  machine's thread (`RuntimeError` otherwise, as `MMIO.map`). Python
+  refuses with `ValueError` an unmapped region (unmap), RAM/ROM (remove:
+  `memory.rst` forbids destroying them) and the target of a mapped alias
+  (`memory_region_info()["aliased"]`, `mr->mapped_via_alias`); the C
+  helpers (`pyqemu_board_unmap_region()`, `_remove_region()`, seams
+  `_board_unmap_region()`/`_board_remove_region()`) repeat those and
+  refuse with `QEMUError` a region the machine did not create (a
+  device's region, `m.ram`, the system memory), a container with
+  subregions (removing it would drop them), the target of any alias in
+  the QOM tree (an unmapped alias still points at it), and a region
+  whose QOM reference count is not 1 (a link property would outlive the
+  free). Not detectable: a region used as an `AddressSpace` root (the
+  list is private to `system/memory.c`); the high-level API creates
+  none. Removing an alias of a device's region makes that device's
+  `Device.destroy` succeed again.
 - **Lifetime:** a region lives as long as its owner
   (`docs/devel/memory.rst:138-197`); a `Region` wrapper holds a ref on
   the owner (`memory_region_ref`), never on a free-standing region.
   RAM is never unparented or deleted (`memory.rst:161-170`); only
-  alias/container regions may be unmapped at runtime.
+  alias/container regions may be unparented at runtime (`Region.remove`),
+  while any region the machine created may be unmapped.
 - **Reset:** QEMU does not clear RAM on reset; ROM blobs reload through
   the ROM reset. The wrapper mirrors no guest state.
 - **Errors:** overlap/alignment `ValueError` before C; `MemTxResult !=

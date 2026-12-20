@@ -17,7 +17,12 @@
 # parent embedding it) is refused, the alias holds exactly one reference
 # on the separately allocated object the target lives in (none for a
 # machine-owned target) and releases it once, and a device's region is
-# refused as a container by every helper and by the C backstops.
+# refused as a container by every helper and by the C backstops.  U270:
+# Memory.write_rom() loads ROM, Region.unmap() takes a machine region
+# out of its container, Region.remove() destroys an alias or container
+# (releasing an alias's reference once, so the aliased device can be
+# destroyed), every refusal of both and the C refusals behind the
+# Python checks; a second machine with main RAM (ram_size=) aliases it.
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -142,9 +147,21 @@ def build(m):
     keep['inner'] = inner
     out['info'] = {k: info(v) for k, v in sorted(keep.items())}
     out['blk'] = [blk.mmio[0].container, rd(m, PERIPH + 0x100)]
+    out['no_ram'] = m.ram is None
     # ROM contents come from the loaders' path, not guest writes
-    out['load'] = [ext._address_space_write_rom(FLASH, b'OTP!'),
-                   ext._address_space_write_rom(FLASH + 0x1000, b'BOOT')]
+    out['load'] = [outcome(m.memory.write_rom, FLASH, b'OTP!'),
+                   outcome(m.memory.write_rom, FLASH + 0x1000,
+                           bytearray(b'BOOT'))]
+    # U270: write_rom() checks its arguments, writes RAM too and skips
+    # a register block (MMIO) silently
+    reg = rd(m, PERIPH + 0x100)
+    out['write_rom'] = [outcome(m.memory.write_rom, FLASH, 'OTP!')[0],
+                        outcome(m.memory.write_rom, -1, b'x')[0],
+                        outcome(m.memory.write_rom, PERIPH + 0x100,
+                                b'\xff' * 4),
+                        rd(m, PERIPH + 0x100) == reg,
+                        outcome(m.memory.write_rom, SRAM + 0x200, b'RAM!'),
+                        rd(m, SRAM + 0x200)]
     out['rom'] = [rd(m, FLASH), rd(m, FLASH + 0x1000), rd(m, 0x1000),
                   rd(m, 0x0)]
     out['rom_write'] = [outcome(m.memory.write, FLASH + 0x1000, b'XXXX')[0],
@@ -305,7 +322,117 @@ def build(m):
         'bad_priority': outcome(m.add_container, 'p', 0x5000_0000, 0x100,
                                 priority=True),
         'empty': outcome(m.add_container, 'e', 0x5000_0000, 0),
+        'offset_none': outcome(m.add_alias, 'on', 0x5000_0000, r['sram'],
+                               offset=None),
     }
+    # U270: the C refusals that the Python checks pre-empt, called
+    # directly; none changes the machine
+    sram_path = r['sram'].path
+    out['c_refused'] = {
+        'no_fit': outcome(ext._board_add_region, m.handle, 'container',
+                          'c_big', 0x2000, periph.path, 0xf000),
+        'overlap': outcome(ext._board_add_region, m.handle, 'rom', 'c_dup',
+                           0x1000, None, FLASH + 0x2000),
+        'alias_container': outcome(ext._board_add_region, m.handle, 'rom',
+                                   'c_ac', 0x1000, r['flash_alias'].path, 0),
+        'alias_no_target': outcome(ext._board_add_region, m.handle, 'alias',
+                                   'c_nt', 0x100, None, 0x5800_0000),
+        'target_not_alias': outcome(ext._board_add_region, m.handle,
+                                    'container', 'c_ta', 0x100, None,
+                                    0x5800_0000, None, sram_path),
+        'window_outside': outcome(ext._board_add_region, m.handle, 'alias',
+                                  'c_wo', 0x100, None, 0x5800_0000, None,
+                                  sram_path, 0x1_0000),
+    }
+    out['c_refused_clean'] = [
+        outcome(ext.memory_region_info, f'/machine/{n}[0]')[0]
+        for n in ('c_big', 'c_dup', 'c_ac', 'c_nt', 'c_ta', 'c_wo')] + [
+        ext.memory_region_overlap(0x5800_0000, 0x1000),
+        ext.memory_region_overlap_in(periph.path, 0xf000, 0x1000)]
+    # U270: Region.unmap(): the region stays, resolvable and unmapped
+    ua = m.add_alias('ua', 0x7300_0000, r['sram'], size=0x100)
+    out['unmap'] = [rd(m, 0x7300_0000), outcome(ua.unmap),
+                    outcome(m.memory.read, 0x7300_0000, 4)[0], ua.mapped,
+                    ua.container, ua.path, ua.alias_of, outcome(ua.unmap)]
+    ua_path = ua.path
+    # Region.remove() of an unmapped alias, a mapped alias and a mapped
+    # container: the wrapper closes, another wrapper goes stale
+    out['unmap'] += [outcome(ua.remove), ua.closed,
+                     outcome(lambda: ua.path)[0],
+                     outcome(ext.memory_region_info, ua_path)[0]]
+    ra = m.add_alias('ra', 0x7400_0000, r['sram'], size=0x100)
+    stale = Region(m, ra.path)
+    rcont = m.add_container('rc', 0x7500_0000, 0x1000)
+    out['remove'] = [rd(m, 0x7400_0000), outcome(ra.remove),
+                     outcome(m.memory.read, 0x7400_0000, 4)[0], ra.closed,
+                     outcome(lambda: stale.size)[0], outcome(rcont.remove),
+                     rcont.closed, ext.memory_region_overlap(0x7500_0000,
+                                                             0x1000)]
+    stale.close()
+    # the refusals, each before anything changes
+    ram2 = m.add_ram('ram2', 0x7b00_0000, 0x1000)
+    tc = m.add_container('tc', 0x7600_0000, 0x100)
+    ta = m.add_alias('ta', 0x7700_0000, tc)
+    out['remove_refused'] = {
+        'ram': outcome(ram2.remove),
+        'rom': outcome(r['otp'].remove),
+        'c_ram': outcome(ext._board_remove_region, m.handle, ram2.path),
+        'children': outcome(periph.remove),
+        'aliased': outcome(tc.remove),
+        'aliased_unmap': outcome(tc.unmap),
+        'c_aliased': outcome(ext._board_remove_region, m.handle, tc.path),
+        'c_aliased_unmap': outcome(ext._board_unmap_region, m.handle,
+                                   tc.path),
+        'system_memory': outcome(m.memory.remove),
+        'system_memory_unmap': outcome(m.memory.unmap),
+    }
+    out['remove_refused_clean'] = [ram2.mapped, r['otp'].mapped,
+                                   periph.mapped, tc.mapped, ta.mapped,
+                                   rd(m, PERIPH + 0x100)]
+    # an unmapped alias still points at its target: refused until the
+    # alias goes
+    ta.unmap()
+    out['alias_target'] = [outcome(tc.remove), tc.closed, outcome(ta.remove),
+                           outcome(tc.remove), tc.closed]
+    # a device's region is not the machine's to unmap or remove
+    blk4 = m.add_register_block(rb.BE_BLOCK, name='blk4', base=0x7800_0000)
+    b4 = Region(m, '/machine/blk4/BEBLK[0]')
+    out['dev_region'] = [outcome(b4.unmap), outcome(b4.remove),
+                         blk4.mmio[0].mapped]
+    # U268 + U270: removing the alias of a device's region releases the
+    # holder once, and the device can go.  A visible alias first (the
+    # flat view also refers to blk4 for it)...
+    reg4 = rd(m, 0x7800_0000)
+    ext._drain_call_rcu()
+    before = rc(blk4.handle)
+    a4 = m.add_alias('a4', 0x7900_0000, b4)
+    out['dev_remove'] = [rd(m, 0x7900_0000) == reg4,
+                         outcome(blk4.destroy)[0],
+                         ext._board_alias_holding(m.handle, blk4.handle)]
+    a4.remove()
+    ext._drain_call_rcu()
+    out['dev_remove'] += [rc(blk4.handle) - before,
+                          ext._board_alias_holding(m.handle, blk4.handle),
+                          ext.sysbus_mmio_info(blk4.handle, 0)['aliased']]
+    # ...then one in an unmapped container, which no view renders:
+    # exactly one reference, kept by unmap(), dropped once by remove()
+    hid = m.add_container('hid', 0x7c00_0000, 0x1000)
+    hid.unmap()
+    h4 = m.add_alias('h4', 0, b4, container=hid)
+    ext._drain_call_rcu()
+    counts = [rc(blk4.handle) - before]
+    h4.unmap()
+    ext._drain_call_rcu()
+    counts.append(rc(blk4.handle) - before)
+    h4.remove()
+    ext._drain_call_rcu()
+    counts.append(rc(blk4.handle) - before)
+    out['dev_counts'] = counts + [outcome(hid.remove)]
+    b4.close()
+    out['dev_remove'] += [outcome(blk4.destroy), blk4.closed]
+    # for the ready machine
+    keep['rdy'] = m.add_alias('rdy', 0x7a00_0000, r['sram'], size=0x100)
+    keep['rdyc'] = m.add_container('rdyc', 0x7d00_0000, 0x100)
     # nothing was added by a refusal: the names are still free
     out['after_refusals'] = [
         info(m.add_container('big', 0x5000_0000, 0x100))[:4],
@@ -318,21 +445,125 @@ m = Machine._local(target, build, {}, [])
 # the machine-ready reset keeps ROM and RAM contents
 out['ready'] = [rd(m, FLASH), rd(m, 0x1000), rd(m, 0x3000_0000),
                 rd(m, PERIPH + 0x100), rd(m, 0x5100_0000)]
+# U270 on the ready machine: write_rom, unmap (an alias, the OTP ROM)
+# and remove
+rdy, rdyc = keep['rdy'], keep['rdyc']
+out['ready_u270'] = [outcome(m.memory.write_rom, FLASH + 0x10, b'RDY!'),
+                     rd(m, FLASH + 0x10), rd(m, 0x7a00_0000),
+                     outcome(rdy.unmap),
+                     outcome(m.memory.read, 0x7a00_0000, 4)[0],
+                     rdy.container, outcome(rdy.remove), rdy.closed,
+                     outcome(rdyc.remove), rdyc.closed,
+                     outcome(keep['otp'].unmap), rd(m, FLASH),
+                     keep['otp'].mapped]
 out['after_hook'] = [outcome(m.add_rom, 'late', 0x6000_0000, 0x1000)[0],
                      outcome(m.add_alias, 'late', 0x6000_0000,
                              keep['sram'])[0],
                      outcome(m.add_container, 'late', 0x6000_0000,
                              0x1000)[0]]
+sram = keep['sram']
+m.close()
+out['after_close'] = [outcome(sram.unmap)[0], outcome(sram.remove)[0]]
+print(json.dumps(out))
+'''
+
+
+# U270: the main RAM (ram_size=, ms->ram) as alias target and container,
+# in a machine of its own: the alias holds the RAM's memory backend once,
+# through unmap(), until remove(); the RAM itself is not the machine's to
+# unmap or remove.
+RAM_CHILD = r'''
+import json, sys
+import regblock_build as rb
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+
+
+def outcome(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except BaseException as e:
+        return [type(e).__name__, str(e)]
+    return 'ok'
+
+
+def rd(m, addr, n=4):
+    return m.memory.read(addr, n).hex()
+
+
+keep = {}
+
+
+def build(m):
+    ext = m._ext
+    rc = ext._refcount
+    m.add_cpu(rb.CPU_TYPE)
+    ram = m.ram
+    keep['ram'] = ram
+    out['ram'] = [ram is not None, ram.size, ram.container, ram.ram,
+                  ext.memory_region_info(ram.path)['machine_lifetime']]
+    # two windows on the same RAM bytes, both ways
+    win = m.add_alias('ram_win', 0x2000_0000, ram, offset=0x1000,
+                      size=0x1000)
+    m.add_alias('ram_twin', 0x2100_0000, ram, offset=0x1000, size=0x100)
+    keep['win'] = win
+    m.memory.write(0x2000_0000, b'\x12\x34\x56\x78')
+    m.memory.write(0x2100_0004, b'\x9a\xbc\xde\xf0')
+    out['win'] = [win.alias_of == ram.path, win.alias_offset,
+                  rd(m, 0x2000_0000), rd(m, 0x2100_0000),
+                  rd(m, 0x2000_0004)]
+    # container=m.ram: a ROM inside the main RAM, seen through a window
+    rom = m.add_rom('ram_rom', 0x4000, 0x1000, container=ram)
+    m.add_alias('rom_win', 0x2200_0000, ram, offset=0x4000, size=0x1000)
+    out['ram_container'] = [rom.container == ram.path,
+                            outcome(m.memory.write_rom, 0x2200_0000,
+                                    b'ROM!'),
+                            rd(m, 0x2200_0000),
+                            outcome(m.memory.write, 0x2200_0000,
+                                    b'XXXX')[0],
+                            rd(m, 0x2200_0000)]
+    # the main RAM is not the machine's region
+    out['ram_refused'] = [
+        outcome(ram.unmap), outcome(ram.remove),
+        outcome(ext._board_unmap_region, m.handle, ram.path),
+        outcome(ext._board_remove_region, m.handle, ram.path)]
+    # an alias of the main RAM holds its memory backend: exactly once in
+    # an unmapped container (no flat view renders it), through unmap(),
+    # until remove()
+    backend = ext.memory_region_ref(ram.path)
+    hid = m.add_container('hid', 0x3000_0000, 0x1000)
+    hid.unmap()
+    ext._drain_call_rcu()
+    base = rc(backend)
+    h = m.add_alias('h', 0, ram, size=0x100, container=hid)
+    ext._drain_call_rcu()
+    counts = [rc(backend) - base]
+    h.unmap()
+    ext._drain_call_rcu()
+    counts.append(rc(backend) - base)
+    h.remove()
+    ext._drain_call_rcu()
+    counts.append(rc(backend) - base)
+    out['holder'] = counts + [h.closed, outcome(hid.remove)]
+    ext.object_unref(backend)
+
+
+m = Machine._local(target, build, {'ram_size': 0x10000}, [])
+win = keep['win']
+out['ready'] = [rd(m, 0x2000_0000), rd(m, 0x2200_0000), outcome(win.unmap),
+                outcome(m.memory.read, 0x2000_0000, 4)[0],
+                outcome(win.remove), win.closed, rd(m, 0x2100_0000)]
 m.close()
 print(json.dumps(out))
 '''
 
 
-def run_child(timeout=180):
+def run_child(timeout=180, script=None):
     env = dict(os.environ)
     env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    proc = subprocess.run([sys.executable, '-c', CHILD, _target()],
+    proc = subprocess.run([sys.executable, '-c', script or CHILD, _target()],
                           env=env, cwd=PKGDIR, check=False,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, timeout=timeout)
@@ -370,7 +601,12 @@ def test_memory_map():
     # ROM: loaded through address_space_write_rom(), the OTP wins by
     # priority over the flash it overlays, and the boot alias shows the
     # flash itself (the OTP is not inside the flash)
-    assert out['load'] == [0, 0]
+    assert out['no_ram'] is True
+    assert out['load'] == ['ok', 'ok']
+    # U270: write_rom() refuses bad arguments, skips the register block
+    # (not RAM or ROM) without an error and writes RAM
+    assert out['write_rom'] == ['TypeError', 'ValueError', 'ok', True, 'ok',
+                                '52414d21'], out['write_rom']
     assert out['rom'] == ['4f545021', '424f4f54', '424f4f54', '00000000']
     # the guest cannot write it, directly or through the alias
     assert out['rom_write'] == ['MemoryAccessError', 'MemoryAccessError',
@@ -448,9 +684,68 @@ def test_memory_map():
     assert ref['bad_target'][0] == 'TypeError', ref
     assert ref['bad_priority'][0] == 'TypeError', ref
     assert ref['empty'][0] == 'ValueError', ref
+    assert ref['offset_none'] == ['TypeError', 'offset must be an int'], ref
     assert out['after_refusals'] == [
         ['/machine/big[0]', 'big', 0x100, 0x5000_0000],
         ['/machine/dup[0]', 'dup', 0x1000, 0x5000_1000]]
+    # U270: the C refusals behind the Python checks
+    cref = out['c_refused']
+    for key, text in (('no_fit', 'does not fit in the container'),
+                      ('overlap', 'overlaps the region'),
+                      ('alias_container', 'is an alias'),
+                      ('alias_no_target', 'only an alias, has a target'),
+                      ('target_not_alias', 'only an alias, has a target'),
+                      ('window_outside', 'is outside the target')):
+        assert cref[key][0] == 'QEMUError' and text in cref[key][1], \
+            (key, cref[key])
+    assert out['c_refused_clean'] == ['KeyError'] * 6 + [None, None], \
+        out['c_refused_clean']
+    # U270: unmap() keeps the region; remove() destroys it
+    unmap = out['unmap']
+    assert unmap[:7] == ['aabbccdd', 'ok', 'MemoryAccessError', False, None,
+                         '/machine/ua[0]', '/machine/sram[0]'], unmap
+    assert unmap[7][0] == 'ValueError' and 'is not mapped' in unmap[7][1], \
+        unmap
+    assert unmap[8:] == ['ok', True, 'ValueError', 'KeyError'], unmap
+    assert out['remove'] == ['aabbccdd', 'ok', 'MemoryAccessError', True,
+                             'KeyError', 'ok', True, None], out['remove']
+    rr = out['remove_refused']
+    for key, kind, text in (
+            ('ram', 'ValueError', 'is RAM or ROM'),
+            ('rom', 'ValueError', 'is RAM or ROM'),
+            ('c_ram', 'QEMUError', 'is RAM or ROM'),
+            ('children', 'QEMUError', 'has subregions'),
+            ('aliased', 'ValueError', 'target of a mapped alias'),
+            ('aliased_unmap', 'ValueError', 'target of a mapped alias'),
+            ('c_aliased', 'QEMUError', 'target of a mapped alias'),
+            ('c_aliased_unmap', 'QEMUError', 'target of a mapped alias'),
+            ('system_memory', 'QEMUError', 'not one the machine created'),
+            ('system_memory_unmap', 'ValueError', 'is not mapped')):
+        assert rr[key][0] == kind and text in rr[key][1], (key, rr[key])
+    assert out['remove_refused_clean'] == [True, True, True, True, True,
+                                           '01020304'], \
+        out['remove_refused_clean']
+    at = out['alias_target']
+    assert at[0][0] == 'QEMUError' and \
+        'is the target of an alias' in at[0][1], at
+    assert at[1:] == [False, 'ok', 'ok', True], at
+    dreg = out['dev_region']
+    assert dreg[0][0] == 'QEMUError' and \
+        'not one the machine created' in dreg[0][1], dreg
+    assert dreg[1][0] == 'QEMUError' and \
+        'not one the machine created' in dreg[1][1], dreg
+    assert dreg[2] is True, dreg
+    # the alias of blk4's region: refused destroy, then released once
+    assert out['dev_remove'] == [True, 'RuntimeError', 'a4', 0, None, False,
+                                 'ok', True], out['dev_remove']
+    assert out['dev_counts'] == [1, 1, 0, 'ok'], out['dev_counts']
+    # on the ready machine
+    assert out['ready_u270'] == ['ok', '52445921', 'aabbccdd', 'ok',
+                                 'MemoryAccessError', None, 'ok', True, 'ok',
+                                 True, 'ok', '00000000', False], \
+        out['ready_u270']
+    assert out['after_close'] == ['RuntimeError', 'RuntimeError'], \
+        out['after_close']
     # contents survive the machine-ready reset
     # (the register block's reset shows through its alias too)
     assert out['ready'] == ['4f545021', '424f4f54', '11223344', '11223344',
@@ -459,6 +754,31 @@ def test_memory_map():
 
 
 test_memory_map.machine = True
+
+
+def test_ram_alias():
+    """U270: the main RAM (ms->ram) as alias target and container."""
+    out = run_child(script=RAM_CHILD)
+    assert out['ram'] == [True, 0x10000, None, True, True], out['ram']
+    assert out['win'] == [True, 0x1000, '12345678', '12345678',
+                          '9abcdef0'], out['win']
+    assert out['ram_container'] == [True, 'ok', '524f4d21',
+                                    'MemoryAccessError', '524f4d21'], \
+        out['ram_container']
+    rr = out['ram_refused']
+    assert rr[0][0] == 'ValueError' and 'mapped alias' in rr[0][1], rr
+    assert rr[1][0] == 'ValueError' and 'mapped alias' in rr[1][1], rr
+    for r in rr[2:]:
+        assert r[0] == 'QEMUError' and \
+            'not one the machine created' in r[1], rr
+    # held once, kept through unmap(), released once by remove()
+    assert out['holder'] == [1, 1, 0, True, 'ok'], out['holder']
+    assert out['ready'] == ['12345678', '524f4d21', 'ok',
+                            'MemoryAccessError', 'ok', True, '12345678'], \
+        out['ready']
+
+
+test_ram_alias.machine = True
 
 
 def main():

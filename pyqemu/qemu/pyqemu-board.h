@@ -114,8 +114,10 @@ typedef enum PyqemuBoardRegionKind {
  * a device's region is refused, as its finalize would drop the new
  * region silently.
  *
- * Every region lives as long as the machine: it is never unmapped or
- * freed.  NULL with @errp set, before anything is allocated, if @size
+ * Every region lives as long as the machine, unless
+ * pyqemu_board_remove_region() removes it (an alias or a container);
+ * pyqemu_board_unmap_region() takes one out of its container.  NULL
+ * with @errp set, before anything is allocated, if @size
  * is 0, the range wraps or does not fit in @container, @container is
  * an alias or not of machine lifetime, the region overlaps without
  * @overlap, a RAM block @name exists (RAM, ROM), or the alias target
@@ -159,5 +161,36 @@ bool pyqemu_board_alias_release(MachineState *ms, MemoryRegion *alias);
  * the alias.  Needs the BQL.
  */
 const char *pyqemu_board_alias_holding(MachineState *ms, Object *obj);
+
+/*
+ * Take @mr, a region that pyqemu_board_add_region() created on @ms, out
+ * of its container (memory_region_del_subregion()), once the machine's
+ * init has started (the construction hook, or a ready machine with the
+ * VM stopped), with the BQL held.  The region stays the machine's: its
+ * QOM path resolves, and an alias keeps the reference it holds on its
+ * target's owner.  False with @errp set, changing nothing, if @mr is
+ * not such a region (a device's region, the main RAM, the system
+ * memory), is not mapped, or is the target of a mapped alias
+ * (mr->mapped_via_alias).
+ */
+bool pyqemu_board_unmap_region(MachineState *ms, MemoryRegion *mr,
+                               Error **errp);
+
+/*
+ * Destroy @mr, an alias or a container that pyqemu_board_add_region()
+ * created on @ms, under the conditions of pyqemu_board_unmap_region():
+ * unmap it if it is mapped, then drop the reference an alias holds on
+ * its target's owner (pyqemu_board_alias_release()), unparent it, which
+ * finalizes it, and free it.  @mr is dangling afterwards.  False with
+ * @errp set, changing nothing, if pyqemu_board_unmap_region() would
+ * refuse @mr for another reason than not being mapped, if it is RAM or
+ * ROM (never destroyed while the machine lives: docs/devel/memory.rst),
+ * a container with subregions, the target of any alias in the QOM tree
+ * (mapped or not), or referenced besides by the machine's child
+ * property.  Not detected: @mr as the root of an AddressSpace, whose
+ * list is private to the memory core; the high-level API creates none.
+ */
+bool pyqemu_board_remove_region(MachineState *ms, MemoryRegion *mr,
+                                Error **errp);
 
 #endif /* PYQEMU_BOARD_H */
