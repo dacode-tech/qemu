@@ -170,6 +170,7 @@ from .process import (
     loaded_extensions,
 )
 from .regblock import RegBlockDescriptor
+from .regblock import RegisterHooks as _RegisterHooks
 from .regblock import descriptor as _regblock_descriptor
 from .rtc import RTCPolicy, struct_tm_to_datetime
 from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
@@ -1103,6 +1104,8 @@ class Device(_Wrapper):
         # Machine.add_peripheral: the Python peripheral and its binding
         self._peripheral: Any = None
         self._binding: Any = None
+        # Machine.add_register_block: the hook runner of a hooked block
+        self._reg_hooks: Any = None
         # (line label, IRQ) of the input lines this wrapper handed out;
         # destroy() closes them
         self._lines: List[Any] = []
@@ -1141,6 +1144,18 @@ class Device(_Wrapper):
         """
         self.handle  # pylint: disable=pointless-statement
         return self._peripheral
+
+    @property
+    def register_hooks(self) -> Any:
+        """
+        The `pyqemu.regblock.RegisterHooks` of a register block with
+        runtime register/field hooks (`Machine.add_register_block`,
+        U266), on the wrapper that call returned only; None otherwise.
+        Its ``hook_state(id)``, ``failures`` and ``last_failure`` are
+        for the caller to read outside a hook.
+        """
+        self.handle  # pylint: disable=pointless-statement
+        return self._reg_hooks
 
     @property
     def props(self) -> _DeviceProps:
@@ -1304,13 +1319,21 @@ class Device(_Wrapper):
     def close(self) -> None:
         """
         Drop the wrapper's reference; idempotent.  The wrapper also lets
-        go of the Python peripheral and its binding: a wrapper kept past
-        `Machine.close` does not keep them alive (the device's own
-        reference is released by its unrealize, the close or finalize).
+        go of what it holds for the device: the Python peripheral and
+        its binding (``_binding``), or a register block's hook runner and
+        its hook binding (``_binding`` holds either kind), so a wrapper
+        kept past `Machine.close` does not keep them alive.  The
+        device's own reference is a separate one: a peripheral's is
+        released by its unrealize, by `Machine.close` or at finalize; a
+        hooked register block's only by its unrealize (`destroy`) or at
+        finalize, and neither runs at `Machine.close` (qemu_cleanup()
+        does not finalize devices), so it is leaked at exit with its
+        runner (no hook runs after the close).
         """
         super().close()
         self._peripheral = None
         self._binding = None
+        self._reg_hooks = None
 
     def __repr__(self) -> str:
         if self.closed:
@@ -1962,10 +1985,10 @@ class Machine:
         """
         Host the register block of an ``svd_stub`` device (U257) in a new
         pyqemu-regblock sysbus device: block is an ``svd_stub``
-        `pyqemu.ir.DeviceNode` (preferred: its impl and hooks are
-        checked), a `pyqemu.svd.SvdPeripheral`, a bare `RegisterBlock`
-        (the caller guarantees svd_stub and no runtime hook), or a ready
-        `pyqemu.regblock.RegBlockDescriptor`; size= and origin= go to
+        `pyqemu.ir.DeviceNode` (preferred: its impl is checked and its
+        hooks are validated), a `pyqemu.svd.SvdPeripheral`, a bare
+        `RegisterBlock` (the caller guarantees svd_stub; no hooks), or a
+        ready `pyqemu.regblock.RegBlockDescriptor`; size= and origin= go to
         `pyqemu.regblock.descriptor` (the region size rule).  The
         device is configured with the descriptor, attached as
         /machine/<name> (see `attach`) and returned; ``mmio[0]`` is its
@@ -1975,8 +1998,17 @@ class Machine:
         Guest accesses run QEMU's Register API in C, with per-device
         backing storage reset to each register's ``reset`` (masked to
         its width) by realize and every device reset; no Python runs on
-        an access.  An access that lies inside no register reads 0 or
-        is ignored, logged as a guest error and counted (D3).  The
+        an access, except on a register with runtime register/field
+        hooks (U266, OC6-B): their callables are imported here, into a
+        `pyqemu.regblock.RegisterHooks` (``dev.register_hooks``) bound
+        to the device, which runs them from the Register API callbacks
+        of the hooked registers only, with the BQL and the GIL held and
+        no exception crossing C (a hook failure fails the access with
+        its MemTxResult; `pyqemu.regblock`).  Every device reset gives
+        the hooks a fresh ``state``; the hooks' state does not migrate.
+        A block without hooks takes the plain C path.  An access that
+        lies inside no register reads 0 or is ignored, logged as a guest
+        error and counted (D3).  The
         register state migrates with the machine (OC7-A, U261) behind a
         descriptor check: a destination block that receives the state
         of a source block with another descriptor (layout, masks, reset
@@ -1987,7 +2019,8 @@ class Machine:
 
         Checked before QEMU is called: the descriptor's own errors
         (`SchemaError`, `RegisterSchemaError`, `RegisterConflictError`,
-        `UnsupportedHookError` for a runtime hook, U266), a bad name, and
+        and the hook errors), a hook callable that does not import
+        (`UnsupportedHookError`), a bad name, and
         the mapping's checks (range, overlap, a container that is an
         alias or a device's region).  If a later step fails, the device
         is removed again before the error is raised; a failed realize is
@@ -2012,11 +2045,16 @@ class Machine:
         else:
             self._check_peripheral_map(_Span(desc.name, desc.size), base,
                                        priority, container)
+        hooks = _RegisterHooks(desc) if desc.hooks else None
         dev = Device('pyqemu-regblock')
         try:
             self._ext._regblock_configure(dev.handle, desc.name, desc.size,
                                           desc.endianness, desc.c_specs(),
                                           desc.device)
+            if hooks is not None:
+                dev._binding = self._ext._regblock_bind_hooks(dev.handle,
+                                                              hooks)
+                dev._reg_hooks = hooks
         except BaseException:
             dev.close()
             raise

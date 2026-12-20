@@ -133,8 +133,13 @@ _peripheral_dispatch_without_bql() are test-only helpers.
 The generic SVD-backed register block (U257): _regblock_configure()
 gives an unrealized pyqemu-regblock device (pyqemu-regblock.c) its
 construction-time descriptor (pyqemu.regblock); guest accesses then run
-QEMU's Register API in C, without Python.  _regblock_stats() returns its
-uncovered-access counts; _regblock_peek() (tests) a stored value.
+QEMU's Register API in C, without Python, except on a register with
+per-register/field hooks (U266, OC6-B): _regblock_bind_hooks() binds
+the hook runner (pyqemu.regblock.RegisterHooks) whose phases the
+device's Register API callbacks call through the trampolines below,
+with the boundary of the Python peripherals.  _regblock_stats() returns
+its uncovered-access counts; _regblock_peek() (tests) a stored value,
+_regblock_hook_info() (tests) its hook dispatch state.
 _mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
 sysbus device's MMIO region into a container named by its canonical QOM
 path.  _board_add_region() (U256) creates the machine's RAM, ROM,
@@ -333,6 +338,27 @@ cdef extern from "pyqemu-regblock.h":
                                  uint64_t *uncovered_writes, Error **errp)
     c_bool pyqemu_regblock_peek(qdev.DeviceState *dev, unsigned index,
                                 uint64_t *value, Error **errp)
+    # U266: the per-register/field hook binding
+    ctypedef struct PyqemuRegHookAccess:
+        unsigned reg
+        uint64_t offset
+        unsigned size
+        c_bool is_write
+        uint64_t data
+        uint64_t stored
+        uint64_t value
+    ctypedef struct PyqemuRegHookOps:
+        uint32_t (*access)(void *opaque, unsigned phase,
+                           PyqemuRegHookAccess *a) noexcept
+        void (*reset)(void *opaque) noexcept
+        void (*release)(void *opaque) noexcept
+    c_bool pyqemu_regblock_bind_hooks(qdev.DeviceState *dev,
+                                      const PyqemuRegHookOps *ops,
+                                      void *opaque, Error **errp)
+    c_bool pyqemu_regblock_hook_info(qdev.DeviceState *dev,
+                                     unsigned *hooked_regs,
+                                     c_bool *hook_ops, uint64_t *hook_calls,
+                                     Error **errp)
 
 # The pyqemu-vclock object (U216), from the shared core
 # (pyqemu-vclock.c): lockstep grant boundaries on the virtual clock.
@@ -2918,8 +2944,10 @@ def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
     Give the unrealized pyqemu-regblock dev its descriptor: one MMIO
     region name (a non-empty str) of size bytes, endianness 1 (big) or
     2 (little), the registers regs, each (name, offset, width, reset,
-    ro, wo, w1c, cor), width in bits, and the log prefix prefix (a
-    non-empty str: the device id) (pyqemu.regblock.RegBlockDescriptor).
+    ro, wo, w1c, cor), width in bits, optionally followed by flags (the
+    PYQEMU_REG_* flags of a hooked register, U266; 0 without), and the
+    log prefix prefix (a non-empty str: the device id)
+    (pyqemu.regblock.RegBlockDescriptor).
     The device copies everything.  TypeError, ValueError or
     OverflowError for a bad argument; QEMUError if the device refuses.
     """
@@ -2943,8 +2971,8 @@ def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
     names = []
     for reg in regs:
         reg = tuple(reg)
-        if len(reg) != 8:
-            raise ValueError('a register spec has 8 fields')
+        if len(reg) not in (8, 9):
+            raise ValueError('a register spec has 8 or 9 fields')
         if not isinstance(reg[0], str) or not reg[0]:
             raise ValueError('a register needs a name')
         checked.append(reg)
@@ -2969,7 +2997,7 @@ def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
             cregs[i].wo = reg[5]
             cregs[i].w1c = reg[6]
             cregs[i].cor = reg[7]
-            cregs[i].flags = 0
+            cregs[i].flags = reg[8] if len(reg) == 9 else 0
         spec.name = bname
         spec.prefix = bprefix
         spec.size = size
@@ -3006,6 +3034,180 @@ def _regblock_peek(ObjectHandle dev not None, unsigned int index):
     if not pyqemu_regblock_peek(_get_device(dev), index, &value, &err):
         _raise_error(err)
     return value
+
+
+# --- Register hooks of the generic register block (U266, OC6-B) ----------
+#
+# The callback table of a hooked pyqemu-regblock (pyqemu-regblock.c):
+# the device holds one reference to a _RegHookBinding, given by
+# _regblock_bind_hooks() and dropped by _rh_release_cb() exactly once,
+# from the device's unrealize or finalize.  The binding holds the hook
+# runner (pyqemu.regblock.RegisterHooks), whose access() runs one phase
+# and returns (MemTxResult, value) and whose reset() clears the hooks'
+# state.  The boundary is the one of the Python peripherals above (D4,
+# OC6-B): a trampoline is entered with the BQL held only (it checks
+# again: without it, MEMTX_ACCESS_ERROR or no reset, without Python),
+# takes the GIL ("with gil"; lock order BQL, GIL, on the same threads as
+# the peripheral callbacks, so the same no-deadlock argument holds),
+# marks the thread with pyqemu_pp_depth (pyqemu.board refuses every
+# wrapper call from a hook), and catches BaseException in the method
+# body, so no exception unwinds through C.  The release follows
+# _pp_release_cb(): now on a thread that holds the GIL, otherwise a
+# pending call; nothing once the interpreter is finalizing or QEMU was
+# cleaned up (the binding is leaked).
+
+cdef class _RegHookBinding:
+    """
+    The binding of a hook runner to its pyqemu-regblock device (private;
+    pyqemu.board's Machine.add_register_block makes it).  .errors counts
+    the phases whose runner call itself failed (raised, or returned a
+    bad value: MEMTX_ERROR), .last_error describes the latest, the first
+    is also written to stderr; a hook's own failure is recorded by the
+    runner (RegisterHooks.failures).  .released is set when the device
+    dropped its reference; the runner is then no longer called or held.
+    """
+    cdef object _impl
+    cdef readonly int errors
+    cdef readonly object last_error
+    cdef readonly bint released
+
+    def __init__(self):
+        raise TypeError('_RegHookBinding comes from _regblock_bind_hooks()')
+
+    cdef uint32_t _access(self, unsigned phase,
+                          PyqemuRegHookAccess *a) noexcept:
+        try:
+            if self._impl is None:
+                raise RuntimeError('the register hooks were released')
+            res, value = self._impl.access(phase, a.reg, a.offset, a.size,
+                                           a.is_write, a.data, a.stored,
+                                           a.value)
+            # conversion inside the try: a bad value is MEMTX_ERROR
+            if (isinstance(res, bool) or not isinstance(res, int) or
+                    isinstance(value, bool) or not isinstance(value, int)):
+                raise TypeError('the hook runner returned '
+                                f'({type(res).__name__}, '
+                                f'{type(value).__name__}), not two ints')
+            if not 0 <= res <= 7:
+                raise TypeError(f'the hook runner returned the result '
+                                f'{res!r}, not a MemTxResult (0..7)')
+            # only a valid result may change the phase's value
+            a.value = <uint64_t>(value & _UINT64_MASK)
+            return res
+        except BaseException as e:
+            return self._failed(e)
+
+    cdef void _reset(self) noexcept:
+        try:
+            if self._impl is not None:
+                self._impl.reset()
+        except BaseException as e:
+            self._failed(e)
+
+    cdef uint32_t _failed(self, object exc) noexcept:
+        try:
+            self.errors += 1
+            self.last_error = f'{type(exc).__name__}: {exc}'
+            if self.errors == 1:
+                sys.stderr.write(f'pyqemu: register hooks: '
+                                 f'{self.last_error} (MEMTX_ERROR; further '
+                                 f'errors are counted only)\n')
+        except BaseException:
+            pass
+        return MEMTX_ERROR
+
+
+cdef uint32_t _rh_access_cb(void *opaque, unsigned phase,
+                            PyqemuRegHookAccess *a) noexcept with gil:
+    cdef uint32_t res
+    if not main_loop.bql_locked():
+        return MEMTX_ACCESS_ERROR
+    pyqemu_pp_enter()
+    res = (<_RegHookBinding>opaque)._access(phase, a)
+    pyqemu_pp_leave()
+    return res
+
+
+cdef void _rh_reset_cb(void *opaque) noexcept with gil:
+    if not main_loop.bql_locked():
+        return
+    pyqemu_pp_enter()
+    (<_RegHookBinding>opaque)._reset()
+    pyqemu_pp_leave()
+
+
+cdef void _rh_release_cb(void *opaque) noexcept nogil:
+    """The device's drop of its binding reference, as _pp_release_cb()."""
+    if _cleaned_up or not Py_IsInitialized() or pyqemu_py_finalizing():
+        return
+    if pyqemu_py_tstate() != NULL and PyGILState_Check():
+        # "with gil" re-enters: this thread holds the GIL, no wait
+        _rh_release_with_gil(opaque)
+    else:
+        Py_AddPendingCall(_rh_release_with_gil, opaque)
+
+
+cdef int _rh_release_with_gil(void *opaque) noexcept with gil:
+    """The drop itself, with the GIL; 0 (a pending call that succeeded)."""
+    cdef _RegHookBinding b = <_RegHookBinding>opaque
+    b.released = True
+    b._impl = None
+    Py_DECREF(b)
+    return 0
+
+
+# Immutable after the import: one table for every hooked block.
+cdef PyqemuRegHookOps _rh_ops
+_rh_ops.access = _rh_access_cb
+_rh_ops.reset = _rh_reset_cb
+_rh_ops.release = _rh_release_cb
+
+
+def _regblock_bind_hooks(ObjectHandle dev not None, impl):
+    """
+    Bind the hook runner impl (pyqemu.regblock.RegisterHooks: access(
+    phase, reg, offset, size, is_write, data, stored, value) -> (result,
+    value) and reset()) to the configured, unrealized pyqemu-regblock
+    dev whose descriptor has a hooked register; the binding (a new
+    _RegHookBinding).  TypeError for a bad impl; QEMUError if the device
+    refuses.
+    """
+    _check_machine('_regblock_bind_hooks()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef _RegHookBinding binding
+    cdef Error *err = NULL
+    if not callable(getattr(impl, 'access', None)) or \
+            not callable(getattr(impl, 'reset', None)):
+        raise TypeError('impl needs access() and reset()')
+    binding = _RegHookBinding.__new__(_RegHookBinding)
+    binding._impl = impl
+    binding.last_error = None
+    # the device's reference, dropped by _rh_release_cb()
+    Py_INCREF(binding)
+    if not pyqemu_regblock_bind_hooks(d, &_rh_ops, <void *>binding, &err):
+        binding._impl = None
+        Py_DECREF(binding)
+        _raise_error(err)
+    return binding
+
+
+def _regblock_hook_info(ObjectHandle dev not None):
+    """
+    For tests: the hook dispatch state of the pyqemu-regblock dev, a dict
+    with hooked_regs (registers whose RegisterAccessInfo has a callback),
+    hook_ops (False: the plain read/write ops of the no-hook fast path)
+    and hook_calls (the hook phases called).
+    """
+    _check_bql('_regblock_hook_info()')
+    cdef unsigned hooked = 0
+    cdef c_bool ops = False
+    cdef uint64_t calls = 0
+    cdef Error *err = NULL
+    if not pyqemu_regblock_hook_info(_get_device(dev), &hooked, &ops,
+                                     &calls, &err):
+        _raise_error(err)
+    return {'hooked_regs': hooked, 'hook_ops': bool(ops),
+            'hook_calls': calls}
 
 
 def _in_peripheral_callback():

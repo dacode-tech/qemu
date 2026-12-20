@@ -19,6 +19,15 @@
 # machine in one child process, migrate to a file, a destination in
 # another started with -incoming defer, migrate-incoming; and three
 # destinations of another descriptor that must refuse the stream.
+# The U266 tests run per-register/field Python hooks (OC6-B) on the C
+# block in their own child: every access (value and MemTxResult) and
+# every hook's state compared with RegisterDispatcher over the same
+# hooks, the before/replace/after/observe modes on registers and
+# fields, the no-hook fast path proved from the device's own tables and
+# hook-call counter, the error boundary (exceptions, bad results, a
+# wrapper call from a hook), reset and destroy; test_hook_cost runs the
+# callback-cost measurement of regblock_bench.py with small counts
+# (guest loops on the vCPU thread and main-thread reads).
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -55,14 +64,18 @@ for p in (WHEEL, os.path.join(SRCROOT, 'python'), SRCROOT, TESTS):
 
 # pylint: disable=wrong-import-position
 import regblock_build as rb  # noqa: E402
+import regblock_bench  # noqa: E402
 import hashlib  # noqa: E402
 from pyqemu import regblock, svd  # noqa: E402
 from pyqemu.ir import (  # noqa: E402
     Access, AddressBlock, DeviceNode, Field, Hook, RegisterBlock,
     RegisterConflictError, RegisterSchemaError, SchemaError,
-    UnsupportedHookError, WriteAction,
+    UnknownReferenceError, UnsupportedHookError, WriteAction,
 )
 from pyqemu.overrides import RegisterDispatcher  # noqa: E402
+from pyqemu.peripheral import (  # noqa: E402
+    MEMTX_DECODE_ERROR, MEMTX_ERROR, MEMTX_OK,
+)
 
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
                      'runtime error:')
@@ -117,7 +130,8 @@ def test_descriptor():
     assert (by['KEY'].wo, by['KEY'].width) == (0xff, 8)
     assert by['BIG'].width == 64
     assert desc.c_specs()[0] == ('CTRL', 0, 32, 0x12345678, 0xff000000, 0,
-                                 0, 0)
+                                 0, 0, 0)
+    assert desc.hooks == () and not any(r.flags for r in desc.registers)
     # the default size: the end of the furthest register
     assert regblock.descriptor(rb.LE_BLOCK).size == 0x18
     assert desc.device == 'blk'
@@ -185,13 +199,57 @@ def test_descriptor_errors():
                   block(rb.reg('R', 0, 24, Access.RW, 0)))
     assert raises(RegisterSchemaError, regblock.descriptor,
                   block(rb.reg('R', 0, 32, Access.RW, 0), endian='middle'))
-    # runtime register hooks are U266
+    # runtime register hooks (U266): validated, in the descriptor
     hooked = DeviceNode('b', impl='svd_stub', registers=block(
         rb.reg('R', 0, 32, Access.RW, 0)), hooks=(Hook(
             'h', 'runtime', 'b.R', 'mod:fn', 'observe'),))
-    assert raises(UnsupportedHookError, regblock.descriptor, hooked)
+    desc = regblock.descriptor(hooked)
+    assert [r.flags for r in desc.registers] == [
+        regblock.REG_HOOKED | regblock.REG_HOOK_AFTER]
+    assert [(h.hook.id, h.index) for h in desc.hooks] == [('h', 0)]
     # a bare RegisterBlock carries no hooks: the caller's guarantee
-    assert regblock.descriptor(hooked.registers).device == 'b'
+    plain = regblock.descriptor(hooked.registers)
+    assert plain.device == 'b' and plain.hooks == ()
+    assert plain.registers[0].flags == 0
+
+    def node(*hooks, regs=(rb.reg('R', 0, 32, Access.RW, 0),)):
+        return DeviceNode('b', impl='svd_stub', registers=block(*regs),
+                          hooks=hooks)
+
+    def hook(hid, target, mode, phase='runtime'):
+        return Hook(hid, phase, target, 'mod:fn', mode)
+
+    # a device-level runtime hook needs impl="python"
+    assert raises(UnsupportedHookError, regblock.descriptor,
+                  node(hook('d', 'b', 'observe')))
+    # a target outside the device, an unknown register
+    assert raises(UnknownReferenceError, regblock.descriptor,
+                  node(hook('x', 'c.R', 'observe')))
+    assert raises(UnknownReferenceError, regblock.descriptor,
+                  node(hook('x', 'b.NOPE', 'observe')))
+    # two replace hooks on one target; merge is construction-only
+    assert raises(UnsupportedHookError, regblock.descriptor,
+                  node(hook('r1', 'b.R', 'replace'),
+                       hook('r2', 'b.R', 'replace')))
+    assert raises(UnsupportedHookError, regblock.descriptor,
+                  node(hook('m', 'b.R', 'merge')))
+    # a non-native rule needs a replace hook on its bits (as the model)
+    w1s = (rb.reg('R', 0, 32, Access.RW, 0, fields=(
+        Field('F', 0, 1, Access.RW, on_write=WriteAction.W1S),)),)
+    assert raises(RegisterSchemaError, regblock.descriptor,
+                  node(hook('o', 'b.R', 'observe'), regs=w1s))
+    desc = regblock.descriptor(node(hook('f', 'b.R.F', 'replace'),
+                                    regs=w1s))
+    assert desc.registers[0].flags == (regblock.REG_HOOKED |
+                                       regblock.REG_HOOK_REPLACE)
+    assert desc.hooks[0].field.name == 'F'
+    # construction hooks alone leave the block unhooked
+    desc = regblock.descriptor(node(hook('c', 'b', 'merge', 'construct')))
+    assert desc.hooks == () and desc.registers[0].flags == 0
+    # the hooks' callables are imported by RegisterHooks, not before
+    assert raises(UnsupportedHookError, regblock.RegisterHooks,
+                  regblock.descriptor(hooked))
+    assert raises(ValueError, regblock.RegisterHooks, plain)
     # only an svd_stub device node
     for impl in ('qom', 'python', 'unimp', None):
         node = DeviceNode('b', impl=impl, registers=hooked.registers)
@@ -618,6 +676,359 @@ def test_rate_limit_devices():
 
 
 test_rate_limit_devices.machine = True
+
+
+# --- U266: per-register/field hooks on the C block --------------------------
+
+HOOK_CHILD = r'''
+import json, sys
+import regblock_build as rb
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+keep = {}
+
+
+def access(m, base, ops, order='little'):
+    # (MemTxResult, value read or None) of each guest access
+    res = []
+    for op in ops:
+        try:
+            if op[0] == 'r':
+                v = int.from_bytes(m.memory.read(base + op[1], op[2]), order)
+                res.append([0, v])
+            else:
+                m.memory.write(base + op[1], op[3].to_bytes(op[2], order))
+                res.append([0, None])
+        except m._ext.MemoryAccessError as e:
+            res.append([e.result, None])
+    return res
+
+
+def info(m, dev):
+    return m._ext._regblock_hook_info(dev.handle)
+
+
+def states(dev, ids):
+    # a copy: the hooks keep changing their state
+    return json.loads(json.dumps(
+        {i: dev.register_hooks.hook_state(i) for i in ids}))
+
+
+def build(m):
+    m.add_cpu(rb.CPU_TYPE)
+    keep['hk'] = m.add_register_block(rb.HK_NODE, name='hk',
+                                      base=rb.HK_BASE, size=rb.HK_SIZE)
+    keep['hkbe'] = m.add_register_block(rb.HKBE_NODE, name='hkbe',
+                                        base=rb.HKBE_BASE)
+    keep['hkb'] = m.add_register_block(rb.HKB_NODE, name='hkb',
+                                       base=rb.HKB_BASE)
+    # the no-hook fast path: the U257 block, and a hooked node's block
+    # passed bare (its hooks left out)
+    keep['blk'] = m.add_register_block(rb.LE_BLOCK, name='blk',
+                                       base=rb.BASE, size=rb.LE_SIZE)
+    keep['bare'] = m.add_register_block(rb.HKBE_NODE.registers, name='bare',
+                                        base=rb.TMP_BASE)
+    # the bind refusals, on devices never attached
+    raw = Device('pyqemu-regblock')
+    ext = m._ext
+    # an unconfigured device: no callbacks, not the hooked ops
+    out['info_raw'] = ext._regblock_hook_info(raw.handle)
+    for name, flags in (('phase_only', 2), ('hooked_only', 1),
+                        ('unknown', 0x10 | 1 | 2)):
+        out['flags_' + name] = None
+        try:
+            ext._regblock_configure(raw.handle, 'X', 4, 2,
+                                    [('R', 0, 32, 0, 0, 0, 0, 0, flags)], 'x')
+        except ext.QEMUError as e:
+            out['flags_' + name] = str(e)
+    ext._regblock_configure(raw.handle, 'X', 4, 2,
+                            [('R', 0, 32, 0, 0, 0, 0, 0, 0)], 'x')
+    try:
+        ext._regblock_bind_hooks(raw.handle, keep['hk'].register_hooks)
+        out['bind_unhooked'] = 'ok'
+    except ext.QEMUError as e:
+        out['bind_unhooked'] = str(e)
+    raw.close()
+    # destroy (unrealize) releases the binding; the runner stays readable
+    tmp = m.add_register_block(rb.HKBE_NODE, name='hktmp',
+                               base=rb.TMP_BASE + 0x100)
+    m.memory.read(rb.TMP_BASE + 0x100, 4)
+    binding, hooks = tmp._binding, tmp.register_hooks
+    released = binding.released
+    tmp.destroy()
+    out['destroyed'] = [released, binding.released,
+                        len(hooks.hook_state('be_obs')['log'])]
+    try:
+        ext._regblock_bind_hooks(keep['hk'].handle, keep['hk'].register_hooks)
+        out['bind_realized'] = 'ok'
+    except ext.QEMUError as e:
+        out['bind_realized'] = str(e)
+
+
+m = Machine._local(target, build, {}, [])
+rb.MACHINE.append(m)
+hk, hkbe, blk, bare = keep['hk'], keep['hkbe'], keep['blk'], keep['bare']
+hkb = keep['hkb']
+out['register_hooks'] = [d.register_hooks is not None
+                         for d in (hk, hkbe, blk, bare)]
+out['info_start'] = {k: info(m, d) for k, d in keep.items()}
+# the machine-ready reset ran after build(): fresh hook state
+out['hk'] = access(m, rb.HK_BASE, rb.HK_OPS)
+out['hk_peek'] = [m._ext._regblock_peek(hk.handle, i) for i in range(7)]
+out['hk_state'] = states(hk, rb.HK_HOOK_IDS)
+out['hk_failures'] = [hk.register_hooks.failures,
+                      list(hk.register_hooks.last_failure.__dict__.values())
+                      if hk.register_hooks.last_failure else None]
+out['binding'] = [hk._binding.errors, hk._binding.released]
+out['hkbe'] = access(m, rb.HKBE_BASE, rb.HKBE_OPS, 'big')
+out['hkbe_state'] = states(hkbe, ('be_obs', 'be_after'))
+# a before hook that succeeds: the default access proceeds
+out['hkb'] = access(m, rb.HKB_BASE, rb.HKB_OPS)
+out['hkb_state'] = states(hkb, ('b_before',))
+out['hkb_peek'] = m._ext._regblock_peek(hkb.handle, 0)
+# the binding's own boundary: a runner that returns a bad result (the
+# runner itself never does; its access() is replaced on the instance)
+runner, binding = hkbe.register_hooks, hkbe._binding
+stored = m._ext._regblock_peek(hkbe.handle, 0)
+runner.access = lambda *args: ('bad', 0)
+out['bad_type'] = access(m, rb.HKBE_BASE, (('r', 0x0, 4),), 'big')
+# an out-of-range result on POST_WRITE: its value is not stored
+runner.access = lambda *args: (9, 0xdead)
+out['bad_range'] = access(m, rb.HKBE_BASE, (('w', 0x0, 4, 0x01020304),),
+                          'big')
+del runner.access
+out['bad_peek'] = [stored, m._ext._regblock_peek(hkbe.handle, 0)]
+out['bad_binding'] = [binding.errors, binding.last_error]
+out['bad_after'] = access(m, rb.HKBE_BASE, (('r', 0x0, 4),), 'big')
+# a register without hooks in the hooked block: no hook phase runs
+before = info(m, hk)['hook_calls']
+out['plain'] = access(m, rb.HK_BASE, rb.HK_PLAIN_OPS)
+out['plain_calls'] = info(m, hk)['hook_calls'] - before
+# the same accesses on the no-hook blocks
+out['blk'] = access(m, rb.BASE, rb.LE_OPS)
+out['bare'] = access(m, rb.TMP_BASE, rb.HKBE_OPS, 'big')
+out['info_end'] = {k: info(m, d) for k, d in keep.items()}
+# reset: the registers and the hooks' state; no hook runs on reset
+calls = info(m, hk)['hook_calls']
+hk.reset()
+out['reset_calls'] = info(m, hk)['hook_calls'] - calls
+out['reset_state'] = states(hk, rb.HK_HOOK_IDS)
+out['reset_peek'] = [m._ext._regblock_peek(hk.handle, i) for i in range(7)]
+out['after_reset'] = access(m, rb.HK_BASE, (('r', 0x4, 4), ('r', 0x0, 4)))
+m.close()
+print(json.dumps(out))
+'''
+
+
+def run_hook_child(timeout=180):
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', HOOK_CHILD, _target()],
+                          env=env, cwd=PKGDIR, check=False,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=timeout)
+    assert proc.returncode == 0, (
+        f'child exited with {proc.returncode}:\n{proc.stderr}')
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
+        f'a sanitizer reported an error:\n{proc.stderr}')
+    out = json.loads(proc.stdout.splitlines()[-1])
+    out['_stderr'] = proc.stderr
+    return out
+
+
+_HOOK_CHILD = []
+
+
+def hook_child():
+    """The hook child's result, run once for every U266 machine test."""
+    if not _HOOK_CHILD:
+        _HOOK_CHILD.append(run_hook_child())
+    return _HOOK_CHILD[0]
+
+
+def hook_model(node, ops, n=0):
+    """
+    RegisterDispatcher over node's hooks: ([MemTxResult, value read or
+    None] per access, the dispatcher).
+    """
+    d = RegisterDispatcher(rb.hooked_ir(node), node.id)
+    out = []
+    for op in ops:
+        if op[0] == 'r':
+            r = d.read(op[1], op[2])
+            out.append([r.result, r.value if r.result == MEMTX_OK
+                        else None])
+        else:
+            r = d.write(op[1], op[3], op[2])
+            out.append([r.result, None])
+    return out, d
+
+
+def _json(v):
+    return json.loads(json.dumps(v))
+
+
+def test_hooks():
+    """The stored verify of U266 (1): Python hooks on the C block, every
+    mode on registers and fields, under guest MMIO, against the model."""
+    out = hook_child()
+    hk_model, disp = hook_model(rb.HK_NODE, rb.HK_OPS)
+    # the device and the model agree access by access (result, value)
+    assert out['hk'] == hk_model, (out['hk'], hk_model)
+    # and every hook saw the same contexts and kept the same state
+    # (but re: its wrapper call has no machine in the model, so the
+    # model's error is IndexError; test_hook_errors checks the device's)
+    for hid in rb.HK_HOOK_IDS:
+        if hid == 're':
+            continue
+        assert out['hk_state'][hid] == _json(disp.hook_state(hid)), (
+            hid, out['hk_state'][hid], disp.hook_state(hid))
+    assert out['hk_peek'] == [disp.peek(n) for n in (
+        'CTRL', 'CNT', 'SET', 'ERR', 'RE', 'PLAIN', 'EVT')]
+    hk = [v for _, v in out['hk']]
+    # explicitly: before/after/observe on CTRL (after sets bit 8 on a
+    # write; the RO ID field kept), a byte-lane write
+    assert hk[0] == 0x11 and hk[2] == 0x00ffffff
+    assert hk[4] == 0 and hk[5] == 0x01ff
+    log = out['hk_state']['ctrl_before']['log']
+    assert log[1] == ['log', 'CTRL', None, True, 0, 4, 0xffffffff, 0x11]
+    # the field before hook sees the written field bits
+    assert out['hk_state']['cfg_before']['log'][1][6] == 0xffffff
+    # register replace: a read counter, a write of the low byte only
+    assert hk[6:8] == [1, 2] and hk[9] == 3 and out['hk_peek'][1] == 0x34
+    # field replace: write-one-to-set S; T plain; C clear-on-read
+    assert hk[12:14] == [0x00ffff07, 0x0000ff07]
+    # a big-endian hooked register: the same model, its own lanes
+    be_model, be_disp = hook_model(rb.HKBE_NODE, rb.HKBE_OPS)
+    assert out['hkbe'] == be_model, (out['hkbe'], be_model)
+    assert out['hkbe_state']['be_obs'] == _json(
+        be_disp.hook_state('be_obs'))
+    assert out['hkbe'][3] == [0, 0x11223300 | 0x100]
+    # a before hook alone that succeeds: the default access proceeds
+    # (RO kept, the clear-on-read field cleared by the read) and the
+    # hook saw each access before it
+    hkb_model, hkb_disp = hook_model(rb.HKB_NODE, rb.HKB_OPS)
+    assert out['hkb'] == hkb_model, (out['hkb'], hkb_model)
+    assert out['hkb_state']['b_before'] == _json(
+        hkb_disp.hook_state('b_before'))
+    assert out['hkb_peek'] == hkb_disp.peek('R') == 0x1234
+    assert [v for _, v in out['hkb']] == [5, None, 0x00ab1234,
+                                          0x00001234, None, 0x0007]
+    assert len(out['hkb_state']['b_before']['log']) == len(rb.HKB_OPS)
+
+
+test_hooks.machine = True
+
+
+def test_hook_fast_path():
+    """U266 (2): a block without hooks keeps the plain C path; so does a
+    register without hooks in a hooked block."""
+    out = hook_child()
+    start, end = out['info_start'], out['info_end']
+    # from the device's own tables: no callback, the plain read/write ops
+    for k in ('blk', 'bare'):
+        assert start[k] == end[k] == {'hooked_regs': 0, 'hook_ops': False,
+                                      'hook_calls': 0}, (k, start, end)
+    # the hooked block: callbacks on the six hooked registers only
+    assert start['hk'] == {'hooked_regs': 6, 'hook_ops': True,
+                           'hook_calls': 0}, start['hk']
+    assert start['hkbe']['hooked_regs'] == 1
+    assert out['register_hooks'] == [True, True, False, False]
+    # the hooked ops pass a register without hooks to the plain path:
+    # no hook phase, the model's results
+    assert out['plain_calls'] == 0
+    plain_model, _ = hook_model(rb.HK_NODE, rb.HK_PLAIN_OPS)
+    assert out['plain'] == plain_model
+    assert out['plain'][-1] == [0, 0x7fbc]
+    bare_model, _ = model(rb.HKBE_BLOCK, rb.HKBE_OPS)
+    assert [v for _, v in out['bare']] == [v for v, _ in bare_model]
+    assert all(r == 0 for r, _ in out['bare'])
+    # the U257 block's results are unchanged (test_device's values)
+    le_model, _ = model(rb.LE_BLOCK, rb.LE_OPS)
+    assert [v for _, v in out['blk']] == [v for v, _ in le_model]
+    # the C checks of the flags
+    assert 'needs a hook phase' in out['flags_phase_only']
+    assert 'needs a hook phase' in out['flags_hooked_only']
+    assert 'unknown flags' in out['flags_unknown']
+    assert out['info_raw'] == {'hooked_regs': 0, 'hook_ops': False,
+                               'hook_calls': 0}, out['info_raw']
+    assert 'no hooked register' in out['bind_unhooked']
+    assert 'realized already' in out['bind_realized']
+
+
+test_hook_fast_path.machine = True
+
+
+def test_hook_errors():
+    """U266 (3): the callback error boundary: a hook exception or bad
+    result fails the access with a MemTxResult; nothing crosses C."""
+    out = hook_child()
+    hk = out['hk']
+    ops = rb.HK_OPS
+    at = {i: (op, hk[i]) for i, op in enumerate(ops)}
+    # before raised: MEMTX_ERROR, the write not committed
+    assert at[15] == (ops[15], [MEMTX_ERROR, None]) and hk[16] == [0, 0]
+    # after returned a str: MEMTX_ERROR, the write committed
+    assert hk[17] == [MEMTX_ERROR, None] and hk[18] == [0, 0x7e57]
+    # observe raised PeripheralAccessError(result=MEMTX_DECODE_ERROR)
+    assert hk[19] == [0, None]
+    assert hk[20] == hk[21] == [MEMTX_DECODE_ERROR, None]
+    # a wrapper call from a hook is refused (RuntimeError): MEMTX_ERROR
+    assert hk[22] == hk[23] == [MEMTX_ERROR, None]
+    assert out['hk_state']['re'] == {'error': 'RuntimeError'}
+    # 6 failed accesses, recorded by the runner; the binding's own
+    # boundary never fired; the first failure on stderr
+    assert out['hk_failures'][0] == 6, out['hk_failures']
+    assert out['hk_failures'][1][:2] == ['re', 'before']
+    assert out['binding'] == [0, False]
+    err = out['_stderr']
+    assert 'pyqemu: hk: register hook err_before (before) failed the ' \
+        'access: RuntimeError: refused 0xbad' in err, err
+    # the binding's own boundary: a bad runner result is MEMTX_ERROR,
+    # counted in .errors, the first on stderr; an out-of-range result
+    # does not change the stored value (POST_WRITE)
+    assert out['bad_type'] == [[MEMTX_ERROR, None]]
+    assert out['bad_range'] == [[MEMTX_ERROR, None]]
+    assert out['bad_peek'][1] == 0x01020304 != 0xdead
+    assert out['bad_binding'][0] == 2, out['bad_binding']
+    assert 'not a MemTxResult' in out['bad_binding'][1]
+    assert 'pyqemu: register hooks: TypeError: the hook runner returned ' \
+        '(str, int), not two ints (MEMTX_ERROR' in err, err
+    assert out['bad_after'] == [[0, 0x01020304]]
+    # reset: no hook phase, fresh state, reset values
+    assert out['reset_calls'] == 0
+    assert all(v == {} for v in out['reset_state'].values()), \
+        out['reset_state']
+    assert out['reset_peek'] == [0x11, 0, 0, 0, 0, 0x600d, 0]
+    assert out['after_reset'] == [[0, 1], [0, 0x11]]
+    # destroy released the binding; the runner keeps its state
+    assert out['destroyed'] == [False, True, 1]
+
+
+test_hook_errors.machine = True
+
+
+def test_hook_cost():
+    """U266 (4): the callback-cost measurement (regblock_bench.py) with
+    small counts: correctness checked by the children, timings
+    reported, never asserted."""
+    counts = [int(x) for x in os.environ.get(
+        'PYQEMU_REGBLOCK_COST_COUNTS', '500,2500').split(',')]
+    lines = []
+    try:
+        result = regblock_bench.measure(PKGDIR, _target(), counts, 1,
+                                        raw=lines.append)
+    except SystemExit as e:
+        # a child's check failed: this test fails, the others still run
+        raise AssertionError(str(e)) from None
+    for line in lines:
+        print(line)
+    print('COST ' + json.dumps(result['median'], sort_keys=True))
+
+
+test_hook_cost.machine = True
 
 
 # --- U261: the migration roundtrip, over QMP --------------------------------

@@ -190,7 +190,10 @@ endforeach
 # uncovered access warned, not faulted), compared with the Python model
 # RegisterDispatcher; one machine in a fresh child process.  U261: a QMP
 # migration roundtrip (source, matching destination, three mismatched
-# destinations), one child process each.
+# destinations), one child process each.  U266: per-register/field
+# Python hooks against the same model in one more child, and the
+# callback-cost measurement of regblock_bench.py with small counts
+# (seven children; timings reported, not asserted).
 foreach target, info : pyqemu_import_tests
   if target in pyqemu_highlevel_cpus
     test('pyqemu-regblock-' + target, python,

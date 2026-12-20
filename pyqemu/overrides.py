@@ -15,10 +15,11 @@ a `RegisterDispatcher` is built.  There is no module level mutable state
 of runtime state belongs to one dispatcher.
 
 The generic C register block (``pyqemu-regblock``, ``qemu:U257``) takes
-its masks from `register_masks`, the same rules as `RegisterDispatcher`
-without hooks; `RegisterDispatcher` is the Python model of that contract
-and does not run inside QEMU.  The C ``svd_stub`` runtime hook path and
-the callback-cost measurement are ``qemu:U266``.
+its masks from `register_masks`, the same rules as `RegisterDispatcher`;
+`RegisterDispatcher` is the Python model of that contract and does not
+run inside QEMU.  The C ``svd_stub`` runtime hook path (``qemu:U266``)
+runs the same hooks through `pyqemu.regblock.RegisterHooks`, which
+shares the hook call of the dispatcher (`_run_hook`).
 
 Overrides
 =========
@@ -211,7 +212,7 @@ __all__ = (
     'MergeReport', 'OverrideResult', 'apply_overrides',
     'HookBinding', 'validate_hooks', 'import_callable',
     'HookContext', 'HookFailure', 'AccessResult', 'RegisterDispatcher',
-    'RegisterMasks', 'register_masks',
+    'RegisterMasks', 'register_masks', 'replace_keys',
 )
 
 _OPS = ('replace', 'merge', 'delete', 'add')
@@ -1150,14 +1151,18 @@ class RegisterMasks(FrozenValue):
     cor: int
 
 
-def register_masks(block: RegisterBlock,
-                   device: str | None = None) -> tuple[RegisterMasks, ...]:
+def register_masks(block: RegisterBlock, device: str | None = None, *,
+                   replaced: frozenset = frozenset()
+                   ) -> tuple[RegisterMasks, ...]:
     """
     The `RegisterMasks` of every register of ``block`` (``device``
     defaults to ``block.peripheral``), sorted by offset, by the rules of
-    `RegisterDispatcher` without hooks: `RegisterConflictError` for an
-    overlap and `RegisterSchemaError` for an access or action that has
-    no Register API mask (the whole block fails, as for the dispatcher).
+    `RegisterDispatcher`: `RegisterConflictError` for an overlap and
+    `RegisterSchemaError` for an access or action that has no Register
+    API mask (the whole block fails, as for the dispatcher).
+    ``replaced`` holds the (register, field) keys of the ``replace``
+    hooks (`replace_keys`, U266): their bits get no mask and may carry a
+    non-native rule, as in the dispatcher; empty without hooks.
     """
     if not isinstance(block, RegisterBlock):
         raise TypeError('block must be a pyqemu.ir.RegisterBlock')
@@ -1165,7 +1170,7 @@ def register_masks(block: RegisterBlock,
     return tuple(RegisterMasks(_qname(x.reg), x.path, x.reg.offset,
                                x.reg.width, x.reg.reset & x.wmask, x.ro,
                                x.wo, x.w1c, x.cor)
-                 for x in _block_regs(block, dev))
+                 for x in _block_regs(block, dev, replaced))
 
 
 def _failure(hook: Hook, exc: BaseException) -> tuple:
@@ -1185,6 +1190,65 @@ def _failure(hook: Hook, exc: BaseException) -> tuple:
         return result, HookFailure(hook.id, hook.mode, name, message)
     except BaseException:   # pylint: disable=broad-except
         return MEMTX_ERROR, HookFailure('?', '?', '?', '<unprintable>')
+
+
+def _run_hook(device: str, states: dict, hook: Hook, fld: Field | None,
+              fn: Callable, reg: Register, offset: int, size: int,
+              write: bool, value: int, old: int) -> tuple:
+    """
+    Run one register/field hook with its `HookContext` (``states`` maps
+    hook ids to their state dicts); returns (True, the checked result
+    or None) or (False, (MemTxResult, `HookFailure`)) and never raises.
+    The one hook call of `RegisterDispatcher` and of the C register
+    block's `pyqemu.regblock.RegisterHooks` (U266).
+    """
+    try:
+        if fld is not None:
+            value = (value >> fld.lsb) & _mask(fld.width)
+        ctx = HookContext(hook_id=hook.id, config=hook.config,
+                          device=device, register=reg, field=fld,
+                          offset=offset, size=size, is_write=write,
+                          value=value, stored=old, state=states[hook.id])
+        ret = fn(ctx)
+        if hook.mode not in ('replace', 'after') or \
+                (ret is None and hook.mode == 'after'):
+            return True, None
+        width = fld.width if fld is not None else reg.width
+        if not isinstance(ret, int) or isinstance(ret, bool):
+            raise TypeError(f'{hook.mode} hook returned '
+                            f'{type(ret).__name__}, not int')
+        if not 0 <= ret < (1 << width):
+            raise ValueError(f'{hook.mode} hook returned {ret:#x}, '
+                             f'outside {width} bits')
+        return True, ret
+    except BaseException as e:   # pylint: disable=broad-except
+        return False, _failure(hook, e)
+
+
+def _put_hook(fld: Field | None, cur: int, ret: int) -> int:
+    """``cur`` with a register (``fld`` None) or field hook result."""
+    if fld is None:
+        return ret
+    m = _mask(fld.width, fld.lsb)
+    return (cur & ~m) | (ret << fld.lsb)
+
+
+def replace_keys(bindings) -> frozenset:
+    """
+    The (register, field) keys of the runtime ``replace`` hooks among
+    the `HookBinding`s ``bindings`` (field None: a register-level one),
+    for `register_masks`; two on one key are `UnsupportedHookError`, as
+    in `RegisterDispatcher`.
+    """
+    keys = set()
+    for b in bindings:
+        if b.hook.phase == 'runtime' and b.hook.mode == 'replace':
+            key = (b.register, b.field)
+            if key in keys:
+                raise UnsupportedHookError(f'two replace hooks on {b.path}',
+                                           at=b.path)
+            keys.add(key)
+    return frozenset(keys)
 
 
 class RegisterDispatcher:
@@ -1207,15 +1271,7 @@ class RegisterDispatcher:
         self.device = devs[0]
         blk = self.device.registers
         self._big = blk.endian == 'big'
-        replaced = {}
-        for b in bindings:
-            if b.hook.mode == 'replace':
-                key = (b.register, b.field)
-                if key in replaced:
-                    raise UnsupportedHookError(
-                        f'two replace hooks on {b.path}', at=b.path)
-                replaced[key] = b
-        self._regs = _block_regs(blk, device, frozenset(replaced))
+        self._regs = _block_regs(blk, device, replace_keys(bindings))
         by_name = {_qname(x.reg): x for x in self._regs}
         self._state = {}
         for b in bindings:
@@ -1331,35 +1387,12 @@ class RegisterDispatcher:
               x: _Reg, offset: int, size: int, write: bool, value: int,
               old: int):
         """Run one hook; returns (ok, returned value or failure)."""
-        try:
-            if fld is not None:
-                value = (value >> fld.lsb) & _mask(fld.width)
-            ctx = HookContext(hook_id=hook.id, config=hook.config,
-                              device=self.device.id, register=x.reg,
-                              field=fld, offset=offset, size=size,
-                              is_write=write, value=value, stored=old,
-                              state=self._state[hook.id])
-            ret = fn(ctx)
-            if hook.mode not in ('replace', 'after') or \
-                    (ret is None and hook.mode == 'after'):
-                return True, None
-            width = fld.width if fld is not None else x.reg.width
-            if not isinstance(ret, int) or isinstance(ret, bool):
-                raise TypeError(f'{hook.mode} hook returned '
-                                f'{type(ret).__name__}, not int')
-            if not 0 <= ret < (1 << width):
-                raise ValueError(f'{hook.mode} hook returned {ret:#x}, '
-                                 f'outside {width} bits')
-            return True, ret
-        except BaseException as e:   # pylint: disable=broad-except
-            return False, _failure(hook, e)
+        return _run_hook(self.device.id, self._state, hook, fld, fn, x.reg,
+                         offset, size, write, value, old)
 
     @staticmethod
     def _put(fld: Field | None, cur: int, ret: int) -> int:
-        if fld is None:
-            return ret
-        m = _mask(fld.width, fld.lsb)
-        return (cur & ~m) | (ret << fld.lsb)
+        return _put_hook(fld, cur, ret)
 
     def _hooked(self, x: _Reg, offset: int, size: int, old: int,
                 full: int | None, lane: int, shift: int) -> AccessResult:

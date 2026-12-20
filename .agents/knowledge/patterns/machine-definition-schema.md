@@ -1640,7 +1640,8 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   merge report, hook validation, and Python-level register dispatch. The
   C `svd_stub` per-register/field hook path, its no-hook C fast path and
   the callback-cost measurement are deferred to store debt `qemu:U266`
-  after `qemu:U257`.
+  after `qemu:U257` (delivered: subsection "U266 per-register/field
+  hooks" below).
 - `apply_overrides` (`pyqemu/overrides.py:817-862`): targets `node`,
   `node.REG`, `node.registers.REG`, `node.REG.FIELD` and
   `node.registers.REG.FIELD` (`pyqemu/overrides.py:32-39`,
@@ -1699,7 +1700,8 @@ device, in the shared core next to `pyqemu-peripheral`
   `RegisterDispatcher` diagnostics), and one `RegSpec` per register
   (name, offset, width, reset, `ro`/`wo`/`w1c`/`cor` masks). Sources:
   - an `svd_stub` `DeviceNode` (preferred). Another `impl` is
-    `SchemaError`; a runtime hook is `UnsupportedHookError` (U266).
+    `SchemaError`; a runtime hook was `UnsupportedHookError` until
+    U266, which puts its register/field hooks into the descriptor.
   - a `pyqemu.svd.SvdPeripheral`.
   - a bare `RegisterBlock`. The caller then guarantees `svd_stub` and no
     runtime hook, because a block carries neither.
@@ -1773,15 +1775,12 @@ Attachment points provided here, and the follow-on work they leave:
   `VMSTATE_VARRAY_UINT32` entries plus a descriptor check. In U257 the
   vmsd was `unmigratable` (`:550-553`), a scaffold choice, not the OC7-A
   outcome. Delivered by U261 (subsection "U261 VMState table" below).
-- **U266** (OC6-B hooks): `PYQEMU_REG_HOOKED`
-  (`pyqemu/qemu/pyqemu-regblock.h:27`) is reserved and refused
-  (`pyqemu/qemu/pyqemu-regblock.c:286`). `descriptor()` also refuses a
-  `DeviceNode` that has runtime hooks (`pyqemu/regblock.py:154`). U266
-  will set the `RegisterAccessInfo` `pre_write`/`post_write`/`post_read`
-  callbacks on hooked registers only, add a branch in `prb_read` for a
-  "before" read hook, and add the callback-cost measurement. Today every
-  `RegisterAccessInfo` has NULL callbacks, so no access leaves the
-  Register API and no Python runs.
+- **U266** (OC6-B hooks): in U257, `PYQEMU_REG_HOOKED` was reserved and
+  refused by the device, and `descriptor()` refused a `DeviceNode` with
+  runtime hooks; every `RegisterAccessInfo` had NULL callbacks.
+  Delivered by U266 (subsection "U266 per-register/field hooks"
+  below): the callbacks on hooked registers only, the "before" read
+  branch, and the callback-cost measurement.
 
 Verification: `tests/pyqemu/test_regblock.py` (meson
 `pyqemu-regblock-arm-softmmu`) ran in the ASan+UBSan arm-softmmu tree
@@ -2068,6 +2067,264 @@ Residuals:
 - Only an arm-softmmu tree was run; the x86_64 tree (no
   `CONFIG_REGISTER`) was not rebuilt for U261.
 
+### U266 per-register/field hooks (2026-12-20)
+
+OC6-B (the D18 exception) for the `svd_stub` register block: runtime
+Python hooks on registers and fields of a C block, through the QEMU
+Register API callbacks, with the Python-peripheral boundary and the
+no-hook fast path unchanged. The hook representation is the IR `Hook`
+as signed (section 2.5); no override target, reset rule,
+`SourceMismatch` placement or hook attachment shape changed (D38, D39
+and D40 stay open). Semantics are those of `RegisterDispatcher`
+(U23): order before, default, replace, after, observe, register hooks
+before field hooks; same `HookContext`, same result checks.
+
+- **Descriptor** (`pyqemu/regblock.py`). `descriptor(DeviceNode)` no
+  longer refuses runtime hooks. If the node has one, its hooks are
+  validated by `validate_hooks` on a one-device `MachineIR` (a
+  device-level runtime hook on a C block stays `UnsupportedHookError`,
+  a target outside the node `UnknownReferenceError`). The
+  register/field runtime hooks become `RegHook`s (IR hook, descriptor
+  index, IR register, IR field) in `RegBlockDescriptor.hooks`, and
+  their registers get `RegSpec.flags`. As in the dispatcher, the bits
+  a `replace` hook covers get no Register API mask and may carry a
+  non-native rule: `register_masks(..., replaced=)` and the new
+  `replace_keys()` (two replace hooks on one target:
+  `UnsupportedHookError`), shared with `RegisterDispatcher`.
+  Construction hooks alone leave the block unhooked. A bare
+  `RegisterBlock` or `SvdPeripheral` still has no hooks.
+- **Flags** (`pyqemu-regblock.h`). `PYQEMU_REG_HOOKED` plus one bit
+  per attachment point: `PYQEMU_REG_HOOK_BEFORE`, `_REPLACE`, `_AFTER`
+  (after or observe). The device refuses `HOOKED` without a phase bit,
+  a phase bit without `HOOKED`, and unknown bits. The flags are in the
+  U261 fingerprint already, so hooked and unhooked descriptors differ.
+- **C dispatch** (`pyqemu-regblock.c`). A block with no hooked
+  register keeps `ops.read = prb_read`, `ops.write = prb_write` and
+  NULL callbacks in every `RegisterAccessInfo`: the fast path is the
+  U257 code, byte for byte (`prb_read`/`prb_write` are unchanged by
+  the diff). A block with a hooked register gets
+  `read_with_attrs`/`write_with_attrs` (`prb_read_hooked`,
+  `prb_write_hooked`), so a hook can fail the access with a
+  `MemTxResult`; an access to a register without hooks falls through to
+  `prb_read`/`prb_write`. Only hooked registers get callbacks, by flag:
+  `pre_write` (before, replace), `post_write` (after, observe),
+  `post_read` (replace, after, observe). The "before" read hooks run in
+  `prb_read_hooked` ahead of `register_read`. Each attachment point is
+  one `PyqemuRegHookOps.access(phase, PyqemuRegHookAccess *)` call:
+  `READ_BEFORE`, `POST_READ` (input: the whole register's default read
+  value, stored value with clear-on-read already applied, WO bits 0),
+  `PRE_WRITE` (input: the Register API's new value; result stored),
+  `POST_WRITE` (input: the stored value; an `after` result is stored).
+  The in-flight access is `PyqemuRegBlock.hook_cur`, so
+  `register_reset()`'s `post_write` (realize, reset) runs no hook, and
+  an access to a hooked register of the block that arrives while a
+  hook runs is `MEMTX_ACCESS_ERROR` without Python. An access to a
+  register without hooks in the same block is not refused: it falls
+  through to `prb_read`/`prb_write` and calls no hook. (Reaching either
+  from a hook already needs the private low level: `pyqemu.board`
+  refuses every wrapper call from a hook.)
+- **Failure semantics** (the model's). A failed `before` or write
+  `replace` leaves the register unchanged (`pre_write` returns the old
+  value; `post_write` is skipped). A failure after the commit of a
+  write keeps it, including earlier `after` results. A failed read
+  returns 0 with the error and keeps a clear-on-read already done. A
+  `PeripheralAccessError` keeps its `result` (1..7); any other
+  exception, and a bad `replace`/`after` result, is `MEMTX_ERROR`.
+- **Boundary** (`_qemu.pyx`, `_RegHookBinding`, `_rh_*_cb`). The same
+  machinery as `_PeripheralBinding`: `noexcept with gil` trampolines
+  that check the BQL first (without it: `MEMTX_ACCESS_ERROR` or no
+  reset, no Python), bracket the call with `pyqemu_pp_enter/leave` (so
+  `pyqemu.board` refuses every wrapper call from a hook with
+  `RuntimeError`), and catch `BaseException` in the method body. The
+  device holds one binding reference, released once at unrealize or
+  finalize by `_rh_release_cb` (now with the GIL, otherwise a pending
+  call; nothing once Python is finalizing or QEMU was cleaned up, as
+  `_pp_release_cb`). The binding calls a `RegisterHooks` (pure Python,
+  `pyqemu/regblock.py`), which imports the callables at construction
+  and runs each phase through `_run_hook`, the hook call factored out of
+  `RegisterDispatcher._call` (one implementation for model and device).
+  It records failures (`failures`, `last_failure`; the first on
+  stderr) and never raises.
+- **Reset.** The device's reset hold phase resets the registers, then
+  calls `ops->reset`: every hook gets a fresh `state` (the model's
+  rule). No hook runs on reset.
+- **Construction.** `Machine.add_register_block` builds the
+  `RegisterHooks` before creating the device (a callable that does not
+  import is `UnsupportedHookError` before QEMU is touched), configures,
+  then `_regblock_bind_hooks`; realize refuses a hooked block without
+  a binding. `Device.register_hooks` returns the runner on the wrapper
+  that call returned (`hook_state(id)`, `failures`, `last_failure`).
+- **D1.** All hook state is per instance: the binding, `hook_cur` and
+  `hook_calls` in the device, the hook `state` dicts in the
+  `RegisterHooks`. The only statics are the immutable `_rh_ops` table
+  (like `_pp_ops`) and the existing thread-local callback depth.
+- **Test accessor.** `pyqemu_regblock_hook_info` /
+  `_regblock_hook_info` (tests): how many registers have a callback in
+  their `RegisterAccessInfo` (read from the tables, not the flags),
+  whether the block's ops are the hooked ones, and the number of hook
+  phases called.
+
+Tests (`tests/pyqemu/test_regblock.py`, meson
+`pyqemu-regblock-arm-softmmu`; blocks and hooks in
+`tests/pyqemu/regblock_build.py`, `HK_*`, `HKBE_*`, `COST_*`):
+
+- `test_hooks`: the `hk` block (12 runtime hooks: register before,
+  after, observe; a field before; a register replace on a write-once
+  register; a field replace implementing W1S next to a plain and a COR
+  field; failing hooks; a re-entrant hook; an observe on a COR
+  register) and the big-endian `hkbe` block, accessed through
+  `Machine.memory` in a child process, and `hkb`, a register with only
+  a `before` hook that succeeds (the default write and clear-on-read
+  proceed). Every access's (MemTxResult, value), the stored values,
+  and the recorded contexts and state of every hook except `re` equal
+  `RegisterDispatcher` over the same IR hooks. `re` is skipped there:
+  its wrapper call fails with `RuntimeError` on the device but with
+  `IndexError` in the model, which has no machine; both fail the
+  access with `MEMTX_ERROR`, and `test_hook_errors` checks the
+  device's `RuntimeError`.
+- `test_hook_fast_path`: the U257 block and a hooked node's block
+  passed bare report no callback, the plain ops and 0 hook calls before
+  and after their accesses; the hooked block reports 6 hooked
+  registers; accesses to its register without hooks call no hook
+  phase and match the model; an unconfigured device reports no
+  callback and not the hooked ops; the C flag checks and the bind
+  refusals.
+- `test_hook_errors`: a raising `before` (write not committed), an
+  `after` returning a str (write committed), a `PeripheralAccessError`
+  with `MEMTX_DECODE_ERROR`, a wrapper call from a hook (refused with
+  `RuntimeError`, the access `MEMTX_ERROR`), 6 failures recorded by
+  the runner, the first on stderr. The binding's own boundary
+  (`_RegHookBinding`), with the runner's `access` replaced on the
+  instance: a non-int result and an out-of-range result (9) on
+  `POST_WRITE` each fail the access with `MEMTX_ERROR`, count in
+  `.errors` (2), the first on stderr, and the out-of-range result's
+  value is not stored. A device reset calls no hook and clears every
+  hook's state; destroy releases the binding.
+- `test_hook_cost`: runs `regblock_bench.measure` (below) with counts
+  500/2500, once. The children check the hook count, the vCPU thread
+  and the fast path's 0 hook calls; the timings are printed, not
+  asserted.
+
+Callback-cost measurement (`tests/pyqemu/regblock_bench.py`, after
+`peripheral_bench.py`). Three 32-bit reads: `hooked` (register R of
+`cost`, one observe hook that counts its calls), `unhooked` (register Q
+of the same block: hooked ops, no hook) and `plain` (register R of
+`costp`, a block without hooks: the fast path). Each from a guest loop
+on the vCPU thread (one child per count, `Machine.run()` timed) and
+from the building thread (`Machine.memory.read`, which holds the GIL).
+Per-read cost is the slope between the two counts.
+
+Configuration: Intel Core i9-9900K (16 threads, up to 5.0 GHz, scaling
+on), Linux 7.0.0-48-generic, gcc 15.2.0, Python 3.14.4, ASan+UBSan
+arm-softmmu tree `qemu-wt-u266-build` (`--enable-debug`, so -O0,
+debug TCG/mutex/graph-lock), load average about 5 during the run.
+Command (from the worktree):
+
+```
+LD_PRELOAD=/usr/lib/gcc/x86_64-linux-gnu/15/libasan.so \
+ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+PYQEMU_PKGDIR=/media/2TB/mouse/qemu/qemu-wt-u266-build/pyqemu \
+/media/2TB/mouse/qemu/qemu-wt-u266-build/pyvenv/bin/python3 \
+    tests/pyqemu/regblock_bench.py --repeat 3
+```
+
+Raw elapsed ns (counts 2000, 12000):
+
+| repeat | vCPU hooked | vCPU unhooked | vCPU plain |
+|---|---|---|---|
+| 0 | 121505424, 1005018755 | 71502706, 673138461 | 81654173, 781164797 |
+| 1 | 110997308, 936050034 | 71587531, 686301516 | 70676775, 666965924 |
+| 2 | 111961526, 972527620 | 68428282, 663630483 | 68346426, 696137080 |
+
+| repeat | main hooked | main unhooked | main plain |
+|---|---|---|---|
+| 0 | 18424079, 86305750 | 4599124, 26215340 | 4030612, 30276629 |
+| 1 | 15495583, 86249632 | 4384186, 27311796 | 4262099, 25854373 |
+| 2 | 14347903, 79704084 | 4149851, 24198048 | 3786528, 22843269 |
+
+Slopes, ns per read (median of 3; per repeat in brackets):
+
+| | hooked | unhooked | plain | hooked - plain | unhooked - plain |
+|---|---|---|---|---|---|
+| vCPU | 86057 [88351, 82505, 86057] | 60164 | 62779 | 22876 [18400, 22876, 23278] | -3259 [-9787, 1842, -3259] |
+| main | 6788 [6788, 7075, 6536] | 2162 | 2159 | 4630 [4164, 4916, 4630] | 99 [-463, 134, 99] |
+
+Reading: on this sanitizer/-O0 build, one hooked read costs about
+4.6 µs more than a plain one from the building thread and about
+18-23 µs more from the vCPU thread (which, like a peripheral callback,
+also creates a Python thread state per callback, U233). For a register
+without hooks in a hooked block, the extra `prb_find` and branch of the
+hooked ops cost too little to resolve on this build: the measured
+difference from the fast path was -9.8 to +1.8 µs on the vCPU and -0.5
+to +0.2 µs on the main thread in these runs, and a review run saw
+about +8.8 µs on the vCPU over a 36 µs base. That shows no large
+cost; it does not show that the two paths cost the same. The vCPU
+slopes are noisy (the plain slope varied 60-70 µs
+across repeats on a loaded host), and absolute values are an
+ASan/-O0 artefact: they bound the relative cost only, they are not a
+release-build figure. `test_hook_cost` in the meson run of the gates
+below printed, at 500/2500: vCPU hooked - plain 23299 ns, main
+5133 ns, unhooked - plain -2200 and +130 ns (an earlier run: 20903,
+4729, -1721, -277).
+
+Verification, in `qemu-wt-u266-build` (configured as the U261 tree:
+`CYTHON=/media/2TB/mouse/qemu/toolchains/pxdgen-venv/bin/cython
+configure --target-list=arm-softmmu --enable-debug --enable-asan
+--enable-ubsan --enable-python-bindings --enable-pxdgen
+--disable-docs --pxdgen-libclang=... --pxdgen-program=...`; the
+dtc/keycodemapdb/berkeley-* subprojects copied from `qemu-wt-u261`),
+meson test environment `LD_PRELOAD=libasan.so`,
+`ASAN_OPTIONS=detect_leaks=0:abort_on_error=1`,
+`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`; every child's
+stderr is checked for sanitizer reports:
+
+| Command | Result |
+|---|---|
+| `scripts/checkpatch.pl --no-signoff <staged diff>` | 0 errors, 1 warning (new file `tests/pyqemu/regblock_bench.py`, MAINTAINERS: no `pyqemu/` entry, as before) |
+| `git diff --cached --check` | clean |
+| `ninja -C qemu-wt-u266-build pyqemu-arm-softmmu qemu-system-arm` | rc 0, no compiler warnings (forced rebuild of `pyqemu-regblock.c` and `_qemu.pyx`) |
+| `qemu-wt-u266-build/run meson test --no-rebuild pyqemu-regblock-arm-softmmu` | 1 OK (6.6 s); 11/11 test functions PASS |
+| `qemu-wt-u266-build/run meson test --no-rebuild --suite pyqemu` | 18 Ok, 0 Fail, 4 Skipped (performance, lockstep, link, link-net: no protobuf runtime) |
+
+Mutants, each built and run with the `pyqemu-regblock-arm-softmmu`
+command, then reverted:
+
+| Mutant | Failing tests |
+|---|---|
+| hooked ops on every block (`if (true)`) | `test_hook_cost`, `test_hook_fast_path` |
+| `post_write` on every register | `test_hook_fast_path` |
+| hooks run from `register_reset()`'s `post_write` | `test_hook_cost`, `test_hook_errors`, `test_hook_fast_path` |
+| failed `pre_write` commits the write | `test_hook_errors`, `test_hooks` |
+| no `ops->reset` at device reset | `test_hook_errors` |
+| no "before" read branch | `test_hook_errors`, `test_hooks` |
+| `_run_hook` re-raises (no catch at the hook) | `test_hook_errors`, `test_hooks` |
+| binding: out-of-range result not counted, value stored before the check | `test_hook_errors` |
+| `hook_info` without the `configured` guard | `test_hook_fast_path` |
+
+Residuals:
+
+- **Migration of a hooked block (open, not decided here).** The
+  register storage migrates (U261, unchanged); the hooks' Python
+  `state` does not, so a hook that keeps state (a counter, a W1S
+  shadow) restarts from what the destination has. The Python
+  peripheral precedent (U227) makes such a device unmigratable; OC7-A
+  makes `svd_stub` blocks migratable. Choosing between a migration
+  blocker for hooked blocks, migrating registers only (today), or a
+  state hook is a user decision.
+- No test runs a hooked access without the BQL (the
+  `_peripheral_dispatch_without_bql` analogue); the C check
+  (`prb_hook_ready`) and the trampoline check are there, not exercised.
+- `Machine.close()` does not release a hooked block's binding
+  (`qemu_cleanup()` neither unrealizes nor finalizes devices); the
+  reference is leaked at exit with its runner. Nothing runs from it
+  after close (no accesses, no reset); a `pyqemu_peripheral_close_all`
+  analogue was not added.
+- The x86_64-softmmu tree (no `CONFIG_REGISTER`) was not built for
+  U266.
+- The measurement is one host, a sanitizer/-O0 build, and a loaded
+  machine; a release-build figure was not taken.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -2140,8 +2397,8 @@ Residuals:
 - **Generic SVD-backed register-block device**: delivered by `qemu:U257`
   as `pyqemu-regblock` (section 7, "U257 generic register block"); its
   rate-limited sink (OC2) by `qemu:U259` and its VMState table (OC7-A)
-  by `qemu:U261` (both section 7); its per-register hooks (OC6-B)
-  remain `qemu:U266`.
+  by `qemu:U261` (both section 7); its per-register/field Python hooks
+  (OC6-B) by `qemu:U266` (section 7).
 - **ROM/alias/container memory construction gap**: delivered by
   `qemu:U256` (`Machine.add_rom`/`add_alias`/`add_container`,
   `tests/pyqemu/test_memory.py`). An alias of a device MMIO region
@@ -2156,8 +2413,10 @@ Residuals:
 - **Per-register/field runtime Python hooks**: accepted by the user
   under OC6-B as an explicit D18 exception (store finding `qemu:U258`
   resolved); the C implementation and callback-cost measurement are
-  `qemu:U266` (U23 delivered the Python model, U257 the attachment
-  point), with the no-hook C fast path preserved.
+  delivered by `qemu:U266` (U23 delivered the Python model, U257 the
+  attachment point), with the no-hook C fast path preserved (section 7,
+  "U266 per-register/field hooks"). Open from U266: whether a hooked
+  block migrates (its hooks' `state` is not in the VMState table).
 - **OC2 rate-limited warning sink** and **OC4 SVD/DTS resolve/hash/cache**
   (including the `cpp` + `dtc -@` pre-compile step with user flags):
   resolved in section 5, tracked as store debt, implemented by U22/U24.
@@ -2165,9 +2424,10 @@ Residuals:
   (D22; D24 amendment `.agents/decisions.md:393-417`).
 - **U23 deferred C path and open choices**: the C `svd_stub`
   per-register/field hook path, its no-hook C fast path and the
-  callback-cost measurement are deferred to store debt `qemu:U266`
-  after `qemu:U257`; the U23 v0 scope and semantics questions are open
-  as `qemu:D38`, `qemu:D39` and `qemu:D40`.
+  callback-cost measurement, deferred to store debt `qemu:U266` after
+  `qemu:U257`, are delivered by U266; the U23 v0 scope and semantics
+  questions are open as `qemu:D38`, `qemu:D39` and `qemu:D40` (U266
+  follows the current shapes and settles none of them).
 
 ## References
 

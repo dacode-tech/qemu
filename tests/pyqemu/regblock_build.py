@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Register blocks and access scripts for tests/pyqemu/test_regblock.py
-# (U257, U259, U261).  Imported by the test (pure Python) and by its
-# child processes inside the pyqemu-board construction hook; it never
-# imports an extension itself.
+# (U257, U259, U261, U266).  Imported by the test (pure Python) and by
+# its child processes inside the pyqemu-board construction hook; it never
+# imports an extension itself.  The hook_* functions are the U266
+# runtime hooks, imported by path ("regblock_build:hook_log") both by
+# the C block's RegisterHooks in the child and by the RegisterDispatcher
+# model in the test.
+
+import threading
 
 from pyqemu.ir import (
-    Access, DeviceNode, Field, MachineIR, ReadAction, Register,
+    Access, DeviceNode, Field, Hook, MachineIR, ReadAction, Register,
     RegisterBlock, WriteAction,
 )
+from pyqemu.peripheral import MEMTX_DECODE_ERROR, PeripheralAccessError
 
 CPU_TYPE = 'cortex-a15-arm-cpu'
 BASE = 0x4000_0000
@@ -180,3 +186,190 @@ def machine_ir(block):
     """A MachineIR with one svd_stub device for RegisterDispatcher."""
     return MachineIR('m', 'arm', devices=(
         DeviceNode(block.peripheral, impl='svd_stub', registers=block),))
+
+
+# --- U266: per-register/field runtime hooks on the C block -----------------
+
+HK_BASE = 0x4000_6000
+HK_SIZE = 0x20
+HKBE_BASE = 0x4000_7000
+HKBE_SIZE = 0x4
+# the machine of the child, for hook_reenter only (test code)
+MACHINE = []
+
+
+def _log(ctx, mode):
+    ctx.state.setdefault('log', []).append(
+        [mode, ctx.register.name, ctx.field.name if ctx.field else None,
+         ctx.is_write, ctx.offset, ctx.size, ctx.value, ctx.stored])
+
+
+def hook_log(ctx):
+    """before/observe: record what the hook sees."""
+    _log(ctx, 'log')
+
+
+def hook_after_tag(ctx):
+    """after: a write stores bit 8 set as well; a read is unchanged."""
+    _log(ctx, 'after')
+    return ctx.value | 0x100 if ctx.is_write else None
+
+
+def hook_counter(ctx):
+    """
+    replace (register): a read returns the number of reads since reset;
+    a write stores only the low byte of the written value.
+    """
+    if ctx.is_write:
+        return ctx.value & 0xff
+    ctx.state['n'] = ctx.state.get('n', 0) + 1
+    return ctx.state['n']
+
+
+def hook_w1s(ctx):
+    """replace (field): write-one-to-set, which has no Register API mask."""
+    if ctx.is_write:
+        old = (ctx.stored >> ctx.field.lsb) & ((1 << ctx.field.width) - 1)
+        return old | ctx.value
+    return ctx.value
+
+
+def hook_before_fail(ctx):
+    """before: a write of 0xbad fails before the commit (MEMTX_ERROR)."""
+    if ctx.is_write and ctx.value == 0xbad:
+        raise RuntimeError('refused 0xbad')
+
+
+def hook_after_fail(ctx):
+    """after: a write of 0x7e57 returns a str: MEMTX_ERROR, committed."""
+    if ctx.is_write and ctx.value == 0x7e57:
+        return 'not an int'
+    return None
+
+
+def hook_observe_fail(ctx):
+    """observe: a read of 0x5eed fails with a decode error."""
+    if not ctx.is_write and ctx.stored == 0x5eed:
+        raise PeripheralAccessError('decode', result=MEMTX_DECODE_ERROR)
+
+
+def hook_reenter(ctx):
+    """before: a wrapper call from a hook; pyqemu.board refuses it."""
+    try:
+        MACHINE[0].memory.read(HK_BASE + 0x14, 4)
+    except BaseException as e:
+        ctx.state['error'] = type(e).__name__
+        raise
+    ctx.state['error'] = None
+
+
+HK_BLOCK = RegisterBlock('HK', 'hk', 'little', 32, registers=(
+    reg('CTRL', 0x0, 32, Access.RW, 0x11, fields=(
+        Field('ID', 24, 8, Access.RO),
+        Field('CFG', 0, 24, Access.RW))),
+    # write-once has no Register API mask: allowed under a replace hook
+    reg('CNT', 0x4, 32, Access.WRITE_ONCE, 0),
+    reg('SET', 0x8, 32, Access.RW, 0, fields=(
+        Field('S', 0, 8, Access.RW, on_write=WriteAction.W1S),
+        Field('T', 8, 8, Access.RW),
+        Field('C', 16, 8, Access.RW, on_read=ReadAction.CLEAR))),
+    reg('ERR', 0xc, 32, Access.RW, 0),
+    reg('RE', 0x10, 32, Access.RW, 0),
+    reg('PLAIN', 0x14, 32, Access.RW, 0x600d),
+    reg('EVT', 0x18, 16, Access.RW, 0, on_read=ReadAction.CLEAR),
+))
+_RB = 'regblock_build:'
+HK_HOOKS = (
+    Hook('ctrl_obs', 'runtime', 'hk.CTRL', _RB + 'hook_log', 'observe'),
+    Hook('ctrl_after', 'runtime', 'hk.CTRL', _RB + 'hook_after_tag',
+         'after'),
+    Hook('ctrl_before', 'runtime', 'hk.CTRL', _RB + 'hook_log', 'before'),
+    Hook('cfg_before', 'runtime', 'hk.CTRL.CFG', _RB + 'hook_log',
+         'before'),
+    Hook('cnt', 'runtime', 'hk.CNT', _RB + 'hook_counter', 'replace'),
+    Hook('set_s', 'runtime', 'hk.SET.S', _RB + 'hook_w1s', 'replace'),
+    Hook('set_obs', 'runtime', 'hk.registers.SET', _RB + 'hook_log',
+         'observe'),
+    Hook('err_before', 'runtime', 'hk.ERR', _RB + 'hook_before_fail',
+         'before'),
+    Hook('err_after', 'runtime', 'hk.ERR', _RB + 'hook_after_fail',
+         'after'),
+    Hook('err_obs', 'runtime', 'hk.ERR', _RB + 'hook_observe_fail',
+         'observe'),
+    Hook('re', 'runtime', 'hk.RE', _RB + 'hook_reenter', 'before'),
+    Hook('evt_obs', 'runtime', 'hk.EVT', _RB + 'hook_log', 'observe'),
+    # construction-time hooks are validated, never run at access
+    Hook('build', 'construct', 'hk', _RB + 'hook_log', 'merge'),
+)
+HK_NODE = DeviceNode('hk', impl='svd_stub', registers=HK_BLOCK,
+                     hooks=HK_HOOKS)
+HK_HOOK_IDS = tuple(h.id for h in HK_HOOKS if h.phase == 'runtime')
+# (op, offset, size[, value]) on HK_NODE
+HK_OPS = (
+    ('r', 0x0, 4),
+    ('w', 0x0, 4, 0xffffffff), ('r', 0x0, 4),
+    ('w', 0x1, 1, 0x00), ('r', 0x3, 1), ('r', 0x0, 2),
+    ('r', 0x4, 4), ('r', 0x4, 4), ('w', 0x4, 4, 0x1234), ('r', 0x4, 1),
+    ('w', 0x8, 4, 0x00ff0003), ('w', 0x8, 4, 0x00ffff04), ('r', 0x8, 4),
+    ('r', 0x8, 4), ('w', 0x8, 1, 0x00),
+    ('w', 0xc, 4, 0xbad), ('r', 0xc, 4),
+    ('w', 0xc, 4, 0x7e57), ('r', 0xc, 4),
+    ('w', 0xc, 4, 0x5eed), ('r', 0xc, 4), ('r', 0xc, 2),
+    ('r', 0x10, 4), ('w', 0x10, 4, 1),
+    ('w', 0x18, 2, 0x1234), ('r', 0x18, 2), ('r', 0x18, 1),
+)
+# the no-hook register of HK_NODE: no hook phase may run for these
+HK_PLAIN_OPS = (('r', 0x14, 4), ('w', 0x14, 4, 0xabc), ('r', 0x14, 2),
+                ('w', 0x15, 1, 0x7f), ('r', 0x14, 4))
+
+# a big-endian hooked register: the lanes of the hooks' view
+HKBE_BLOCK = RegisterBlock('HKBE', 'hkbe', 'big', 32, registers=(
+    reg('ID', 0x0, 32, Access.RW, 0x11223344),))
+HKBE_NODE = DeviceNode('hkbe', impl='svd_stub', registers=HKBE_BLOCK,
+                       hooks=(
+                           Hook('be_obs', 'runtime', 'hkbe.ID',
+                                _RB + 'hook_log', 'observe'),
+                           Hook('be_after', 'runtime', 'hkbe.ID',
+                                _RB + 'hook_after_tag', 'after')))
+HKBE_OPS = (('r', 0x0, 4), ('r', 0x0, 1), ('w', 0x3, 1, 0x00),
+            ('r', 0x0, 4), ('r', 0x2, 2))
+
+# a register with only a before hook that succeeds: the default access
+# proceeds (a write stored with its masks, a clear-on-read field cleared)
+HKB_BASE = 0x4000_a000
+HKB_BLOCK = RegisterBlock('HKB', 'hkb', 'little', 32, registers=(
+    reg('R', 0x0, 32, Access.RW, 0x5, fields=(
+        Field('RO', 24, 8, Access.RO),
+        Field('EV', 16, 8, Access.RW, on_read=ReadAction.CLEAR),
+        Field('V', 0, 16, Access.RW))),))
+HKB_NODE = DeviceNode('hkb', impl='svd_stub', registers=HKB_BLOCK, hooks=(
+    Hook('b_before', 'runtime', 'hkb.R', _RB + 'hook_log', 'before'),))
+HKB_OPS = (('r', 0x0, 4), ('w', 0x0, 4, 0xffab1234), ('r', 0x0, 4),
+           ('r', 0x0, 4), ('w', 0x2, 1, 0x7), ('r', 0x2, 2))
+
+# the callback-cost measurement (U266, tests/pyqemu/regblock_bench.py):
+# the same two 32-bit RW registers in two blocks.  COST_NODE has one
+# observe hook on R (it counts its calls and notes its thread) and none
+# on Q (a register without hooks in a hooked block); COST_BLOCK has no
+# hook at all (the no-hook fast path).
+COST_BASE = 0x4000_8000
+COST_PLAIN_BASE = 0x4000_9000
+COST_BLOCK = RegisterBlock('COSTP', 'costp', 'little', 32, registers=(
+    reg('R', 0x0, 32, Access.RW, 0), reg('Q', 0x4, 32, Access.RW, 0)))
+COST_NODE = DeviceNode('cost', impl='svd_stub', registers=RegisterBlock(
+    'COST', 'cost', 'little', 32, registers=COST_BLOCK.registers),
+    hooks=(Hook('cost_obs', 'runtime', 'cost.R', _RB + 'hook_count',
+                'observe'),))
+
+
+def hook_count(ctx):
+    """observe: count the calls, note the thread of the first."""
+    n = ctx.state.get('n', 0)
+    if not n:
+        ctx.state['thread'] = threading.get_ident()
+    ctx.state['n'] = n + 1
+
+
+def hooked_ir(*nodes):
+    """A MachineIR of hooked svd_stub nodes for RegisterDispatcher."""
+    return MachineIR('m', 'arm', devices=nodes)

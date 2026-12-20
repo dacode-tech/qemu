@@ -7,8 +7,9 @@
  * descriptor (pyqemu-regblock.h, built by pyqemu.regblock from the
  * frozen IR: OC4-B, D18).  All state is per instance (D1): the
  * descriptor copy, the RegisterInfo/RegisterAccessInfo tables, the
- * backing storage, the uncovered-access counters and the warning sink's
- * suppression state.  The class only
+ * backing storage, the uncovered-access counters, the warning sink's
+ * suppression state and the hook binding with its in-flight access
+ * (U266).  The class only
  * saves the parent's reset phases, once, in class_init.
  *
  * Register API (include/hw/core/register.h): every register is a
@@ -44,13 +45,29 @@
  * stays register_reset(); the uncovered-access counters and the OC2
  * sink are host-side diagnostics and do not migrate.
  *
- * Attachment point for the follow-on debt (not implemented here):
- * - qemu:U266, the OC6-B per-register/field Python hooks: a register
- *   with PYQEMU_REG_HOOKED would get the RegisterAccessInfo pre_write/
- *   post_write/post_read callbacks (and a check in prb_read() for a
- *   "before" read hook).  This version refuses the flag: every
- *   RegisterAccessInfo has NULL callbacks, so no access calls out of the
- *   Register API and no Python runs.
+ * Per-register/field Python hooks (OC6-B, the D18 exception, qemu:U266):
+ * a block whose descriptor has no PYQEMU_REG_HOOKED register is the
+ * no-hook fast path, unchanged: ops.read/ops.write are prb_read()/
+ * prb_write() and every RegisterAccessInfo has NULL callbacks, so no
+ * access leaves the Register API and no Python runs.  A block with a
+ * hooked register gets prb_read_hooked()/prb_write_hooked() (with
+ * attributes, so a hook can fail the access with a MemTxResult); an
+ * access to one of its registers without hooks still goes to
+ * prb_read()/prb_write().  Only a hooked register has callbacks, set
+ * by its phase flags: pre_write (before, replace), post_write (after,
+ * observe), post_read (replace, after, observe); its "before" read
+ * hooks run in prb_read_hooked() ahead of register_read().  Each phase
+ * calls PyqemuRegHookOps.access once (the binding of
+ * pyqemu_regblock_bind_hooks(), _qemu.pyx), with the BQL held; the
+ * in-flight access is PyqemuRegBlock.hook_cur, so register_reset()'s
+ * post_write (reset, realize) runs no hook.  A failed phase sets the
+ * access's MemTxResult: a failed "before" or write "replace" leaves the
+ * register unchanged, a failure after the commit of a write keeps it,
+ * and a failed read returns 0, keeping a clear-on-read already done
+ * (pyqemu.overrides.RegisterDispatcher, the model).  An access that
+ * arrives while a hook runs (re-entrancy) is MEMTX_ACCESS_ERROR without
+ * Python.  Every reset also resets the hooks' state (ops->reset); the
+ * binding is released at unrealize or finalize.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -73,6 +90,8 @@
 #include "pyqemu-regblock.h"
 
 OBJECT_DECLARE_TYPE(PyqemuRegBlock, PyqemuRegBlockClass, PYQEMU_REGBLOCK)
+
+#define PRB_MEMTX_BITS (MEMTX_ERROR | MEMTX_DECODE_ERROR | MEMTX_ACCESS_ERROR)
 
 /* The U259 grouping keys: format strings, not expanded messages. */
 #define PRB_FMT_UNCOVERED_READ \
@@ -132,8 +151,19 @@ typedef struct PyqemuReg {
     /* write-only bits: read as 0 */
     uint64_t wo;
     unsigned nbytes;
+    /* PYQEMU_REG_* flags and the descriptor index (U266) */
+    uint32_t flags;
+    unsigned index;
     char *name;
 } PyqemuReg;
+
+/* One guest access to a hooked register, in flight (U266) */
+typedef struct PrbHookCtx {
+    PyqemuRegHookAccess a;
+    MemTxResult res;
+    /* a "before" or write "replace" phase failed: no later phase */
+    bool failed;
+} PrbHookCtx;
 
 /* The OC2 sink's state of one format string (U259) */
 typedef struct PrbWarnGroup {
@@ -199,6 +229,18 @@ struct PyqemuRegBlock {
     /* ends the open groups at QEMU exit; added from realize on */
     Notifier exit;
     bool exit_added;
+
+    /* U266: the descriptor has a hooked register */
+    bool hooked;
+    /* the hook binding (pyqemu_regblock_bind_hooks), released once */
+    const PyqemuRegHookOps *hook_ops;
+    void *hook_opaque;
+    bool hook_bound;
+    bool hook_released;
+    /* the access in flight on a hooked register, NULL otherwise */
+    PrbHookCtx *hook_cur;
+    /* the hook phases called (pyqemu_regblock_hook_info) */
+    uint64_t hook_calls;
 };
 
 /* The register that holds [addr, addr + size), or NULL. */
@@ -235,6 +277,39 @@ static unsigned prb_shift(PyqemuRegBlock *p, PyqemuReg *r, hwaddr addr,
     unsigned rel = addr - r->access.addr;
 
     return 8 * (p->big_endian ? r->nbytes - rel - size : rel);
+}
+
+/* The stored value of @r, without a side effect. */
+static uint64_t prb_get(PyqemuReg *r)
+{
+    switch (r->nbytes) {
+    case 1:
+        return *(uint8_t *)r->info.data;
+    case 2:
+        return *(uint16_t *)r->info.data;
+    case 4:
+        return *(uint32_t *)r->info.data;
+    default:
+        return *(uint64_t *)r->info.data;
+    }
+}
+
+static void prb_set(PyqemuReg *r, uint64_t v)
+{
+    switch (r->nbytes) {
+    case 1:
+        *(uint8_t *)r->info.data = v;
+        break;
+    case 2:
+        *(uint16_t *)r->info.data = v;
+        break;
+    case 4:
+        *(uint32_t *)r->info.data = v;
+        break;
+    default:
+        *(uint64_t *)r->info.data = v;
+        break;
+    }
 }
 
 static void prb_warn_log(PyqemuRegBlock *p, PrbWarnKey key, unsigned size,
@@ -381,6 +456,189 @@ static void prb_write(void *opaque, hwaddr addr, uint64_t value,
                    false);
 }
 
+/*
+ * U266: call phase @phase of the in-flight access @c (BQL held, checked
+ * by the hooked ops).  Only the MEMTX_* bits; anything else is
+ * MEMTX_ERROR.  A binding already released is MEMTX_ACCESS_ERROR.
+ */
+static MemTxResult prb_hook_call(PyqemuRegBlock *p, PyqemuRegHookPhase phase,
+                                 PrbHookCtx *c)
+{
+    MemTxResult res;
+
+    p->hook_calls++;
+    if (!p->hook_bound || p->hook_released) {
+        return MEMTX_ACCESS_ERROR;
+    }
+    res = p->hook_ops->access(p->hook_opaque, phase, &c->a);
+    return (res & ~PRB_MEMTX_BITS) ? MEMTX_ERROR : res;
+}
+
+static PyqemuReg *prb_reg_of(RegisterInfo *reg)
+{
+    return container_of(reg, PyqemuReg, info);
+}
+
+static uint64_t prb_width_mask(PyqemuReg *r)
+{
+    return MAKE_64BIT_MASK(0, r->nbytes * 8);
+}
+
+/* pre_write of a hooked register: "before", then "replace" (U266) */
+static uint64_t prb_pre_write(RegisterInfo *reg, uint64_t val)
+{
+    PyqemuRegBlock *p = PYQEMU_REGBLOCK(reg->opaque);
+    PyqemuReg *r = prb_reg_of(reg);
+    PrbHookCtx *c = p->hook_cur;
+    MemTxResult res;
+
+    if (!c) {
+        return val;
+    }
+    c->a.value = val;
+    res = prb_hook_call(p, PYQEMU_REG_PHASE_PRE_WRITE, c);
+    if (res != MEMTX_OK) {
+        /* not committed: the register keeps its value */
+        c->res = res;
+        c->failed = true;
+        return c->a.stored;
+    }
+    return c->a.value & prb_width_mask(r);
+}
+
+/*
+ * post_write of a hooked register: "after", "observe" (U266).  Also
+ * reached from register_reset() (realize, reset), where no access is in
+ * flight and no hook runs.
+ */
+static void prb_post_write(RegisterInfo *reg, uint64_t val)
+{
+    PyqemuRegBlock *p = PYQEMU_REGBLOCK(reg->opaque);
+    PyqemuReg *r = prb_reg_of(reg);
+    PrbHookCtx *c = p->hook_cur;
+    MemTxResult res;
+
+    if (!c || c->failed) {
+        return;
+    }
+    c->a.value = val;
+    res = prb_hook_call(p, PYQEMU_REG_PHASE_POST_WRITE, c);
+    /* an "after" result is stored, also if a later hook failed */
+    if ((c->a.value & prb_width_mask(r)) != val) {
+        prb_set(r, c->a.value & prb_width_mask(r));
+    }
+    if (res != MEMTX_OK) {
+        c->res = res;
+    }
+}
+
+/* post_read of a hooked register: "replace", "after", "observe" (U266) */
+static uint64_t prb_post_read(RegisterInfo *reg, uint64_t val)
+{
+    PyqemuRegBlock *p = PYQEMU_REGBLOCK(reg->opaque);
+    PyqemuReg *r = prb_reg_of(reg);
+    PrbHookCtx *c = p->hook_cur;
+    MemTxResult res;
+
+    if (!c || c->failed) {
+        return val;
+    }
+    /* the default read of the whole register, not of the lanes */
+    c->a.value = c->a.stored & ~r->wo;
+    res = prb_hook_call(p, PYQEMU_REG_PHASE_POST_READ, c);
+    if (res != MEMTX_OK) {
+        c->res = res;
+        c->failed = true;
+        return 0;
+    }
+    return c->a.value & prb_width_mask(r);
+}
+
+/* The hooked ops may call the hooks: BQL held, no hook running. */
+static bool prb_hook_ready(PyqemuRegBlock *p)
+{
+    return bql_locked() && !p->hook_cur && p->hook_bound &&
+           !p->hook_released;
+}
+
+static MemTxResult prb_read_hooked(void *opaque, hwaddr addr, uint64_t *data,
+                                   unsigned size, MemTxAttrs attrs)
+{
+    PyqemuRegBlock *p = opaque;
+    PyqemuReg *r = prb_find(p, addr, size);
+    PrbHookCtx c = {};
+    unsigned shift;
+    uint64_t lane, v;
+
+    if (!r || !(r->flags & PYQEMU_REG_HOOKED)) {
+        *data = prb_read(opaque, addr, size);
+        return MEMTX_OK;
+    }
+    *data = 0;
+    if (!prb_hook_ready(p)) {
+        return MEMTX_ACCESS_ERROR;
+    }
+    shift = prb_shift(p, r, addr, size);
+    lane = MAKE_64BIT_MASK(shift, size * 8);
+    c.a.reg = r->index;
+    c.a.offset = addr;
+    c.a.size = size;
+    c.a.stored = prb_get(r);
+    c.res = MEMTX_OK;
+    p->hook_cur = &c;
+    if (r->flags & PYQEMU_REG_HOOK_BEFORE) {
+        c.a.value = c.a.stored;
+        c.res = prb_hook_call(p, PYQEMU_REG_PHASE_READ_BEFORE, &c);
+        if (c.res != MEMTX_OK) {
+            /* before the default read: no clear-on-read */
+            p->hook_cur = NULL;
+            return c.res;
+        }
+    }
+    v = register_read(&r->info, lane, p->prefix, false);
+    p->hook_cur = NULL;
+    if (c.res != MEMTX_OK) {
+        return c.res;
+    }
+    if (!(r->flags & (PYQEMU_REG_HOOK_REPLACE | PYQEMU_REG_HOOK_AFTER))) {
+        v &= ~r->wo;
+    }
+    *data = (v & lane) >> shift;
+    return MEMTX_OK;
+}
+
+static MemTxResult prb_write_hooked(void *opaque, hwaddr addr, uint64_t value,
+                                    unsigned size, MemTxAttrs attrs)
+{
+    PyqemuRegBlock *p = opaque;
+    PyqemuReg *r = prb_find(p, addr, size);
+    PrbHookCtx c = {};
+    unsigned shift;
+    uint64_t lane;
+
+    if (!r || !(r->flags & PYQEMU_REG_HOOKED)) {
+        prb_write(opaque, addr, value, size);
+        return MEMTX_OK;
+    }
+    if (!prb_hook_ready(p)) {
+        return MEMTX_ACCESS_ERROR;
+    }
+    shift = prb_shift(p, r, addr, size);
+    lane = MAKE_64BIT_MASK(shift, size * 8);
+    c.a.reg = r->index;
+    c.a.offset = addr;
+    c.a.size = size;
+    c.a.is_write = true;
+    c.a.stored = prb_get(r);
+    c.a.data = (c.a.stored & ~lane) | ((value << shift) & lane);
+    c.res = MEMTX_OK;
+    p->hook_cur = &c;
+    register_write(&r->info, (value << shift) & lane, lane, p->prefix,
+                   false);
+    p->hook_cur = NULL;
+    return c.res;
+}
+
 static PyqemuRegBlock *prb_cast(DeviceState *dev, Error **errp)
 {
     if (!object_dynamic_cast(OBJECT(dev), TYPE_PYQEMU_REGBLOCK)) {
@@ -459,12 +717,14 @@ static bool prb_spec_ok(const PyqemuRegBlockSpec *spec, Error **errp)
                        "%u bits", spec->name, s->name, s->width);
             return false;
         }
-        if (s->flags & PYQEMU_REG_HOOKED) {
-            error_setg(errp, "register %s.%s: per-register Python hooks are "
-                       "not implemented (qemu:U266)", spec->name, s->name);
+        if (!(s->flags & PYQEMU_REG_HOOKED) !=
+            !(s->flags & PYQEMU_REG_HOOK_PHASES)) {
+            error_setg(errp, "register %s.%s: a hooked register needs a "
+                       "hook phase, and a hook phase PYQEMU_REG_HOOKED",
+                       spec->name, s->name);
             return false;
         }
-        if (s->flags) {
+        if (s->flags & ~(PYQEMU_REG_HOOKED | PYQEMU_REG_HOOK_PHASES)) {
             error_setg(errp, "register %s.%s: unknown flags 0x%" PRIx32,
                        spec->name, s->name, s->flags);
             return false;
@@ -631,7 +891,26 @@ bool pyqemu_regblock_configure(DeviceState *dev,
             r->access.ro = s->ro;
             r->access.w1c = s->w1c;
             r->access.cor = s->cor;
-            /* rsvd, unimp and the callbacks stay 0/NULL (U266) */
+            r->flags = s->flags;
+            r->index = key[i].index;
+            /*
+             * rsvd and unimp stay 0; callbacks only on a hooked register,
+             * by its phases (U266)
+             */
+            if (s->flags & (PYQEMU_REG_HOOK_BEFORE |
+                            PYQEMU_REG_HOOK_REPLACE)) {
+                r->access.pre_write = prb_pre_write;
+            }
+            if (s->flags & PYQEMU_REG_HOOK_AFTER) {
+                r->access.post_write = prb_post_write;
+            }
+            if (s->flags & (PYQEMU_REG_HOOK_REPLACE |
+                            PYQEMU_REG_HOOK_AFTER)) {
+                r->access.post_read = prb_post_read;
+            }
+            if (s->flags & PYQEMU_REG_HOOKED) {
+                p->hooked = true;
+            }
             switch (s->width) {
             case 8:
                 r->info.data = &p->data8[k8++];
@@ -654,8 +933,15 @@ bool pyqemu_regblock_configure(DeviceState *dev,
     }
     prb_fingerprint(p, spec, key);
 
-    p->ops.read = prb_read;
-    p->ops.write = prb_write;
+    if (p->hooked) {
+        /* U266: the hooked ops; registers without hooks still go plain */
+        p->ops.read_with_attrs = prb_read_hooked;
+        p->ops.write_with_attrs = prb_write_hooked;
+    } else {
+        /* the no-hook fast path */
+        p->ops.read = prb_read;
+        p->ops.write = prb_write;
+    }
     p->ops.endianness = spec->endianness;
     /* any access inside one register; the rest is uncovered (D3) */
     p->ops.valid.min_access_size = 1;
@@ -699,21 +985,83 @@ bool pyqemu_regblock_peek(DeviceState *dev, unsigned index,
         return false;
     }
     r = &p->regs[p->order[index]];
-    switch (r->nbytes) {
-    case 1:
-        *value = *(uint8_t *)r->info.data;
-        break;
-    case 2:
-        *value = *(uint16_t *)r->info.data;
-        break;
-    case 4:
-        *value = *(uint32_t *)r->info.data;
-        break;
-    default:
-        *value = *(uint64_t *)r->info.data;
-        break;
-    }
+    *value = prb_get(r);
     return true;
+}
+
+bool pyqemu_regblock_bind_hooks(DeviceState *dev,
+                                const PyqemuRegHookOps *ops, void *opaque,
+                                Error **errp)
+{
+    PyqemuRegBlock *p;
+
+    assert(bql_locked());
+    p = prb_cast(dev, errp);
+    if (!p) {
+        return false;
+    }
+    if (!p->configured || dev->realized || p->hook_bound) {
+        error_setg(errp, "the register block is not configured, realized "
+                   "already or has its hooks bound already");
+        return false;
+    }
+    if (!p->hooked) {
+        error_setg(errp, "register block %s: no hooked register", p->name);
+        return false;
+    }
+    if (!ops || !ops->access || !ops->reset || !ops->release || !opaque) {
+        error_setg(errp, "incomplete register hook callback table");
+        return false;
+    }
+    p->hook_ops = ops;
+    p->hook_opaque = opaque;
+    p->hook_bound = true;
+    return true;
+}
+
+bool pyqemu_regblock_hook_info(DeviceState *dev, unsigned *hooked_regs,
+                               bool *hook_ops, uint64_t *hook_calls,
+                               Error **errp)
+{
+    PyqemuRegBlock *p;
+    unsigned i, n = 0;
+
+    assert(bql_locked());
+    p = prb_cast(dev, errp);
+    if (!p) {
+        return false;
+    }
+    /* the tables themselves, not the flags */
+    for (i = 0; i < p->nregs; i++) {
+        const RegisterAccessInfo *ac = &p->regs[i].access;
+
+        if (ac->pre_write || ac->post_write || ac->post_read) {
+            n++;
+        }
+    }
+    *hooked_regs = n;
+    /* an unconfigured device has no ops yet: not the hooked ones */
+    *hook_ops = p->configured &&
+                (p->ops.read != prb_read || p->ops.write != prb_write ||
+                 p->ops.read_with_attrs || p->ops.write_with_attrs);
+    *hook_calls = p->hook_calls;
+    return true;
+}
+
+/*
+ * Release the hook binding, once (unrealize, finalize); no hook is
+ * called after.  ops->release copes with any thread (_qemu.pyx).
+ */
+static void prb_hook_release(PyqemuRegBlock *p)
+{
+    void *opaque = p->hook_opaque;
+
+    if (!p->hook_bound || p->hook_released) {
+        return;
+    }
+    p->hook_released = true;
+    p->hook_opaque = NULL;
+    p->hook_ops->release(opaque);
 }
 
 static void prb_reset_regs(PyqemuRegBlock *p)
@@ -738,6 +1086,12 @@ static void prb_realize(DeviceState *dev, Error **errp)
     if (p->regions_init) {
         error_setg(errp, "the " TYPE_PYQEMU_REGBLOCK " region is "
                    "initialized already; it is not realized again");
+        return;
+    }
+    if (p->hooked && (!p->hook_bound || p->hook_released)) {
+        error_setg(errp, "register block %s has hooked registers but no "
+                   "hook binding (use Machine.add_register_block())",
+                   p->name);
         return;
     }
     memory_region_init_io(&p->mr, OBJECT(dev), &p->ops, p, p->name,
@@ -767,6 +1121,8 @@ static void prb_unrealize(DeviceState *dev)
     /* the end of every suppressed group (OC2); no exit callback after */
     prb_warn_flush_all(p);
     prb_warn_exit_remove(p);
+    /* no hook runs after unrealize (U266) */
+    prb_hook_release(p);
     /* the wrapper unmaps first; this is the defensive, idempotent net */
     if (p->regions_init && p->mr.container) {
         memory_region_del_subregion(p->mr.container, &p->mr);
@@ -785,6 +1141,10 @@ static void prb_reset_hold(Object *obj, ResetType type)
     /* reset ends every suppressed group and restarts its window (OC2) */
     prb_warn_flush_all(p);
     prb_reset_regs(p);
+    /* the hooks' state is model state: fresh at every reset (U266) */
+    if (p->hook_bound && !p->hook_released && bql_locked()) {
+        p->hook_ops->reset(p->hook_opaque);
+    }
 }
 
 static void prb_finalize(Object *obj)
@@ -794,6 +1154,7 @@ static void prb_finalize(Object *obj)
     /* a group that unrealize ended logs nothing here */
     prb_warn_flush_all(p);
     prb_warn_exit_remove(p);
+    prb_hook_release(p);
     /* the region, a QOM child, was finalized before */
     prb_free(p);
 }

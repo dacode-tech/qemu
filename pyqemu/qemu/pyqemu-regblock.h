@@ -6,7 +6,8 @@
  * shared core libpyqemu-core.so next to pyqemu-peripheral.c.  A block is
  * described once, at construction time, by a descriptor that Python
  * computes from the frozen IR (pyqemu.regblock, OC4-B); no SVD is parsed
- * at runtime and no Python runs on a guest access.  See
+ * at runtime.  Python runs on a guest access only for a register with
+ * per-register/field hooks (qemu:U266, OC6-B).  See
  * .agents/knowledge/patterns/machine-definition-schema.md section 7.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -20,11 +21,25 @@
 #define TYPE_PYQEMU_REGBLOCK "pyqemu-regblock"
 
 /*
- * PyqemuRegSpec.flags: reserved for the per-register/field Python hooks
- * of qemu:U266 (OC6-B).  Refused in this version: every register takes
- * the Register API path without a callback.
+ * PyqemuRegSpec.flags: the per-register/field Python hooks of qemu:U266
+ * (OC6-B, the D18 exception).  A register without PYQEMU_REG_HOOKED
+ * takes the Register API path without a callback; a block with no
+ * hooked register keeps the plain read/write ops (the no-hook fast
+ * path).  PYQEMU_REG_HOOKED needs at least one phase bit and every
+ * phase bit needs PYQEMU_REG_HOOKED:
+ * - PYQEMU_REG_HOOK_BEFORE: "before" hooks (a read: before the Register
+ *   API read; a write: in pre_write);
+ * - PYQEMU_REG_HOOK_REPLACE: "replace" hooks (a read: in post_read; a
+ *   write: in pre_write);
+ * - PYQEMU_REG_HOOK_AFTER: "after" or "observe" hooks (post_read,
+ *   post_write).
  */
-#define PYQEMU_REG_HOOKED  (1u << 0)
+#define PYQEMU_REG_HOOKED          (1u << 0)
+#define PYQEMU_REG_HOOK_BEFORE     (1u << 1)
+#define PYQEMU_REG_HOOK_REPLACE    (1u << 2)
+#define PYQEMU_REG_HOOK_AFTER      (1u << 3)
+#define PYQEMU_REG_HOOK_PHASES \
+    (PYQEMU_REG_HOOK_BEFORE | PYQEMU_REG_HOOK_REPLACE | PYQEMU_REG_HOOK_AFTER)
 
 /*
  * One register.  @width is 8, 16, 32 or 64 bits; @offset its byte
@@ -32,8 +47,8 @@
  * width (a wider value is refused).  @ro, @wo, @w1c and @cor are the
  * read-only, write-only (reads 0), write-one-to-clear and clear-on-read
  * bit masks inside the width, computed by pyqemu.overrides from the
- * fields and the register (the rules of RegisterDispatcher).  @name is
- * copied.
+ * fields and the register (the rules of RegisterDispatcher).  @flags
+ * are the PYQEMU_REG_* hook flags (0: no hook).  @name is copied.
  */
 typedef struct PyqemuRegSpec {
     const char *name;
@@ -84,6 +99,82 @@ bool pyqemu_regblock_configure(DeviceState *dev,
  */
 bool pyqemu_regblock_stats(DeviceState *dev, uint64_t *uncovered_reads,
                            uint64_t *uncovered_writes, Error **errp);
+
+/*
+ * The hook phases of PyqemuRegHookOps.access, one per attachment point:
+ * - READ_BEFORE: prb_read's branch, before register_read(); "before".
+ * - POST_READ: the post_read callback; "replace", "after", "observe".
+ *   @value is the default read value of the whole register (stored,
+ *   clear-on-read already applied to the storage, write-only bits 0);
+ *   the result is the read value of the whole register.
+ * - PRE_WRITE: the pre_write callback; "before", then "replace".
+ *   @value is the Register API's new value; the result is stored.
+ * - POST_WRITE: the post_write callback; "after", "observe".  @value is
+ *   the stored value; the result is stored (an "after" hook may change
+ *   it).
+ */
+typedef enum PyqemuRegHookPhase {
+    PYQEMU_REG_PHASE_READ_BEFORE,
+    PYQEMU_REG_PHASE_POST_READ,
+    PYQEMU_REG_PHASE_PRE_WRITE,
+    PYQEMU_REG_PHASE_POST_WRITE,
+} PyqemuRegHookPhase;
+
+/*
+ * One hook phase of one guest access to a hooked register.  @reg is the
+ * register's descriptor index, @offset and @size the access inside the
+ * block, @data the register value the write makes before any mask
+ * (stored bits outside the written lanes, written bits inside; 0 for a
+ * read), @stored the stored value before the access.  @value is the
+ * phase's input and, on return, its result (see PyqemuRegHookPhase);
+ * the callback may change it on failure too (POST_WRITE: the value
+ * stored so far).
+ */
+typedef struct PyqemuRegHookAccess {
+    unsigned reg;
+    uint64_t offset;
+    unsigned size;
+    bool is_write;
+    uint64_t data;
+    uint64_t stored;
+    uint64_t value;
+} PyqemuRegHookAccess;
+
+/*
+ * The hook callbacks of one block (the Python side, _qemu.pyx).  Every
+ * callback is reached with the BQL held, never from a reset's own
+ * register_reset() (no hook runs on reset), and raises nothing:
+ * @access returns a MemTxResult (only MEMTX_* bits; anything else is
+ * MEMTX_ERROR), @reset clears the hooks' state at every device reset,
+ * and @release drops the binding, once, from unrealize or finalize
+ * (possibly on the RCU thread, without the GIL).
+ */
+typedef struct PyqemuRegHookOps {
+    uint32_t (*access)(void *opaque, unsigned phase, PyqemuRegHookAccess *a);
+    void (*reset)(void *opaque);
+    void (*release)(void *opaque);
+} PyqemuRegHookOps;
+
+/*
+ * Bind the hook callbacks @ops/@opaque to the configured, unrealized
+ * pyqemu-regblock @dev whose descriptor has a hooked register; once,
+ * with the BQL held.  The device keeps @opaque until @ops->release.
+ * Realize refuses a hooked block without a binding.
+ */
+bool pyqemu_regblock_bind_hooks(DeviceState *dev,
+                                const PyqemuRegHookOps *ops, void *opaque,
+                                Error **errp);
+
+/*
+ * For tests (BQL held): the hook dispatch state of @dev.  @hooked_regs
+ * counts the registers whose RegisterAccessInfo has a callback set,
+ * @hook_ops is whether the block's MemoryRegionOps are the hooked ones
+ * (false: the plain read/write of the no-hook fast path), and
+ * @hook_calls counts the hook phases called (failed ones included).
+ */
+bool pyqemu_regblock_hook_info(DeviceState *dev, unsigned *hooked_regs,
+                               bool *hook_ops, uint64_t *hook_calls,
+                               Error **errp);
 
 /*
  * For tests: the stored value of register @index (descriptor order) of
