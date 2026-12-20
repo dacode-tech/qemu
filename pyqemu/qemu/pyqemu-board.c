@@ -34,6 +34,22 @@
 
 OBJECT_DECLARE_SIMPLE_TYPE(PyqemuBoardState, PYQEMU_BOARD)
 
+/*
+ * An alias whose target belongs to another object than the machine (a
+ * device, or the memory backend of the main RAM).  The alias holds a
+ * reference on @holder, the separately allocated object that the
+ * target's @owner lives in (pyqemu_board_heap_owner()): @owner itself,
+ * or the parent that embeds it.  pyqemu_board_alias_release() or the
+ * machine's finalize drops it once.  @owner is borrowed; @holder keeps
+ * it allocated.
+ */
+typedef struct PyqemuBoardAliasRef {
+    MemoryRegion *alias;
+    Object *owner;
+    Object *holder;
+    QTAILQ_ENTRY(PyqemuBoardAliasRef) next;
+} PyqemuBoardAliasRef;
+
 struct PyqemuBoardState {
     MachineState parent_obj;
 
@@ -44,6 +60,8 @@ struct PyqemuBoardState {
     Error *hook_err;
     /* the init ran (with or without a hook) */
     bool hook_ran;
+    /* the aliases that hold a reference on their target's owner */
+    QTAILQ_HEAD(, PyqemuBoardAliasRef) alias_refs;
 };
 
 static void pyqemu_board_init(MachineState *ms)
@@ -175,6 +193,46 @@ static const char *const pyqemu_board_region_kinds[] = {
 };
 
 /*
+ * The separately allocated object whose allocation @owner lives in:
+ * @owner if object_new() allocated it (obj->free is set), else the
+ * nearest QOM ancestor that was; an embedded child (object_initialize())
+ * is freed with the parent that embeds it, so a reference on the child
+ * alone does not keep its memory.  NULL, with *@machine true, if the walk
+ * reaches @ms first (the object lives as long as the machine); NULL,
+ * with *@machine false, if it reaches the root without one.  The QOM
+ * parent chain is a tree, so the walk ends.
+ */
+static Object *pyqemu_board_heap_owner(MachineState *ms, Object *owner,
+                                       bool *machine)
+{
+    Object *o;
+
+    for (o = owner; o; o = o->parent) {
+        if (o == OBJECT(ms)) {
+            *machine = true;
+            return NULL;
+        }
+        if (o->free) {
+            *machine = false;
+            return o;
+        }
+    }
+    *machine = false;
+    return NULL;
+}
+
+static bool pyqemu_board_lifetime_ok(MachineState *ms, MemoryRegion *mr)
+{
+    return mr == get_system_memory() || (ms && mr == ms->ram) ||
+           (ms && mr->owner == OBJECT(ms));
+}
+
+bool pyqemu_board_machine_lifetime(MemoryRegion *mr)
+{
+    return pyqemu_board_lifetime_ok(current_machine, mr);
+}
+
+/*
  * Whether rendering @from reaches @to through its subregions and alias
  * targets: an alias of @from mapped in @to would make the memory core's
  * rendering recurse forever.  The existing graph is acyclic.
@@ -210,6 +268,8 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
     MemoryRegion *mr;
     const char *other;
     bool exists;
+    Object *holder = NULL;
+    bool machine_owned;
 
     assert(bql_locked());
     assert((unsigned)kind < ARRAY_SIZE(pyqemu_board_region_kinds));
@@ -239,6 +299,17 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
                    memory_region_name(container));
         return NULL;
     }
+    if (!pyqemu_board_lifetime_ok(ms, container)) {
+        /*
+         * memory_region_finalize() of a device's region would drop the
+         * machine's region from it silently when the device goes.
+         */
+        error_setg(errp, "%s %s: the container %s is not the system "
+                   "memory, the main RAM or a region owned by the machine "
+                   "(a device's region is refused)", what, name,
+                   memory_region_name(container));
+        return NULL;
+    }
     if (int128_gt(int128_add(int128_make64(base), int128_make64(size)),
                   container->size)) {
         error_setg(errp, "%s %s does not fit in the container %s", what,
@@ -252,14 +323,27 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
     }
     if (alias_of) {
         /*
-         * The alias holds no reference on its target and is never
-         * removed: the target must live as long as the machine.  A
-         * device's region does not (Device.destroy() unrealizes it).
+         * The target is the machine's, its main RAM or a device's; an
+         * ownerless region (the system memory) is refused.  A target
+         * owned by another object than the machine is referenced below.
          */
-        if (alias_of->owner != OBJECT(ms) && alias_of != ms->ram) {
+        if (alias_of->owner != OBJECT(ms) && alias_of != ms->ram &&
+            !(alias_of->owner &&
+              object_dynamic_cast(alias_of->owner, TYPE_DEVICE))) {
             error_setg(errp, "alias %s: the target %s is not owned by the "
-                       "machine", name, memory_region_name(alias_of));
+                       "machine or a device", name,
+                       memory_region_name(alias_of));
             return NULL;
+        }
+        if (alias_of->owner && alias_of->owner != OBJECT(ms)) {
+            holder = pyqemu_board_heap_owner(ms, alias_of->owner,
+                                             &machine_owned);
+            if (!holder && !machine_owned) {
+                error_setg(errp, "alias %s: the owner of the target %s is "
+                           "not allocated by QOM, nor embedded in an object "
+                           "that is", name, memory_region_name(alias_of));
+                return NULL;
+            }
         }
         if (int128_gt(int128_add(int128_make64(alias_offset),
                                  int128_make64(size)),
@@ -318,6 +402,21 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
     case PYQEMU_BOARD_ALIAS:
         memory_region_init_alias(mr, OBJECT(ms), name, alias_of,
                                  alias_offset, size);
+        /*
+         * memory_region_init_alias() takes no reference on the target:
+         * hold the allocation its owner lives in, so that it cannot be
+         * finalized before the alias.  Never the machine (a cycle): a
+         * target of the machine's lifetime has no holder.
+         */
+        if (holder) {
+            PyqemuBoardAliasRef *ref = g_new0(PyqemuBoardAliasRef, 1);
+
+            object_ref(holder);
+            ref->alias = mr;
+            ref->owner = alias_of->owner;
+            ref->holder = holder;
+            QTAILQ_INSERT_TAIL(&PYQEMU_BOARD(ms)->alias_refs, ref, next);
+        }
         break;
     default:
         g_assert_not_reached();
@@ -343,10 +442,68 @@ MemoryRegion *pyqemu_board_ram(MachineState *ms)
     return ms->ram;
 }
 
-static void pyqemu_board_finalize(Object *obj)
+bool pyqemu_board_alias_release(MachineState *ms, MemoryRegion *alias)
+{
+    PyqemuBoardState *s;
+    PyqemuBoardAliasRef *ref;
+
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD)) {
+        return false;
+    }
+    s = PYQEMU_BOARD(ms);
+    QTAILQ_FOREACH(ref, &s->alias_refs, next) {
+        if (ref->alias == alias) {
+            QTAILQ_REMOVE(&s->alias_refs, ref, next);
+            object_unref(ref->holder);
+            g_free(ref);
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *pyqemu_board_alias_holding(MachineState *ms, Object *obj)
+{
+    PyqemuBoardAliasRef *ref;
+    Object *o;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD)) {
+        return NULL;
+    }
+    QTAILQ_FOREACH(ref, &PYQEMU_BOARD(ms)->alias_refs, next) {
+        /* the target's owner, or an ancestor below the machine */
+        for (o = ref->owner; o && o != OBJECT(ms); o = o->parent) {
+            if (o == obj) {
+                return memory_region_name(ref->alias);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void pyqemu_board_instance_init(Object *obj)
 {
     PyqemuBoardState *s = PYQEMU_BOARD(obj);
 
+    QTAILQ_INIT(&s->alias_refs);
+}
+
+static void pyqemu_board_finalize(Object *obj)
+{
+    PyqemuBoardState *s = PYQEMU_BOARD(obj);
+    PyqemuBoardAliasRef *ref;
+
+    /*
+     * The machine's children, the aliases among them, are finalized
+     * already (object_finalize() deletes the properties first): drop
+     * the references they held on their targets' owners.
+     */
+    while ((ref = QTAILQ_FIRST(&s->alias_refs))) {
+        QTAILQ_REMOVE(&s->alias_refs, ref, next);
+        object_unref(ref->holder);
+        g_free(ref);
+    }
     error_free(s->hook_err);
 }
 
@@ -369,6 +526,7 @@ static const TypeInfo pyqemu_board_info = {
     .name = TYPE_PYQEMU_BOARD,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(PyqemuBoardState),
+    .instance_init = pyqemu_board_instance_init,
     .instance_finalize = pyqemu_board_finalize,
     .class_init = pyqemu_board_class_init,
 };

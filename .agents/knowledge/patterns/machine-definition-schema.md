@@ -268,7 +268,7 @@ class DeviceNode:
 | Type/field | Required | Validation |
 |---|---|---|
 | `MemoryNode.id` | yes | unique among memory nodes and device mmio ids; `base >= 0`, `size > 0`, no uint64 wrap |
-| `MemoryNode.kind` | yes | `ram`/`rom` use the machine RAM helper; `ram` base/size multiples of 4096 (`pyqemu/board.py:200,1452-1454`); `alias` requires `alias_of` resolving to memory/MMIO; `container` can hold children |
+| `MemoryNode.kind` | yes | `ram`/`rom` use the machine RAM helper; `ram` base/size multiples of 4096 (`pyqemu/board.py:200,1452-1454`); `alias` requires `alias_of` resolving to memory/MMIO (an MMIO target holds its device, U268); `container` can hold children and must be machine-owned (a device region container is refused, U268) |
 | `priority` | no (0) | signed int; overlapping mappings in the same container with equal priority are a `SchemaError` (QEMU's memory core accepts overlap with distinct priorities, `docs/devel/memory.rst:200-219`; the high-level `MMIO.map` rejects an unprioritized overlap, `pyqemu/board.py:790-798`) |
 | `BusNode.kind/provider` | yes | `sysbus` has no provider; any other kind names a QOM bus type and a provider device id |
 | `DeviceNode.id/role` | yes | `role=="cpu"` constructs through `m.add_cpu`; `role=="device"`/`"soc"` through `Device` + `m.attach` |
@@ -1835,10 +1835,14 @@ there.
   overlaps are a schema error, not a first-wins guess.
 - ROM/alias/container nodes are built with `Machine.add_rom`,
   `add_alias` and `add_container` (U256, `high-level-api.md` Memory);
-  an alias target must be machine-owned (a device MMIO target is
-  refused), and `MemoryNode` has no parent field, so a region is put in
-  a container only through the helpers' `container=` or
-  `MMIOMapping.container`. The generic C register-block
+  an alias target may be machine-owned, `m.ram` or a device's region
+  (U268: the alias holds a reference on the device, and
+  `Device.destroy()` of an aliased device is refused until the alias is
+  removed). A container must be machine-lifetime (the system memory,
+  `m.ram` or a machine-owned region); a device region as container is
+  refused (`ValueError`, C backstop). `MemoryNode` has no parent field,
+  so a region is put in a container only through the helpers'
+  `container=` or `MMIOMapping.container`. The generic C register-block
   construction helper is `Machine.add_register_block` (U257, section 7).
 - No `derivedFrom` cycle or `dim` stride is silently repaired; both are
   `NormalizeError` and fixtures belong to U25 (R15).
@@ -1851,10 +1855,13 @@ there.
   (OC6-B) remain `qemu:U261`, `qemu:U259` and `qemu:U266`.
 - **ROM/alias/container memory construction gap**: delivered by
   `qemu:U256` (`Machine.add_rom`/`add_alias`/`add_container`,
-  `tests/pyqemu/test_memory.py`). Open: an alias of a device MMIO region
-  (`alias_of` naming an MMIO, allowed by section 2.2) and
-  `MemoryNode.owner` naming a device are not built; `MemoryNode` has
-  no container field; `ram` nodes take no priority (`add_ram`).
+  `tests/pyqemu/test_memory.py`). An alias of a device MMIO region
+  (`alias_of` naming an MMIO, allowed by section 2.2) is supported by
+  `qemu:U268` at the `Machine.add_alias` level, with an owner reference
+  and a `Device.destroy()` refusal; a device region as `container=` is
+  refused. Open: the schema-side construction of an MMIO `alias_of`,
+  `MemoryNode.owner` naming a device and a `MemoryNode` container field
+  (`qemu:U269`); `ram` nodes take no priority (`add_ram`).
 - **Per-register/field runtime Python hooks**: accepted by the user
   under OC6-B as an explicit D18 exception (store finding `qemu:U258`
   resolved); the C implementation and callback-cost measurement are

@@ -138,8 +138,10 @@ uncovered-access counts; _regblock_peek() (tests) a stored value.
 _mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
 sysbus device's MMIO region into a container named by its canonical QOM
 path.  _board_add_region() (U256) creates the machine's RAM, ROM,
-container and alias regions; _address_space_write_rom() (tests) writes
-ROM as QEMU's loaders do.  All need the BQL and a created machine.
+container and alias regions; an alias of a device's region holds a
+reference on the device, which _board_alias_holding() reports (U268).
+_address_space_write_rom() (tests) writes ROM as QEMU's loaders do.
+All need the BQL and a created machine.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -233,6 +235,11 @@ cdef extern from "pyqemu-board.h":
         uint64_t size, memory.MemoryRegion *alias_of, uint64_t alias_offset,
         memory.MemoryRegion *container, uint64_t base, c_bool overlap,
         int priority, Error **errp)
+    c_bool pyqemu_board_machine_lifetime(memory.MemoryRegion *mr)
+    const char *pyqemu_board_alias_holding(MachineState *ms,
+                                           qom.Object *obj)
+    c_bool pyqemu_board_alias_release(MachineState *ms,
+                                      memory.MemoryRegion *alias)
 
 # The pyqemu-peripheral device type and its MemoryRegion bridge (U27),
 # from the shared core (pyqemu-peripheral.c).  hwaddr and MemTxResult
@@ -1446,7 +1453,8 @@ def sysbus_mmio_info(ObjectHandle dev not None, int n):
     system memory ("mapped") and at which address ("addr", None if it
     is not), whether it is in any container ("contained") and that
     container's canonical QOM path ("container", None if it is in none
-    or the container has no path).
+    or the container has no path), and whether a mapped alias shows it
+    ("aliased", mr->mapped_via_alias; U268).
     """
     _check_bql('sysbus_mmio_info()')
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
@@ -1465,6 +1473,7 @@ def sysbus_mmio_info(ObjectHandle dev not None, int n):
         'contained': mr.container != NULL,
         'container': (None if mr.container == NULL
                       else _region_path_or_none(mr.container)),
+        'aliased': mr.mapped_via_alias != 0,
     }
 
 
@@ -1831,7 +1840,10 @@ def memory_region_info(str path):
     cannot write it (ROM), whether it is an alias with the path of its
     target (None if not in the QOM tree) and its offset in it, its
     priority and address in its container and the container's path
-    (None if it is not mapped).
+    (None if it is not mapped), and whether it lives as long as the
+    machine ("machine_lifetime": the system memory, the machine's main
+    RAM or a region the machine owns, which may contain other regions;
+    a device's region may not, U268).
     """
     _check_bql('memory_region_info()')
     cdef memory.MemoryRegion *mr = _region(path)
@@ -1848,6 +1860,7 @@ def memory_region_info(str path):
         'addr': mr.addr,
         'container': (None if mr.container == NULL
                       else _region_path(mr.container)),
+        'machine_lifetime': pyqemu_board_machine_lifetime(mr),
     }
 
 
@@ -1891,8 +1904,9 @@ def _mmio_map_in(ObjectHandle dev not None, int n, str container,
     _overlap() with priority).  ValueError if the region is in a
     container already (memory_region_add_subregion() asserts that), the
     container is the system memory (sysbus_mmio_map() is the path for
-    it), an alias (whose subregions are not rendered) or inside the
-    region itself.
+    it), an alias (whose subregions are not rendered), not of machine
+    lifetime (a device's region, whose finalize would drop the mapping
+    silently; U268) or inside the region itself.
     """
     _check_machine('_mmio_map_in()')
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
@@ -1920,6 +1934,9 @@ def _mmio_map_in(ObjectHandle dev not None, int n, str container,
             raise ValueError(f'the container {container} is inside MMIO '
                              f'region {n} of {object_get_typename(dev)}')
         up = up.container
+    if not pyqemu_board_machine_lifetime(c):
+        raise ValueError(f'the container {container} does not live as long '
+                         f'as the machine (a device\'s region)')
     if priority is None:
         memory.memory_region_add_subregion(c, addr, mr)
     else:
@@ -1989,8 +2006,12 @@ def _board_add_region(ObjectHandle machine not None, str kind, str name,
     map it at base in the region at the canonical QOM path container
     (the system memory if None), at priority if it is not None (it may
     then overlap); an alias shows [alias_offset, alias_offset + size) of
-    the region at the path alias_of.  The canonical QOM path of the new
-    region, which lives as long as the machine (U256).
+    the region at the path alias_of (the machine's, its main RAM or a
+    device's, whose owner the alias then holds; U268).  The container
+    lives as long as the machine (memory_region_info()'s
+    "machine_lifetime"); a device's region is refused.  The canonical
+    QOM path of the new region, which lives as long as the machine
+    (U256).
     """
     _check_machine('_board_add_region()')
     if kind not in _BOARD_REGION_KINDS:
@@ -2012,6 +2033,32 @@ def _board_add_region(ObjectHandle machine not None, str kind, str name,
     if mr == NULL:
         _raise_error(err)
     return _region_path(mr)
+
+
+def _board_alias_holding(ObjectHandle machine not None,
+                         ObjectHandle owner not None):
+    """
+    The name of an alias of the pyqemu-board machine (_board_add_region)
+    whose target is a region of owner or of an object below owner in
+    the QOM tree (an embedded child), and which holds a reference for
+    it; None if none does (U268).
+    """
+    _check_machine('_board_alias_holding()')
+    cdef const char *name = pyqemu_board_alias_holding(_get_board(machine),
+                                                       _get(owner))
+    return None if name == NULL else name.decode()
+
+
+def _board_alias_release(ObjectHandle machine not None, str alias):
+    """
+    Tests only, until an alias can be removed (U270): drop the reference
+    that the alias at the canonical QOM path alias, made by
+    _board_add_region(), holds for its target
+    (pyqemu_board_alias_release()); whether it held one.  The alias
+    stays mapped: the caller keeps its target alive otherwise.
+    """
+    _check_machine('_board_alias_release()')
+    return pyqemu_board_alias_release(_get_board(machine), _region(alias))
 
 
 def _address_space_write_rom(uint64_t addr, data):

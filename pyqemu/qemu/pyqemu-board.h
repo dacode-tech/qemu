@@ -97,17 +97,30 @@ typedef enum PyqemuBoardRegionKind {
  * that the guest cannot write (memory_region_init_rom()).  A container
  * is an empty region (memory_region_init()) for subregions.  An alias
  * shows [@alias_offset, @alias_offset + @size) of @alias_of
- * (memory_region_init_alias()); it holds no reference on @alias_of, so
- * @alias_of must be owned by @ms or be its main RAM, and it must not
- * contain @container (the rendering would not terminate).  @alias_of
- * is given for an alias only.
+ * (memory_region_init_alias()).  @alias_of is owned by @ms, is its
+ * main RAM, or is owned by a device (U268); an ownerless region (the
+ * system memory) is refused.  If @alias_of's owner is not @ms (a
+ * device, or the main RAM's memory backend), the alias takes a
+ * reference on the separately allocated object the owner lives in (the
+ * owner, or the parent that embeds it, e.g. a device embedding a GIC),
+ * recorded on @ms and dropped once by pyqemu_board_alias_release() or
+ * the machine's finalize; an owner embedded in @ms takes none, and one
+ * in no QOM-allocated object is refused.
+ * @alias_of must not contain @container (the rendering would not
+ * terminate).  @alias_of is given for an alias only.
+ *
+ * @container must live as long as the machine: the system memory, the
+ * main RAM, or a region owned by @ms (pyqemu_board_machine_lifetime());
+ * a device's region is refused, as its finalize would drop the new
+ * region silently.
  *
  * Every region lives as long as the machine: it is never unmapped or
  * freed.  NULL with @errp set, before anything is allocated, if @size
  * is 0, the range wraps or does not fit in @container, @container is
- * an alias, the region overlaps without @overlap, a RAM block @name
- * exists (RAM, ROM), or the alias target is refused; or if the
- * allocation fails.  The returned pointer is borrowed.
+ * an alias or not of machine lifetime, the region overlaps without
+ * @overlap, a RAM block @name exists (RAM, ROM), or the alias target
+ * is refused; or if the allocation fails.  The returned pointer is
+ * borrowed.
  */
 MemoryRegion *pyqemu_board_add_region(MachineState *ms,
                                       PyqemuBoardRegionKind kind,
@@ -120,5 +133,31 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
 
 /* The main RAM of @ms (from -m), or NULL; borrowed. */
 MemoryRegion *pyqemu_board_ram(MachineState *ms);
+
+/*
+ * Whether @mr lives as long as the machine of this process
+ * (current_machine): it is the system memory, the machine's main RAM,
+ * or owned by the machine.  Such a region may contain the regions
+ * that pyqemu_board_add_region() and the device MMIO mapping helpers
+ * add; a device's region may not.  Needs the BQL.
+ */
+bool pyqemu_board_machine_lifetime(MemoryRegion *mr);
+
+/*
+ * Drop the reference that @alias, created by pyqemu_board_add_region()
+ * on @ms, holds on its target's owner, once: true if it held one (the
+ * record is gone afterwards), false if it holds none (a target owned by
+ * @ms, or released already).  For the caller that removes @alias.
+ */
+bool pyqemu_board_alias_release(MachineState *ms, MemoryRegion *alias);
+
+/*
+ * The name of an alias created by pyqemu_board_add_region() on @ms
+ * that holds a reference for a region of @obj or of an object below
+ * @obj in the QOM tree (an embedded child), borrowed from the alias;
+ * NULL if none does.  Destroying @obj would unrealize the target under
+ * the alias.  Needs the BQL.
+ */
+const char *pyqemu_board_alias_holding(MachineState *ms, Object *obj);
 
 #endif /* PYQEMU_BOARD_H */

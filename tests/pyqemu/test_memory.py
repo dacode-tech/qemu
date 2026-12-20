@@ -11,7 +11,13 @@
 # loaded through address_space_write_rom(), an alias showing its
 # target's window, a register block and an alias inside a container,
 # the overlay winning by priority), the state after the machine-ready
-# reset, and every refusal before QEMU is changed.
+# reset, and every refusal before QEMU is changed.  U268: an alias of a
+# device's MMIO region (and of another region a device owns) shows the
+# device to the guest, Device.destroy() of the aliased device (or of the
+# parent embedding it) is refused, the alias holds exactly one reference
+# on the separately allocated object the target lives in (none for a
+# machine-owned target) and releases it once, and a device's region is
+# refused as a container by every helper and by the C backstops.
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -152,15 +158,126 @@ def build(m):
     out['back'] = rd(m, SRAM + 0x104)
     out['beyond_window'] = outcome(m.memory.read, 0x3000_0100, 4)[0]
     out['unassigned'] = outcome(m.memory.read, PERIPH + 0x4000, 4)[0]
-    # refusals, each before QEMU is changed
+    # U268: an alias of the register block's MMIO region shows the
+    # device, both ways, and the device cannot go while it exists
     dev_region = Region(m, '/machine/blk/BEBLK[0]')
+    rc = ext._refcount
+    blk_alias = m.add_alias('blk_alias', 0x5100_0000, dev_region)
+    keep['blk_alias'] = blk_alias
+    out['dev_alias'] = [info(blk_alias)[2:5] + info(blk_alias)[7:9],
+                        rd(m, 0x5100_0000)]
+    m.memory.write(0x5100_0000, b'\xde\xad\xbe\xef')
+    out['dev_alias'] += [rd(m, PERIPH + 0x100), rd(m, 0x5100_0000)]
+    m.memory.write(PERIPH + 0x100, b'\x01\x02\x03\x04')
+    out['dev_alias'] += [rd(m, 0x5100_0000),
+                         ext.sysbus_mmio_info(blk.handle, 0)['aliased']]
+    out['destroy_aliased'] = outcome(blk.destroy)
+    out['after_destroy_refused'] = [blk.closed, blk.realized,
+                                    blk.mmio[0].container,
+                                    rd(m, PERIPH + 0x100),
+                                    rd(m, 0x5100_0000)]
+    # a device's own alias (not its sysbus region) as target: the alias
+    # holds the device, whose destroy() is refused by that reference
+    nor = Device('cfi.pflash02', name='nor', width=4, mappings=2,
+                 **{'sector-length': 0x1000, 'num-blocks': 1})
+    m.attach(nor, name='nor')
+    nor_region = Region(m, nor.path + '/pflash-alias[0]')
+    nor_alias = m.add_alias('nor_alias', 0x5200_0000, nor_region)
+    out['nor_alias'] = [nor_alias.alias_of, nor_alias.size,
+                        ext.sysbus_mmio_info(nor.handle, 0)['aliased'],
+                        outcome(nor.destroy), nor.realized]
+    nor_region.close()
+    # Reference counts: the flat views hold a reference on the owner of
+    # every region they render, and an old view drops its own through
+    # call_rcu().  A machine-owned target takes no reference on the
+    # machine (a cycle): an alias of an empty machine container renders
+    # nothing, it is in a machine container (the mapping takes none),
+    # and close() drops the returned wrapper's; drained, the count is
+    # unchanged.
+    empty = m.add_container('empty', 0x7200_0000, 0x1000)
+    ext._drain_call_rcu()
+    ms_rc = [rc(m.handle)]
+    m.add_alias('empty_alias', 0x9000, empty, size=0x100,
+                container=periph).close()
+    ext._drain_call_rcu()
+    ms_rc.append(rc(m.handle))
+    out['ms_rc'] = ms_rc
+    out['empty_release'] = ext._board_alias_release(
+        m.handle, '/machine/empty_alias[0]')
+    empty.close()
+    # A device target (blk owns its region and was allocated by
+    # object_new()): the alias holds exactly one reference on blk.  It
+    # is mapped under the OTP ROM at a lower priority, so no flat view
+    # renders it (none refers to blk for it), and the mapping's own
+    # reference is on the machine (the alias's owner); drained, the
+    # count rises by one.  Then the release seam (U270's alias
+    # removal): back to the baseline once, then nothing.
+    ext._drain_call_rcu()
+    before = rc(blk.handle)
+    rel = m.add_alias('blk_rel', FLASH, dev_region, priority=-1)
+    ext._drain_call_rcu()
+    out['release'] = [rc(blk.handle) - before,
+                      ext._board_alias_release(m.handle, rel.path),
+                      rc(blk.handle) - before,
+                      ext._board_alias_release(m.handle, rel.path),
+                      rc(blk.handle) - before,
+                      ext._board_alias_release(m.handle,
+                                               r['flash_alias'].path)]
+    # a region of an embedded child (the GIC inside a15mpcore_priv): the
+    # alias holds the parent, whose allocation the GIC lives in, not the
+    # GIC (which no view refers to the parent for: exact counts), and
+    # the parent's destroy() is refused
+    mp = Device('a15mpcore_priv', **{'num-irq': 64})
+    m.attach(mp, name='mp')
+    gic_region = Region(m, mp.path + '/gic/gic_dist[0]')
+    gic = gic_region.handle
+    mp_rc = [rc(mp.handle)]
+    gic_alias = m.add_alias('gic_alias', 0x5400_0000, gic_region)
+    ext._drain_call_rcu()
+    mp_rc.append(rc(mp.handle))
+    out['embedded'] = [mp_rc[1] - mp_rc[0], outcome(mp.destroy),
+                       mp.realized, gic_alias.alias_of,
+                       ext.sysbus_mmio_info(mp.handle, 0)['aliased']]
+    # its release drops the parent's reference, not the GIC's
+    gic_rc = rc(gic)
+    mp_rc.append(rc(mp.handle))
+    out['embedded_release'] = [
+        ext._board_alias_release(m.handle, gic_alias.path),
+        rc(mp.handle) - mp_rc[2], rc(gic) - gic_rc,
+        ext._board_alias_release(m.handle, gic_alias.path)]
+    # (the GIC stays reachable: mp stays realized and parented)
+    gic_region.close()
+    # a device's region is no container: every helper, then the C
+    # backstops behind them
+    blk2 = m.add_register_block(rb.BE_BLOCK, name='blk2')
+    dpath = dev_region.path
+    out['lifetime'] = [ext.memory_region_info(dpath)['machine_lifetime'],
+                       ext.memory_region_info(periph.path)
+                       ['machine_lifetime'],
+                       ext.memory_region_info(ext.system_memory_path())
+                       ['machine_lifetime']]
+    out['dev_container'] = {
+        'rom': outcome(m.add_rom, 'drom', 0, 0x1000, container=dev_region),
+        'container': outcome(m.add_container, 'dc', 0, 0x4,
+                             container=dev_region),
+        'alias': outcome(m.add_alias, 'da', 0, r['sram'], size=0x4,
+                         container=dev_region),
+        'register_block': outcome(m.add_register_block, rb.BE_BLOCK,
+                                  name='blk3', base=0, container=dev_region),
+        'mmio_map': outcome(blk2.mmio[0].map, 0, container=dev_region),
+        'c_board': outcome(ext._board_add_region, m.handle, 'container',
+                           'dc2', 0x4, dpath, 0),
+        'c_mmio': outcome(ext._mmio_map_in, blk2.handle, 0, dpath, 0),
+    }
+    out['dev_container_clean'] = ['blk3' not in m.props,
+                                  blk2.mmio[0].contained,
+                                  ext.memory_region_info(dpath)['size']]
+    # refusals, each before QEMU is changed
     # nested containers, and a legal alias of the outer one
     outer = m.add_container('outer', 0x7000_0000, 0x2000)
     innerc = m.add_container('innerc', 0x0, 0x1000, container=outer)
     outer_alias = m.add_alias('outer_alias', 0x7100_0000, outer)
     out['refused'] = {
-        'device_target': outcome(m.add_alias, 'bad', 0x5000_0000,
-                                 dev_region),
         'cycle': outcome(m.add_alias, 'loop', 0x0, periph, size=0x100,
                          container=periph),
         'nested_cycle': outcome(m.add_alias, 'loop2', 0x0, outer,
@@ -200,7 +317,7 @@ def build(m):
 m = Machine._local(target, build, {}, [])
 # the machine-ready reset keeps ROM and RAM contents
 out['ready'] = [rd(m, FLASH), rd(m, 0x1000), rd(m, 0x3000_0000),
-                rd(m, PERIPH + 0x100)]
+                rd(m, PERIPH + 0x100), rd(m, 0x5100_0000)]
 out['after_hook'] = [outcome(m.add_rom, 'late', 0x6000_0000, 0x1000)[0],
                      outcome(m.add_alias, 'late', 0x6000_0000,
                              keep['sram'])[0],
@@ -263,9 +380,48 @@ def test_memory_map():
     assert out['back'] == '55667788'
     assert out['beyond_window'] == 'MemoryAccessError'
     assert out['unassigned'] == 'MemoryAccessError'
+    # U268: the alias of the device's region, both ways
+    assert out['dev_alias'] == [
+        [0x4, 0x5100_0000, sysmem, '/machine/blk/BEBLK[0]', 0],
+        '11223344', 'deadbeef', 'deadbeef', '01020304', True]
+    assert out['destroy_aliased'][0] == 'RuntimeError' and \
+        'MMIO region 0 is the target of a mapped alias' in \
+        out['destroy_aliased'][1], out['destroy_aliased']
+    # the refused destroy changed nothing
+    assert out['after_destroy_refused'] == [
+        False, True, '/machine/periph[0]', '01020304', '01020304']
+    nor = out['nor_alias']
+    assert nor[0] == '/machine/nor/pflash-alias[0]' and nor[1:3] == [
+        0x1000, False], nor
+    assert nor[3][0] == 'RuntimeError' and \
+        'the alias nor_alias shows a region' in nor[3][1], nor
+    assert nor[4] is True
+    # none on the machine for a machine-owned target, and no record
+    assert out['ms_rc'][0] == out['ms_rc'][1], out['ms_rc']
+    assert out['empty_release'] is False
+    # the device target's reference, released exactly once; a
+    # machine-target alias holds nothing
+    assert out['release'] == [1, True, 0, False, 0, False], out['release']
+    # the embedded GIC's region: the parent is held, not the GIC, and
+    # the release drops that one reference once
+    emb = out['embedded']
+    assert emb[0] == 1, emb
+    assert out['embedded_release'] == [True, -1, 0, False], \
+        out['embedded_release']
+    assert emb[1][0] == 'RuntimeError' and \
+        'the alias gic_alias shows a region' in emb[1][1], emb
+    assert emb[2:] == [True, '/machine/mp/gic/gic_dist[0]', False], emb
+    assert out['lifetime'] == [False, True, True]
+    dc = out['dev_container']
+    for key in ('rom', 'container', 'alias', 'register_block', 'mmio_map'):
+        assert dc[key][0] == 'ValueError' and \
+            "device's region" in dc[key][1], (key, dc[key])
+    assert dc['c_board'][0] == 'QEMUError' and \
+        "a device's region is refused" in dc['c_board'][1], dc
+    assert dc['c_mmio'][0] == 'ValueError' and \
+        'does not live as long as the machine' in dc['c_mmio'][1], dc
+    assert out['dev_container_clean'] == [True, False, 0x4]
     ref = out['refused']
-    assert ref['device_target'][0] == 'QEMUError' and \
-        'not owned by the machine' in ref['device_target'][1], ref
     assert ref['cycle'][0] == 'QEMUError' and \
         'contains the container' in ref['cycle'][1], ref
     assert ref['nested_cycle'][0] == 'QEMUError' and \
@@ -273,7 +429,8 @@ def test_memory_map():
     assert ref['alias_chain_cycle'][0] == 'QEMUError' and \
         'contains the container innerc' in ref['alias_chain_cycle'][1], ref
     assert ref['system_memory'][0] == 'QEMUError' and \
-        'not owned by the machine' in ref['system_memory'][1], ref
+        'not owned by the machine or a device' in \
+        ref['system_memory'][1], ref
     assert ref['alias_container'][0] == 'ValueError' and \
         'is an alias' in ref['alias_container'][1], ref
     assert ref['no_fit'][0] == 'ValueError' and \
@@ -295,7 +452,9 @@ def test_memory_map():
         ['/machine/big[0]', 'big', 0x100, 0x5000_0000],
         ['/machine/dup[0]', 'dup', 0x1000, 0x5000_1000]]
     # contents survive the machine-ready reset
-    assert out['ready'] == ['4f545021', '424f4f54', '11223344', '11223344']
+    # (the register block's reset shows through its alias too)
+    assert out['ready'] == ['4f545021', '424f4f54', '11223344', '11223344',
+                            '11223344']
     assert out['after_hook'] == ['RuntimeError'] * 3
 
 

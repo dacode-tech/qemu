@@ -786,7 +786,10 @@ class MMIO:
         with priority, the region may overlap (sysbus_mmio_map_overlap()
         or memory_region_add_subregion_overlap()).  ValueError if the
         region is in a container already, if the container is an alias,
-        or if it does not fit in the container.  The system memory
+        if it does not live as long as the machine (a device's region:
+        the container is the machine's, `Machine.ram` or the system
+        memory; U268), or if it does not fit in the container.  The
+        system memory
         (`Machine.memory`) as container is the same as None.  The
         mapping is tracked: `unmap` and
         `Device.destroy` remove it again.
@@ -839,6 +842,10 @@ class MMIO:
                 raise ValueError(f'{dev.type}: the container {cpath} is an '
                                  f'alias, whose subregions are not '
                                  f'rendered')
+            if not cinfo['machine_lifetime']:
+                raise ValueError(f'{dev.type}: the container {cpath} is a '
+                                 f'device\'s region, which does not live '
+                                 f'as long as the machine')
             csize = cinfo['size']
             if addr + info['size'] > csize:
                 raise ValueError(f'{dev.type}: MMIO region {self.index} at '
@@ -1113,9 +1120,15 @@ class Device(_Wrapper):
         machine (/machine/<name> or /machine/unattached: an embedded
         child belongs to its parent), that provides a bus (its devices
         would be unrealized with it), whose MMIO region is mapped by
-        another wrapper or is in a container this wrapper did not map it
-        into, or whose input line another device's output, or a handle
-        other than this wrapper's lines, still references.  The
+        another wrapper, is in a container this wrapper did not map it
+        into or is the target of a mapped alias, which a region of it
+        or of an embedded child (``/machine/mp/gic``) is the target of
+        a `Machine.add_alias` alias for (U268: remove the alias first),
+        or whose input line another device's output, or a handle other
+        than this wrapper's lines, still references.  The mapped-alias
+        check (``mr->mapped_via_alias``) also counts aliases that QEMU
+        code outside this module made, which the high-level API cannot
+        remove: such a device is refused conservatively.  The
         unrealize of a Python peripheral (`Machine.add_peripheral`)
         calls its ``unrealize()`` once and releases it; its regions no
         longer reach it.
@@ -1165,6 +1178,15 @@ class Device(_Wrapper):
                     raise RuntimeError(f'{self.type}: MMIO region {n} is in '
                                        f'a container this wrapper did not '
                                        f'map it into')
+                if info['aliased']:
+                    raise RuntimeError(f'{self.type}: MMIO region {n} is the '
+                                       f'target of a mapped alias; remove '
+                                       f'the alias first')
+        alias = ext._board_alias_holding(m.handle, handle)
+        if alias is not None:
+            raise RuntimeError(f'{self.type}: the alias {alias} shows a '
+                               f'region of the device or of a child of '
+                               f'it; remove the alias first')
         # the checks passed: from here on, the device goes
         for _, ref in self._lines:
             line = ref()
@@ -1512,8 +1534,9 @@ class Machine:
         (memory_region_init_rom()); it starts zeroed, keeps its contents
         over a reset and migrates like RAM; QEMU's loaders write it
         (address_space_write_rom()).  priority and container as for
-        `add_container`; base and size are multiples of 4 KiB as for
-        `add_ram`.  The region lives as long as the machine.
+        `add_container` (a device's region is refused as container);
+        base and size are multiples of 4 KiB as for `add_ram`.  The
+        region lives as long as the machine.
         """
         self._check_hook('add_rom()')
         _check_range(base, size)
@@ -1537,8 +1560,12 @@ class Machine:
         mapped region of the same container (QEMU accepts one silently);
         with priority, the region may overlap.  ValueError for a bad
         name, a wrapping range, a range that does not fit in container
-        or a container that is an alias.  The region lives as long as
-        the machine (U256).
+        or a container that is an alias or does not live as long as the
+        machine: container is the system memory, `Machine.ram` or a
+        region of this machine (`add_ram`, `add_rom`, `add_container`);
+        a device's region is refused, since its device's finalize would
+        drop the new region from it silently (U268).  The region lives
+        as long as the machine (U256).
         """
         self._check_hook('add_container()')
         return self._add_region('container', name, base, size, priority,
@@ -1554,13 +1581,17 @@ class Machine:
         memory, or at offset base in the container `Region` container
         (memory_region_init_alias()); the alias is owned by the machine
         and a ROM stays read-only through it.  priority and container
-        as for `add_container`.  The target must be a region of this
-        machine (`add_ram`, `add_rom`, `add_container`, `add_alias`, or
-        `Machine.ram`): the alias holds no reference on it and is never
-        removed, so a device's region (whose device can be destroyed)
-        is refused (QEMUError), as is a target that contains container
-        (QEMU would recurse rendering it).  ValueError for a window
-        outside target.  The region lives as long as the machine.
+        as for `add_container`.  The target is a region of this machine
+        (`add_ram`, `add_rom`, `add_container`, `add_alias`), `Machine.ram`
+        or a device's region (a ``dev.mmio[n]`` region as
+        ``Region(m, path)``, U268); an ownerless region (the system
+        memory) is refused (QEMUError), as is a target that contains
+        container (QEMU would recurse rendering it).  An alias of a
+        region the machine does not own holds a reference on the
+        target's owner until the machine is finalized, and
+        `Device.destroy` of an aliased device is refused while the alias
+        exists.  ValueError for a window outside target.  The region
+        lives as long as the machine.
         """
         self._check_hook('add_alias()')
         if not isinstance(target, Region):
@@ -1587,7 +1618,11 @@ class Machine:
                     priority: Any, container: Any,
                     alias_of: Optional[str] = None,
                     offset: int = 0) -> Region:
-        """The common checks and the C call of add_rom/_container/_alias."""
+        """
+        The common checks and the C call of add_rom/_container/_alias;
+        the container must live as long as the machine (a device's
+        region is refused here and by the C backstop).
+        """
         if not isinstance(name, str) or not _NAME.match(name):
             raise ValueError(f'invalid {kind} name {name!r}')
         self._check_peripheral_map(_Span(name, size), base, priority,
@@ -1706,10 +1741,11 @@ class Machine:
         bad REGIONS, ValueError for a class without its own reset(),
         more than MAX_REGIONS (32) regions, duplicate region names, a
         bad name, or base= without a region; the mapping's own checks
-        (range, overlap, alias container) and the name's (taken already)
-        run before the device is created.  If a later step fails anyway,
-        the device is removed again and the peripheral released before
-        the error is raised: no device is left, the name can be reused.
+        (range, overlap, a container that is an alias or a device's
+        region) and the name's (taken already) run before the device is
+        created.  If a later step fails anyway, the device is removed
+        again and the peripheral released before the error is raised: no
+        device is left, the name can be reused.
         The device's realize calls the peripheral's ``realize()``; if
         that raises, the device's realize fails, which is a construction
         failure (D26, see `attach`): RealizeError here (its message
@@ -1837,9 +1873,10 @@ class Machine:
         Checked before QEMU is called: the descriptor's own errors
         (`SchemaError`, `RegisterSchemaError`, `RegisterConflictError`,
         `UnsupportedHookError` for a runtime hook, U266), a bad name, and
-        the mapping's checks (range, overlap, alias container).  If a
-        later step fails, the device is removed again before the error
-        is raised; a failed realize is a construction failure (D26).
+        the mapping's checks (range, overlap, a container that is an
+        alias or a device's region).  If a later step fails, the device
+        is removed again before the error is raised; a failed realize is
+        a construction failure (D26).
         """
         self._check_hook('add_register_block()')
         if isinstance(block, RegBlockDescriptor):
@@ -1903,7 +1940,12 @@ class Machine:
 
     def _check_peripheral_map(self, region: MMIORegion, base: Any,
                               priority: Any, container: Any) -> None:
-        """MMIO.map()'s argument checks for base=, before the device."""
+        """
+        MMIO.map()'s argument checks for base=, before the device (and
+        the checks of `_add_region`): range, priority, a container that
+        is an alias or a device's region (not of machine lifetime), fit
+        and overlap.
+        """
         _check_range(base, region.size)
         if priority is not None and (isinstance(priority, bool) or
                                      not isinstance(priority, int)):
@@ -1922,6 +1964,10 @@ class Machine:
             if cinfo['alias']:
                 raise ValueError(f'the container {cpath} is an alias, whose '
                                  f'subregions are not rendered')
+            if not cinfo['machine_lifetime']:
+                raise ValueError(f'the container {cpath} is a device\'s '
+                                 f'region, which does not live as long as '
+                                 f'the machine')
             csize = cinfo['size']
             if base + region.size > csize:
                 raise ValueError(f'region {region.name} at {base:#x}'

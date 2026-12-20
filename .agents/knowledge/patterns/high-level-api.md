@@ -142,16 +142,54 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   fail with `MemoryAccessError`, loaders write it with
   `address_space_write_rom()` (`_address_space_write_rom()` is
   test-only). A container is `memory_region_init()`; an alias is
-  `memory_region_init_alias()`, which holds no reference on its
-  target, so the target must be owned by the machine (or be `m.ram`):
-  a device's region is refused (`QEMUError`), because `Device.destroy`
-  can unrealize it under the alias. A target that reaches the
-  container through subregions or alias targets is refused
-  (`QEMUError`): QEMU's rendering would recurse forever. Python checks
-  name, range, 4 KiB ROM alignment, window, fit, alias container and
-  overlap first (`ValueError`), as `add_register_block` does for its
-  mapping. None of these regions is unmapped or freed: they live as
-  long as the machine.
+  `memory_region_init_alias()`, which takes no reference on its
+  target. The target is machine-owned, `m.ram`, or owned by a device
+  (U268: a sysbus MMIO region or another region the device owns, as
+  `Region(m, path)`); an ownerless target (the system memory) is
+  refused (`QEMUError`). When the target's owner is not the machine (a
+  device, or `m.ram`'s memory backend) the helper takes `object_ref()`
+  on the *holder*: the owner if `object_new()` allocated it
+  (`obj->free` set), else the nearest QOM ancestor that was. Not
+  `memory_region_ref(target)`: an embedded child (`object_initialize`,
+  e.g. the GIC inside `a15mpcore_priv`) lives in its parent's
+  allocation, and a reference on the child does not keep that memory.
+  A walk that reaches the machine first takes none (machine lifetime);
+  one that reaches the root without a heap object is refused.
+  `(alias, owner, holder)` is recorded in a per-machine list on
+  `PyqemuBoardState`; the machine's finalize drops the remaining
+  references after its QOM children are finalized, and
+  `pyqemu_board_alias_release()` drops one alias's reference exactly
+  once (for U270's alias removal; `_board_alias_release()` is the
+  test seam). A machine-owned target is never referenced (a
+  self-reference cycle). This reference is separate from the owner
+  reference `memory_region_add_subregion()` takes on a subregion whose
+  owner differs from its container's. `Device.destroy` refuses, before
+  changing anything, a device whose sysbus MMIO region is the target of
+  a mapped alias (`sysbus_mmio_info()["aliased"]`,
+  `mr->mapped_via_alias`) or for which a recorded alias holds a region
+  of the device or of an object below it in the QOM tree
+  (`_board_alias_holding()` walks the target owner's parents up to the
+  machine): `RuntimeError`, "remove the alias first". The
+  `mapped_via_alias` count also includes aliases that QEMU code outside
+  pyqemu made, which the high-level API cannot remove; such a device is
+  refused conservatively. A target that reaches the container through subregions or
+  alias targets is refused (`QEMUError`): QEMU's rendering would
+  recurse forever.
+- **Containers (U268):** a `container=` region must live as long as
+  the machine: the system memory, `m.ram` or a machine-owned region
+  (`memory_region_info()["machine_lifetime"]`,
+  `pyqemu_board_machine_lifetime()`). A device's region is refused:
+  `memory_region_finalize()` of a container drops its subregions
+  silently, so the device's destruction would unmap the machine's
+  region behind the wrapper. Python refuses it with `ValueError` in
+  `_check_peripheral_map` (the `add_rom`/`add_container`/`add_alias`,
+  `add_register_block` and `add_peripheral` mappings) and `MMIO.map`;
+  the C backstops are `pyqemu_board_add_region()` (`QEMUError`) and
+  `_mmio_map_in()` (`ValueError`). Python checks name, range, 4 KiB ROM
+  alignment, window, fit, alias or device-region container and overlap
+  first (`ValueError`), as `add_register_block` does for its mapping.
+  None of these regions is unmapped or freed: they live as long as the
+  machine.
 - **Lifetime:** a region lives as long as its owner
   (`docs/devel/memory.rst:138-197`); a `Region` wrapper holds a ref on
   the owner (`memory_region_ref`), never on a free-standing region.
