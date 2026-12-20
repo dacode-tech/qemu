@@ -31,7 +31,8 @@ Overrides
     result is not applied twice) and a `MergeReport`.  The input is not
     changed.
 
-Targets (section 2.5): ``node`` (a ``DeviceNode.id``), a register as
+Targets (section 2.5; machine-level targets ``qemu:D38`` option B):
+``node`` (a ``DeviceNode.id``), a register as
 ``node.REG`` or ``node.registers.REG``, and a field as
 ``node.REG.FIELD`` or ``node.registers.REG.FIELD``.  ``REG`` is the
 register's qualified name, its ``cluster_path`` and ``name`` joined with
@@ -44,17 +45,53 @@ A hook is named ``node#HOOK`` (a hook in ``node``'s ``hooks``) or
 also its report path.  A hook path is a target of ``delete`` only
 (``add`` targets the owning device, below).
 
+A machine-level element is ``SECTION.ID``: ``SECTION`` is the
+`MachineIR` tuple that holds it - ``memory`` (`MemoryNode`), ``buses``
+(`BusNode`), ``clocks`` (`ClockNode`), ``controllers``
+(`InterruptController`) or ``irq_links`` (`IRQLink`) - and ``ID`` its
+whole ``id`` (which may contain dots); that is also its report path and
+the report ``kind`` is ``memory``, ``bus``, ``clock``, ``controller``
+or ``irq_link``.  An IRQ link whose ``id`` is None is anonymous: no
+target names it, and an ``add`` or ``replace`` must give the link an id
+(`OverrideError`), so an anonymous imported link is changed through its
+source (or a device ``irq_out``/``irq_in`` merge), not by an override.
+Device ids and machine sections share one namespace of targets: every
+reading of a target (device, register, field, machine element) is
+tried, and a target with two readings (a device ``clocks`` with a
+register ``X`` and a clock ``X``) is ambiguous, `OverrideError`; there
+is no precedence.  A device's ``clock_out``, ``bus`` and
+``bus_address`` are device ``merge`` keys (or part of a device
+``replace``), not sub-targets: ``#`` stays the hook separator.
+``#`` is reserved for hook paths: a machine-level element that an
+``add``, ``replace`` or ``merge`` produces with a ``#`` in its ``id``
+is `SchemaError`, since no target could name it (every non-``add``
+target with a ``#`` is a hook path).  Documented limit: device ids are
+not checked for ``#`` here (as before U278); a device id with one is
+addable but cannot be targeted afterwards, which is the validation
+pass's (``qemu:U24``).
+
 - ``replace``: ``value`` is an element of the target's type
-  (`DeviceNode`, `Register`, `Field`).  It may rename the element
-  (section 4.3) unless the new name exists.
+  (`DeviceNode`, `Register`, `Field` or the section's type).  It may
+  rename the element (section 4.3) unless the new name exists in its
+  namespace (the device ids, the block's registers, the register's
+  fields, the section's ids).
 - ``merge``: ``value`` is a mapping of attribute names to new values,
   restricted to the OC8 allowlist: a device's ``props`` and
   ``clock_in`` (mapping update), ``mmio`` (keyed by ``region``),
   ``irq_out``/``irq_in`` (keyed by ``name``); a register's ``access``,
   ``reset``, ``reset_mask`` and ``fields`` (keyed by ``name``); a
-  field's ``access``.  An identity attribute (``id``, ``name``,
-  ``cluster_path``, ``array_index``) or any other key is
-  `OverrideError`.
+  field's ``access``.  ``qemu:D38`` option B adds a device's
+  ``clock_out`` (mapping update), ``bus`` and ``bus_address`` (plain
+  values; None for the system bus or no address), and per machine kind
+  (plain attribute updates): a memory node's ``base``, ``size``,
+  ``priority``, ``container``, ``alias_of``, ``alias_offset`` and
+  ``read_only``; a clock's ``hz``, ``source``, ``period_mul`` and
+  ``period_div``; a bus's ``provider`` and ``local_name``; a
+  controller's ``device``, ``num_lines`` and ``line_names``; an IRQ
+  link's ``source`` and ``target`` (`IRQRef`s).  An identity attribute
+  (``id``, ``name``, ``cluster_path``, ``array_index``) or any other key
+  (a node's ``kind``, a memory node's ``owner``) is `OverrideError`:
+  a ``kind`` changes by ``replace``.
 - ``delete``: removes an existing element: a device, register or field,
   or a hook (``node#HOOK``, ``#HOOK``; ``qemu:D40`` option B).  A
   missing element, a hook path whose device or hook does not exist, and
@@ -72,15 +109,23 @@ also its report path.  A hook path is a target of ``delete`` only
   first in tuple order, then the devices' hooks in device and tuple
   order.  Nothing else cascades: IRQ links, clock and bus references,
   controllers and memory mappings (``alias_of``, containers) that name
-  the deleted element are left dangling for the validation pass to
-  report.  A ``replace`` cascades nothing either (a device ``replace``
-  drops the device's hooks with the old value, as before).
+  the deleted element are left dangling: reported below when an
+  override touched the referring element, else by the validation pass.
+  A ``replace`` cascades nothing either (a device ``replace`` drops the
+  device's hooks with the old value, as before).  Deleting a
+  machine-level element (``SECTION.ID``) cascades to nothing: no hook
+  targets one, and the references to it are left as above.
 - ``add``: ``value`` is a `DeviceNode` (target its id), a `Register`
-  (``node.REG``), a `Field` (``node.REG.NAME``) or a `Hook` attached to
+  (``node.REG``), a `Field` (``node.REG.NAME``), a `Hook` attached to
   a device (target the device id; the hook's own target must lie inside
-  it).  An existing name is `OverrideError`.  A hook cannot be replaced
-  or merged by an override, nor added at machine level, in v0: a device
-  hook is changed by a delete and an add.
+  it) or a machine-level element (target ``SECTION.ID`` of its type and
+  id).  An existing name in the same namespace is `OverrideError`.  A
+  hook cannot be replaced or merged by an override, nor added at
+  machine level, in v0: a device hook is changed by a delete and an add.
+
+Machine tuples keep their order: a ``replace`` or ``merge`` stays in
+place, a ``delete`` removes the element, an ``add`` appends it (as for
+devices; registers stay sorted by offset and fields by ``lsb``).
 
 Every changed or added element gets the override's ``provenance``,
 including the fields and MMIO mappings a merge brings in and every
@@ -88,19 +133,66 @@ nested element of an added device or register (MMIO mappings, register
 block, registers, fields, hooks); the
 `MergeEntry` keeps the prior element and its provenance and source
 (that of the nearest enclosing element when the element records none,
-as for SVD fields), so an imported (``svd``/``dts``/``alias``) value is
-told apart from an override.  Nothing beyond the operation is validated
-here: cross references, overlaps and field ranges are the validation
-pass.
+as for SVD fields; a machine-level element has no enclosing element),
+so an imported (``svd``/``dts``/``alias``) value is told apart from an
+override.
 
-v0 limits (open for the user): only devices, registers and fields are
-override targets.  Machine-level ``memory``, ``clocks``, ``buses``,
-``controllers``, ``irq_links``, ``props``, ``firmware``, ``ports`` and
-``hooks``, and a device's ``clock_out``, ``bus`` and ``bus_address``,
-are not, although section 2.5 mentions IRQ, clock and
-bus wiring and memory mappings and OC8 names "irq wiring"; the device's
-``irq_out``/``irq_in`` are what merge covers.  Implementation selection
-is a device ``replace``.
+Validation (``qemu:D38`` option B).  A malformed override, an
+unresolved or ambiguous target, a wrong element type, an identity or
+non-allowlisted merge key, a duplicate add and a missing delete are
+`OverrideError`.  The OC8 device, register and field keys keep their
+U23 checks (a bad merge value is `OverrideError`) and nothing else of
+those elements is validated here: their cross references, overlaps and
+field ranges, and register blocks (`RegisterSchemaError`, raised by the
+SVD importer and `pyqemu.regblock.descriptor`), are the validation
+pass.  The D38 targets are validated when applied:
+
+- the value of every machine-level element an ``add``, ``replace`` or
+  ``merge`` produces, and the ``clock_out``, ``bus`` and
+  ``bus_address`` of a device an ``add``, ``replace`` or one of those
+  merge keys produces, against the section 2.2/2.3 rules: no ``#`` in a
+  machine-level ``id``; ``kind`` values; memory ``base >= 0``,
+  ``size > 0``, no 64-bit wrap, an int ``priority``, ``container`` None
+  or an id, ``owner`` None (v0), ``alias_of`` set iff ``kind`` is
+  ``alias`` (and then an id), ``alias_offset >= 0``, a bool
+  ``read_only``; a source clock's
+  ``0 <= hz <= 2**32 - 1`` and no ``source``, a derived clock's
+  ``source`` and no ``hz``, ``period_mul >= 0``, ``period_div > 0``; a
+  ``sysbus`` with no provider, any other bus with one, ``local_name``
+  None or a name; a controller's ``device`` id, ``num_lines > 0`` and
+  ``line_names`` names; an IRQ link's `IRQRef`s (device id, line
+  ``>= 0`` or a name, ``irq``/``gpio``); ``clock_out`` names to names,
+  ``bus`` a bus id or None, ``bus_address`` None or an unsigned 64-bit
+  int.  A violation is `SchemaError`, raised at once.
+- after the last override, the references of every such element that
+  still exists (its last override's locator in ``at``): a memory
+  ``container`` (a memory node), ``alias_of`` (a memory node or a
+  device), a derived clock's ``source`` (a clock), a bus's
+  ``provider``, a controller's ``device``, an IRQ link's source and
+  target devices (device ids) and a device's ``bus`` (a bus).  An
+  unresolved one is `UnknownReferenceError`; a ``container`` that is
+  not of kind ``container`` and a ``container`` or clock ``source``
+  cycle are `SchemaError`.  Checking after the last override makes the
+  check independent of override order (a bus may be added after the
+  device that names it).  A touched element that still names an
+  element a ``delete`` (or a rename) removed is therefore
+  `UnknownReferenceError` too.  The locator in ``at`` is that of the
+  last override that touched the *referring* element, not of the
+  override that removed or renamed the target: after a device rename,
+  a touched bus, controller or IRQ link still naming the old id is
+  reported at its own override.  Only references from elements no
+  override touched - including the dangling references a ``delete`` or
+  rename leaves in such untouched elements - stay the validation
+  pass's (``qemu:U24``), as do line ranges against controllers and
+  device outputs, alignment (the board helpers check it), overlaps,
+  the meaning of a ``clock_out`` value and these alias rules (section
+  2.2), which the code here accepts: an alias of itself, an
+  ``alias_of`` cycle, and an alias that would contain its own
+  container.
+
+Machine ``props``, ``firmware``, ``ports`` and ``hooks`` (other than a
+machine hook ``delete``) and a device's ``enabled`` are not override
+targets.  Implementation selection is a device ``replace``.
 
 Mismatch source selection (OC8, section 4.3)
 --------------------------------------------
@@ -235,12 +327,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .ir import (
-    Access, ClockRef, Diagnostic, DeviceNode, DuplicateNameError, Field,
-    FrozenMap, FrozenValue, Hook, ImportMismatchError, IRQInput, IRQOutput,
-    MachineIR, MMIOMapping, Override, OverrideError, Provenance, ReadAction,
-    Register, RegisterBlock, RegisterConflictError, SourceMismatch,
-    SourceSelection, UnknownReferenceError, UnsupportedHookError,
-    WriteAction,
+    Access, BusNode, ClockNode, ClockRef, Diagnostic, DeviceNode,
+    DuplicateNameError, Field, FrozenMap, FrozenValue, Hook,
+    ImportMismatchError, InterruptController, IRQInput, IRQLink, IRQOutput,
+    IRQRef, MachineIR, MemoryNode, MMIOMapping, Override, OverrideError,
+    Provenance, ReadAction, Register, RegisterBlock, RegisterConflictError,
+    SchemaError, SourceMismatch, SourceSelection, UnknownReferenceError,
+    UnsupportedHookError, WriteAction,
 )
 from .peripheral import (
     MEMTX_ACCESS_ERROR, MEMTX_ERROR, MEMTX_OK, PeripheralAccessError,
@@ -265,16 +358,40 @@ _METHODS = ('read', 'write', 'reset', 'realize', 'unrealize')
 _C_IMPLS = ('qom', 'svd_stub')
 _REGS = 'registers.'
 
+_WIRING = frozenset({'clock_out', 'bus', 'bus_address'})
 _MERGE_KEYS = FrozenMap({
-    'device': frozenset({'props', 'clock_in', 'mmio', 'irq_out', 'irq_in'}),
+    'device': frozenset({'props', 'clock_in', 'mmio', 'irq_out',
+                         'irq_in'}) | _WIRING,
     'register': frozenset({'access', 'reset', 'reset_mask', 'fields'}),
     'field': frozenset({'access'}),
+    'memory': frozenset({'base', 'size', 'priority', 'container',
+                         'alias_of', 'alias_offset', 'read_only'}),
+    'clock': frozenset({'hz', 'source', 'period_mul', 'period_div'}),
+    'bus': frozenset({'provider', 'local_name'}),
+    'controller': frozenset({'device', 'num_lines', 'line_names'}),
+    'irq_link': frozenset({'source', 'target'}),
 })
 _IDENTITY = FrozenMap({
     'device': frozenset({'id'}),
     'register': frozenset({'name', 'cluster_path', 'array_index'}),
     'field': frozenset({'name'}),
+    'memory': frozenset({'id'}),
+    'clock': frozenset({'id'}),
+    'bus': frozenset({'id'}),
+    'controller': frozenset({'id'}),
+    'irq_link': frozenset({'id'}),
 })
+# (MachineIR tuple = path section, merge-report kind, element type), in
+# MachineIR field order (qemu:D38 option B)
+_SECTIONS = (
+    ('memory', 'memory', MemoryNode),
+    ('buses', 'bus', BusNode),
+    ('clocks', 'clock', ClockNode),
+    ('controllers', 'controller', InterruptController),
+    ('irq_links', 'irq_link', IRQLink),
+)
+_UINT64 = (1 << 64) - 1
+_CLOCK_HZ_MAX = (1 << 32) - 1   # pyqemu/board.py _CLOCK_HZ_MAX
 _CALLABLE = re.compile(r'[A-Za-z_]\w*(\.[A-Za-z_]\w*)*'
                        r':[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$')
 
@@ -298,7 +415,9 @@ class MergeEntry(FrozenValue):
 
     ``index`` is its position in the applied tuple; ``path`` the
     canonical path of the element; ``kind`` ``device``, ``register``,
-    ``field``, ``hook`` or ``selection``.  ``prior`` is the element
+    ``field``, ``hook``, ``selection`` or (``qemu:D38`` option B) a
+    machine-level ``memory``, ``bus``, ``clock``, ``controller`` or
+    ``irq_link`` (path ``SECTION.ID``).  ``prior`` is the element
     before the operation (None for ``add``), ``prior_source`` and
     ``prior_provenance`` its provenance (None when it had none);
     the provenance falls back to the nearest enclosing element's when
@@ -498,6 +617,273 @@ def _set_regs(devices: list, i: int, regs: list) -> None:
                                            registers=tuple(regs)))
 
 
+# Machine-level targets (qemu:D38 option B)
+
+@dataclass(frozen=True)
+class _MLoc:
+    kind: str
+    section: str
+    idx: int
+
+
+def _mlocate(secs: Mapping, target: str) -> list:
+    """
+    Every machine-level element ``target`` names: ``SECTION.ID`` with
+    ``SECTION`` a `MachineIR` tuple name and ``ID`` the element's whole
+    ``id`` (which may contain dots); an anonymous IRQ link never matches.
+    """
+    sec, dot, ident = target.partition('.')
+    for name, kind, _ in _SECTIONS:
+        if name == sec and dot and ident:
+            return [_MLoc(kind, name, j) for j, e in enumerate(secs[name])
+                    if getattr(e, 'id', None) == ident]
+    return []
+
+
+def _section(value: Any) -> tuple | None:
+    """The ``(section, kind, type)`` of a machine-level element."""
+    return next((s for s in _SECTIONS if isinstance(value, s[2])), None)
+
+
+def _sid(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _schema(ok: bool, kind: str, ident: Any, msg: str, at: str) -> None:
+    if not ok:
+        raise SchemaError(f'{kind} {ident!r}: {msg}', at=at)
+
+
+def _check_irq_ref(ref: Any, what: str, ident: Any, at: str) -> None:
+    _schema(isinstance(ref, IRQRef), 'irq_link', ident,
+            f'{what} must be an IRQRef', at)
+    _schema(_sid(ref.device), 'irq_link', ident,
+            f'{what}.device must be a device id', at)
+    _schema((_is_int(ref.line) and ref.line >= 0) or _sid(ref.line),
+            'irq_link', ident,
+            f'{what}.line must be a line number >= 0 or a name', at)
+    _schema(ref.kind in ('irq', 'gpio'), 'irq_link', ident,
+            f'{what}.kind must be "irq" or "gpio"', at)
+
+
+def _check_element(kind: str, e: Any, at: str) -> None:
+    """
+    The section 2.2/2.3 shape and range rules of one machine-level
+    element, as `SchemaError`; references are `_check_refs`'.
+    """
+    i = e.id
+    _schema(not isinstance(i, str) or '#' not in i, kind, i,
+            'id must not contain "#" (reserved for hook paths)', at)
+    if kind == 'memory':
+        _schema(e.kind in ('ram', 'rom', 'alias', 'container'), kind, i,
+                f'unknown kind {e.kind!r}', at)
+        _schema(_is_int(e.base) and e.base >= 0, kind, i,
+                'base must be an int >= 0', at)
+        _schema(_is_int(e.size) and e.size > 0, kind, i,
+                'size must be an int > 0', at)
+        _schema(e.base + e.size - 1 <= _UINT64, kind, i,
+                'base + size wraps 64 bits', at)
+        _schema(_is_int(e.priority), kind, i, 'priority must be an int', at)
+        _schema(e.container is None or _sid(e.container), kind, i,
+                'container must be None or a memory id', at)
+        _schema(e.owner is None, kind, i, 'owner must be None in v0', at)
+        _schema((e.kind == 'alias') == (e.alias_of is not None), kind, i,
+                'alias_of is required iff kind is "alias"', at)
+        _schema(e.alias_of is None or _sid(e.alias_of), kind, i,
+                'alias_of must be a memory or device id', at)
+        _schema(_is_int(e.alias_offset) and e.alias_offset >= 0, kind, i,
+                'alias_offset must be an int >= 0', at)
+        _schema(isinstance(e.read_only, bool), kind, i,
+                'read_only must be a bool', at)
+    elif kind == 'clock':
+        _schema(e.kind in ('source', 'derived'), kind, i,
+                f'unknown kind {e.kind!r}', at)
+        if e.kind == 'source':
+            _schema(_is_int(e.hz) and 0 <= e.hz <= _CLOCK_HZ_MAX, kind, i,
+                    f'a source clock needs 0 <= hz <= {_CLOCK_HZ_MAX}', at)
+            _schema(e.source is None, kind, i,
+                    'a source clock has no source', at)
+        else:
+            _schema(_sid(e.source), kind, i,
+                    'a derived clock needs a source clock id', at)
+            _schema(e.hz is None, kind, i, 'a derived clock has no hz', at)
+        _schema(_is_int(e.period_mul) and e.period_mul >= 0, kind, i,
+                'period_mul must be an int >= 0', at)
+        _schema(_is_int(e.period_div) and e.period_div > 0, kind, i,
+                'period_div must be an int > 0', at)
+    elif kind == 'bus':
+        _schema(_sid(e.kind), kind, i, 'kind must be a bus type name', at)
+        if e.kind == 'sysbus':
+            _schema(e.provider is None, kind, i,
+                    'a sysbus has no provider', at)
+        else:
+            _schema(_sid(e.provider), kind, i,
+                    f'a {e.kind!r} bus needs a provider device id', at)
+        _schema(e.local_name is None or _sid(e.local_name), kind, i,
+                'local_name must be None or a name', at)
+    elif kind == 'controller':
+        _schema(_sid(e.device), kind, i, 'device must be a device id', at)
+        _schema(_is_int(e.num_lines) and e.num_lines > 0, kind, i,
+                'num_lines must be an int > 0', at)
+        _schema(all(_sid(n) for n in e.line_names), kind, i,
+                'line_names must be names', at)
+    else:
+        _check_irq_ref(e.source, 'source', i, at)
+        _check_irq_ref(e.target, 'target', i, at)
+
+
+def _check_wiring(dev: DeviceNode, at: str) -> None:
+    """A device's ``clock_out``, ``bus`` and ``bus_address``."""
+    i = dev.id
+    _schema(all(_sid(k) and _sid(v) for k, v in dev.clock_out.items()),
+            'device', i, 'clock_out must map names to names', at)
+    _schema(dev.bus is None or _sid(dev.bus), 'device', i,
+            'bus must be None or a bus id', at)
+    _schema(dev.bus_address is None or (_is_int(dev.bus_address) and
+                                        0 <= dev.bus_address <= _UINT64),
+            'device', i, 'bus_address must be None or an unsigned 64-bit '
+            'int', at)
+
+
+def _chain(nodes: Mapping, start: Any, link: str, kind: str,
+           at: str) -> None:
+    """
+    Follow ``link`` (a clock's ``source``, a memory node's
+    ``container``) from ``start``; a cycle is `SchemaError`.  An
+    unresolved link further up is not ``start``'s error.
+    """
+    seen, cur = {start.id}, start
+    while getattr(cur, link) is not None:
+        nxt = nodes.get(getattr(cur, link))
+        if nxt is None:
+            return
+        if nxt.id in seen:
+            raise SchemaError(f'{kind} {start.id!r}: {link} cycle through '
+                              f'{nxt.id!r}', at=at)
+        seen.add(nxt.id)
+        cur = nxt
+
+
+def _check_refs(secs: Mapping, devices: list, touched: Mapping) -> None:
+    """
+    The references of every element an override added, replaced or
+    merged that still exists, against the final machine
+    (``touched`` maps ``(kind, id)`` to the last override's locator).
+    """
+    def by_id(items):
+        out = {}
+        for e in items:
+            out.setdefault(e.id, e)
+        return out
+    mem, clk = by_id(secs['memory']), by_id(secs['clocks'])
+    buses = by_id(secs['buses'])
+    devs = {d.id for d in devices}
+
+    def ref(ok, kind, ident, what, name, at):
+        if not ok:
+            raise UnknownReferenceError(f'{kind} {ident!r}: {what} {name!r} '
+                                        'does not resolve', at=at)
+    for name, kind, _ in _SECTIONS:
+        for e in secs[name]:
+            at = touched.get((kind, e.id))
+            if at is None:
+                continue
+            if kind == 'memory':
+                if e.container is not None:
+                    c = mem.get(e.container)
+                    ref(c is not None, kind, e.id, 'container',
+                        e.container, at)
+                    _schema(c.kind == 'container', kind, e.id,
+                            f'container {c.id!r} is a {c.kind!r} node', at)
+                    _chain(mem, e, 'container', kind, at)
+                if e.alias_of is not None:
+                    ref(e.alias_of in mem or e.alias_of in devs, kind, e.id,
+                        'alias_of', e.alias_of, at)
+            elif kind == 'clock':
+                if e.source is not None:
+                    ref(e.source in clk, kind, e.id, 'source', e.source, at)
+                    _chain(clk, e, 'source', kind, at)
+            elif kind == 'bus':
+                if e.provider is not None:
+                    ref(e.provider in devs, kind, e.id, 'provider',
+                        e.provider, at)
+            elif kind == 'controller':
+                ref(e.device in devs, kind, e.id, 'device', e.device, at)
+            else:
+                for what in ('source', 'target'):
+                    d = getattr(e, what).device
+                    ref(d in devs, kind, e.id, f'{what}.device', d, at)
+    for d in devices:
+        at = touched.get(('device', d.id))
+        if at is not None and d.bus is not None:
+            ref(d.bus in buses, 'device', d.id, 'bus', d.bus, at)
+
+
+def _merge_machine(kind: str, elem: Any, value: Any, at: str,
+                   prov: Provenance) -> tuple:
+    """A merge of a machine-level element: plain attribute updates."""
+    if not isinstance(value, Mapping) or not value:
+        raise OverrideError('merge needs a non-empty mapping of attributes',
+                            at=at)
+    keys = tuple(value)
+    for k in keys:
+        if k in _IDENTITY[kind]:
+            raise OverrideError(f'merge cannot change identity {k!r} of a '
+                                f'{kind}: use replace or delete+add', at=at)
+        if k not in _MERGE_KEYS[kind]:
+            raise OverrideError(f'{k!r} is not mergeable on a {kind} '
+                                f'(allowed: {sorted(_MERGE_KEYS[kind])})',
+                                at=at)
+    new = dataclasses.replace(elem, **value, provenance=prov)
+    _check_element(kind, new, at)
+    return new, keys
+
+
+def _apply_machine(secs: Mapping, loc: _MLoc, o: Override, index: int,
+                   at: str, touched: dict) -> list:
+    """``replace``, ``merge`` or ``delete`` of a machine-level element."""
+    items = secs[loc.section]
+    prior = items[loc.idx]
+    kind, keys = loc.kind, ()
+    path = f'{loc.section}.{prior.id}'
+    prov = prior.provenance if isinstance(prior.provenance,
+                                          Provenance) else None
+    touched.pop((kind, prior.id), None)
+    if o.op == 'delete':
+        if o.value is not None:
+            raise OverrideError('delete takes no value', at=at)
+        del items[loc.idx]
+        result = None
+    else:
+        if o.op == 'replace':
+            typ = _section(o.value)
+            if typ is None or typ[1] != kind:
+                want = next(s[2] for s in _SECTIONS if s[1] == kind)
+                raise OverrideError(f'replace of a {kind} needs a '
+                                    f'{want.__name__}, got '
+                                    f'{type(o.value).__name__}', at=at)
+            if not _sid(o.value.id):
+                raise OverrideError(f'replace of {path!r}: the new {kind} '
+                                    'needs an id', at=at)
+            if o.value.id != prior.id and any(
+                    getattr(e, 'id', None) == o.value.id for e in items):
+                raise OverrideError(f'replace renames to existing {kind} '
+                                    f'{o.value.id!r}', at=at)
+            result = dataclasses.replace(o.value, provenance=o.provenance)
+            _check_element(kind, result, at)
+            path = f'{loc.section}.{result.id}'
+        else:
+            result, keys = _merge_machine(kind, prior, o.value, at,
+                                          o.provenance)
+        items[loc.idx] = result
+        touched[(kind, result.id)] = at
+    return [_entry(index, o, path, kind, prior, prov, result, keys)]
+
+
 # Overrides
 
 def _check_override(o: Any, at: str) -> None:
@@ -601,6 +987,13 @@ def _merge(kind: str, elem: Any, value: Any, at: str,
             changes[k] = _keyed(old, v, 'name', IRQOutput, k, at, prov)
         elif k == 'irq_in':
             changes[k] = _keyed(old, v, 'name', IRQInput, k, at, prov)
+        elif k == 'clock_out':
+            if not isinstance(v, Mapping):
+                raise SchemaError(f'device {elem.id!r}: clock_out must map '
+                                  'names to names', at=at)
+            changes[k] = FrozenMap({**old, **v})
+        elif k in ('bus', 'bus_address'):
+            changes[k] = v      # checked by _check_wiring
         elif k == 'fields':
             merged = _keyed(old, v, 'name', Field, k, at, prov)
             changes[k] = tuple(sorted(merged, key=lambda f: f.lsb))
@@ -617,7 +1010,10 @@ def _merge(kind: str, elem: Any, value: Any, at: str,
                 raise OverrideError(f'merge of {k}: expected an unsigned '
                                     f'int, got {v!r}', at=at)
             changes[k] = v
-    return dataclasses.replace(elem, **changes), keys
+    new = dataclasses.replace(elem, **changes)
+    if kind == 'device' and _WIRING.intersection(keys):
+        _check_wiring(new, at)
+    return new, keys
 
 
 def _all_hook_ids(machine_hooks: tuple, devices: list) -> set:
@@ -648,10 +1044,29 @@ def _stamp(elem: Any, prov: Provenance) -> Any:
     return dataclasses.replace(elem, **changes)
 
 
-def _add(devices: list, machine_hooks: tuple, o: Override,
+def _add(devices: list, machine_hooks: tuple, secs: Mapping, o: Override,
          at: str) -> tuple:
     """Apply an ``add``; returns (kind, path, result)."""
     v, t = o.value, o.target
+    sec = _section(v)
+    if sec is not None:
+        name, kind, _ = sec
+        if not _sid(v.id):
+            if kind == 'irq_link':
+                raise OverrideError('add of an irq_link needs a non-empty id '
+                                    '(an anonymous IRQ link cannot be '
+                                    'addressed)', at=at)
+            raise OverrideError(f'add of a {kind} needs a non-empty id',
+                                at=at)
+        if t != f'{name}.{v.id}':
+            raise OverrideError(f'add of {kind} {v.id!r} must target '
+                                f'{name}.{v.id}, got {t!r}', at=at)
+        if any(getattr(e, 'id', None) == v.id for e in secs[name]):
+            raise OverrideError(f'{kind} {v.id!r} already exists', at=at)
+        new = _stamp(v, o.provenance)
+        _check_element(kind, new, at)
+        secs[name].append(new)
+        return kind, t, new
     if isinstance(v, DeviceNode):
         if t != v.id:
             raise OverrideError(f'add of device {v.id!r} must target its id',
@@ -659,6 +1074,7 @@ def _add(devices: list, machine_hooks: tuple, o: Override,
         if any(d.id == t for d in devices):
             raise OverrideError(f'device {t!r} already exists', at=at)
         new = _stamp(v, o.provenance)
+        _check_wiring(new, at)
         devices.append(new)
         return 'device', t, new
     if isinstance(v, Hook):
@@ -724,8 +1140,10 @@ def _add(devices: list, machine_hooks: tuple, o: Override,
         _set_regs(devices, loc.dev, regs)
         dev = devices[loc.dev]
         return 'field', f'{dev.id}.{_qname(reg)}.{v.name}', new
-    raise OverrideError(f'add needs a DeviceNode, Register, Field or Hook, '
-                        f'got {type(v).__name__}', at=at)
+    raise OverrideError(f'add needs a DeviceNode, Register, Field, Hook, '
+                        f'MemoryNode, BusNode, ClockNode, '
+                        f'InterruptController or IRQLink, got '
+                        f'{type(v).__name__}', at=at)
 
 
 def _hook_path(devices: list, owner: int | None, hook: Any) -> str:
@@ -830,8 +1248,26 @@ def _entry(index: int, o: Override, path: str, kind: str, prior: Any,
                       cascade=cascade)
 
 
-def _apply_one(devices: list, machine_hooks: list, o: Override,
-               index: int, at: str) -> list:
+def _resolve_any(devices: list, secs: Mapping, target: str,
+                 at: str) -> _Loc | _MLoc:
+    """
+    The one device, register, field or machine-level element ``target``
+    names; `OverrideError` when it names none or several.
+    """
+    locs = _mlocate(secs, target) + _locate(devices, target)
+    if not locs:
+        raise OverrideError(f'target {target!r} does not resolve', at=at)
+    if len(locs) > 1:
+        paths = [f'{x.section}.{target.partition(".")[2]}'
+                 if isinstance(x, _MLoc) else _path(devices, x)
+                 for x in locs]
+        raise OverrideError(f'target {target!r} is ambiguous: {paths}',
+                            at=at)
+    return locs[0]
+
+
+def _apply_one(devices: list, machine_hooks: list, secs: Mapping,
+               touched: dict, o: Override, index: int, at: str) -> list:
     """Apply one override; returns its `MergeEntry`s (module doc)."""
     keys = ()
     cascaded = []
@@ -848,10 +1284,14 @@ def _apply_one(devices: list, machine_hooks: list, o: Override,
         _drop_hooks(machine_hooks, devices, [(owner, k, hook)])
         return [_entry(index, o, path, 'hook', hook, prov, None)]
     if o.op == 'add':
-        kind, path, result = _add(devices, machine_hooks, o, at)
+        kind, path, result = _add(devices, machine_hooks, secs, o, at)
         prior = prov = None
+        if kind not in ('register', 'field', 'hook'):
+            touched[(kind, result.id)] = at
     else:
-        loc = _resolve(devices, o.target, at)
+        loc = _resolve_any(devices, secs, o.target, at)
+        if isinstance(loc, _MLoc):
+            return _apply_machine(secs, loc, o, index, at, touched)
         kind, path = loc.kind, _path(devices, loc)
         prior = _element(devices, loc)
         prov = _origin(devices, loc)
@@ -881,11 +1321,19 @@ def _apply_one(devices: list, machine_hooks: list, o: Override,
                 raise OverrideError(f'replace renames to existing {kind} '
                                     f'{name!r}', at=at)
             result = dataclasses.replace(o.value, provenance=o.provenance)
+            if kind == 'device':
+                _check_wiring(result, at)
         else:
             result, keys = _merge(kind, prior, o.value, at, o.provenance)
             result = dataclasses.replace(result, provenance=o.provenance)
         if result is not None and o.op == 'replace':
             path = _renamed(devices, loc, result)
+        if kind == 'device':
+            # a device's bus reference is checked when an override set it
+            if o.op != 'merge':
+                touched.pop(('device', prior.id), None)
+            if o.op == 'replace' or 'bus' in keys:
+                touched[('device', result.id)] = at
         _store(devices, loc, result)
     return [_entry(index, o, path, kind, prior, prov, result, keys)] + \
         cascaded
@@ -945,7 +1393,9 @@ def apply_overrides(machine: MachineIR, extra: tuple = (), *,
     ``mismatches`` are the importer's `SourceMismatch`es; each must be
     resolved by an explicit `SourceSelection` override, else
     `ImportMismatchError`.  Raises `OverrideError` on the first bad
-    override; ``machine`` is never changed.
+    override, `SchemaError` for a bad value of a ``qemu:D38`` target and
+    `UnknownReferenceError` for an unresolved reference it introduced
+    (module doc); ``machine`` is never changed.
     """
     if not isinstance(machine, MachineIR):
         raise TypeError(f'not a MachineIR: {type(machine).__name__}')
@@ -974,8 +1424,12 @@ def apply_overrides(machine: MachineIR, extra: tuple = (), *,
             keys=(sel.mismatch.attribute,), reason=o.reason,
             provenance=o.provenance)]
     machine_hooks = list(machine.hooks)
+    secs = {name: list(getattr(machine, name)) for name, _, _ in _SECTIONS}
+    touched = {}
     for n, o, at in plain:
-        entries[n] = _apply_one(devices, machine_hooks, o, n, at)
+        entries[n] = _apply_one(devices, machine_hooks, secs, touched, o, n,
+                                at)
+    _check_refs(secs, devices, touched)
     ordered = [e for n in sorted(entries) for e in entries[n]]
     final = []
     for i, e in enumerate(ordered):
@@ -983,8 +1437,9 @@ def apply_overrides(machine: MachineIR, extra: tuple = (), *,
         later = any((x.path, x.kind) == (e.path, e.kind)
                     for x in ordered[i + 1:])
         final.append(dataclasses.replace(e, superseded=later))
-    out = dataclasses.replace(machine, devices=tuple(devices),
-                              hooks=tuple(machine_hooks), overrides=())
+    out = dataclasses.replace(
+        machine, devices=tuple(devices), hooks=tuple(machine_hooks),
+        overrides=(), **{name: tuple(items) for name, items in secs.items()})
     return OverrideResult(out, MergeReport(
         tuple(final), tuple(winners)))
 

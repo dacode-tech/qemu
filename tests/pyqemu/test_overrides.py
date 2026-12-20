@@ -35,8 +35,10 @@ sys.path[:0] = [SRCDIR, os.path.join(SRCDIR, 'python'), WHEEL]
 # pylint: disable=wrong-import-position,missing-function-docstring
 from pyqemu import ir, overrides, svd  # noqa: E402
 from pyqemu.ir import (  # noqa: E402
-    Access, DeviceNode, Field, Hook, MachineIR, MMIOMapping, Override,
-    Provenance, Register, SourceMismatch, SourceSelection,
+    Access, BusNode, ClockNode, DeviceNode, Field, Hook,
+    InterruptController, IRQLink, IRQRef, MachineIR, MemoryNode,
+    MMIOMapping, Override, Provenance, Register, SourceMismatch,
+    SourceSelection,
 )
 from pyqemu.overrides import (  # noqa: E402
     RegisterDispatcher, apply_overrides, validate_hooks,
@@ -656,6 +658,545 @@ class TestHookDelete(unittest.TestCase):
         self.assertEqual(got, [('selection', 'uart0#base', False),
                                ('hook', 'uart0#base', True),
                                ('hook', 'uart0#base', False)])
+
+
+DTS = Provenance('dts', 'board-dts', 'board.dts:/memory', '0' * 64)
+
+
+def wired(devices=None, **kw):
+    """A machine with every D38 machine-level section populated."""
+    if devices is None:
+        devices = (device('TIMER0', 'timer0'), device('UART0', 'uart0'))
+    parts = dict(
+        memory=(MemoryNode('flash', 'rom', 0x0800_0000, 0x10_0000,
+                           provenance=DTS),
+                MemoryNode('sys', 'container', 0x2000_0000, 0x10_0000),
+                MemoryNode('sram', 'ram', 0, 0x2_0000, container='sys'),
+                MemoryNode('boot', 'alias', 0, 0x10_0000, alias_of='flash')),
+        clocks=(ClockNode('sysclk', 'source', hz=168_000_000),
+                ClockNode('refclk', 'derived', source='sysclk',
+                          period_mul=8)),
+        buses=(BusNode('sysbus', 'sysbus'),
+               BusNode('i2c0', 'i2c', provider='uart0', local_name='i2c')),
+        controllers=(InterruptController('nvic', 'timer0', 96),),
+        irq_links=(IRQLink('t0', IRQRef('timer0', 0), IRQRef('timer0', 3)),
+                   IRQLink(None, IRQRef('uart0', 0), IRQRef('timer0', 4))),
+    )
+    parts.update(kw)
+    return MachineIR('m', 'arm', devices=devices, **parts)
+
+
+def by_id(m, section, ident):
+    hits = [e for e in getattr(m, section) if e.id == ident]
+    return hits[0] if hits else None
+
+
+class TestMachineTargets(unittest.TestCase):
+    """D38 B: memory, clock, bus, controller and IRQ link targets."""
+
+    def setUp(self):
+        self.m = wired()
+
+    def test_paths_and_report(self):
+        cases = (
+            ('memory.flash', {'size': 0x20_0000}, 'memory', 'memory'),
+            ('clocks.sysclk', {'hz': 1000}, 'clock', 'clocks'),
+            ('buses.i2c0', {'local_name': 'i2c1'}, 'bus', 'buses'),
+            ('controllers.nvic', {'num_lines': 32}, 'controller',
+             'controllers'),
+            ('irq_links.t0', {'target': IRQRef('timer0', 5)}, 'irq_link',
+             'irq_links'),
+        )
+        for target, value, kind, section in cases:
+            with self.subTest(target=target):
+                ident = target.split('.', 1)[1]
+                old = by_id(self.m, section, ident)
+                res = apply_overrides(self.m, (ov(target, 'merge', value,
+                                                  'board fix'),))
+                (e,) = res.report.entries
+                self.assertEqual((e.op, e.kind, e.path, e.target, e.keys,
+                                  e.reason, e.provenance, e.cascade),
+                                 ('merge', kind, target, target,
+                                  tuple(value), 'board fix', OVR, None))
+                got = by_id(res.machine, section, ident)
+                self.assertEqual((e.prior, e.result), (old, got))
+                self.assertEqual(got.provenance, OVR)
+                for k, v in value.items():
+                    self.assertEqual(getattr(got, k), v)
+                # order kept, neighbours untouched, input intact
+                self.assertEqual(
+                    [x.id for x in getattr(res.machine, section)],
+                    [x.id for x in getattr(self.m, section)])
+                self.assertEqual(self.m, wired())
+                self.assertEqual(res.machine.devices, self.m.devices)
+        (e,) = apply_overrides(self.m, (ov('memory.flash', 'merge',
+                                           {'read_only': True}),)
+                               ).report.entries
+        self.assertEqual((e.prior_source, e.prior_provenance), ('dts', DTS))
+        (e,) = apply_overrides(self.m, (ov('clocks.sysclk', 'delete'),)
+                               ).report.entries
+        self.assertEqual((e.prior_source, e.prior_provenance, e.result),
+                         (None, None, None))
+
+    def test_merge_allowlists(self):
+        res = apply_overrides(self.m, (
+            ov('memory.sram', 'merge', {'base': 0x1000, 'size': 0x1000,
+                                        'priority': -1, 'container': None,
+                                        'read_only': True}),
+            ov('memory.boot', 'merge', {'alias_of': 'timer0',
+                                        'alias_offset': 0x10}),
+            ov('memory.flash', 'merge', {'container': 'sys', 'base': 0}),
+            ov('clocks.refclk', 'merge', {'period_mul': 0, 'period_div': 3}),
+            ov('buses.i2c0', 'merge', {'provider': 'timer0'}),
+            ov('controllers.nvic', 'merge', {'device': 'uart0',
+                                             'line_names': ['a', 'b']}),
+            ov('irq_links.t0', 'merge', {'source': IRQRef('uart0', 'tx',
+                                                          'gpio')}),
+        ))
+        m = res.machine
+        self.assertEqual(by_id(m, 'memory', 'sram'), MemoryNode(
+            'sram', 'ram', 0x1000, 0x1000, priority=-1, read_only=True,
+            provenance=OVR))
+        self.assertEqual((by_id(m, 'memory', 'boot').alias_of,
+                          by_id(m, 'memory', 'boot').alias_offset),
+                         ('timer0', 0x10))
+        self.assertEqual(by_id(m, 'clocks', 'refclk').period_div, 3)
+        self.assertEqual(by_id(m, 'buses', 'i2c0').provider, 'timer0')
+        self.assertEqual(by_id(m, 'controllers', 'nvic').line_names,
+                         ('a', 'b'))
+        self.assertEqual(by_id(m, 'irq_links', 't0').source,
+                         IRQRef('uart0', 'tx', 'gpio'))
+        # the anonymous link is kept, in place
+        self.assertEqual(m.irq_links[1], self.m.irq_links[1])
+
+    def test_merge_refused(self):
+        bad = [
+            ('memory.flash', {'id': 'x'}), ('memory.flash', {'kind': 'ram'}),
+            ('memory.flash', {'owner': None}), ('memory.flash', {}),
+            ('memory.flash', 5), ('memory.flash', {'bogus': 1}),
+            ('clocks.sysclk', {'id': 'x'}), ('clocks.sysclk', {'kind': 'x'}),
+            ('clocks.sysclk', {'provenance': OVR}),
+            ('buses.i2c0', {'id': 'x'}), ('buses.i2c0', {'kind': 'spi'}),
+            ('controllers.nvic', {'id': 'x'}),
+            ('irq_links.t0', {'id': None}), ('irq_links.t0', {'x': 1}),
+            ('timer0', {'enabled': False}),
+        ]
+        for target, value in bad:
+            with self.subTest(target=target, value=value), \
+                    self.assertRaises(ir.OverrideError):
+                apply_overrides(self.m, (ov(target, 'merge', value),))
+
+    def test_replace(self):
+        new = ClockNode('sysclk', 'derived', source='refclk2')
+        res = apply_overrides(self.m, (
+            ov('memory.flash', 'replace',
+               MemoryNode('flash2', 'ram', 0, 0x1000)),
+            ov('clocks.sysclk', 'replace', new),
+            ov('buses.i2c0', 'replace', BusNode('i2c0', 'sysbus')),
+            ov('clocks.refclk2', 'add', ClockNode('refclk2', 'source',
+                                                  hz=8)),
+        ))
+        m = res.machine
+        self.assertEqual([x.id for x in m.memory],
+                         ['flash2', 'sys', 'sram', 'boot'])
+        self.assertEqual(m.clocks[0], dataclasses.replace(new,
+                                                          provenance=OVR))
+        self.assertEqual([e.path for e in res.report.entries],
+                         ['memory.flash2', 'clocks.sysclk', 'buses.i2c0',
+                          'clocks.refclk2'])
+        self.assertEqual(res.report.entries[0].prior, self.m.memory[0])
+        # boot is an alias of a flash that is gone: an untouched
+        # reference is left for the validation pass
+        self.assertEqual(m.memory[3].alias_of, 'flash')
+        bad = [
+            ov('memory.flash', 'replace', MemoryNode('sys', 'ram', 0, 1)),
+            ov('memory.flash', 'replace', ClockNode('flash', 'source', 1)),
+            ov('clocks.sysclk', 'replace', DeviceNode('sysclk')),
+            ov('irq_links.t0', 'replace', IRQLink(
+                None, IRQRef('timer0', 0), IRQRef('timer0', 1))),
+            ov('controllers.nvic', 'replace',
+               InterruptController('', 'timer0', 1)),
+        ]
+        for o in bad:
+            with self.subTest(o=o), self.assertRaises(ir.OverrideError):
+                apply_overrides(self.m, (o,))
+
+    def test_add_and_delete(self):
+        adds = (
+            MemoryNode('ccm', 'ram', 0x1000_0000, 0x1_0000),
+            ClockNode('lse', 'source', hz=32768),
+            BusNode('spi0', 'ssi', provider='timer0'),
+            InterruptController('exti', 'uart0', 16, ('l0',)),
+            IRQLink('u0', IRQRef('uart0', 0), IRQRef('timer0', 7, 'gpio')),
+        )
+        sections = ('memory', 'clocks', 'buses', 'controllers', 'irq_links')
+        res = apply_overrides(self.m, tuple(
+            ov(f'{s}.{v.id}', 'add', v) for s, v in zip(sections, adds)))
+        for s, v in zip(sections, adds):
+            got = getattr(res.machine, s)
+            self.assertEqual(got[-1], dataclasses.replace(v, provenance=OVR))
+            self.assertEqual(got[:-1], getattr(self.m, s))
+        self.assertEqual([(e.op, e.kind, e.path, e.prior) for e in
+                          res.report.entries],
+                         [('add', k, f'{s}.{v.id}', None) for s, v, k in
+                          zip(sections, adds, ('memory', 'clock', 'bus',
+                                               'controller', 'irq_link'))])
+        res = apply_overrides(self.m, (
+            ov('memory.boot', 'delete'), ov('clocks.refclk', 'delete'),
+            ov('buses.i2c0', 'delete'), ov('controllers.nvic', 'delete'),
+            ov('irq_links.t0', 'delete')))
+        m = res.machine
+        self.assertEqual(([x.id for x in m.memory], [x.id for x in m.clocks],
+                          [x.id for x in m.buses], m.controllers,
+                          m.irq_links),
+                         (['flash', 'sys', 'sram'], ['sysclk'], ['sysbus'],
+                          (), self.m.irq_links[1:]))
+        self.assertTrue(all(e.result is None and e.cascade is None
+                            for e in res.report.entries))
+        # delete then add back the same id, in order
+        res = apply_overrides(self.m, (
+            ov('clocks.sysclk', 'delete'),
+            ov('clocks.sysclk', 'add', ClockNode('sysclk', 'source', hz=1))))
+        self.assertEqual([x.id for x in res.machine.clocks],
+                         ['refclk', 'sysclk'])
+        self.assertEqual([e.superseded for e in res.report.entries],
+                         [True, False])
+        bad = [
+            ov('memory.flash', 'add', self.m.memory[0]),         # exists
+            ov('memory.x', 'add', MemoryNode('y', 'ram', 0, 1)),  # target
+            ov('clocks.ccm', 'add', adds[0]),                    # section
+            ov('irq_links.None', 'add', self.m.irq_links[1]),     # anonymous
+            ov('irq_links.None', 'add', IRQLink(
+                None, IRQRef('uart0', 1), IRQRef('timer0', 2))),
+            ov('memory.nope', 'delete'),
+            ov('memory.flash', 'delete', 1),                     # value
+        ]
+        for o in bad:
+            with self.subTest(o=o), self.assertRaises(ir.OverrideError):
+                apply_overrides(self.m, (o,))
+        with self.assertRaises(ir.OverrideError):               # twice
+            apply_overrides(self.m, (ov('buses.i2c0', 'delete'),
+                                     ov('buses.i2c0', 'delete')))
+        # an anonymous link cannot be added, even with no other one
+        with self.assertRaises(ir.OverrideError) as cm:
+            apply_overrides(wired(irq_links=()), (ov(
+                'irq_links.None', 'add', self.m.irq_links[1]),))
+        self.assertIn('needs a non-empty id', str(cm.exception))
+        self.assertIn('anonymous IRQ link', str(cm.exception))
+        # other kinds: no mention of IRQ links
+        with self.assertRaises(ir.OverrideError) as cm:
+            apply_overrides(self.m, (ov('memory.', 'add',
+                                        MemoryNode('', 'ram', 0, 1)),))
+        self.assertIn('add of a memory needs a non-empty id',
+                      str(cm.exception))
+        self.assertNotIn('IRQ', str(cm.exception))
+
+    def test_unresolved_and_ambiguous(self):
+        for target in ('memory.nope', 'memory.', 'memory', 'clocks.flash',
+                       'irq_links.None', 'irq_links.', 'nope.flash',
+                       'firmware.x', 'props.x', 'hooks.x', 'ports.x'):
+            for op, value in (('merge', {'size': 1}), ('delete', None)):
+                with self.subTest(target=target, op=op), \
+                        self.assertRaises(ir.OverrideError) as cm:
+                    apply_overrides(self.m, (ov(target, op, value),))
+                self.assertIn('does not resolve', str(cm.exception))
+        # a device "clocks" with a register CTRL and a clock CTRL
+        m = wired(devices=(device('TIMER0', 'clocks'),), clocks=(
+            ClockNode('CTRL', 'source', hz=1),))
+        with self.assertRaises(ir.OverrideError) as cm:
+            apply_overrides(m, (ov('clocks.CTRL', 'delete'),))
+        self.assertIn('ambiguous', str(cm.exception))
+        self.assertIn("'clocks.registers.CTRL'", str(cm.exception))
+        # the other readings still resolve
+        res = apply_overrides(m, (ov('clocks.STATUS', 'merge', {'reset': 1}),
+                                  ov('clocks', 'merge', {'props': {'a': 1}})))
+        self.assertEqual([e.kind for e in res.report.entries],
+                         ['register', 'device'])
+        # a device whose id is a machine path
+        m = wired(devices=(DeviceNode('memory.flash'),))
+        with self.assertRaises(ir.OverrideError) as cm:
+            apply_overrides(m, (ov('memory.flash', 'delete'),))
+        self.assertIn('ambiguous', str(cm.exception))
+        # duplicate ids in one section
+        m = wired(clocks=(ClockNode('c', 'source', hz=1),) * 2)
+        with self.assertRaises(ir.OverrideError) as cm:
+            apply_overrides(m, (ov('clocks.c', 'delete'),))
+        self.assertIn('ambiguous', str(cm.exception))
+
+    def test_dotted_ids(self):
+        m = wired(memory=(MemoryNode('bank.0', 'ram', 0, 0x1000),))
+        res = apply_overrides(m, (ov('memory.bank.0', 'merge',
+                                     {'size': 0x2000}),))
+        self.assertEqual(res.report.entries[0].path, 'memory.bank.0')
+        self.assertEqual(res.machine.memory[0].size, 0x2000)
+
+    def test_schema_errors(self):
+        bad = [
+            ('memory.flash', 'merge', {'size': 0}),
+            ('memory.flash', 'merge', {'base': -1}),
+            ('memory.flash', 'merge', {'base': (1 << 64) - 0x10}),
+            ('memory.flash', 'merge', {'priority': 1.5}),
+            ('memory.flash', 'merge', {'alias_of': 'sys'}),     # not alias
+            ('memory.boot', 'merge', {'alias_of': None}),
+            ('memory.boot', 'merge', {'alias_offset': -1}),
+            ('memory.flash', 'merge', {'read_only': 1}),
+            ('memory.flash', 'replace',
+             MemoryNode('flash', 'rom', 0, 1, owner='timer0')),
+            ('memory.flash', 'replace', MemoryNode('flash', 'eeprom', 0, 1)),
+            ('clocks.sysclk', 'merge', {'hz': 1 << 32}),
+            ('clocks.sysclk', 'merge', {'hz': None}),
+            ('clocks.sysclk', 'merge', {'hz': True}),
+            ('clocks.sysclk', 'merge', {'source': 'refclk'}),
+            ('clocks.refclk', 'merge', {'hz': 10}),
+            ('clocks.refclk', 'merge', {'source': None}),
+            ('clocks.refclk', 'merge', {'period_div': 0}),
+            ('clocks.refclk', 'merge', {'period_mul': -1}),
+            ('buses.sysbus', 'merge', {'provider': 'timer0'}),
+            ('buses.i2c0', 'merge', {'provider': None}),
+            ('buses.i2c0', 'merge', {'local_name': ''}),
+            ('controllers.nvic', 'merge', {'num_lines': 0}),
+            ('controllers.nvic', 'merge', {'line_names': (1,)}),
+            ('controllers.nvic', 'merge', {'line_names': 'abc'}),
+            ('irq_links.t0', 'merge', {'source': IRQRef('timer0', -1)}),
+            ('irq_links.t0', 'merge', {'target': IRQRef('timer0', 0, 'x')}),
+            ('irq_links.t0', 'merge', {'target': ('timer0', 0)}),
+            ('timer0', 'merge', {'bus_address': -1}),
+            ('timer0', 'merge', {'bus_address': 1 << 64}),
+            ('timer0', 'merge', {'bus': 5}),
+            ('timer0', 'merge', {'clock_out': {'out': 1}}),
+            ('timer0', 'merge', {'clock_out': 'out'}),
+            ('timer0', 'replace', DeviceNode('timer0', bus_address=True)),
+            ('dev9', 'add', DeviceNode('dev9', bus='')),
+            ('memory.ccm', 'add', MemoryNode('ccm', 'ram', 0, 0)),
+            ('clocks.x', 'add', ClockNode('x', 'source')),
+        ]
+        for target, op, value in bad:
+            with self.subTest(target=target, value=value), \
+                    self.assertRaises(ir.SchemaError):
+                apply_overrides(self.m, (ov(target, op, value),))
+
+    def test_unknown_references(self):
+        bad = [
+            ov('memory.sram', 'merge', {'container': 'nope'}),
+            ov('memory.boot', 'merge', {'alias_of': 'nope'}),
+            ov('clocks.refclk', 'merge', {'source': 'nope'}),
+            ov('buses.i2c0', 'merge', {'provider': 'nope'}),
+            ov('controllers.nvic', 'merge', {'device': 'nope'}),
+            ov('irq_links.t0', 'merge', {'source': IRQRef('nope', 0)}),
+            ov('irq_links.t0', 'merge', {'target': IRQRef('nope', 0)}),
+            ov('timer0', 'merge', {'bus': 'nope'}),
+            ov('timer0', 'replace', DeviceNode('timer0', bus='nope')),
+            ov('dev9', 'add', DeviceNode('dev9', bus='nope')),
+            ov('irq_links.x', 'add', IRQLink('x', IRQRef('timer0', 0),
+                                             IRQRef('ghost', 0))),
+        ]
+        for o in bad:
+            with self.subTest(o=o), \
+                    self.assertRaises(ir.UnknownReferenceError) as cm:
+                apply_overrides(self.m, (ov('timer0', 'merge',
+                                            {'props': {'z': 1}}), o))
+            self.assertIn('does not resolve', str(cm.exception))
+            self.assertTrue(cm.exception.at.startswith('overrides[1]'))
+        # a reference to an element a later override deletes
+        with self.assertRaises(ir.UnknownReferenceError):
+            apply_overrides(self.m, (
+                ov('clocks.x', 'add', ClockNode('x', 'derived',
+                                                source='sysclk')),
+                ov('clocks.sysclk', 'delete')))
+        # resolved against the final machine: any order works
+        res = apply_overrides(self.m, (
+            ov('timer0', 'merge', {'bus': 'i2c1', 'bus_address': 0x50}),
+            ov('memory.boot', 'merge', {'alias_of': 'ccm'}),
+            ov('buses.i2c1', 'add', BusNode('i2c1', 'i2c',
+                                            provider='timer0')),
+            ov('memory.ccm', 'add', MemoryNode('ccm', 'ram', 0, 0x1000)),
+        ))
+        self.assertEqual(res.machine.devices[0].bus, 'i2c1')
+        # references nobody touched stay the validation pass's (U279)
+        res = apply_overrides(self.m, (ov('clocks.sysclk', 'delete'),
+                                       ov('uart0', 'delete')))
+        self.assertEqual(res.machine.clocks[0].source, 'sysclk')
+        self.assertEqual(res.machine.buses[1].provider, 'uart0')
+        m = wired(buses=(BusNode('b', 'i2c', provider='ghost'),),
+                  devices=(device('TIMER0', 'timer0'), dataclasses.replace(
+                      device('UART0', 'uart0'), bus='ghost')))
+        apply_overrides(m, (ov('clocks.sysclk', 'merge', {'hz': 1}),
+                            ov('timer0', 'merge', {'bus_address': 1}),
+                            ov('uart0', 'merge', {'props': {'a': 1}})))
+        with self.assertRaises(ir.UnknownReferenceError):
+            apply_overrides(m, (ov('uart0', 'merge', {'bus': 'ghost'}),))
+        # a deleted element is not checked; a device id is a valid alias
+        apply_overrides(self.m, (
+            ov('memory.boot', 'merge', {'alias_of': 'nope'}),
+            ov('memory.boot', 'delete')))
+        apply_overrides(self.m, (
+            ov('memory.boot', 'merge', {'alias_of': 'uart0'}),))
+
+    def test_container_and_clock_rules(self):
+        bad = [
+            ov('memory.sram', 'merge', {'container': 'flash'}),    # a rom
+            ov('memory.sys', 'merge', {'container': 'sys'}),       # self
+            ov('clocks.refclk', 'merge', {'source': 'refclk'}),    # self
+        ]
+        for o in bad:
+            with self.subTest(o=o), self.assertRaises(ir.SchemaError):
+                apply_overrides(self.m, (o,))
+        with self.assertRaises(ir.SchemaError) as cm:   # a 2-cycle
+            apply_overrides(self.m, (
+                ov('memory.c2', 'add', MemoryNode('c2', 'container', 0,
+                                                  0x1000, container='sys')),
+                ov('memory.sys', 'merge', {'container': 'c2'})))
+        self.assertIn('cycle', str(cm.exception))
+        with self.assertRaises(ir.SchemaError) as cm:
+            apply_overrides(self.m, (
+                ov('clocks.sysclk', 'replace', ClockNode(
+                    'sysclk', 'derived', source='refclk')),))
+        self.assertIn('cycle', str(cm.exception))
+
+    def test_device_wiring(self):
+        m = wired(devices=(dataclasses.replace(
+            device('TIMER0', 'timer0'), clock_out={'out': 'a'}),
+            device('UART0', 'uart0')))
+        res = apply_overrides(m, (
+            ov('timer0', 'merge', {'bus': 'i2c0', 'bus_address': 0x50,
+                                   'clock_out': {'tick': 'b'}}),))
+        d = res.machine.devices[0]
+        self.assertEqual((d.bus, d.bus_address, dict(d.clock_out),
+                          d.provenance),
+                         ('i2c0', 0x50, {'out': 'a', 'tick': 'b'}, OVR))
+        self.assertIsInstance(d.clock_out, ir.FrozenMap)
+        (e,) = res.report.entries
+        self.assertEqual((e.kind, e.path, e.keys),
+                         ('device', 'timer0',
+                          ('bus', 'bus_address', 'clock_out')))
+        self.assertEqual(d.registers, m.devices[0].registers)
+        # back on the system bus
+        res = apply_overrides(res.machine, (
+            ov('timer0', 'merge', {'bus': None, 'bus_address': None}),))
+        self.assertEqual((res.machine.devices[0].bus,
+                          res.machine.devices[0].bus_address), (None, None))
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(m, (ov('timer0.clock_out', 'merge', {'a': 'b'}),))
+
+    def test_device_wiring_add_and_replace(self):
+        new = DeviceNode('dev9', clock_out={'tick': 'out'}, bus='i2c1',
+                         bus_address=0x50)
+        rep = dataclasses.replace(device('TIMER0', 'timer0'),
+                                  clock_out={'o': 'p'}, bus='i2c0',
+                                  bus_address=(1 << 64) - 1)
+        # i2c1 is added after the device that names it
+        res = apply_overrides(self.m, (
+            ov('dev9', 'add', new),
+            ov('timer0', 'replace', rep),
+            ov('buses.i2c1', 'add', BusNode('i2c1', 'i2c',
+                                            provider='uart0')),
+        ))
+        devs = {d.id: d for d in res.machine.devices}
+        self.assertEqual((devs['dev9'].bus, devs['dev9'].bus_address,
+                          dict(devs['dev9'].clock_out),
+                          devs['dev9'].provenance),
+                         ('i2c1', 0x50, {'tick': 'out'}, OVR))
+        self.assertEqual((devs['timer0'].bus, devs['timer0'].bus_address,
+                          dict(devs['timer0'].clock_out),
+                          devs['timer0'].provenance),
+                         ('i2c0', (1 << 64) - 1, {'o': 'p'}, OVR))
+        self.assertEqual([(e.op, e.kind, e.path) for e in
+                          res.report.entries],
+                         [('add', 'device', 'dev9'),
+                          ('replace', 'device', 'timer0'),
+                          ('add', 'bus', 'buses.i2c1')])
+        # on the system bus with no address
+        res = apply_overrides(self.m, (
+            ov('dev9', 'add', DeviceNode('dev9')),
+            ov('timer0', 'replace', DeviceNode('timer0'))))
+        self.assertEqual([(d.bus, d.bus_address) for d in
+                          res.machine.devices if d.id in ('dev9', 'timer0')],
+                         [(None, None), (None, None)])
+
+    def test_hash_reserved_in_ids(self):
+        # '#' separates hook paths: a machine-level id cannot hold one
+        bad = [
+            ov('memory.a#b', 'add', MemoryNode('a#b', 'ram', 0, 1)),
+            ov('clocks.c#1', 'add', ClockNode('c#1', 'source', hz=1)),
+            ov('buses.b#', 'add', BusNode('b#', 'sysbus')),
+            ov('controllers.#n', 'add', InterruptController('#n', 'uart0',
+                                                            1)),
+            ov('irq_links.l#0', 'add', IRQLink('l#0', IRQRef('uart0', 0),
+                                               IRQRef('timer0', 0))),
+            ov('memory.flash', 'replace', MemoryNode('fl#sh', 'rom', 0, 1)),
+            ov('clocks.sysclk', 'replace', ClockNode('s#', 'source', hz=1)),
+        ]
+        for o in bad:
+            with self.subTest(o=o), self.assertRaises(ir.SchemaError) as cm:
+                apply_overrides(self.m, (o,))
+            self.assertIn('reserved for hook paths', str(cm.exception))
+
+    def test_register_schema_error_stays(self):
+        # pylint: disable-next=import-outside-toplevel
+        from pyqemu import regblock
+        dev = device('TIMER0', 'timer0')
+        blk = dev.registers
+        broken = dataclasses.replace(blk, registers=(dataclasses.replace(
+            blk.registers[0], width=12),) + blk.registers[1:])
+        m = wired(devices=(dataclasses.replace(dev, registers=broken),
+                           device('UART0', 'uart0')))
+        # a wiring merge does not validate (or change) the register block
+        res = apply_overrides(m, (ov('timer0', 'merge', {'bus': 'i2c0'}),))
+        self.assertEqual(res.machine.devices[0].registers, broken)
+        with self.assertRaises(ir.RegisterSchemaError):
+            regblock.descriptor(res.machine.devices[0])
+
+    def test_mixed_with_device_overrides(self):
+        dh = Hook('d1', 'construct', 'timer0.CTRL', 'm:f', 'observe')
+        m = wired(devices=(device('TIMER0', 'timer0', hooks=(dh,)),
+                           device('UART0', 'uart0')))
+        res = apply_overrides(m, (
+            ov('clocks.sysclk', 'merge', {'hz': 1}, 'first'),
+            ov('timer0.CTRL', 'delete'),
+            ov('timer0', 'merge', {'bus': 'i2c0'}),
+            ov('clocks.sysclk', 'merge', {'hz': 2}, 'second', OVR2),
+            ov('irq_links.t0', 'delete'),
+        ))
+        got = [(e.index, e.kind, e.path, e.superseded, e.cascade)
+               for e in res.report.entries]
+        self.assertEqual(got, [
+            (0, 'clock', 'clocks.sysclk', True, None),
+            (1, 'register', 'timer0.registers.CTRL', False, None),
+            (1, 'hook', 'timer0#d1', False, 'timer0.registers.CTRL'),
+            (2, 'device', 'timer0', False, None),
+            (3, 'clock', 'clocks.sysclk', False, None),
+            (4, 'irq_link', 'irq_links.t0', False, None)])
+        last = res.report.for_path('clocks.sysclk')[1]
+        self.assertEqual((last.prior.hz, last.prior_source,
+                          last.prior_provenance, last.provenance),
+                         (1, 'override', OVR, OVR2))
+        self.assertEqual(res.machine.clocks[0].provenance, OVR2)
+        # the controller of a deleted device is left (no cascade)
+        res = apply_overrides(m, (ov('timer0', 'delete'),))
+        self.assertEqual(res.machine.controllers, m.controllers)
+
+    def test_frozen_and_immutable(self):
+        snapshot = wired()
+        res = apply_overrides(self.m, (
+            ov('controllers.nvic', 'merge', {'line_names': ['a']}),
+            ov('memory.ccm', 'add', MemoryNode('ccm', 'ram', 0, 0x1000)),
+            ov('memory.flash', 'delete')))
+        self.assertEqual(self.m, snapshot)
+        for name in ('memory', 'buses', 'clocks', 'controllers',
+                     'irq_links'):
+            self.assertIsInstance(getattr(res.machine, name), tuple)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            res.machine.memory = ()
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            res.machine.controllers[0].num_lines = 1
+        hash(res.machine.controllers)
+        self.assertEqual(res.machine.overrides, ())
+        # two runs over one input give equal, independent results
+        again = apply_overrides(self.m, (
+            ov('controllers.nvic', 'merge', {'line_names': ['a']}),
+            ov('memory.ccm', 'add', MemoryNode('ccm', 'ram', 0, 0x1000)),
+            ov('memory.flash', 'delete')))
+        self.assertEqual(again, res)
 
 
 class TestSourceSelection(unittest.TestCase):

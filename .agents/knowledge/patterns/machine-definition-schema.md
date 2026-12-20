@@ -505,7 +505,9 @@ Register validation rules:
 ```python
 @dataclass(frozen=True)
 class Override:
-    target: str                      # node, node.registers.REG, node.REG.FIELD
+    target: str                      # node, node.registers.REG, node.REG.FIELD,
+                                     # DEVICE#HOOK, #HOOK (delete) or
+                                     # SECTION.ID (qemu:D38 B, below)
     op: Literal["replace", "merge", "delete", "add"]
     value: Any                       # matching IR element/attribute value
     reason: str                      # recorded in the merge report
@@ -552,6 +554,111 @@ may select a different implementation (`qom` type, `python`, `svd_stub`,
 attachment, IRQ/clock/bus wiring, or a memory mapping; it cannot invent
 an alias table entry (that is a schema/alias file edit).
 
+Override target grammar for machine wiring and memory (signed `qemu:D38`
+option B, implemented by `qemu:U278`; `pyqemu/overrides.py` module
+docstring):
+
+- **Machine-level targets.** `SECTION.ID`, where `SECTION` is the
+  `MachineIR` tuple holding the element — `memory` (`MemoryNode`),
+  `buses` (`BusNode`), `clocks` (`ClockNode`), `controllers`
+  (`InterruptController`), `irq_links` (`IRQLink`) — and `ID` its whole
+  `id` (dots allowed: `memory.bank.0`). The same string is the
+  merge-report path; the report `kind` is `memory`, `bus`, `clock`,
+  `controller` or `irq_link`. Machine `props`, `firmware`, `ports`,
+  `hooks` (except a machine hook `delete`) and a device's `enabled`
+  are not targets.
+- **Anonymous IRQ links.** An `IRQLink` with `id=None` has no path: no
+  target names it, and an `add` or `replace` whose link has no id is
+  `OverrideError`. An anonymous imported link is changed at its source,
+  or through the devices' `irq_out`/`irq_in` merge.
+- **No precedence between namespaces.** Every reading of a target
+  (device, register, field, machine element) is tried, as for
+  registers; a target with two readings (a device `clocks` with a
+  register `CTRL` and a clock `CTRL`, or a device whose id is
+  `memory.flash` next to a memory node `flash`) is ambiguous,
+  `OverrideError`, as is a section that repeats an id. An `add` is
+  checked only within its own namespace (the value's type selects it);
+  a collision it creates surfaces when a later target reads both ways.
+- **Device wiring.** A device's `clock_out` (mapping update), `bus` and
+  `bus_address` (plain values; None means the system bus or no
+  address) are device `merge` keys, or part of a device `replace`/
+  `add`; there is no sub-target (`#` stays the hook separator).
+- **`#` is reserved.** A machine-level element an `add`/`replace`/
+  `merge` produces with `#` in its id is `SchemaError` (no target could
+  name it: a non-`add` target with `#` is a hook path). Device ids are
+  not checked for `#` (a pre-existing limit, as before U278: such a
+  device is addable but not targetable afterwards); left to U24.
+- **Operations.** `replace` (an element of the section's type, which
+  may rename it unless the new id exists in the section), `merge`,
+  `delete` (no cascade: no hook targets a machine element, and
+  references to it are left dangling, as for U279: reported by the
+  reference check below when the referring element was touched, else
+  by U24) and `add` (target
+  `SECTION.ID` of the value's type and id; an existing id is
+  `OverrideError`). Machine tuples keep their order: `replace`/`merge`
+  in place, `delete` removes, `add` appends.
+- **Merge allowlists** (OC8 rule: explicit keys only; `id` is identity,
+  changed only by `replace` or `delete`+`add`; any other key, including
+  a node's `kind`, a memory node's `owner` and `provenance`, is
+  `OverrideError`): memory `base`, `size`, `priority`, `container`,
+  `alias_of`, `alias_offset`, `read_only`; clock `hz`, `source`,
+  `period_mul`, `period_div`; bus `provider`, `local_name`; controller
+  `device`, `num_lines`, `line_names`; IRQ link `source`, `target`;
+  device, in addition to the OC8 keys, `clock_out`, `bus`,
+  `bus_address`. The OC8 device, register and field keys are
+  unchanged.
+- **Provenance and report.** Every changed or added element gets the
+  override's provenance; the `MergeEntry` shape is unchanged (`prior`,
+  `prior_source`/`prior_provenance` the element's own — a machine
+  element has no enclosing one —, `result`, `keys`, `reason`,
+  `superseded` by path and kind, `cascade=None`).
+- **Errors.** Override shape, unresolved/ambiguous target, wrong element
+  type, identity or non-allowlisted key, duplicate add, missing delete,
+  anonymous link or empty id on `add`: `OverrideError`. The value of
+  every machine element an
+  `add`/`replace`/`merge` produces, and the wiring of a device an
+  `add`/`replace`/wiring merge produces, is checked at once against the
+  rules of sections 2.2/2.3 (no `#` in a machine-level id; memory
+  `kind`, `base >= 0`, `size > 0`, no uint64 wrap, int `priority`,
+  `container` None or an id, `owner` None in v0, `alias_of` iff
+  `alias` (then an id), `alias_offset >= 0`, bool `read_only`; clock
+  source
+  `0 <= hz <= 2**32 - 1` without `source`, derived with `source` and
+  without `hz`, `period_mul >= 0`, `period_div > 0`; `sysbus` without
+  and other buses with a provider; `num_lines > 0`, names in
+  `line_names`; `IRQRef` device id, line `>= 0` or a name,
+  `irq`/`gpio`; `clock_out` names to names, `bus` an id or None,
+  `bus_address` None or uint64): a violation is `SchemaError`. After
+  the last override, the references of each such element that still
+  exists are resolved against the final machine (so the order of the
+  adds does not matter): memory `container` (a memory node) and
+  `alias_of` (a memory node or a device), a derived clock's `source`, a
+  bus's `provider`, a controller's `device`, an IRQ link's source and
+  target devices, a device's `bus`. An unresolved one is
+  `UnknownReferenceError`, including a touched element that names one
+  a `delete` or rename removed (locator: the last override that touched
+  the *referring* element, not the one that removed or renamed the
+  target: after a device rename, a touched bus, controller or IRQ link
+  still naming the old id is reported at its own override); a
+  `container` that is not of kind `container`, and a container or
+  clock-source cycle, are `SchemaError`.
+- **Left to the validation pass (`qemu:U24`).** References from
+  elements no override touched (including the dangling references a
+  `delete` or rename leaves in such untouched elements); the alias
+  rules of section 2.2 that U278 accepts: an alias of itself, an
+  `alias_of` cycle, and an alias that would contain its own container
+  (section 2.2 makes the last a `SchemaError`); the OC8 keys'
+  references (`clock_in`, `mmio.container`), line numbers against a
+  controller's `num_lines` or a device's outputs, the 4 KiB RAM/ROM
+  alignment (the board helpers check it), container fit, overlaps,
+  duplicate ids, and the meaning of a `clock_out` value (the schema
+  types it `Mapping[str, str]` but does not say what the value names).
+- **`RegisterSchemaError`.** No D38 target carries a register block, so
+  none raises it: a wiring merge leaves `registers` untouched and
+  unvalidated, and a bad block (for example a 12-bit register) is still
+  `RegisterSchemaError` from the SVD importer or
+  `pyqemu.regblock.descriptor`, as before U278.
+
 `SourceSelection` and `SourceMismatch` (OC8, section 4.3) are IR value
 types of `pyqemu.ir` (signed `qemu:D40` option B, implemented by
 `qemu:U279`); `pyqemu.overrides` re-exports the same class objects.
@@ -587,8 +694,10 @@ implemented by `qemu:U279`; `pyqemu/overrides.py` module docstring):
   fixed: machine-level hooks in tuple order, then device hooks in
   device and tuple order.
 - IRQ links, clock and bus references, controllers and memory mappings
-  (`alias_of`, containers) do not cascade: a dangling link stays for the
-  validation pass to report. A `replace` cascades nothing.
+  (`alias_of`, containers) do not cascade: a dangling link is reported
+  by the U278 reference check when the referring element was touched by
+  an override, else it stays for the validation pass. A `replace`
+  cascades nothing.
 - Supersession compares the path and the `kind`, because a selection
   entry path (`node#attribute`) and a hook path share one form.
 
@@ -1258,6 +1367,20 @@ Real-file rules resolved 2026-12-19: see 3.1.1.
   diagnostic that leaves the register unmodelled (answered as uncovered)
   and the rest of the block usable, not a whole-block
   `RegisterSchemaError`. Overlaps stay `RegisterConflictError`.
+- **Amended by `qemu:D38` option B (signed 2026-12-20, implemented by
+  `qemu:U278`; section 2.5):** the override targets extend to machine
+  `memory`, `buses`, `clocks`, `controllers` and `irq_links` as
+  `SECTION.ID` (anonymous IRQ links unaddressable; a target with two
+  readings is ambiguous) and to a device's `clock_out`, `bus` and
+  `bus_address` as device merge keys. Per-kind merge allowlists: memory
+  `base`/`size`/`priority`/`container`/`alias_of`/`alias_offset`/
+  `read_only`; clock `hz`/`source`/`period_mul`/`period_div`; bus
+  `provider`/`local_name`; controller `device`/`num_lines`/
+  `line_names`; IRQ link `source`/`target`; `id` is identity. The OC8
+  device/register/field allowlist and its errors are unchanged. Bad
+  values of the new targets are `SchemaError` when applied; their
+  references are resolved after the last override
+  (`UnknownReferenceError`; container kind and cycles `SchemaError`).
 
 ### OC9 — Unknown compatible/alias fallback policy (resolved 2026-12-19)
 
@@ -1779,8 +1902,8 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   below): `qemu:D38` option B extends the v0 override target
   grammar to machine memory, clocks, buses and irq_links, controllers,
   and device clock_out/bus/bus_address, in addition to the OC8 merge
-  allowlist (work order `qemu:U278` extends schema/IR validation and
-  lowerings and updates sections 2.5 and 5; `qemu:U24` consumes it);
+  allowlist (implemented by `qemu:U278`, subsection "U278 D38 B
+  implementation" below; `qemu:U24` consumes it);
   `qemu:D39` option A resets to `reset` masked to register width and
   treats `reset_mask` as validation metadata (current Python model,
   matching QEMU `register_reset`; no implementation change);
@@ -1788,9 +1911,8 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   `pyqemu.ir`, extends hook/override deletion, and reports per-register
   diagnostics instead of one whole-block `RegisterSchemaError` (work
   order `qemu:U279` with tests, updating sections 2.5 and 5; `qemu:U24`
-  consumes it). U279 replaced the U23 pre-sign-off shapes for D40; the
-  D38 target grammar still follows them (`qemu:U278`); see
-  `.agents/decisions.md` D38-D40.
+  consumes it). U279 replaced the U23 pre-sign-off shapes for D40 and
+  U278 those for D38; see `.agents/decisions.md` D38-D40.
 
 ### U257 generic register block (2026-12-19)
 
@@ -2582,6 +2704,37 @@ in section 5). Pure Python; no C change.
   (the section 2.7 exception for the D3 fallback). Whether `build(m)`
   should fail on `REG-UNMODELLED` is left to U24/the user.
 
+### U278 D38 B implementation (2026-12-20)
+
+Implements the signed `qemu:D38` option B (section 2.5 "Override target
+grammar for machine wiring and memory", OC8 amendment in section 5).
+Pure Python; no C change and no IR type change.
+
+- **Code** (`pyqemu/overrides.py`): `_SECTIONS`, the per-kind
+  `_MERGE_KEYS`/`_IDENTITY` entries and `_WIRING`; `_mlocate` and
+  `_resolve_any` (machine and device readings in one pass, ambiguity
+  across them); `_apply_machine` and `_merge_machine` (replace, merge,
+  delete); the machine branch of `_add`; `_check_element` and
+  `_check_wiring` (`SchemaError` when applied); `_check_refs` and
+  `_chain` (references and cycles after the last override, over the
+  elements and devices an override set, tracked per `(kind, id)`);
+  `apply_overrides` returns the edited machine tuples.
+- **Tests** (`tests/pyqemu/test_overrides.py`, `TestMachineTargets`, 16
+  tests): paths and report entries per kind, per-kind allowlists and
+  refusals, replace/rename, add/delete, unresolved and ambiguous
+  targets (device/section collisions, dotted ids, duplicate ids),
+  `SchemaError` per rule, `UnknownReferenceError` per reference with
+  the order-independence and untouched-reference cases, container and
+  clock cycles, device wiring (merge, and add/replace with a bus added
+  later), the `#` reservation in machine-level ids, the `RegisterSchemaError` path through
+  `pyqemu.regblock.descriptor`, interaction with device/register/hook
+  overrides and supersession, immutability. Existing tests unchanged.
+- **Open for `qemu:U24`/the user.** The meaning of a `clock_out` value
+  is undefined in section 2.2; anonymous IRQ links have no override
+  path (an index or content address was not added); bad values of the
+  OC8 keys stay `OverrideError` while those of the D38 targets are
+  `SchemaError`.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -2686,13 +2839,22 @@ in section 5). Pure Python; no C change.
   callback-cost measurement, deferred to store debt `qemu:U266` after
   `qemu:U257`, are delivered by U266; the U23 v0 scope and semantics
   questions were signed by the user on 2026-12-20 as `qemu:D38` option
-  B (work order `qemu:U278`), `qemu:D39` option A (no code change) and
+  B (work order `qemu:U278`, implemented: section 7, "U278 D38 B
+  implementation"), `qemu:D39` option A (no code change) and
   `qemu:D40` option B (work order `qemu:U279`, implemented: section 7,
   "U279 D40 B implementation"); U266 settles none of them.
 - **Open from U279** (for `qemu:U24`): `Machine.add_register_block`
   does not surface `RegBlockDescriptor.diagnostics` yet (the C block
   still warns on every access to an unmodelled register through the
   OC2 sink); whether `build(m)` reports or fails on them is U24's.
+- **Open from U278** (for `qemu:U24`/the user): the error class split
+  (bad values of the OC8 keys stay `OverrideError`, those of the D38
+  targets are `SchemaError`); the undefined meaning of a `clock_out`
+  value (section 2.2); anonymous IRQ links have no override path (no
+  index, content address or stable id); the deferred alias rules
+  (self-alias, `alias_of` cycles, an alias containing its own
+  container); and the `#` reservation (machine-level ids refuse it,
+  device ids are not checked).
 
 ## References
 
