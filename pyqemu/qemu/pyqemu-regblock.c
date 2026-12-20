@@ -34,12 +34,17 @@
  * is per device (PyqemuRegBlock.warn and its exit notifier, D1) and
  * holds no allocation.
  *
- * Attachment points for the follow-on debts (not implemented here):
- * - qemu:U261, the OC7-A VMState table: the storage is one typed array
- *   per register width (data8/16/32/64, counts n8/16/32/64), which a
- *   VMSTATE_VARRAY_UINT32 entry each can declare, plus a descriptor
- *   check.  Until then the vmsd is unmigratable, so savevm and
- *   migration fail loudly instead of dropping the register state.
+ * Migration (OC7-A, qemu:U261): the vmsd prb_vmstate migrates the
+ * register state, the one typed array per register width (data8/16/32/
+ * 64, VMSTATE_VARRAY_UINT32 over the counts n8/16/32/64, in register
+ * offset order), behind a descriptor check: the SHA-256 fingerprint of
+ * the descriptor (prb_fingerprint()) goes first, and a destination whose
+ * own fingerprint differs refuses the stream before any register value
+ * is read, so a block of another layout is never mis-restored.  Reset
+ * stays register_reset(); the uncovered-access counters and the OC2
+ * sink are host-side diagnostics and do not migrate.
+ *
+ * Attachment point for the follow-on debt (not implemented here):
  * - qemu:U266, the OC6-B per-register/field Python hooks: a register
  *   with PYQEMU_REG_HOOKED would get the RegisterAccessInfo pre_write/
  *   post_write/post_read callbacks (and a check in prb_read() for a
@@ -60,7 +65,9 @@
 #include "hw/core/register.h"
 #include "hw/core/resettable.h"
 #include "hw/core/sysbus.h"
+#include "migration/qemu-file-types.h"
 #include "migration/vmstate.h"
+#include "qemu/bswap.h"
 #include "system/memory.h"
 #include "system/system.h"
 #include "pyqemu-regblock.h"
@@ -114,6 +121,11 @@ typedef enum PrbWarnKey {
     "%s: %" PRIu64 " similar messages suppressed (%" PRIu64 " in the " \
     "group, %" PRIu64 " in total)\n"
 
+/* The descriptor fingerprint: a SHA-256 digest (U261) */
+#define PRB_FP_LEN 32
+/* its input starts with this tag; a change of the input renames it */
+#define PRB_FP_TAG "pyqemu-regblock descriptor v1"
+
 typedef struct PyqemuReg {
     RegisterInfo info;
     RegisterAccessInfo access;
@@ -166,12 +178,18 @@ struct PyqemuRegBlock {
     /* descriptor index -> regs[] index, for peek */
     unsigned *order;
 
-    /* OC1-A backing storage, one typed array per width (U261) */
+    /*
+     * OC1-A backing storage, one typed array per width, each in register
+     * offset order; allocated once by configure (never by a migration
+     * load: RegisterInfo.data points into them) and migrated (U261)
+     */
     uint8_t *data8;
     uint16_t *data16;
     uint32_t *data32;
     uint64_t *data64;
     uint32_t n8, n16, n32, n64;
+    /* the descriptor fingerprint, set by configure (U261) */
+    uint8_t fp[PRB_FP_LEN];
 
     /* D3 warn-not-fault totals (U259) */
     uint64_t uncovered_reads;
@@ -474,6 +492,63 @@ static void prb_free(PyqemuRegBlock *p)
     p->n8 = p->n16 = p->n32 = p->n64 = 0;
 }
 
+static void prb_fp_u64(GChecksum *c, uint64_t v)
+{
+    uint8_t b[8];
+
+    stq_be_p(b, v);
+    g_checksum_update(c, b, sizeof(b));
+}
+
+static void prb_fp_str(GChecksum *c, const char *s)
+{
+    size_t n = strlen(s);
+
+    prb_fp_u64(c, n);
+    g_checksum_update(c, (const guchar *)s, n);
+}
+
+/*
+ * The migration identity of the descriptor (U261): SHA-256 over
+ * PRB_FP_TAG, the block name and log prefix, the size, the endianness
+ * and every register in offset order (@key, sorted) with its name,
+ * offset, width, reset, ro, wo, w1c and cor masks and flags; integers as
+ * 64-bit big-endian, strings length-prefixed, so the input is
+ * unambiguous and the same on every host.  The names are in it because
+ * a sysbus device's migration section is matched by realize order only
+ * (the bus has no device path): two blocks of one layout but another
+ * order are refused, not swapped.
+ */
+static void prb_fingerprint(PyqemuRegBlock *p, const PyqemuRegBlockSpec *spec,
+                            const PrbKey *key)
+{
+    g_autoptr(GChecksum) c = g_checksum_new(G_CHECKSUM_SHA256);
+    gsize len = sizeof(p->fp);
+    unsigned i;
+
+    prb_fp_str(c, PRB_FP_TAG);
+    prb_fp_str(c, spec->name);
+    prb_fp_str(c, spec->prefix);
+    prb_fp_u64(c, spec->size);
+    prb_fp_u64(c, p->big_endian);
+    prb_fp_u64(c, spec->nregs);
+    for (i = 0; i < spec->nregs; i++) {
+        const PyqemuRegSpec *s = &spec->regs[key[i].index];
+
+        prb_fp_str(c, s->name);
+        prb_fp_u64(c, s->offset);
+        prb_fp_u64(c, s->width);
+        prb_fp_u64(c, s->reset);
+        prb_fp_u64(c, s->ro);
+        prb_fp_u64(c, s->wo);
+        prb_fp_u64(c, s->w1c);
+        prb_fp_u64(c, s->cor);
+        prb_fp_u64(c, s->flags);
+    }
+    g_checksum_get_digest(c, p->fp, &len);
+    assert(len == sizeof(p->fp));
+}
+
 bool pyqemu_regblock_configure(DeviceState *dev,
                                const PyqemuRegBlockSpec *spec,
                                Error **errp)
@@ -577,6 +652,7 @@ bool pyqemu_regblock_configure(DeviceState *dev,
             p->order[key[i].index] = i;
         }
     }
+    prb_fingerprint(p, spec, key);
 
     p->ops.read = prb_read;
     p->ops.write = prb_write;
@@ -723,13 +799,69 @@ static void prb_finalize(Object *obj)
 }
 
 /*
- * OC7-A wants this state to migrate; the table is qemu:U261 (see the
- * file comment).  Until then savevm and migration fail instead of
- * silently dropping the register values.
+ * The descriptor check (U261): the fingerprint is the first field, so a
+ * destination of another descriptor fails the load here, before the
+ * register arrays (whose counts it does not send) are read.
+ */
+static bool prb_fp_load(QEMUFile *f, void *pv, size_t size,
+                        const VMStateField *field, Error **errp)
+{
+    PyqemuRegBlock *p = container_of(pv, PyqemuRegBlock, fp);
+    uint8_t in[PRB_FP_LEN];
+
+    assert(size == sizeof(in));
+    if (qemu_get_buffer(f, in, sizeof(in)) != sizeof(in)) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s: the register state "
+                   "is truncated", p->prefix);
+        return false;
+    }
+    if (memcmp(in, p->fp, sizeof(in))) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): the "
+                   "incoming register state is of another descriptor "
+                   "(fingerprint %016" PRIx64 "..., here %016" PRIx64
+                   "...); not loaded", p->prefix, p->name, ldq_be_p(in),
+                   ldq_be_p(p->fp));
+        return false;
+    }
+    return true;
+}
+
+static bool prb_fp_save(QEMUFile *f, void *pv, size_t size,
+                        const VMStateField *field, JSONWriter *vmdesc,
+                        Error **errp)
+{
+    qemu_put_buffer(f, pv, size);
+    return true;
+}
+
+static const VMStateInfo prb_fp_info = {
+    .name = "pyqemu-regblock-descriptor",
+    .load = prb_fp_load,
+    .save = prb_fp_save,
+};
+
+/*
+ * OC7-A (U261): the register state.  The arrays are not VMS_ALLOC: the
+ * destination's own, of the same counts (the fingerprint checked them),
+ * are filled in place, so every RegisterInfo.data stays valid.
  */
 static const VMStateDescription prb_vmstate = {
     .name = TYPE_PYQEMU_REGBLOCK,
-    .unmigratable = 1,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER_UNSAFE_INFO(fp, PyqemuRegBlock, 0, prb_fp_info,
+                                   PRB_FP_LEN),
+        VMSTATE_VARRAY_UINT32(data8, PyqemuRegBlock, n8, 0,
+                              vmstate_info_uint8, uint8_t),
+        VMSTATE_VARRAY_UINT32(data16, PyqemuRegBlock, n16, 0,
+                              vmstate_info_uint16, uint16_t),
+        VMSTATE_VARRAY_UINT32(data32, PyqemuRegBlock, n32, 0,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_VARRAY_UINT32(data64, PyqemuRegBlock, n64, 0,
+                              vmstate_info_uint64, uint64_t),
+        VMSTATE_END_OF_LIST()
+    },
 };
 
 static void prb_class_init(ObjectClass *oc, const void *data)

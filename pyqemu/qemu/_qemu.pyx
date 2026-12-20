@@ -448,6 +448,7 @@ cdef extern from *:
 # generated tree declares opaque (qapi-types-run-state.h is generated).
 cdef extern from "qapi/qapi-types-run-state.h":
     enum:
+        RUN_STATE_INMIGRATE
         RUN_STATE_SHUTDOWN
         SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET
 
@@ -1758,9 +1759,16 @@ def _run_main_loop():
     to the end of vm_stop(), the whole time a vCPU may run guest code,
     so threads that hold the BQL may take the GIL (lock order BQL, GIL).
     Once per machine: a VM in the shutdown state is not started again.
+    A machine that waits for an incoming migration (run state
+    "inmigrate", -incoming defer: only through Machine._local's extra
+    arguments, U261) is not started: the main loop runs the incoming
+    migration (migrate-incoming over QMP), which resumes the VM or
+    leaves it paused when it completes, as QEMU's own main loop does;
+    a VM that is not running at the end keeps its run state.
     """
     cdef int status
     cdef PyThreadState *ts
+    cdef bint incoming
     _check_ready('run()')
     if runstate.runstate_is_running():
         raise RuntimeError('run(): the VM is running')
@@ -1781,8 +1789,11 @@ def _run_main_loop():
     # would deadlock against a vCPU that took the BQL in that window and
     # waits for the GIL.  A reset or a peripheral callback that the main
     # loop runs on this thread takes the GIL itself, under the BQL.
+    incoming = runstate.runstate_check(
+        <runstate.RunState>RUN_STATE_INMIGRATE)
     ts = PyEval_SaveThread()
-    runstate.vm_start()
+    if not incoming:
+        runstate.vm_start()
     status = qemu_main_loop()
     runstate.vm_stop(<runstate.RunState>RUN_STATE_SHUTDOWN)
     PyEval_RestoreThread(ts)

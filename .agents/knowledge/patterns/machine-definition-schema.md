@@ -1148,6 +1148,11 @@ Real-file rules resolved 2026-12-19: see 3.1.1.
   generated stateful blocks so their state migrates; reset remains
   always implemented (`register_reset`, `hw/core/register.c:160-177`).
   The earlier recommendation (B) is superseded.
+- **Delivered: `qemu:U261`** (2026-12-20). The `pyqemu-regblock`
+  vmsd migrates the register storage behind a descriptor fingerprint
+  check (section 7, "U261 VMState table"); no `svd_stub` block is
+  unmigratable any more. The Python peripheral shim stays unmigratable
+  (U227).
 
 ### OC8 — Override merge/delete semantics and mismatch source selection (resolved 2026-12-19)
 
@@ -1765,9 +1770,9 @@ Attachment points provided here, and the follow-on work they leave:
   by U259 (next subsection).
 - **U261** (VMState, OC7-A): storage is one typed array per width
   (`data8/16/32/64` with counts `n8..n64`; `:106-110`), ready for
-  `VMSTATE_VARRAY_UINT32` entries plus a descriptor check. Until U261
-  the vmsd is `unmigratable` (`:550-553`), so savevm and migration fail
-  loudly. This interim is a scaffold choice, not the OC7-A outcome.
+  `VMSTATE_VARRAY_UINT32` entries plus a descriptor check. In U257 the
+  vmsd was `unmigratable` (`:550-553`), a scaffold choice, not the OC7-A
+  outcome. Delivered by U261 (subsection "U261 VMState table" below).
 - **U266** (OC6-B hooks): `PYQEMU_REG_HOOKED`
   (`pyqemu/qemu/pyqemu-regblock.h:27`) is reserved and refused
   (`pyqemu/qemu/pyqemu-regblock.c:286`). `descriptor()` also refuses a
@@ -1787,8 +1792,8 @@ Verification: `tests/pyqemu/test_regblock.py` (meson
 - a little-endian block of mixed widths and a big-endian block, with
   reset values, RO/W1C/COR/WO, byte lanes and three uncovered accesses
   (logged with the device-id prefix and counted);
-- device and machine reset, the unmigratable vmsd and the device's own
-  descriptor checks;
+- device and machine reset, the then-unmigratable vmsd (now migratable,
+  U261) and the device's own descriptor checks;
 - `Device.destroy` and a re-add under the same name, plus rollback after
   a map or attach failure;
 - a comparison of every access with `RegisterDispatcher`.
@@ -1938,6 +1943,131 @@ Residual: the burst phases assume that each group's accesses fit inside
 including the 1.1 s wait; the phase durations were not measured. A host
 stalled for more than 1 s would split a group and fail the test.
 
+### U261 VMState table (2026-12-20)
+
+OC7-A for the `svd_stub` register block, in
+`pyqemu/qemu/pyqemu-regblock.c` (`prb_fingerprint`, `prb_fp_load`/
+`prb_fp_save`, `prb_vmstate`). Reset stays `register_reset`.
+
+- **Fields.** `prb_vmstate` (`pyqemu-regblock`, version 1, minimum 1)
+  holds, in order: the 32-byte descriptor fingerprint `fp` (a custom
+  `VMStateInfo` through `VMSTATE_BUFFER_UNSAFE_INFO`), then
+  `VMSTATE_VARRAY_UINT32` over `data8/n8`, `data16/n16`, `data32/n32`
+  and `data64/n64`. The arrays are in register-offset order. A
+  `VMSTATE_VARRAY_UINT32` does not send its count; the loader uses the
+  destination's own count. So the fingerprint has to come first: it
+  proves the counts equal before any array is read. The arrays are not
+  `VMS_ALLOC`: the loader fills the destination's own storage in place,
+  so each `RegisterInfo.data` pointer stays valid.
+- **Fingerprint.** SHA-256 (`GChecksum`) over the tag
+  `pyqemu-regblock descriptor v1`, the block name, the log prefix
+  (device id), the size, the endianness, the register count, and for
+  every register in offset order: name, offset, width, reset, `ro`,
+  `wo`, `w1c`, `cor` and `flags`. Integers are 64-bit big-endian and
+  strings are length-prefixed, so the input is unambiguous and the same
+  on every host. It is computed once by `pyqemu_regblock_configure` and
+  kept per instance (D1); there is no global.
+- **Why the names are in it.** A sysbus device has no device path
+  (`qdev_get_dev_path` is NULL), so its section id is just
+  `pyqemu-regblock` with an instance id taken in realize order. Without
+  the names, two blocks of one layout realized in the other order would
+  swap their state silently. With them, the stream is refused.
+- **Load failure.** `prb_fp_load` compares the fingerprint and fails
+  with `pyqemu-regblock <prefix> (block <name>): the incoming register
+  state is of another descriptor (fingerprint <16 hex>..., here <16
+  hex>...); not loaded`. The migration core prefixes it with `error
+  while loading state for instance 0x<n> of device 'pyqemu-regblock'`.
+  The load stops before the arrays of that block. Earlier sections are
+  already loaded, as for any failed incoming migration.
+- **Not migrated.** The uncovered-access counters and the OC2 sink's
+  state are host-side diagnostics.
+- **`run()` on an incoming machine.** `_run_main_loop`
+  (`pyqemu/qemu/_qemu.pyx`) no longer calls `vm_start()` when the run
+  state is `inmigrate`: starting the VM first moved it to `running`, so
+  `migrate-incoming` refused (`'-incoming' was not specified`), and it
+  would have run the guest before its state arrived. QEMU's own main
+  loop leaves the start to the migration. `-incoming defer` reaches a
+  pyqemu machine only through the private `Machine._local` extra
+  arguments (pyqemu uses `-preconfig`, which allows only `defer`). No
+  public option was added.
+
+Test: `test_migration` in `tests/pyqemu/test_regblock.py`
+(`regblock_build.py`: `MIG_*`, `mig_blocks`). It uses one child process
+per machine, a QMP unix socket (`-qmp unix:...,server=on,wait=off`) and
+a small JSON client in the test; the CPU is `start-powered-off`, so no
+guest code runs.
+
+- The source builds `mig` (little-endian, 8/16/32/64 bits, RO field,
+  W1C field, a writable COR register `EVT`, a WO register), `migbe` and
+  `migbe2` (big-endian, 8/16/32 bits, one layout under two names). It
+  writes non-reset values through MMIO (`MIG_WRITES`) and `migrate`s to
+  `file:<tmp>/state.mig`. `query-migrate` reaches `completed`. A peek
+  after the save still shows `EVT` = `0x5aa5`, so the save never read a
+  clear-on-read register.
+- The destination (`-incoming defer`, the same blocks) starts with the
+  reset values and runs `migrate-incoming file:...` with `exit-on-error`
+  false. `query-migrate` reaches `completed` and `query-status` is
+  `paused` (`-S`). After `quit`, `_regblock_peek` shows the source's
+  values for all 11 registers. Guest reads show `CTRL` = `0x12abcdef`,
+  then `EVT` = `0x5aa5` and `0` (clear on read).
+- Three mismatched destinations each reach `failed` with the error
+  above, and the refused block keeps its reset values: `reset` (one
+  reset value changed, same counts) and `extra` (one more register) are
+  refused at `mig`; `swap` (`migbe2` realized before `migbe`) is refused
+  at `migbe2`, instance 0x1.
+- `test_device` now asserts that `_savevm_blocked()` is `None` for a
+  machine with only register blocks. `test_peripheral` still asserts the
+  Python peripheral blocks savevm.
+
+Verification, in the ASan+UBSan arm-softmmu tree `qemu-wt-u261-build`
+with the meson test environment (`LD_PRELOAD=libasan.so`,
+`ASAN_OPTIONS=detect_leaks=0:abort_on_error=1`,
+`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`). Every child's
+stderr is checked for sanitizer reports.
+
+| Command | Result |
+|---|---|
+| `scripts/checkpatch.pl --no-signoff <staged diff>` | 0 errors, 0 warnings |
+| `git diff --cached --check` | clean |
+| `ninja -C qemu-wt-u261-build pyqemu-arm-softmmu qemu-system-arm` | rc 0, no compiler warnings |
+| `qemu-wt-u261-build/run meson test --no-rebuild pyqemu-regblock-arm-softmmu` | 1 OK (3.3 s); 7/7 test functions PASS |
+| `qemu-wt-u261-build/run meson test --no-rebuild --suite pyqemu` | 18 Ok, 0 Fail, 4 Skipped |
+
+The 4 skipped tests (performance, lockstep, link, link-net; exit 77)
+lack the protobuf runtime, as for U259.
+
+Evidence that the test detects the defect, each mutant built, run with
+the `pyqemu-regblock-arm-softmmu` command and reverted:
+
+| Mutant | Failing tests |
+|---|---|
+| the U257 vmsd (`.unmigratable = 1`) | `test_device` (savevm blocked), `test_migration` |
+| the fingerprint compare skipped | `test_migration` (`reset` destination completed) |
+
+Residuals:
+
+- The section is matched by realize order, not by a stable device id.
+  The fingerprint refuses a different order but cannot re-associate
+  it; a machine description must realize its blocks in the same order
+  on both sides.
+- The check runs per incoming section, because QEMU's load is driven
+  by the stream. A destination-only block (one the source stream has no
+  section for, for example a destination with more blocks than the
+  source) is not detected: the load completes and that block keeps its
+  reset values. A source block with no destination section fails the
+  load in the migration core (`Unknown section or instance`), not
+  in this check.
+- The fingerprint includes the reset values, the block name, the log
+  prefix (device id) and the size, besides the layout and masks. Any
+  change to one of them, such as an SVD reset-value fix or a rename of
+  the block or device, makes older streams fail to load, by design.
+  Accepting such streams would need a versioned compatibility rule;
+  that is a migration-compatibility decision, not made here. A change
+  of the fingerprint input itself (a new descriptor field) also renames
+  `PRB_FP_TAG`.
+- Only an arm-softmmu tree was run; the x86_64 tree (no
+  `CONFIG_REGISTER`) was not rebuilt for U261.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -2009,9 +2139,9 @@ stalled for more than 1 s would split a group and fail the test.
 
 - **Generic SVD-backed register-block device**: delivered by `qemu:U257`
   as `pyqemu-regblock` (section 7, "U257 generic register block"); its
-  rate-limited sink (OC2) is delivered by `qemu:U259` (section 7); its
-  VMState table (OC7-A) and per-register hooks (OC6-B) remain
-  `qemu:U261` and `qemu:U266`.
+  rate-limited sink (OC2) by `qemu:U259` and its VMState table (OC7-A)
+  by `qemu:U261` (both section 7); its per-register hooks (OC6-B)
+  remain `qemu:U266`.
 - **ROM/alias/container memory construction gap**: delivered by
   `qemu:U256` (`Machine.add_rom`/`add_alias`/`add_container`,
   `tests/pyqemu/test_memory.py`). An alias of a device MMIO region

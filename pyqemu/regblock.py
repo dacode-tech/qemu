@@ -46,9 +46,10 @@ relative to a known origin: ``origin=``, or the base of an
 guessed (the first address block need not start at offset 0).  An
 address block below the origin is `RegisterSchemaError`.
 
-Not here (their own store nodes): runtime per-register/field Python
-hooks (``qemu:U266``), the rate-limited warning sink of uncovered
-accesses (``qemu:U259``) and the VMState table (``qemu:U261``).
+Not here: runtime per-register/field Python hooks (``qemu:U266``); the
+rate-limited warning sink of uncovered accesses (``qemu:U259``) and the
+VMState table with its descriptor check (``qemu:U261``) are in the
+device (pyqemu/qemu/pyqemu-regblock.c).
 
 The module imports only `pyqemu.ir`, `pyqemu.overrides` and
 `pyqemu.svd` (pure Python) and has no module level mutable state (D1,

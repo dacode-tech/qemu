@@ -8,13 +8,17 @@
 # read-only, one-to-clear, clear-on-read and write-only masks, byte
 # lanes of both endiannesses, an uncovered access warned (LOG_GUEST_ERROR
 # and the per-device count) rather than faulted (D3), reset through the
-# device and the machine, the unmigratable vmsd (until U261) and the
+# device and the machine, savevm not blocked by the device (U261) and the
 # device's own descriptor checks.  Every guest access result is compared
 # with pyqemu.overrides.RegisterDispatcher, the Python model of the same
 # rules (.agents/knowledge/patterns/machine-definition-schema.md
 # section 7).  The U259 tests check the OC2 rate-limited sink of the
 # uncovered-access log: per device and format string, the window (a
-# real 1.1 s wait), reset, unrealize and the QEMU exit notifier.
+# real 1.1 s wait), reset, unrealize and the QEMU exit notifier.  The
+# U261 test migrates the register state (OC7-A) through QMP: a source
+# machine in one child process, migrate to a file, a destination in
+# another started with -incoming defer, migrate-incoming; and three
+# destinations of another descriptor that must refuse the stream.
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -31,8 +35,12 @@
 import argparse
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 import traceback
 
 PKGDIR = os.environ.get('PYQEMU_PKGDIR')
@@ -442,9 +450,8 @@ def test_device():
     assert out['after_reset'] == [0x12345678, 0xff, 0xbeef,
                                   0x1122334455667788]
     assert out['ready'] == [0x12345678, 0xbeef]
-    # not migratable until U261
-    assert out['savevm'] and 'pyqemu-regblock' in out['savevm'], \
-        out['savevm']
+    # migratable (U261): no register block blocks savevm or migration
+    assert out['savevm'] is None, out['savevm']
     # the device's own checks
     assert out['wide_reset'][0] == 'QEMUError' and \
         'wider than 8 bits' in out['wide_reset'][1]
@@ -611,6 +618,236 @@ def test_rate_limit_devices():
 
 
 test_rate_limit_devices.machine = True
+
+
+# --- U261: the migration roundtrip, over QMP --------------------------------
+
+MIG_CHILD = r'''
+import json, sys
+import regblock_build as rb
+from pyqemu.board import *
+target, variant, qmp = sys.argv[1:4]
+devs = []
+
+
+def build(m):
+    # a CPU that never runs guest code: nothing but the blocks changes
+    m.add_cpu(rb.CPU_TYPE, **{'start-powered-off': True})
+    for name, blk in rb.mig_blocks(variant):
+        devs.append((name, len(blk.registers), m.add_register_block(
+            blk, name=name, base=rb.MIG_BASES[name], size=rb.MIG_SIZE)))
+
+
+def peek(m):
+    # the stored values, without a read side effect (EVT is COR)
+    return {name: [m._ext._regblock_peek(d.handle, i) for i in range(n)]
+            for name, n, d in devs}
+
+
+def report(**kw):
+    print(json.dumps(kw), flush=True)
+
+
+args = ['-qmp', f'unix:{qmp},server=on,wait=off']
+if variant != 'source':
+    args += ['-incoming', 'defer']
+m = Machine._local(target, build, {}, args)
+if variant == 'source':
+    for name, off, size, value in rb.MIG_WRITES:
+        order = 'big' if name.startswith('migbe') else 'little'
+        m.memory.write(rb.MIG_BASES[name] + off, value.to_bytes(size, order))
+report(phase='ready', peek=peek(m), savevm=m._ext._savevm_blocked())
+# the main loop serves QMP: migrate (source) or migrate-incoming, quit
+status = m.run()
+after = peek(m)
+# guest reads after the migration: CTRL, then EVT twice (clear on read)
+base = rb.MIG_BASES['mig']
+reads = [int.from_bytes(m.memory.read(base + off, size), 'little')
+         for off, size in ((0x0, 4), (0x8, 2), (0x8, 2))]
+m.close()
+report(phase='done', status=status, peek=after, reads=reads)
+'''
+
+
+class QMP:
+    """A minimal QMP client over a unix socket (no extra dependency)."""
+
+    def __init__(self, path, timeout=120):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.settimeout(timeout)
+                self.sock.connect(path)
+                break
+            except OSError:
+                self.sock.close()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        self.f = self.sock.makefile('rw')
+        assert 'QMP' in json.loads(self.f.readline())
+        self.cmd('qmp_capabilities')
+
+    def cmd(self, name, **args):
+        self.f.write(json.dumps({'execute': name, 'arguments': args}) +
+                     '\n')
+        self.f.flush()
+        while True:
+            line = self.f.readline()
+            if not line:
+                raise EOFError(f'QMP closed during {name}')
+            msg = json.loads(line)
+            if 'return' in msg:
+                return msg['return']
+            if 'error' in msg:
+                raise RuntimeError(f"{name}: {msg['error']['desc']}")
+
+    def wait_migration(self, timeout=120):
+        deadline = time.monotonic() + timeout
+        while True:
+            info = self.cmd('query-migrate')
+            if info.get('status') in ('completed', 'failed'):
+                return info
+            assert time.monotonic() < deadline, info
+            time.sleep(0.05)
+
+    def quit(self):
+        try:
+            self.cmd('quit')
+        except (EOFError, OSError):
+            pass
+        self.sock.close()
+
+
+class MigChild:
+    """
+    One machine of the migration test in a child process.  Its stdout
+    and stderr go to files in tmp, not pipes, so a long stderr (a
+    sanitizer report) cannot block it; it is added to children before
+    any wait, so the caller's cleanup kills it even if the start fails.
+    """
+
+    def __init__(self, variant, tmp, children, timeout=120):
+        self.qmp = None
+        self.qmp_path = os.path.join(tmp, f'{variant}.qmp')
+        self.out_path = os.path.join(tmp, f'{variant}.out')
+        self.err_path = os.path.join(tmp, f'{variant}.err')
+        env = dict(os.environ)
+        env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        with open(self.out_path, 'w', encoding='utf-8') as out, \
+                open(self.err_path, 'w', encoding='utf-8') as err:
+            # pylint: disable-next=consider-using-with
+            self.proc = subprocess.Popen(
+                [sys.executable, '-c', MIG_CHILD, _target(), variant,
+                 self.qmp_path], env=env, cwd=PKGDIR,
+                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        children.append(self)
+        self.ready = json.loads(self._first_line(timeout))
+        self.qmp = QMP(self.qmp_path, timeout)
+
+    def _first_line(self, timeout):
+        """The child's first report line, once complete (bounded)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with open(self.out_path, encoding='utf-8') as f:
+                text = f.read()
+            if '\n' in text:
+                return text.split('\n', 1)[0]
+            if self.proc.poll() is not None:
+                raise AssertionError(
+                    f'child exited with {self.proc.returncode} before its '
+                    f'ready report:\n{self._stderr()}')
+            assert time.monotonic() < deadline, 'no ready report'
+            time.sleep(0.05)
+
+    def _stderr(self):
+        with open(self.err_path, encoding='utf-8') as f:
+            return f.read()
+
+    def finish(self, timeout=120):
+        """Quit (if connected), reap, check; the 'done' report."""
+        if self.qmp is not None:
+            qmp, self.qmp = self.qmp, None
+            qmp.quit()
+        self.proc.wait(timeout=timeout)
+        err = self._stderr()
+        assert self.proc.returncode == 0, (
+            f'child exited with {self.proc.returncode}:\n{err}')
+        assert not any(r in err for r in SANITIZER_REPORTS), (
+            f'a sanitizer reported an error:\n{err}')
+        with open(self.out_path, encoding='utf-8') as f:
+            return json.loads(f.read().splitlines()[-1])
+
+    def kill(self):
+        """Cleanup: close QMP and kill the child if it still runs."""
+        if self.qmp is not None:
+            self.qmp.sock.close()
+            self.qmp = None
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def test_migration():
+    """The stored verify of U261: a QMP migration roundtrip keeps the
+    register state; a destination of another descriptor refuses it."""
+    tmp = tempfile.mkdtemp(prefix='pyqemu-u261-')
+    stream = os.path.join(tmp, 'state.mig')
+    children = []
+    try:
+        src = MigChild('source', tmp, children)
+        # the guest's writes are in the storage, none a reset value
+        assert src.ready['peek'] == rb.MIG_EXPECT, src.ready
+        assert src.ready['savevm'] is None, src.ready
+        src.qmp.cmd('migrate', uri=f'file:{stream}')
+        info = src.qmp.wait_migration()
+        assert info['status'] == 'completed', info
+        src_done = src.finish()
+        # saving read the storage, not the registers: EVT (clear on
+        # read) is still set on the source
+        assert src_done['peek'] == rb.MIG_EXPECT, src_done
+
+        dst = MigChild('same', tmp, children)
+        assert dst.ready['peek'] == rb.MIG_RESET, dst.ready
+        dst.qmp.cmd('migrate-incoming', uri=f'file:{stream}',
+                    **{'exit-on-error': False})
+        info = dst.qmp.wait_migration()
+        assert info['status'] == 'completed', info
+        # -S: the incoming migration leaves the VM paused
+        assert dst.qmp.cmd('query-status')['status'] == 'paused'
+        done = dst.finish()
+        assert done['peek'] == rb.MIG_EXPECT, done
+        # and the guest sees it: CTRL, then EVT's value once (COR)
+        assert done['reads'] == [0x12abcdef, 0x5aa5, 0], done
+
+        # another reset value, one more register, the same layout under
+        # the other name: refused at that block, which keeps its reset
+        for variant, dev in (('reset', 'mig'), ('extra', 'mig'),
+                             ('swap', 'migbe2')):
+            bad = MigChild(variant, tmp, children)
+            bad.qmp.cmd('migrate-incoming', uri=f'file:{stream}',
+                        **{'exit-on-error': False})
+            info = bad.qmp.wait_migration()
+            assert info['status'] == 'failed', (variant, info)
+            desc = info.get('error-desc', '')
+            assert f'pyqemu-regblock {dev} ' in desc and \
+                'another descriptor' in desc, (variant, desc)
+            done = bad.finish()
+            reset = list(rb.MIG_RESET[dev])
+            if variant == 'reset':
+                reset[0] = 0x12345679
+            elif variant == 'extra':
+                reset.append(0)
+            assert done['peek'][dev] == reset, (variant, done)
+    finally:
+        for c in children:
+            c.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+test_migration.machine = True
 
 
 def main():

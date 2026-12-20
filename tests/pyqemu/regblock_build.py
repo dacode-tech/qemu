@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Register blocks and access scripts for tests/pyqemu/test_regblock.py
-# (U257).  Imported by the test (pure Python) and by its child process
-# inside the pyqemu-board construction hook; it never imports an
-# extension itself.
+# (U257, U259, U261).  Imported by the test (pure Python) and by its
+# child processes inside the pyqemu-board construction hook; it never
+# imports an extension itself.
 
 from pyqemu.ir import (
     Access, DeviceNode, Field, MachineIR, ReadAction, Register,
@@ -101,6 +101,79 @@ ISO_WRITES = tuple(('w', 0x900 + 4 * i, 4, i) for i in range(13))
 ISO_MIXED = tuple(op for i, w in enumerate(ISO_WRITES)
                   for op in ((w, ('r', 0x380 + 4 * i, 4)) if i < 3
                              else (w,)))
+
+
+# U261 (OC7-A): the migration roundtrip.  The source and every
+# destination build the blocks of mig_blocks(variant) in their order,
+# each at its own base in a region of MIG_SIZE bytes.  MIG_LE covers the
+# widths 8/16/32/64, a read-only field, a one-to-clear field, a
+# clear-on-read register the guest can write (EVT: its value survives
+# only if nothing reads it) and a write-only register; MIG_BE and
+# MIG_BE2 have one layout (big-endian, 8/16/32) under two names.
+MIG_SIZE = 0x20
+MIG_BASES = {'mig': 0x4000_0000, 'migbe': 0x4000_1000,
+             'migbe2': 0x4000_2000}
+_MIG_LE_REGS = (
+    reg('CTRL', 0x0, 32, Access.RW, 0x12345678, fields=(
+        Field('ID', 24, 8, Access.RO),
+        Field('CFG', 0, 24, Access.RW))),
+    reg('STAT', 0x4, 32, Access.RW, 0xff, fields=(
+        Field('FLAGS', 0, 8, Access.RW, on_write=WriteAction.W1C),)),
+    reg('EVT', 0x8, 16, Access.RW, 0, on_read=ReadAction.CLEAR),
+    reg('KEY', 0xc, 8, Access.WO, 0x5a),
+    reg('BIG', 0x10, 64, Access.RW, 0x1122334455667788),
+)
+MIG_LE = RegisterBlock('MIG', 'mig', 'little', 32, registers=_MIG_LE_REGS)
+_MIG_BE_REGS = (
+    reg('ID', 0x0, 32, Access.RW, 0x11223344),
+    reg('HALF', 0x4, 16, Access.RW, 0x5566),
+    reg('BYTE', 0x6, 8, Access.RW, 0x77),
+)
+MIG_BE = RegisterBlock('MIGBE', 'migbe', 'big', 32, registers=_MIG_BE_REGS)
+MIG_BE2 = RegisterBlock('MIGBE2', 'migbe2', 'big', 32,
+                        registers=_MIG_BE_REGS)
+# the mismatched destinations: one reset value, one more register
+MIG_LE_RESET = RegisterBlock('MIG', 'mig', 'little', 32, registers=(
+    reg('CTRL', 0x0, 32, Access.RW, 0x12345679, fields=(
+        Field('ID', 24, 8, Access.RO),
+        Field('CFG', 0, 24, Access.RW))),) + _MIG_LE_REGS[1:])
+MIG_LE_EXTRA = RegisterBlock('MIG', 'mig', 'little', 32,
+                             registers=_MIG_LE_REGS + (
+                                 reg('EXTRA', 0x18, 32, Access.RW, 0),))
+
+# The source's guest writes, (block, offset, size, value), in the byte
+# order of each block; MIG_EXPECT is the state they leave (descriptor
+# order), none of it a reset value.
+MIG_WRITES = (
+    ('mig', 0x0, 4, 0x00abcdef),            # CTRL: the RO ID stays 0x12
+    ('mig', 0x4, 4, 0x0f),                  # STAT: W1C clears 0x0f
+    ('mig', 0x8, 2, 0x5aa5),                # EVT: clear-on-read, unread
+    ('mig', 0xc, 1, 0xa5),                  # KEY: write-only
+    ('mig', 0x10, 8, 0x0123456789abcdef),   # BIG
+    ('migbe', 0x0, 4, 0xdeadbeef),
+    ('migbe', 0x4, 2, 0xa1b2),
+    ('migbe', 0x6, 1, 0xc3),
+    ('migbe2', 0x0, 4, 0xfeedface),
+    ('migbe2', 0x4, 2, 0x0bad),
+    ('migbe2', 0x6, 1, 0x3c),
+)
+MIG_RESET = {'mig': [0x12345678, 0xff, 0, 0x5a, 0x1122334455667788],
+             'migbe': [0x11223344, 0x5566, 0x77],
+             'migbe2': [0x11223344, 0x5566, 0x77]}
+MIG_EXPECT = {'mig': [0x12abcdef, 0xf0, 0x5aa5, 0xa5, 0x0123456789abcdef],
+              'migbe': [0xdeadbeef, 0xa1b2, 0xc3],
+              'migbe2': [0xfeedface, 0x0bad, 0x3c]}
+
+
+def mig_blocks(variant):
+    """The (device name, block) list of a migration machine, in order."""
+    blocks = {'source': (MIG_LE, MIG_BE, MIG_BE2),
+              'same': (MIG_LE, MIG_BE, MIG_BE2),
+              'reset': (MIG_LE_RESET, MIG_BE, MIG_BE2),
+              'extra': (MIG_LE_EXTRA, MIG_BE, MIG_BE2),
+              # one layout, two names, in the other realize order
+              'swap': (MIG_LE, MIG_BE2, MIG_BE)}[variant]
+    return [(b.peripheral, b) for b in blocks]
 
 
 def machine_ir(block):

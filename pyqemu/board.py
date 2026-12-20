@@ -1976,8 +1976,14 @@ class Machine:
         backing storage reset to each register's ``reset`` (masked to
         its width) by realize and every device reset; no Python runs on
         an access.  An access that lies inside no register reads 0 or
-        is ignored, logged as a guest error and counted (D3); the device
-        is not migratable yet (U261).
+        is ignored, logged as a guest error and counted (D3).  The
+        register state migrates with the machine (OC7-A, U261) behind a
+        descriptor check: a destination block that receives the state
+        of a source block with another descriptor (layout, masks, reset
+        values, size, endianness, names, or another realize order of
+        the blocks) refuses it.  The check is per incoming section: a
+        destination block that the stream has no state for (more blocks
+        than the source) is not detected and keeps its reset values.
 
         Checked before QEMU is called: the descriptor's own errors
         (`SchemaError`, `RegisterSchemaError`, `RegisterConflictError`,
@@ -2176,7 +2182,11 @@ class Machine:
         Start the VM and run the main loop until a shutdown request (the
         guest's, a signal's); return its exit status with the VM stopped
         (run state "shutdown").  Once per machine (Q7: interactive
-        control is a spawned machine's QMP).
+        control is a spawned machine's QMP).  A machine that waits for
+        an incoming migration (``-incoming defer``, given only through
+        the private ``_local`` extra arguments; U261 tests) is not
+        started: the migration resumes it or leaves it paused, and a VM
+        that is not running at the end keeps its run state.
         """
         self._check_callback()
         self._check_ready('run()')

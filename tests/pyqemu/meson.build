@@ -188,7 +188,9 @@ endforeach
 # descriptor and the pyqemu-regblock device through
 # Machine.add_register_block (reset, read/write, byte lanes, an
 # uncovered access warned, not faulted), compared with the Python model
-# RegisterDispatcher; one machine in a fresh child process.
+# RegisterDispatcher; one machine in a fresh child process.  U261: a QMP
+# migration roundtrip (source, matching destination, three mismatched
+# destinations), one child process each.
 foreach target, info : pyqemu_import_tests
   if target in pyqemu_highlevel_cpus
     test('pyqemu-regblock-' + target, python,
