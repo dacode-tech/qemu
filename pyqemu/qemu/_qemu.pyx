@@ -1301,6 +1301,43 @@ def sysbus_connect_irq(ObjectHandle dev not None, int n, ObjectHandle irq):
     sysbus.sysbus_connect_irq(s, n, <sysbus.qemu_irq>i)
 
 
+def qdev_connect_gpio_out_named(ObjectHandle dev not None, str name, int n,
+                                ObjectHandle irq):
+    """
+    Connect dev's output GPIO line n of the list name (None: the unnamed
+    list) to irq (None disconnects; U24).  IndexError if dev has no such
+    line: qdev_connect_gpio_out_named() would set a link property that
+    does not exist with error_abort.
+    """
+    _check_bql('qdev_connect_gpio_out_named()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef bytes bname
+    cdef const char *cname = NULL
+    cdef qdev.NamedGPIOList *ngl = d.gpios.lh_first
+    cdef qom.Object *i = NULL
+    if name is not None:
+        bname = name.encode()
+        cname = bname
+    # the walk of _gpio_in(), on the output count
+    while ngl != NULL:
+        if ((cname == NULL and ngl.name == NULL) or
+                (cname != NULL and ngl.name != NULL and
+                 strcmp(cname, ngl.name) == 0)):
+            break
+        ngl = ngl.node.le_next
+    if ngl == NULL or n < 0 or n >= ngl.num_out:
+        raise IndexError(f'{object_get_typename(dev)} has no output GPIO '
+                         f'{name or "(unnamed)"}[{n}]')
+    if irq is not None:
+        i = _get_typed(irq, TYPE_IRQ, 'irq')
+        if i.parent == NULL:
+            _check_machine('qdev_connect_gpio_out_named() of an IRQ '
+                           'without parent')
+        else:
+            _check_canonical_path(i, 'irq')
+    qdev.qdev_connect_gpio_out_named(d, cname, n, <qdev.qemu_irq>i)
+
+
 cdef sysbus.SysBusDevice *_get_mmio(ObjectHandle dev, int n,
                                     str what) except NULL:
     """
@@ -1491,7 +1528,9 @@ def sysbus_mmio_info(ObjectHandle dev not None, int n):
     is not), whether it is in any container ("contained") and that
     container's canonical QOM path ("container", None if it is in none
     or the container has no path), and whether a mapped alias shows it
-    ("aliased", mr->mapped_via_alias; U268).
+    ("aliased", mr->mapped_via_alias; U268), and the region's own
+    canonical QOM path ("path", None if it has none; U24), for
+    Region(m, path), e.g. the target of an alias.
     """
     _check_bql('sysbus_mmio_info()')
     cdef sysbus.SysBusDevice *s = _get_sysbus(dev)
@@ -1511,6 +1550,8 @@ def sysbus_mmio_info(ObjectHandle dev not None, int n):
         'container': (None if mr.container == NULL
                       else _region_path_or_none(mr.container)),
         'aliased': mr.mapped_via_alias != 0,
+        # the region's canonical QOM path, for Region(m, path) (U24)
+        'path': _region_path_or_none(mr),
     }
 
 
@@ -1639,6 +1680,47 @@ def clock_set_hz(ObjectHandle clk not None, unsigned int hz):
         raise ValueError('the clock has a source, which drives it')
     if clock.clock_set_hz(c, hz):
         clock.clock_propagate(c)
+
+
+def clock_set_mul_div(ObjectHandle clk not None, uint32_t multiplier,
+                      uint32_t divider):
+    """
+    Set the period multiplier and divider clk applies to its children
+    (clock_set_mul_div(): a child's period is clk's period * multiplier
+    / divider) and propagate the change; whether it changed.
+    ValueError for a zero divider, which QEMU asserts on (U24).
+    """
+    _check_bql('clock_set_mul_div()')
+    cdef clock.Clock *c = _get_clock(clk)
+    if divider == 0:
+        raise ValueError('the clock divider must not be 0')
+    changed = clock.clock_set_mul_div(c, multiplier, divider)
+    if changed:
+        # clock_set_mul_div() leaves the propagation to the caller; the
+        # children's period is clk's period * multiplier / divider, also
+        # for a clk that has a source (clock_propagate() recomputes the
+        # subtree from clk's own period, hw/core/clock.c)
+        clock.clock_propagate(c)
+    return changed
+
+
+def clock_set_source(ObjectHandle clk not None, ObjectHandle src not None):
+    """
+    Make src the source of clk (clock_set_source(); clk takes src's child
+    period, without callbacks).  ValueError if clk has a source already
+    (QEMU asserts) or src is clk or driven by it (a cycle; U24).
+    """
+    _check_bql('clock_set_source()')
+    cdef clock.Clock *c = _get_clock(clk)
+    cdef clock.Clock *s = _get_clock(src)
+    cdef clock.Clock *p = s
+    if clock.clock_has_source(c):
+        raise ValueError('the clock has a source already')
+    while p != NULL:
+        if p == c:
+            raise ValueError('the source is the clock or driven by it')
+        p = p.source
+    clock.clock_set_source(c, s)
 
 
 def _drain_call_rcu(bint _hold_gil=False):

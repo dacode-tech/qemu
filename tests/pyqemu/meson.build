@@ -224,6 +224,24 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+# A machine built from a Python machine IR (U24): pyqemu.construct's
+# alias resolution, overrides, validation pass and plan (pure Python),
+# and one machine lowered from the IR in a fresh child process (an ELF
+# firmware through the loader device, an SVD-backed register block with
+# unmodelled registers, a Python peripheral, clocks, IRQ/GPIO links and
+# the memory map), its guest run to a PSCI power-off.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-construct-' + target, python,
+         args: [files('test_construct.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach
 # The RTC policy (U48, D5): pyqemu.rtc.RTCPolicy, its validation before
 # launch, and the guest PL031 of spawned and local pyqemu-board machines
 # under the emulated (non-zero epoch offset, reset, restart, shared
@@ -387,6 +405,15 @@ test('pyqemu-catalogue', python,
 # otherwise.
 test('pyqemu-svd', python,
      args: [files('test_svd.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+
+# The pure-Python half of the IR construction test (U24): alias
+# resolution, overrides, the validation pass and the plan, without the
+# extension; the machine scenarios are skipped there (no --pkgdir) and
+# run in pyqemu-construct-<target> above.
+test('pyqemu-construct', python,
+     args: [files('test_construct.py')],
      suite: 'pyqemu',
      timeout: 60)
 

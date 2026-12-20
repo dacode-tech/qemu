@@ -183,13 +183,9 @@ class TestOverrideOps(unittest.TestCase):
             ('timer0', {'registers': None}),
             ('timer0', {}),
             ('timer0', 5),
-            ('timer0', {'props': {'f': 1.5}}),          # non-scalar prop
-            ('timer0', {'mmio': ('x',)}),
             ('timer0.registers.CTRL', {'name': 'X'}),   # identity
             ('timer0.registers.CTRL', {'offset': 4}),
             ('timer0.registers.CTRL', {'on_write': 'set'}),
-            ('timer0.registers.CTRL', {'reset': -1}),
-            ('timer0.registers.CTRL', {'access': 'bogus'}),
             ('timer0.CTRL.EN', {'name': 'X'}),
             ('timer0.CTRL.EN', {'lsb': 3}),
         ]
@@ -197,6 +193,54 @@ class TestOverrideOps(unittest.TestCase):
             with self.subTest(target=target, value=value), \
                     self.assertRaises(ir.OverrideError):
                 apply_overrides(self.m, (ov(target, 'merge', value),))
+        # qemu:D42: a bad value of an OC8 device, register or field
+        # key stays OverrideError (only the D38 targets are SchemaError)
+        bad_values = [
+            ('timer0', {'props': {'f': 1.5}}),          # non-scalar prop
+            ('timer0', {'mmio': ('x',)}),
+            ('timer0', {'clock_in': {'clk': 'sysclk'}}),
+            ('timer0', {'irq_out': (1,)}),
+            ('timer0.registers.CTRL', {'reset': -1}),
+            ('timer0.registers.CTRL', {'access': 'bogus'}),
+            ('timer0.registers.CTRL', {'fields': ('F',)}),
+            ('timer0.CTRL.EN', {'access': 3}),
+        ]
+        for target, value in bad_values:
+            with self.subTest(target=target, value=value), \
+                    self.assertRaises(ir.OverrideError):
+                apply_overrides(self.m, (ov(target, 'merge', value),))
+        # a D38 device wiring value stays SchemaError
+        for value in ({'clock_out': {'a': 1}}, {'clock_out': 'x'},
+                      {'bus': 3}, {'bus_address': -1}):
+            with self.subTest(value=value), \
+                    self.assertRaises(ir.SchemaError):
+                apply_overrides(self.m, (ov('timer0', 'merge', value),))
+
+    def test_hash_in_created_ids(self):
+        """qemu:D42: no created element id holds a '#' (addressable)."""
+        ctrl = reg(self.m, 'timer0', 'CTRL')
+        hook = Hook('h#1', 'construct', 'timer0', 'mod:fn', 'construct')
+        bad = [
+            ov('a#b', 'add', DeviceNode('a#b', impl='unimp')),
+            ov('timer0', 'replace', dataclasses.replace(
+                self.m.devices[0], id='t#0')),
+            ov('timer0.registers.X#', 'add', dataclasses.replace(
+                ctrl, name='X#', offset=0x70, fields=())),
+            ov('timer0.registers.CTRL', 'replace', dataclasses.replace(
+                ctrl, name='C#')),
+            ov('timer0.CTRL.F#', 'add', Field('F#', 20, 1, Access.RW)),
+            ov('timer0.CTRL', 'merge',
+               {'fields': (Field('G#', 21, 1, Access.RW),)}),
+            ov('timer0', 'add', hook),
+            ov('timer0.registers.Y', 'add', dataclasses.replace(
+                ctrl, name='Y', offset=0x74,
+                fields=(Field('Z#', 0, 1, Access.RW),))),
+        ]
+        for o in bad:
+            with self.subTest(target=o.target), \
+                    self.assertRaises(ir.SchemaError) as cm:
+                apply_overrides(self.m, (o,))
+            self.assertIn('"#"', str(cm.exception))
 
     def test_delete(self):
         res = apply_overrides(self.m, (
@@ -243,7 +287,7 @@ class TestOverrideOps(unittest.TestCase):
         r = Register('EXTRA', 0x34, 32, Access.RW, 0, 0xFFFFFFFF,
                      fields=(f,))
         dev = device('UART0', 'uart1', hooks=(
-            Hook('k', 'construct', 'uart1', 'm:f', 'merge'),))
+            Hook('k', 'construct', 'uart1', 'm:f', 'construct'),))
         res = apply_overrides(self.m, (
             ov('timer0.EXTRA', 'add', r),
             ov('timer0.EXTRA.HI', 'add', Field('HI', 31, 1, Access.RW)),
@@ -447,19 +491,20 @@ class TestHookDelete(unittest.TestCase):
         if dhooks is None:
             dhooks = (
                 Hook('d1', 'construct', 'timer0.registers.CTRL', 'm:f',
-                     'observe'),
+                     'construct'),
                 Hook('d2', 'runtime', 'timer0.CTRL.EN', 'm:f', 'after'),
-                Hook('d3', 'construct', 'timer0', 'm:f', 'merge'),
+                Hook('d3', 'construct', 'timer0', 'm:f', 'construct'),
                 Hook('d4', 'runtime', 'timer0.STATUS', 'm:f', 'observe'),
             )
         if mhooks is None:
             mhooks = (
-                Hook('m1', 'construct', 'timer0.CTRL', 'm:f', 'observe',
+                Hook('m1', 'construct', 'timer0.CTRL', 'm:f', 'construct',
                      provenance=OVR2),
-                Hook('m2', 'construct', 'timer0.CTRL.MODE', 'm:f', 'merge'),
-                Hook('m3', 'construct', 'uart0', 'm:f', 'merge'),
+                Hook('m2', 'construct', 'timer0.CTRL.MODE', 'm:f',
+                     'construct'),
+                Hook('m3', 'construct', 'uart0', 'm:f', 'construct'),
                 Hook('m4', 'construct', 'timer0.STATUS.BUSY', 'm:f',
-                     'observe'),
+                     'construct'),
             )
         return MachineIR('m', 'arm', devices=(
             device('TIMER0', 'timer0', hooks=dhooks),
@@ -506,7 +551,7 @@ class TestHookDelete(unittest.TestCase):
                 apply_overrides(m, (ov(t, 'delete'),))
             self.assertNotIn('ambiguous', str(cm.exception))
         # an IR that repeats a hook id in one owner: ambiguous
-        h = Hook('x', 'construct', 'timer0', 'm:f', 'merge')
+        h = Hook('x', 'construct', 'timer0', 'm:f', 'construct')
         for mh, dh, t in (((h, h), (), '#x'), ((), (h, h), 'timer0#x')):
             with self.subTest(t=t), \
                     self.assertRaises(ir.OverrideError) as cm:
@@ -564,7 +609,7 @@ class TestHookDelete(unittest.TestCase):
         validate_hooks(res.machine)
         # an ambiguous hook target is deleted when any reading is gone
         amb = Hook('a', 'construct', 'timer0.registers.CFG', 'm:f',
-                   'observe')
+                   'construct')
         res = apply_overrides(self.mk(mhooks=(amb,), dhooks=()),
                               (ov('timer0.CH[0].CFG', 'delete'),))
         self.assertEqual(res.machine.hooks, ())
@@ -579,7 +624,7 @@ class TestHookDelete(unittest.TestCase):
         # a hook on Y must not move to CL.Y when Y goes: a bare name
         # matches a clustered register once no exact one is left
         m = self.mk(mhooks=(Hook('y', 'construct', 'timer0.Y', 'm:f',
-                                 'observe'),), dhooks=())
+                                 'construct'),), dhooks=())
         blk = m.devices[0].registers
         y = Register('Y', 0x60, 32, Access.RW, 0, 0xFFFFFFFF)
         cly = Register('Y', 0x64, 32, Access.RW, 0, 0xFFFFFFFF,
@@ -626,7 +671,7 @@ class TestHookDelete(unittest.TestCase):
         validate_hooks(res.machine)
         # every hook the device owns goes with it and is recorded, even
         # one whose (invalid) target lies outside it
-        out = Hook('o', 'construct', 'uart0', 'm:f', 'merge')
+        out = Hook('o', 'construct', 'uart0', 'm:f', 'construct')
         res = apply_overrides(self.mk(mhooks=(), dhooks=(out,)),
                               (ov('timer0', 'delete'),))
         self.assertEqual([(e.path, e.cascade) for e in res.report.entries],
@@ -648,7 +693,7 @@ class TestHookDelete(unittest.TestCase):
                                  ('timer0.CTRL.EN', False),
                                  ('timer0#d2', False)])
         # a hook path and a selection path of one form stay apart
-        h = Hook('base', 'construct', 'uart0', 'm:f', 'merge')
+        h = Hook('base', 'construct', 'uart0', 'm:f', 'construct')
         mm = SourceMismatch('uart0', 'base', {'dts': 1, 'svd': 2})
         res = apply_overrides(self.mk(mhooks=(), dhooks=()), (
             ov('uart0', 'replace', SourceSelection('base', 'dts')),
@@ -825,7 +870,7 @@ class TestMachineTargets(unittest.TestCase):
         adds = (
             MemoryNode('ccm', 'ram', 0x1000_0000, 0x1_0000),
             ClockNode('lse', 'source', hz=32768),
-            BusNode('spi0', 'ssi', provider='timer0'),
+            BusNode('spi0', 'ssi', provider='timer0', local_name='ssi'),
             InterruptController('exti', 'uart0', 16, ('l0',)),
             IRQLink('u0', IRQRef('uart0', 0), IRQRef('timer0', 7, 'gpio')),
         )
@@ -962,6 +1007,13 @@ class TestMachineTargets(unittest.TestCase):
             ('irq_links.t0', 'merge', {'target': ('timer0', 0)}),
             ('timer0', 'merge', {'bus_address': -1}),
             ('timer0', 'merge', {'bus_address': 1 << 64}),
+            # qemu:D43: a 32-bit address, on a bus
+            ('timer0', 'merge', {'bus': 'i2c0', 'bus_address': 1 << 32}),
+            ('timer0', 'merge', {'bus_address': 0x50}),
+            ('timer0', 'merge', {'bus': 'sysbus', 'bus_address': 0x50}),
+            # a provided bus names the provider's child bus
+            ('buses.i2c0', 'merge', {'local_name': None}),
+            ('buses.i2c9', 'add', BusNode('i2c9', 'i2c', provider='uart0')),
             ('timer0', 'merge', {'bus': 5}),
             ('timer0', 'merge', {'clock_out': {'out': 1}}),
             ('timer0', 'merge', {'clock_out': 'out'}),
@@ -1008,7 +1060,8 @@ class TestMachineTargets(unittest.TestCase):
             ov('timer0', 'merge', {'bus': 'i2c1', 'bus_address': 0x50}),
             ov('memory.boot', 'merge', {'alias_of': 'ccm'}),
             ov('buses.i2c1', 'add', BusNode('i2c1', 'i2c',
-                                            provider='timer0')),
+                                            provider='timer0',
+                                            local_name='i2c')),
             ov('memory.ccm', 'add', MemoryNode('ccm', 'ram', 0, 0x1000)),
         ))
         self.assertEqual(res.machine.devices[0].bus, 'i2c1')
@@ -1021,7 +1074,8 @@ class TestMachineTargets(unittest.TestCase):
                   devices=(device('TIMER0', 'timer0'), dataclasses.replace(
                       device('UART0', 'uart0'), bus='ghost')))
         apply_overrides(m, (ov('clocks.sysclk', 'merge', {'hz': 1}),
-                            ov('timer0', 'merge', {'bus_address': 1}),
+                            ov('timer0', 'merge', {'bus': 'b',
+                                                   'bus_address': 1}),
                             ov('uart0', 'merge', {'props': {'a': 1}})))
         with self.assertRaises(ir.UnknownReferenceError):
             apply_overrides(m, (ov('uart0', 'merge', {'bus': 'ghost'}),))
@@ -1083,13 +1137,14 @@ class TestMachineTargets(unittest.TestCase):
                          bus_address=0x50)
         rep = dataclasses.replace(device('TIMER0', 'timer0'),
                                   clock_out={'o': 'p'}, bus='i2c0',
-                                  bus_address=(1 << 64) - 1)
+                                  bus_address=0xffff_ffff)
         # i2c1 is added after the device that names it
         res = apply_overrides(self.m, (
             ov('dev9', 'add', new),
             ov('timer0', 'replace', rep),
             ov('buses.i2c1', 'add', BusNode('i2c1', 'i2c',
-                                            provider='uart0')),
+                                            provider='uart0',
+                                            local_name='i2c')),
         ))
         devs = {d.id: d for d in res.machine.devices}
         self.assertEqual((devs['dev9'].bus, devs['dev9'].bus_address,
@@ -1099,7 +1154,7 @@ class TestMachineTargets(unittest.TestCase):
         self.assertEqual((devs['timer0'].bus, devs['timer0'].bus_address,
                           dict(devs['timer0'].clock_out),
                           devs['timer0'].provenance),
-                         ('i2c0', (1 << 64) - 1, {'o': 'p'}, OVR))
+                         ('i2c0', 0xffff_ffff, {'o': 'p'}, OVR))
         self.assertEqual([(e.op, e.kind, e.path) for e in
                           res.report.entries],
                          [('add', 'device', 'dev9'),
@@ -1147,7 +1202,7 @@ class TestMachineTargets(unittest.TestCase):
             regblock.descriptor(res.machine.devices[0])
 
     def test_mixed_with_device_overrides(self):
-        dh = Hook('d1', 'construct', 'timer0.CTRL', 'm:f', 'observe')
+        dh = Hook('d1', 'construct', 'timer0.CTRL', 'm:f', 'construct')
         m = wired(devices=(device('TIMER0', 'timer0', hooks=(dh,)),
                            device('UART0', 'uart0')))
         res = apply_overrides(m, (
@@ -1315,12 +1370,12 @@ class TestHookValidation(unittest.TestCase):
             Hook('r2', 'runtime', 'timer0.CTRL.EN', 'm.n:C.f', 'before',
                  {'k': 1, 'b': True, 's': 'x'}, OVR),
             Hook('r3', 'runtime', 'timer0.STATUS', 'm:f', 'observe'),
-            Hook('c1', 'construct', 'timer0', 'm:f', 'merge'),
+            Hook('c1', 'construct', 'timer0', 'm:f', 'construct'),
         )
         ch = (Hook('p1', 'runtime', 'counter0', 'b.c:Counter.write',
                    'replace'),)
         mh = (Hook('c2', 'construct', 'timer0.registers.STATUS', 'm:f',
-                   'observe'),)
+                   'construct'),)
         b = validate_hooks(self.mk(*hooks, mhooks=mh, chooks=ch))
         got = {x.hook.id: (x.owner, x.device, x.kind, x.path, x.register,
                            x.field, x.method) for x in b}
@@ -1352,7 +1407,15 @@ class TestHookValidation(unittest.TestCase):
             Hook('x', 'runtime', reg_t, 'm:f', 'replace', {'f': 1.5}),
             Hook('x', 'runtime', reg_t, 'm:f', 'replace', {'l': (1,)}),
             Hook('x', 'runtime', 'timer0', 'm:C.write', 'replace'),
-            Hook('', 'construct', 'timer0', 'm:f', 'replace'),
+            Hook('', 'construct', 'timer0', 'm:f', 'construct'),
+            # qemu:D43: one mode per phase
+            Hook('x', 'construct', 'timer0', 'm:f', 'before'),
+            Hook('x', 'construct', 'timer0', 'm:f', 'replace'),
+            Hook('x', 'construct', 'timer0', 'm:f', 'after'),
+            Hook('x', 'construct', 'timer0', 'm:f', 'observe'),
+            Hook('x', 'construct', 'timer0', 'm:f', 'merge'),
+            Hook('x', 'runtime', reg_t, 'm:f', 'construct'),
+            Hook('x', 'runtime', reg_t, 'm:f', 'merge'),
         ]
         for h in bad:
             with self.subTest(h=h), \
@@ -1377,7 +1440,8 @@ class TestHookValidation(unittest.TestCase):
                     self.assertRaises(ir.UnsupportedHookError):
                 validate_hooks(self.mk(r, impl=impl))
         # construct-phase hooks are not bound by impl
-        validate_hooks(self.mk(dataclasses.replace(r, phase='construct'),
+        validate_hooks(self.mk(dataclasses.replace(r, phase='construct',
+                                                   mode='construct'),
                                impl='python'))
         pb = [Hook('p', 'runtime', 'counter0', 'b.c:Counter.frob', 'after'),
               Hook('p', 'runtime', 'counter0', 'b.c:write', 'after'),
@@ -1407,11 +1471,11 @@ class TestHookValidation(unittest.TestCase):
             with self.subTest(t=t), \
                     self.assertRaises(ir.UnknownReferenceError):
                 validate_hooks(self.mk(Hook('x', 'construct', t, 'm:f',
-                                            'replace')))
+                                            'construct')))
         with self.assertRaises(ir.UnknownReferenceError):   # other device
             validate_hooks(self.mk(Hook('x', 'construct', 'counter0', 'm:f',
-                                        'replace')))
-        h = Hook('x', 'construct', 'timer0', 'm:f', 'replace')
+                                        'construct')))
+        h = Hook('x', 'construct', 'timer0', 'm:f', 'construct')
         with self.assertRaises(ir.DuplicateNameError):
             validate_hooks(self.mk(h, mhooks=(h,)))
         # an override target stays OverrideError
@@ -1641,7 +1705,7 @@ class TestDispatch(unittest.TestCase):
 
     def test_construct_and_unbound_hooks_not_dispatched(self):
         d = self.disp(self.hook('c', 'timer0.registers.CTRL', 'never',
-                                'replace', phase='construct'))
+                                'construct', phase='construct'))
         d.read(0, 4)
         d.write(0, 1, 4)
         self.assertEqual(self.calls.log, [])

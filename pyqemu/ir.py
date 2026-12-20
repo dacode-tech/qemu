@@ -498,13 +498,20 @@ class PythonImpl(_Frozen):
 
 @dataclass(frozen=True)
 class Hook(_Frozen):
-    """A construction-time or runtime hook (section 2.5, OC6-B)."""
+    """
+    A construction-time or runtime hook (section 2.5, OC6-B).
+
+    A ``phase="construct"`` hook has ``mode="construct"``: one call of
+    its callable during ``build(m)`` (``qemu:D43``;
+    `pyqemu.construct`).  A ``phase="runtime"`` hook has ``mode``
+    ``replace``, ``before``, ``after`` or ``observe``.
+    """
 
     id: str
     phase: Literal['construct', 'runtime']
     target: str
     callable: str
-    mode: Literal['replace', 'merge', 'before', 'after', 'observe']
+    mode: Literal['construct', 'replace', 'before', 'after', 'observe']
     config: Mapping[str, Scalar] = _map()
     provenance: Provenance | None = None
 

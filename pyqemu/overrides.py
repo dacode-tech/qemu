@@ -65,10 +65,13 @@ is no precedence.  A device's ``clock_out``, ``bus`` and
 ``#`` is reserved for hook paths: a machine-level element that an
 ``add``, ``replace`` or ``merge`` produces with a ``#`` in its ``id``
 is `SchemaError`, since no target could name it (every non-``add``
-target with a ``#`` is a hook path).  Documented limit: device ids are
-not checked for ``#`` here (as before U278); a device id with one is
-addable but cannot be targeted afterwards, which is the validation
-pass's (``qemu:U24``).
+target with a ``#`` is a hook path).  Since ``qemu:D42`` (every
+element addressable; ``qemu:U24``) the same holds for every other
+element an override creates: a device, register block, register
+(name or cluster path), field or hook that an ``add``, ``replace``
+or a register ``fields`` merge produces with a ``#`` in its id is
+`SchemaError`, and the validation pass of `pyqemu.construct` refuses
+such an id anywhere in the machine.
 
 - ``replace``: ``value`` is an element of the target's type
   (`DeviceNode`, `Register`, `Field` or the section's type).  It may
@@ -141,11 +144,14 @@ Validation (``qemu:D38`` option B).  A malformed override, an
 unresolved or ambiguous target, a wrong element type, an identity or
 non-allowlisted merge key, a duplicate add and a missing delete are
 `OverrideError`.  The OC8 device, register and field keys keep their
-U23 checks (a bad merge value is `OverrideError`) and nothing else of
-those elements is validated here: their cross references, overlaps and
-field ranges, and register blocks (`RegisterSchemaError`, raised by the
-SVD importer and `pyqemu.regblock.descriptor`), are the validation
-pass.  The D38 targets are validated when applied:
+U23 checks (a bad merge value is `OverrideError`, as ``qemu:D42``
+keeps it); a bad value of a ``qemu:D38`` target (below, including a
+device's ``clock_out``, ``bus`` and ``bus_address``) is `SchemaError`.
+Nothing else of those elements is validated here: their cross
+references, overlaps and field ranges, and register blocks
+(`RegisterSchemaError`, raised by the SVD importer and
+`pyqemu.regblock.descriptor`), are the validation pass.  The D38
+targets are validated when applied:
 
 - the value of every machine-level element an ``add``, ``replace`` or
   ``merge`` produces, and the ``clock_out``, ``bus`` and
@@ -158,12 +164,15 @@ pass.  The D38 targets are validated when applied:
   ``read_only``; a source clock's
   ``0 <= hz <= 2**32 - 1`` and no ``source``, a derived clock's
   ``source`` and no ``hz``, ``period_mul >= 0``, ``period_div > 0``; a
-  ``sysbus`` with no provider, any other bus with one, ``local_name``
-  None or a name; a controller's ``device`` id, ``num_lines > 0`` and
+  ``sysbus`` with no provider, any other bus with one and a
+  ``local_name`` (the provider's child bus name, as the validation
+  pass requires), a sysbus's ``local_name`` None or a name; a
+  controller's ``device`` id, ``num_lines > 0`` and
   ``line_names`` names; an IRQ link's `IRQRef`s (device id, line
   ``>= 0`` or a name, ``irq``/``gpio``); ``clock_out`` names to names,
-  ``bus`` a bus id or None, ``bus_address`` None or an unsigned 64-bit
-  int.  A violation is `SchemaError`, raised at once.
+  ``bus`` a bus id or None, ``bus_address`` None or an int in
+  ``0 .. 0xffff_ffff`` with a ``bus`` (``qemu:D43``).  A violation is
+  `SchemaError`, raised at once.
 - after the last override, the references of every such element that
   still exists (its last override's locator in ``at``): a memory
   ``container`` (a memory node), ``alias_of`` (a memory node or a
@@ -171,8 +180,9 @@ pass.  The D38 targets are validated when applied:
   ``provider``, a controller's ``device``, an IRQ link's source and
   target devices (device ids) and a device's ``bus`` (a bus).  An
   unresolved one is `UnknownReferenceError`; a ``container`` that is
-  not of kind ``container`` and a ``container`` or clock ``source``
-  cycle are `SchemaError`.  Checking after the last override makes the
+  not of kind ``container``, a ``container`` or clock ``source``
+  cycle and a device with a ``bus_address`` on a ``sysbus`` are
+  `SchemaError`.  Checking after the last override makes the
   check independent of override order (a bus may be added after the
   device that names it).  A touched element that still names an
   element a ``delete`` (or a rename) removed is therefore
@@ -183,9 +193,11 @@ pass.  The D38 targets are validated when applied:
   reported at its own override.  Only references from elements no
   override touched - including the dangling references a ``delete`` or
   rename leaves in such untouched elements - stay the validation
-  pass's (``qemu:U24``), as do line ranges against controllers and
-  device outputs, alignment (the board helpers check it), overlaps,
-  the meaning of a ``clock_out`` value and these alias rules (section
+  pass's (`pyqemu.construct.validate_machine`, ``qemu:U24``), as do
+  line ranges against controllers and device outputs, alignment,
+  overlaps, the bus kind's ``bus_address`` convention and range
+  (``qemu:D43``), the meaning of a ``clock_out`` value (``qemu:D42``: local
+  output name to QOM output clock name) and these alias rules (section
   2.2), which the code here accepts: an alias of itself, an
   ``alias_of`` cycle, and an alias that would contain its own
   container.
@@ -224,16 +236,19 @@ its resolved binding, or raises: a duplicate hook id is
 `DuplicateNameError`; a target that does not resolve (or a device hook
 that targets outside its device) is `UnknownReferenceError` (section
 2.7; an override's own target stays `OverrideError`); every other bad
-shape is `UnsupportedHookError` - unknown phase or mode, a callable
+shape is `UnsupportedHookError` - unknown phase or mode, a
+construct-phase hook whose mode is not ``construct`` or a runtime hook
+whose mode is (``qemu:D43``), a callable
 that is not ``module:function`` or ``module:Class.method``, a non-scalar
 ``config``, a bad ``provenance``, a machine-level runtime hook (machine
 hooks are construction-time only, section 2.1), a runtime hook on a
 device node that is not ``impl == "python"``, does not name a
 `Peripheral` method (``read``, ``write``, ``reset``, ``realize``,
-``unrealize``) of the device's ``python.class_ref`` class or uses
-``merge``, and a runtime register/field hook on a block whose device is
+``unrealize``) of the device's ``python.class_ref`` class, and a
+runtime register/field hook on a block whose device is
 not C (``qom`` or ``svd_stub``).  Construction hooks are validated but
-never run by this module (running them is ``build(m)``, U24).
+never run by this module (`pyqemu.construct` calls each once in
+``build(m)``).
 
 Register dispatch
 -----------------
@@ -299,7 +314,7 @@ before field hooks, and in declaration order within each:
 Register hooks see whole register values in ``ctx.value``, field hooks
 the field's bits shifted down.  A ``replace``/``after`` result must be
 an int (not a bool) in ``0 .. 2**width - 1`` of the register or field;
-it is never truncated.  ``merge`` is a construction mode only.
+it is never truncated.
 
 The callback boundary is the one of `pyqemu.peripheral`: a callback
 runs with the BQL and the GIL held on the thread making the access (in
@@ -352,7 +367,7 @@ __all__ = (
 
 _OPS = ('replace', 'merge', 'delete', 'add')
 _PHASES = ('construct', 'runtime')
-_MODES = ('replace', 'merge', 'before', 'after', 'observe')
+_MODES = ('construct', 'replace', 'before', 'after', 'observe')
 _RUNTIME_MODES = ('replace', 'before', 'after', 'observe')
 _METHODS = ('read', 'write', 'reset', 'realize', 'unrealize')
 _C_IMPLS = ('qom', 'svd_stub')
@@ -391,6 +406,7 @@ _SECTIONS = (
     ('irq_links', 'irq_link', IRQLink),
 )
 _UINT64 = (1 << 64) - 1
+_UINT32 = (1 << 32) - 1
 _CLOCK_HZ_MAX = (1 << 32) - 1   # pyqemu/board.py _CLOCK_HZ_MAX
 _CALLABLE = re.compile(r'[A-Za-z_]\w*(\.[A-Za-z_]\w*)*'
                        r':[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$')
@@ -723,6 +739,9 @@ def _check_element(kind: str, e: Any, at: str) -> None:
         else:
             _schema(_sid(e.provider), kind, i,
                     f'a {e.kind!r} bus needs a provider device id', at)
+            _schema(_sid(e.local_name), kind, i,
+                    f'a {e.kind!r} bus needs local_name, the provider\'s '
+                    'child bus name (the schema defines no default)', at)
         _schema(e.local_name is None or _sid(e.local_name), kind, i,
                 'local_name must be None or a name', at)
     elif kind == 'controller':
@@ -736,6 +755,46 @@ def _check_element(kind: str, e: Any, at: str) -> None:
         _check_irq_ref(e.target, 'target', i, at)
 
 
+def _element_ids(elem: Any) -> Any:
+    """
+    ``(what, id)`` of ``elem`` and of every element nested in it whose id
+    is part of an override target or hook path: a device, its hooks,
+    register block, registers (names and cluster path) and fields.
+    """
+    if isinstance(elem, DeviceNode):
+        yield 'device', elem.id
+        for h in elem.hooks:
+            yield from _element_ids(h)
+        if elem.registers is not None:
+            yield from _element_ids(elem.registers)
+    elif isinstance(elem, RegisterBlock):
+        yield 'register block', elem.id
+        for r in elem.registers:
+            yield from _element_ids(r)
+    elif isinstance(elem, Register):
+        yield 'register', elem.name
+        for c in elem.cluster_path:
+            yield 'cluster', c
+        for f in elem.fields:
+            yield from _element_ids(f)
+    elif isinstance(elem, Field):
+        yield 'field', elem.name
+    elif isinstance(elem, Hook):
+        yield 'hook', elem.id
+
+
+def _check_no_hash(elem: Any, at: str) -> None:
+    """
+    `SchemaError` when ``elem`` or an element nested in it has a ``#`` in
+    its id: ``#`` separates a hook path, so no target could name it
+    (``qemu:D42``: every element is addressable).
+    """
+    for what, ident in _element_ids(elem):
+        if isinstance(ident, str) and '#' in ident:
+            raise SchemaError(f'{what} {ident!r}: an id must not contain '
+                              '"#" (reserved for hook paths)', at=at)
+
+
 def _check_wiring(dev: DeviceNode, at: str) -> None:
     """A device's ``clock_out``, ``bus`` and ``bus_address``."""
     i = dev.id
@@ -744,9 +803,11 @@ def _check_wiring(dev: DeviceNode, at: str) -> None:
     _schema(dev.bus is None or _sid(dev.bus), 'device', i,
             'bus must be None or a bus id', at)
     _schema(dev.bus_address is None or (_is_int(dev.bus_address) and
-                                        0 <= dev.bus_address <= _UINT64),
-            'device', i, 'bus_address must be None or an unsigned 64-bit '
-            'int', at)
+                                        0 <= dev.bus_address <= _UINT32),
+            'device', i, 'bus_address must be None or an int in '
+            '[0, 0xffffffff]', at)
+    _schema(dev.bus_address is None or dev.bus is not None, 'device', i,
+            'bus_address needs a bus (the device\'s address on it)', at)
 
 
 def _chain(nodes: Mapping, start: Any, link: str, kind: str,
@@ -821,6 +882,9 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping) -> None:
         at = touched.get(('device', d.id))
         if at is not None and d.bus is not None:
             ref(d.bus in buses, 'device', d.id, 'bus', d.bus, at)
+            _schema(d.bus_address is None or buses[d.bus].kind != 'sysbus',
+                    'device', d.id, f'bus_address on the sysbus {d.bus!r}: '
+                    'a sysbus device is placed by its mmio mappings', at)
 
 
 def _merge_machine(kind: str, elem: Any, value: Any, at: str,
@@ -1074,6 +1138,7 @@ def _add(devices: list, machine_hooks: tuple, secs: Mapping, o: Override,
         if any(d.id == t for d in devices):
             raise OverrideError(f'device {t!r} already exists', at=at)
         new = _stamp(v, o.provenance)
+        _check_no_hash(new, at)
         _check_wiring(new, at)
         devices.append(new)
         return 'device', t, new
@@ -1089,6 +1154,7 @@ def _add(devices: list, machine_hooks: tuple, secs: Mapping, o: Override,
         if v.id in _all_hook_ids(machine_hooks, devices):
             raise OverrideError(f'hook {v.id!r} already exists', at=at)
         new = dataclasses.replace(v, provenance=o.provenance)
+        _check_no_hash(new, at)
         devices[locs[0].dev] = dataclasses.replace(dev,
                                                    hooks=dev.hooks + (new,))
         return 'hook', f'{dev.id}#{v.id}', new
@@ -1108,6 +1174,7 @@ def _add(devices: list, machine_hooks: tuple, secs: Mapping, o: Override,
         if any(_qname(r) == qn for r in regs):
             raise OverrideError(f'register {qn!r} already exists', at=at)
         new = _stamp(v, o.provenance)
+        _check_no_hash(new, at)
         regs.append(new)
         _set_regs(devices, i, regs)
         return 'register', f'{devices[i].id}.{_REGS}{qn}', new
@@ -1135,6 +1202,7 @@ def _add(devices: list, machine_hooks: tuple, secs: Mapping, o: Override,
         if any(f.name == v.name for f in reg.fields):
             raise OverrideError(f'field {v.name!r} already exists', at=at)
         new = dataclasses.replace(v, provenance=o.provenance)
+        _check_no_hash(new, at)
         regs[loc.reg] = dataclasses.replace(reg, fields=tuple(sorted(
             reg.fields + (new,), key=lambda f: f.lsb)))
         _set_regs(devices, loc.dev, regs)
@@ -1321,11 +1389,14 @@ def _apply_one(devices: list, machine_hooks: list, secs: Mapping,
                 raise OverrideError(f'replace renames to existing {kind} '
                                     f'{name!r}', at=at)
             result = dataclasses.replace(o.value, provenance=o.provenance)
+            _check_no_hash(result, at)
             if kind == 'device':
                 _check_wiring(result, at)
         else:
             result, keys = _merge(kind, prior, o.value, at, o.provenance)
             result = dataclasses.replace(result, provenance=o.provenance)
+            if 'fields' in keys:
+                _check_no_hash(result, at)
         if result is not None and o.op == 'replace':
             path = _renamed(devices, loc, result)
         if kind == 'device':
@@ -1479,6 +1550,13 @@ def _bind(devices: list, hook: Any, owner: DeviceNode | None) -> HookBinding:
         raise UnsupportedHookError(f'unknown hook phase {hook.phase!r}', at=at)
     if hook.mode not in _MODES:
         raise UnsupportedHookError(f'unknown hook mode {hook.mode!r}', at=at)
+    if (hook.phase == 'construct') != (hook.mode == 'construct'):
+        # qemu:D43: one construct(ctx) call per construction hook; the
+        # runtime modes are for runtime hooks only
+        raise UnsupportedHookError(
+            f'a {hook.phase} hook cannot have mode {hook.mode!r}: a '
+            'construct-phase hook has mode "construct", a runtime hook '
+            f'one of {_RUNTIME_MODES}', at=at)
     if not isinstance(hook.callable, str) or \
             not _CALLABLE.match(hook.callable):
         raise UnsupportedHookError(

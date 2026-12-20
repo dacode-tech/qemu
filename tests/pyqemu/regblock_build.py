@@ -299,7 +299,7 @@ HK_HOOKS = (
     Hook('re', 'runtime', 'hk.RE', _RB + 'hook_reenter', 'before'),
     Hook('evt_obs', 'runtime', 'hk.EVT', _RB + 'hook_log', 'observe'),
     # construction-time hooks are validated, never run at access
-    Hook('build', 'construct', 'hk', _RB + 'hook_log', 'merge'),
+    Hook('build', 'construct', 'hk', _RB + 'hook_log', 'construct'),
 )
 HK_NODE = DeviceNode('hk', impl='svd_stub', registers=HK_BLOCK,
                      hooks=HK_HOOKS)

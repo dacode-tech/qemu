@@ -1,0 +1,1145 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# A machine built from a Python machine IR (U24, folding U283 and U285):
+# pyqemu.construct's pure-Python half (alias resolution, overrides in
+# tuple order with the merge report, the validation pass of every
+# deferred rule, the construction plan, the signed qemu:D42 rules)
+# and the lowering through pyqemu.board inside the pyqemu-board
+# construction hook.  The machine scenario (construct_build.py) runs in
+# a fresh child process: a Cortex-A15 boots an ELF program that QEMU's
+# loader device puts in ROM (the reset PC is its entry), touches an
+# SVD-backed register block with unmodelled registers (REG-UNMODELLED
+# surfaced, not fatal), an all-unmodelled block (nregs == 0), a Python
+# peripheral whose start value a construction hook merged, a raw
+# firmware word, and powers off; the child checks the clocks (source,
+# derived period multiplier, a device output clock through clock_out),
+# the IRQ/GPIO wiring, the memory map (container, aliases of memory and
+# of a device region, a prioritized overlay, unimp) and the hooks.
+#
+# Machine.local() initializes QEMU in its process, once, so the machine
+# scenario runs in a child process that reports JSON and exits.  Run,
+# with the build tree's pyvenv (on an ASan/UBSan build, with the
+# environment of tests/pyqemu/meson.build):
+#
+#   <build>/pyvenv/bin/python3 tests/pyqemu/test_construct.py \
+#       --pkgdir <build>/pyqemu [--module qemu._qemu_arm]
+#
+# Without --pkgdir (or PYQEMU_PKGDIR) the machine scenario is skipped.
+
+import argparse
+import atexit
+import dataclasses
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+
+PKGDIR = os.environ.get('PYQEMU_PKGDIR')
+MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRCROOT = os.path.dirname(os.path.dirname(TESTS))
+WHEEL = os.path.join(SRCROOT, 'python', 'wheels',
+                     'qemu_qmp-0.0.6-py3-none-any.whl')
+for p in (WHEEL, os.path.join(SRCROOT, 'python'), SRCROOT, TESTS):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+sys.dont_write_bytecode = True
+
+# pylint: disable=wrong-import-position
+import construct_build as cb  # noqa: E402
+from pyqemu import construct  # noqa: E402
+from pyqemu.construct import (  # noqa: E402
+    ConstructionPlan, IRBuilder, prepare, resolve_aliases,
+    validate_machine,
+)
+from pyqemu.ir import (  # noqa: E402
+    AddressOverlapError, AliasEntry, AliasLookupError, ClockNode, ClockRef,
+    DeviceNode, DuplicateNameError, Field, FirmwareImage, Hook,
+    InterruptController, IRQInput, IRQLink, IRQOutput, IRQRef, MachineIR,
+    MemoryNode,
+    MMIOMapping, NormalizeError, Override, OverrideError, PropExpr,
+    PythonImpl, Register, RegisterBlock, RegisterConflictError,
+    RegisterSchemaError, SchemaError, UnknownReferenceError,
+    UnsupportedHookError, Access, BusNode, MMIOMapper,
+)
+
+SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
+                     'runtime error:')
+TMP = tempfile.mkdtemp(prefix='pyqemu-construct-')
+atexit.register(shutil.rmtree, TMP, True)
+CPU = DeviceNode('cpu0', role='cpu', impl='qom', qom_type=cb.CPU_TYPE)
+
+
+def _target():
+    return MODULE.split('_qemu_', 1)[-1]
+
+
+def _skip_reason():
+    if not PKGDIR:
+        return 'PYQEMU_PKGDIR (the <build>/pyqemu directory) is not set'
+    if _target() not in ('arm', 'aarch64'):
+        return 'the scenario uses an Arm CPU'
+    return None
+
+
+def ir():
+    """The integration machine, without overrides (already applied)."""
+    return prepare(cb.machine_ir(TMP)).machine
+
+
+def mod(m, section, i, **kw):
+    items = list(getattr(m, section))
+    items[i] = dataclasses.replace(items[i], **kw)
+    return dataclasses.replace(m, **{section: tuple(items)})
+
+
+def dev_index(m, dev_id):
+    return next(i for i, d in enumerate(m.devices) if d.id == dev_id)
+
+
+def mem_index(m, mem_id):
+    return next(i for i, n in enumerate(m.memory) if n.id == mem_id)
+
+
+def with_dev(m, dev_id, **kw):
+    return mod(m, 'devices', dev_index(m, dev_id), **kw)
+
+
+def with_mem(m, mem_id, **kw):
+    return mod(m, 'memory', mem_index(m, mem_id), **kw)
+
+
+def add(m, section, *items):
+    return dataclasses.replace(m, **{section: getattr(m, section) + items})
+
+
+def raises(exc, fn, *args, contains=None, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc as e:
+        if type(e) is not exc:
+            raise AssertionError(f'{type(e).__name__}, not '
+                                 f'{exc.__name__}: {e}') from e
+        if contains is not None and contains not in str(e):
+            raise AssertionError(f'{e!r} lacks {contains!r}') from e
+        return e
+    raise AssertionError(f'{exc.__name__} not raised')
+
+
+# --- Pure Python: the plan ---------------------------------------------------
+
+def test_plan():
+    plan = prepare(cb.machine_ir(TMP))
+    assert isinstance(plan, ConstructionPlan)
+    assert plan.machine.overrides == ()
+    # overrides applied in tuple order, reported (D38 machine target too)
+    assert [(e.path, e.kind) for e in plan.report.entries] == [
+        ('wdt.registers.CH[0].CFG', 'register'),
+        ('clocks.sysclk', 'clock')]
+    assert plan.machine.clocks[0].hz == cb.SYSCLK_HZ
+    assert plan.devices[0] == 'cpu0'
+    assert plan.devices.index('ssys') < plan.devices.index('uart0')
+    assert plan.clocks == ('sysclk', 'refclk')
+    assert plan.memory.index('ext') < plan.memory.index('scratch')
+    assert plan.aliases == ('sram_win', 'wdt_win')
+    assert plan.overlapping == {'memory.sram', 'memory.sram_hi'}
+    assert plan.machine_props == {'phandle-start': 0x100}
+    # U283, qemu:D42 (D3: warn, not fail): REG-UNMODELLED are warnings
+    codes = [(d.severity, d.code, d.at) for d in plan.diagnostics]
+    assert ('warning', 'REG-UNMODELLED', 'wdt.registers.CNT') in codes
+    assert ('warning', 'REG-UNMODELLED', 'ghost.registers.KEY') in codes
+    assert all(d.severity == 'warning' for d in plan.diagnostics)
+    assert plan.descriptors['ghost'].registers == ()      # nregs == 0
+    assert plan.descriptors['wdt'].size == 0x100
+    cfg = next(r for r in plan.descriptors['wdt'].registers
+               if r.name == 'CH[0].CFG')
+    assert cfg.reset == cb.CFG_RESET
+    # the plan is frozen
+    raises(dataclasses.FrozenInstanceError, setattr, plan, 'devices', ())
+    # IRBuilder prepares at once and gives the props= option
+    b = IRBuilder(cb.machine_ir(TMP), warn=None)
+    assert b.local_options() == {'props': {'phandle-start': 0x100}}
+    assert b.result is None
+
+
+def test_valid_machine_warnings():
+    m = ir()
+    diags = validate_machine(m)
+    assert diags == ()
+    # a declared irq_out with no link: a warning, not an error
+    m2 = dataclasses.replace(m, irq_links=m.irq_links[1:])
+    (d,) = validate_machine(m2)
+    assert (d.code, d.at) == ('IRQ-UNCONNECTED', 'devices.timer0')
+
+
+def test_ids_and_hash():
+    """qemu:D42: no '#' in any element id (addressable); QOM-safe names."""
+    m = ir()
+    blk = m.devices[dev_index(m, 'wdt')].registers
+    cases = [
+        with_dev(m, 'misc', id='mi#sc'),
+        with_mem(m, 'boot', id='bo#ot'),
+        mod(m, 'clocks', 0, id='sys#clk'),
+        mod(m, 'buses', 0, id='sys#bus'),
+        mod(m, 'controllers', 0, id='n#vic'),
+        mod(m, 'irq_links', 0, id='t#irq'),
+        with_dev(m, 'wdt', registers=dataclasses.replace(
+            blk, registers=blk.registers[:1] + (dataclasses.replace(
+                blk.registers[1], name='ST#ATUS'),) + blk.registers[2:])),
+        with_dev(m, 'wdt', registers=dataclasses.replace(
+            blk, registers=(dataclasses.replace(
+                blk.registers[0], fields=(Field('E#N', 0, 1, Access.RW),)),)
+            + blk.registers[1:])),
+        with_dev(m, 'wdt', registers=dataclasses.replace(blk, id='B#LK')),
+        with_dev(m, 'uart0', hooks=(Hook('h#1', 'construct', 'uart0',
+                                         'construct_build:uart_props',
+                                         'construct'),)),
+        dataclasses.replace(m, hooks=(Hook('m#1', 'construct', 'timer0',
+                                           'construct_build:x',
+                                           'construct'),)),
+    ]
+    for case in cases:
+        raises(SchemaError, validate_machine, case, contains='"#"')
+    raises(SchemaError, validate_machine, with_dev(m, 'misc', id='a/b'))
+    raises(SchemaError, validate_machine, dataclasses.replace(m, name='x y'))
+    raises(SchemaError, validate_machine,
+           dataclasses.replace(m, target='Arm'))
+    # qemu:D42: an anonymous IRQ link is refused in the normalized IR
+    raises(SchemaError, validate_machine, mod(m, 'irq_links', 0, id=None),
+           contains='qemu:D42')
+    # the overrides must be applied first
+    raises(SchemaError, validate_machine, cb.machine_ir(TMP))
+
+
+def test_duplicates():
+    m = ir()
+    raises(DuplicateNameError, validate_machine,
+           add(m, 'memory', MemoryNode('boot', 'ram', 0x7000_0000, 0x1000)))
+    raises(DuplicateNameError, validate_machine,
+           add(m, 'devices', DeviceNode('misc', impl='unimp', mmio=(
+               MMIOMapping(0, 0x7000_0000, 0x10),))))
+    raises(DuplicateNameError, validate_machine,
+           add(m, 'clocks', ClockNode('timer0', 'source', hz=1)))
+    raises(DuplicateNameError, validate_machine,
+           add(m, 'devices', DeviceNode('sram', impl='unimp', mmio=(
+               MMIOMapping(0, 0x7000_0000, 0x10),))))
+    raises(DuplicateNameError, validate_machine,
+           add(m, 'devices', DeviceNode('memory.boot', impl='unimp', mmio=(
+               MMIOMapping(0, 0x7000_0000, 0x10),))))
+    raises(DuplicateNameError, validate_machine,
+           add(m, 'devices', DeviceNode('firmware.0', impl='unimp', mmio=(
+               MMIOMapping(0, 0x7000_0000, 0x10),))))
+    raises(DuplicateNameError, validate_machine,
+           with_dev(m, 'timer0', mmio=(MMIOMapping(0, cb.TIMER),
+                                       MMIOMapping(0, 0x7000_0000))))
+    raises(DuplicateNameError, validate_machine,
+           with_dev(m, 'timer0', irq_out=(IRQOutput('irq', 0),
+                                          IRQOutput('irq', 1))))
+    blk = m.devices[dev_index(m, 'wdt')].registers
+    raises(DuplicateNameError, validate_machine, with_dev(
+        m, 'wdt', registers=dataclasses.replace(
+            blk, registers=blk.registers + (dataclasses.replace(
+                blk.registers[0], offset=0xf0),))))
+
+
+def test_memory_rules():
+    m = ir()
+    # 4 KiB RAM/ROM alignment (base is the offset in the container)
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'sram', base=0x2000_0800), contains='multiples')
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'scratch', size=0x800), contains='multiples')
+    # owner/kind rules
+    raises(SchemaError, validate_machine, with_mem(m, 'sram', owner='wdt'))
+    raises(SchemaError, validate_machine, with_mem(m, 'sram', kind='flash'))
+    raises(SchemaError, validate_machine, with_mem(m, 'sram', read_only=True))
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'sram_win', read_only=True))
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'sram', base=_U64, size=0x1000), contains='wraps')
+    # container: reference, kind, fit, cycle
+    raises(UnknownReferenceError, validate_machine,
+           with_mem(m, 'scratch', container='nope'))
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'scratch', container='sram'), contains="'ram' node")
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'scratch', base=0xf000, size=0x2000),
+           contains='does not fit')
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'ext', container='ext'), contains='cycle')
+    # aliases: self, cycle, window, own container, unresolved
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'sram_win', alias_of='sram_win'),
+           contains='an alias of itself')
+    m2 = add(m, 'memory', MemoryNode('a1', 'alias', 0x7000_0000, 0x1000,
+                                     alias_of='a2'),
+             MemoryNode('a2', 'alias', 0x7100_0000, 0x1000, alias_of='a1'))
+    raises(SchemaError, validate_machine, m2, contains='cycle')
+    raises(SchemaError, validate_machine,
+           with_mem(m, 'sram_win', alias_offset=0xf800),
+           contains='outside')
+    m3 = add(m, 'memory', MemoryNode('loop', 'alias', 0x2000, 0x1000,
+                                     alias_of='ext', container='ext'))
+    raises(SchemaError, validate_machine, m3, contains='recurse')
+    raises(UnknownReferenceError, validate_machine,
+           with_mem(m, 'sram_win', alias_of='nope'))
+    # a dangling reference a delete left in an untouched element (U285)
+    res = prepare(cb.machine_ir(TMP), check_classes=False)
+    gone = dataclasses.replace(res.machine, devices=tuple(
+        d for d in res.machine.devices if d.id != 'wdt'))
+    raises(UnknownReferenceError, validate_machine, gone,
+           contains='wdt')
+    # the window on a device region
+    raises(SchemaError, validate_machine,
+           with_dev(with_mem(m, 'wdt_win', size=0x200), 'wdt',
+                    mmio=(MMIOMapping(0, cb.WDT, 0x100),)),
+           contains='outside the device region')
+
+
+_U64 = (1 << 64) - 1
+
+
+def test_overlaps():
+    m = ir()
+    # equal priority: an error; distinct: allowed and recorded
+    raises(AddressOverlapError, validate_machine,
+           with_mem(m, 'sram_hi', priority=0))
+    raises(AddressOverlapError, validate_machine,
+           with_dev(m, 'misc', mmio=(MMIOMapping(0, cb.UART, 0x1000),)))
+    raises(AddressOverlapError, validate_machine,
+           add(m, 'memory', MemoryNode('s2', 'container', 0x1800, 0x1000,
+                                       container='ext')))
+    ok = with_dev(m, 'misc', mmio=(MMIOMapping(0, cb.UART, 0x1000,
+                                               priority=-1000),))
+    assert validate_machine(ok) == ()
+    # a register block's size, known from its descriptor only, counts
+    blocked = add(m, 'memory', MemoryNode('under', 'ram', cb.WDT, 0x1000))
+    validate_machine(blocked)       # the wdt mapping has no size in the IR
+    raises(AddressOverlapError, prepare, blocked)
+
+
+def test_clock_rules():
+    m = ir()
+    raises(SchemaError, validate_machine, mod(m, 'clocks', 0, hz=1 << 32))
+    raises(SchemaError, validate_machine, mod(m, 'clocks', 0, hz=None))
+    raises(SchemaError, validate_machine, mod(m, 'clocks', 1, period_div=0))
+    raises(SchemaError, validate_machine, mod(m, 'clocks', 1, period_mul=-1))
+    raises(SchemaError, validate_machine, mod(m, 'clocks', 1, hz=5))
+    raises(UnknownReferenceError, validate_machine,
+           mod(m, 'clocks', 1, source='nope'))
+    m2 = add(mod(m, 'clocks', 1, source='c2'), 'clocks',
+             ClockNode('c2', 'derived', source='refclk'))
+    raises(SchemaError, validate_machine, m2, contains='cycle')
+    # clock_in references (U285): a clock, or a device and its output
+    raises(UnknownReferenceError, validate_machine,
+           with_dev(m, 'timer0', clock_in={'pclk': ClockRef(clock='nope')}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'timer0', clock_in={'pclk': ClockRef(
+               clock='refclk', device='ssys')}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'timer0', clock_in={'pclk': ClockRef(device='ssys')}))
+    raises(UnknownReferenceError, validate_machine,
+           with_dev(m, 'timer0', clock_in={'pclk': ClockRef(
+               device='nope', output='x')}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'timer0', clock_in={'pclk': ClockRef(
+               device='wdt', output='x')}), contains='no output clock')
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'ssys', clock_out={'sys': ''}))
+    # a disabled device is not built: a reference to it is dangling
+    raises(UnknownReferenceError, validate_machine,
+           with_dev(m, 'ssys', enabled=False))
+
+
+def test_device_rules():
+    m = ir()
+    raises(SchemaError, validate_machine, with_dev(m, 'timer0', impl=None),
+           contains='alias table')
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'timer0', qom_type=None))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'misc', qom_type='x'))
+    raises(SchemaError, validate_machine,
+           add(m, 'devices', dataclasses.replace(CPU, id='cpu1')),
+           contains='supports 1')
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'timer0', props={'x': 1.5}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'misc', props={'size': 1}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'misc', mmio=(MMIOMapping(0, cb.MISC),)))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'wdt', mmio=(MMIOMapping(1, cb.WDT),)))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'wdt', registers=dataclasses.replace(
+               m.devices[dev_index(m, 'wdt')].registers, peripheral='x')))
+    raises(UnknownReferenceError, validate_machine,
+           with_dev(m, 'uart0', bus='nope'))
+    raises(SchemaError, validate_machine,
+           add(with_dev(m, 'misc', bus='i2c'), 'buses',
+               BusNode('i2c', 'i2c-bus', provider='uart0',
+                       local_name='i2c')), contains='sysbus device')
+    raises(UnknownReferenceError, validate_machine,
+           add(m, 'buses', BusNode('i2c', 'i2c-bus', provider='nope')))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'cpu0', mmio=(MMIOMapping(0, 0x7000_0000),)))
+    # a provided bus names its local_name: no invented default
+    raises(SchemaError, validate_machine,
+           add(m, 'buses', BusNode('i2c', 'i2c-bus', provider='uart0')),
+           contains='local_name')
+    validate_machine(add(m, 'buses', BusNode('i2c', 'i2c-bus',
+                                             provider='uart0',
+                                             local_name='i2c')))
+    # a Python peripheral: no irq_out (U230 B), no clocks
+    raises(UnsupportedHookError, validate_machine,
+           with_dev(m, 'counter0', irq_out=(IRQOutput('irq', 0),)))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'counter0', clock_in={'c': ClockRef(clock='sysclk')}))
+    # mmio.container references (U285)
+    raises(UnknownReferenceError, validate_machine,
+           with_dev(m, 'misc', mmio=(MMIOMapping(0, 0, 0x10,
+                                                 container='nope'),)))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'misc', mmio=(MMIOMapping(0, 0, 0x10,
+                                                 container='sram'),)))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'misc', mmio=(MMIOMapping(0, 0xfff8, 0x10,
+                                                 container='ext'),)))
+
+
+def test_bus_address():
+    """qemu:D43: bus_address validated against the bus kind's property."""
+    m = prepare(cb.bus_address_ir()).machine
+    validate_machine(m)
+    i2c = 'rtc'
+
+    def bad(contains, **kw):
+        raises(SchemaError, validate_machine, with_dev(m, i2c, **kw),
+               contains=contains)
+    # an int in [0, 0xffffffff], not a bool
+    bad('[0, 0xffffffff]', bus_address=-1)
+    bad('[0, 0xffffffff]', bus_address=1 << 32)
+    bad('[0, 0xffffffff]', bus_address=True)
+    bad('[0, 0xffffffff]', bus_address='0x68')
+    # within the property's range (uint8)
+    bad('out of range', bus_address=0x100)
+    validate_machine(with_dev(m, i2c, bus_address=0xff))
+    validate_machine(with_dev(m, i2c, bus_address=0))
+    # needs a bus, and not a sysbus
+    bad('needs a bus', bus=None)
+    sysbus = add(m, 'buses', BusNode('sb', 'sysbus'))
+    raises(SchemaError, validate_machine, with_dev(sysbus, i2c, bus='sb'),
+           contains='sysbus')
+    # a bus kind without a convention
+    usb = add(m, 'buses', BusNode('u', 'usb-bus', provider='i2c_ctl',
+                                  local_name='usb'))
+    raises(SchemaError, validate_machine, with_dev(usb, i2c, bus='u'),
+           contains='no bus_address convention')
+    # the property set twice
+    bad('both set', props={'address': 0x50})
+    validate_machine(with_dev(m, i2c, props={'other': 1}))
+    # every spelling of the table
+    for kind in ('i2c', 'i2c-bus', 'ssi', 'SSI', 'spi'):
+        validate_machine(mod(m, 'buses', 0, kind=kind))
+    assert construct._BUS_ADDRESS['i2c-bus'] == ('address', 0xff)
+    assert construct._BUS_ADDRESS['SSI'] == ('cs', 0xff)
+    # a CPU has no bus; python/svd_stub/unimp nodes only sit on a sysbus
+    base = ir()
+    raises(SchemaError, validate_machine,
+           with_dev(base, 'cpu0', bus_address=1), contains='bus')
+    raises(SchemaError, validate_machine,
+           with_dev(base, 'counter0', bus_address=1), contains='needs a bus')
+    raises(SchemaError, validate_machine,
+           with_dev(base, 'uart0', bus_address=0x50), contains='sysbus')
+
+
+class _FakeDevice:
+    """Stands for pyqemu.board.Device in the pure-Python hook tests."""
+
+    def __init__(self, realized=False, path=None):
+        self.realized = realized
+        self.path = path
+
+
+def test_construct_result():
+    """qemu:D43: what a construct(ctx) return does, without QEMU."""
+    plan = prepare(cb.machine_ir(TMP))
+    nodes = {d.id: d for d in plan.machine.devices}
+    binding = {b.hook.id: b for b in plan.hooks}
+    res = construct._construct_result
+    b = binding['uart_props']
+    uart, counter = nodes['uart0'], nodes['counter0']
+    # None: unchanged
+    assert res(uart, None, None, b, None, _FakeDevice) == (uart, None)
+    # a mapping updates props (qom) or python.init (python)
+    n, d = res(uart, None, {'migrate-clk': True, 'x': 'y'}, b, None,
+               _FakeDevice)
+    assert d is None and dict(n.props) == {'migrate-clk': True, 'x': 'y'}
+    n, _ = res(counter, None, {'start': 9, 'more': None}, b, None,
+               _FakeDevice)
+    assert dict(n.python.init) == {'start': 9, 'more': None}
+    assert dict(n.props) == {}
+    raises(SchemaError, res, uart, None, {'x': None}, b, None, _FakeDevice)
+    raises(SchemaError, res, uart, None, {'x': 1.5}, b, None, _FakeDevice)
+    raises(SchemaError, res, uart, None, {'': 1}, b, None, _FakeDevice)
+    # a mapping may not set the bus_address property as well
+    ba = prepare(cb.bus_address_ir())
+    rtc = next(d for d in ba.machine.devices if d.id == 'rtc')
+    raises(SchemaError, res, rtc, None, {'address': 1}, b,
+           ba.machine.buses[0], _FakeDevice, contains='both set')
+    # a constructed device: qom only, unattached, once
+    dev = _FakeDevice()
+    assert res(uart, None, dev, b, None, _FakeDevice) == (uart, dev)
+    raises(SchemaError, res, counter, None, dev, b, None, _FakeDevice,
+           contains='only a qom node')
+    raises(SchemaError, res, uart, None, _FakeDevice(realized=True), b,
+           None, _FakeDevice, contains='unrealized')
+    raises(SchemaError, res, uart, None, _FakeDevice(path='/machine/x'), b,
+           None, _FakeDevice, contains='unparented')
+    # after a constructed device: None is fine, a mapping or another
+    # device is not
+    assert res(uart, dev, None, b, None, _FakeDevice) == (uart, dev)
+    raises(SchemaError, res, uart, dev, {'x': 1}, b, None, _FakeDevice,
+           contains='after a hook constructed')
+    raises(SchemaError, res, uart, dev, _FakeDevice(), b, None, _FakeDevice,
+           contains='already')
+    # anything else
+    for bad in (1, 'dev', ['x'], True):
+        raises(SchemaError, res, uart, None, bad, b, None, _FakeDevice,
+               contains='None, a mapping or')
+
+
+def test_register_rules():
+    m = ir()
+    blk = m.devices[dev_index(m, 'wdt')].registers
+    r0 = blk.registers[0]
+
+    def regs(*rs):
+        return with_dev(m, 'wdt', registers=dataclasses.replace(
+            blk, registers=rs + blk.registers[1:]))
+    raises(RegisterSchemaError, validate_machine,
+           regs(dataclasses.replace(r0, width=12)))
+    raises(RegisterSchemaError, validate_machine,
+           regs(dataclasses.replace(r0, reset=1 << 32)))
+    raises(RegisterSchemaError, validate_machine,
+           regs(dataclasses.replace(r0, fields=(Field('X', 30, 4,
+                                                      Access.RW),))))
+    raises(RegisterConflictError, validate_machine,
+           regs(dataclasses.replace(r0, fields=(
+               Field('X', 0, 4, Access.RW), Field('Y', 2, 4, Access.RW)))))
+    raises(RegisterConflictError, validate_machine,
+           regs(r0, dataclasses.replace(r0, name='OVER', offset=0x2)))
+    raises(NormalizeError, validate_machine,
+           regs(dataclasses.replace(r0, dim=2, dim_increment=4)))
+    raises(NormalizeError, validate_machine,
+           regs(dataclasses.replace(r0, derived_from='X')))
+    # an unmapped block with absolute address blocks: the origin is
+    # never guessed
+    unmapped = with_dev(with_mem(m, 'wdt_win', alias_of='sram'), 'wdt',
+                        mmio=())
+    raises(RegisterSchemaError, prepare, unmapped, contains='origin')
+
+
+def test_irq_rules():
+    m = ir()
+
+    def link(i, **kw):
+        return mod(m, 'irq_links', i, **kw)
+    raises(UnknownReferenceError, validate_machine,
+           link(0, source=IRQRef('nope', 0)))
+    raises(UnknownReferenceError, validate_machine,
+           link(0, source=IRQRef('timer0', 'nope')))
+    raises(UnknownReferenceError, validate_machine,
+           link(0, target=IRQRef('intc', 'nope')))
+    # line ranges against the controller and the declared outputs
+    raises(SchemaError, validate_machine, link(1, target=IRQRef('intc', 2)),
+           contains="controller's 2 lines")
+    raises(SchemaError, validate_machine, link(1, source=IRQRef('uart0', 3)),
+           contains='declared source lines')
+    raises(SchemaError, validate_machine,
+           link(0, source=IRQRef('timer0', -1)))
+    raises(SchemaError, validate_machine,
+           link(0, source=IRQRef('timer0', 0, kind='wire')))
+    # kinds of device
+    raises(UnsupportedHookError, validate_machine,
+           link(0, source=IRQRef('counter0', 0)))
+    raises(SchemaError, validate_machine, link(0, source=IRQRef('wdt', 0)))
+    raises(SchemaError, validate_machine, link(0, target=IRQRef('misc', 0)))
+    raises(SchemaError, validate_machine, link(0, source=IRQRef('cpu0', 0)))
+    # one input per output line
+    raises(SchemaError, validate_machine,
+           add(m, 'irq_links', IRQLink('again', IRQRef('uart0', 0),
+                                       IRQRef('intc', 0))),
+           contains='splitter')
+    # a GPIO line by NAME[N] is accepted
+    md = with_dev(with_dev(m, 'ssys', irq_out=(IRQOutput('x', 'x[0]'),)),
+                  'cpu0', irq_in=(IRQInput('irq', 0), IRQInput('y', 'y[1]')))
+    ok = add(md, 'irq_links', IRQLink('g', IRQRef('ssys', 'x[0]', 'gpio'),
+                                     IRQRef('cpu0', 'y[1]', 'gpio')))
+    validate_machine(ok)
+    raises(UnknownReferenceError, validate_machine,
+           add(md, 'irq_links', IRQLink('g', IRQRef('ssys', 'z[0]', 'gpio'),
+                                        IRQRef('cpu0', 'y'))))
+    # U285 line ranges: an undeclared numbered line is out of range
+    for bad in (link(0, source=IRQRef('timer0', 1)),
+                link(2, target=IRQRef('cpu0', 1)),
+                link(2, source=IRQRef('intc', 1, kind='gpio')),
+                link(1, target=IRQRef('ssys', 0)),
+                link(1, source=IRQRef('ssys', 0))):
+        raises(SchemaError, validate_machine, bad, contains='out of range')
+    # controller rules
+    raises(UnknownReferenceError, validate_machine,
+           mod(m, 'controllers', 0, device='nope'))
+    raises(SchemaError, validate_machine,
+           mod(m, 'controllers', 0, num_lines=0))
+    raises(SchemaError, validate_machine,
+           mod(m, 'controllers', 0, line_names=('a', 'a')))
+
+
+def test_firmware_rules():
+    m = ir()
+    elf, raw = m.firmware
+
+    def fw(*f):
+        return dataclasses.replace(m, firmware=f)
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(elf, path='/nonexistent/x.elf')))
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(elf, load_address=0x100)))
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(raw, load_address=None)))
+    raises(SchemaError, validate_machine, fw(FirmwareImage(
+        raw.path, 'elf', cb.PROV)), contains='not an ELF')
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(raw, load_address=0x7000_0000)),
+           contains='RAM or ROM')
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(raw, load_address=0x1000_0000 - 2)))
+    raises(UnknownReferenceError, validate_machine,
+           fw(dataclasses.replace(elf, cpu='nope')))
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(elf, cpu='timer0')))
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(raw, load_address=0, cpu='cpu0')))
+    raises(SchemaError, validate_machine, fw(dataclasses.replace(
+        raw, format='bin')))
+    # raw through an alias of RAM is accepted
+    validate_machine(fw(dataclasses.replace(raw, load_address=0x3000_0000)))
+    # an ELF of another class/machine than the target runs
+    x86 = os.path.join(TMP, 'x86.elf')
+    with open(x86, 'wb') as fh:
+        fh.write(b'\x7fELF\x02\x01\x01' + bytes(11) +
+                 (62).to_bytes(2, 'little') + bytes(44))
+    raises(SchemaError, validate_machine, fw(dataclasses.replace(
+        elf, path=x86)), contains='does not run on')
+    a64 = os.path.join(TMP, 'a64-class1.elf')   # EM_AARCH64, ELFCLASS32
+    with open(a64, 'wb') as fh:
+        fh.write(b'\x7fELF\x01\x01\x01' + bytes(11) +
+                 (183).to_bytes(2, 'little') + bytes(32))
+    raises(SchemaError, validate_machine, fw(dataclasses.replace(
+        elf, path=a64)), contains='does not run on')
+    # a target with no known ELF class/machine
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        m, target='sparc', firmware=(elf,)), contains='no ELF class')
+    # machine props: D27 names and types only
+    raises(SchemaError, validate_machine,
+           dataclasses.replace(m, props={'kernel': 'x'}))
+    raises(SchemaError, validate_machine,
+           dataclasses.replace(m, props={'mem-merge': 1}))
+
+
+def test_overrides_split():
+    """qemu:D42: OverrideError for target/op/allowlist and OC8 values."""
+    base = cb.machine_ir(TMP)
+    prov = cb.OVR
+
+    def ov(*o):
+        return dataclasses.replace(base, overrides=base.overrides + o)
+    raises(OverrideError, prepare, ov(Override('nope', 'merge', {'x': 1},
+                                               'r', prov)))
+    raises(OverrideError, prepare, ov(Override('timer0', 'merge',
+                                               {'impl': 'unimp'}, 'r', prov)))
+    raises(OverrideError, prepare, ov(Override('timer0', 'frob', None, 'r',
+                                               prov)))
+    # an OC8 key's bad value stays OverrideError (qemu:D42)
+    raises(OverrideError, prepare, ov(Override('timer0', 'merge',
+                                               {'props': {'x': 1.5}}, 'r',
+                                               prov)))
+    raises(OverrideError, prepare, ov(Override('wdt.CTRL', 'merge',
+                                               {'reset': -1}, 'r', prov)))
+    # a D38 target's bad value is SchemaError, a device clock_out too
+    raises(SchemaError, prepare, ov(Override('ssys', 'merge',
+                                             {'clock_out': {'a': 1}}, 'r',
+                                             prov)))
+    raises(SchemaError, prepare, ov(Override('clocks.refclk', 'merge',
+                                             {'period_div': 0}, 'r', prov)))
+    # an anonymous link is not addable (OverrideError, qemu:D42)
+    raises(OverrideError, prepare, ov(Override(
+        'irq_links.x', 'add', IRQLink(None, IRQRef('uart0', 1),
+                                      IRQRef('intc', 1)), 'r', prov)))
+    # an override that leaves a valid IR is applied before validation,
+    # one that breaks a rule of the validation pass fails there
+    raises(AddressOverlapError, prepare, ov(Override(
+        'memory.sram_hi', 'merge', {'priority': 0}, 'r', prov)))
+    raises(SchemaError, prepare, ov(Override(
+        'memory.sram', 'merge', {'base': 0x2000_0800}, 'r', prov)),
+        contains='multiples')
+    # delete leaves a dangling untouched reference: the validation pass
+    raises(UnknownReferenceError, prepare, ov(Override(
+        'ssys', 'delete', None, 'r', prov)), contains='ssys')
+    # a device id with '#' through an override add (qemu:D42)
+    raises(SchemaError, prepare, ov(Override(
+        'x#y', 'add', DeviceNode('x#y', impl='unimp'), 'r', prov)))
+    # the clock_out map (qemu:D42) changed by a D38 device merge
+    plan = prepare(ov(Override('ssys', 'merge',
+                               {'clock_out': {'core': 'SYSCLK'}}, 'r', prov),
+                      Override('uart0', 'merge', {'clock_in': {
+                          'clk': ClockRef(device='ssys', output='core')}},
+                          'r', prov)))
+    assert dict(plan.machine.devices[dev_index(plan.machine,
+                                               'ssys')].clock_out) == {
+        'sys': 'SYSCLK', 'core': 'SYSCLK'}
+
+
+def test_hook_rules():
+    m = ir()
+    # a runtime register hook on a QOM device has no C surface
+    bad = with_dev(m, 'timer0', registers=RegisterBlock(
+        'T', 'timer0', 'little', 32, registers=(
+            Register('R', 0, 32, Access.RW, 0, 0xffffffff),)), hooks=(
+        Hook('rt', 'runtime', 'timer0.R', 'construct_build:x', 'observe'),))
+    raises(UnsupportedHookError, prepare, bad)
+    # qemu:D43: a construction hook has mode "construct"; the old
+    # construct-phase modes are refused, as is "construct" at runtime
+    for mode in ('before', 'merge', 'replace', 'after', 'observe'):
+        raises(UnsupportedHookError, prepare, with_dev(m, 'uart0', hooks=(
+            Hook('old', 'construct', 'uart0', 'construct_build:uart_props',
+                 mode),)))
+    raises(UnsupportedHookError, prepare, with_dev(m, 'counter0', hooks=(
+        Hook('rc', 'runtime', 'counter0', 'construct_build:Counter.read',
+             'construct'),)))
+    # a construction hook targets a qom or python device, not the CPU
+    raises(UnsupportedHookError, prepare, with_dev(m, 'misc', hooks=(
+        Hook('mg', 'construct', 'misc', 'construct_build:pick_start',
+             'construct'),)), contains='only a qom or python')
+    raises(UnsupportedHookError, prepare, with_dev(m, 'wdt', hooks=(
+        Hook('sv', 'construct', 'wdt', 'construct_build:x',
+             'construct'),)), contains='only a qom or python')
+    raises(UnsupportedHookError, prepare, with_dev(m, 'cpu0', hooks=(
+        Hook('rp', 'construct', 'cpu0', 'construct_build:x', 'construct'),)))
+    raises(UnsupportedHookError, prepare, with_dev(m, 'wdt', hooks=(
+        Hook('rg', 'construct', 'wdt.CTRL', 'construct_build:x',
+             'construct'),)), contains='targets a register')
+    # several on one device: all bound, in plan order
+    plan = prepare(cb.machine_ir(TMP))
+    assert [b.hook.id for b in plan.hooks if b.device == 'spare'] == [
+        'spare_build', 'spare_seen']
+    # a machine runtime hook (validate_hooks)
+    raises(UnsupportedHookError, prepare, dataclasses.replace(m, hooks=(
+        Hook('rt', 'runtime', 'timer0', 'construct_build:x', 'observe'),)))
+    # Python class regions against mmio
+    raises(SchemaError, prepare, with_dev(m, 'counter0', mmio=(
+        MMIOMapping(0, cb.COUNTER, 0x20),)))
+    raises(SchemaError, prepare, with_dev(m, 'counter0', mmio=(
+        MMIOMapping(1, cb.COUNTER),)))
+    raises(UnknownReferenceError, prepare, with_dev(
+        m, 'counter0', python=PythonImpl('construct_build:Nope'), hooks=()))
+    raises(SchemaError, prepare, with_dev(
+        m, 'counter0', python=PythonImpl('construct_build:Hook'), hooks=()))
+
+
+def test_aliases():
+    m = ir()
+    node = DeviceNode('t2', compatible=('acme,timer', 'arm,cmsdk-timer'),
+                      clock_in={'pclk': ClockRef(clock='refclk')},
+                      mmio=(MMIOMapping(0, 0x4002_0000),))
+    table = {'arm,cmsdk-timer': AliasEntry(
+        'arm,cmsdk-timer', 'qom', qom_type='cmsdk-apb-timer',
+        props={'x': PropExpr(source='dts:x')},
+        mmio=(MMIOMapper(0),))}
+    out, diags = resolve_aliases(add(m, 'devices', node), table)
+    t2 = out.devices[-1]
+    assert (t2.impl, t2.qom_type) == ('qom', 'cmsdk-apb-timer')
+    assert [d.code for d in diags] == ['ALIAS-MAPPER-UNUSED']
+    raises(AliasLookupError, resolve_aliases, add(m, 'devices', node), {})
+    out, diags = resolve_aliases(add(m, 'devices', dataclasses.replace(
+        node, mmio=(MMIOMapping(0, 0x4002_0000, 0x100),))), {},
+        allow_fallback=True)
+    assert out.devices[-1].impl == 'unimp'
+    assert diags[0].code == 'ALIAS-FALLBACK'
+    two = dict(table)
+    two['acme,timer'] = AliasEntry('acme,timer', 'unimp')
+    raises(AliasLookupError, resolve_aliases, add(m, 'devices', node), two,
+           contains='ambiguous')
+    raises(AliasLookupError, resolve_aliases, m, (
+        AliasEntry('a', 'unimp'), AliasEntry('a', 'unimp')))
+    raises(AliasLookupError, resolve_aliases, m, {'b': AliasEntry(
+        'a', 'unimp')})
+    # prepare resolves aliases too
+    plan = prepare(add(m, 'devices', node), table)
+    assert 't2' in plan.devices
+
+
+def test_alias_recursion():
+    """An alias reaching its own container through another alias."""
+    m = ir()
+    # a2 in c2 shows alias b2, which shows c2
+    m2 = add(m, 'memory',
+             MemoryNode('c2', 'container', 0x7000_0000, 0x10000),
+             MemoryNode('a2', 'alias', 0x0, 0x1000, alias_of='b2',
+                        container='c2'),
+             MemoryNode('b2', 'alias', 0x7100_0000, 0x1000, alias_of='c2'))
+    raises(SchemaError, validate_machine, m2, contains='render cycle')
+    # A1 in ext shows B1, an alias of ext
+    m3 = add(m, 'memory',
+             MemoryNode('A1', 'alias', 0x4000, 0x1000, alias_of='B1',
+                        container='ext'),
+             MemoryNode('B1', 'alias', 0x7200_0000, 0x1000, alias_of='ext'))
+    raises(SchemaError, validate_machine, m3, contains='render cycle')
+    # the same chain outside the container is fine
+    validate_machine(add(m, 'memory', MemoryNode(
+        'B1', 'alias', 0x7200_0000, 0x1000, alias_of='ext')))
+
+
+def test_device_alias_window():
+    """An alias of a device region: region 0, and the resolved size."""
+    m = ir()
+    # the wdt mapping states no size; its descriptor's 0x100 counts
+    raises(SchemaError, prepare, with_mem(m, 'wdt_win', size=0x200),
+           contains='outside the device region')
+    # a region that is not 0 is not what the alias shows
+    raises(SchemaError, validate_machine, with_dev(
+        m, 'wdt', mmio=()), contains='region 0')
+    # a QOM device region of unknown size is refused by prepare
+    m2 = with_mem(m, 'wdt_win', alias_of='timer0')
+    validate_machine(m2)
+    raises(SchemaError, prepare, m2, contains='unknown')
+
+
+def test_construct_outside_hook():
+    """construct_from_ir refuses a machine outside its hook."""
+    class Fake:
+        def _check_hook(self, what):
+            raise RuntimeError(f'{what} runs inside the hook')
+    raises(RuntimeError, construct.construct_from_ir, Fake(),
+           prepare(cb.machine_ir(TMP)), warn=None)
+    raises(TypeError, construct.construct_from_ir, Fake(),
+           prepare(cb.machine_ir(TMP)), {}, warn=None)
+
+
+# --- The machine, in a child process ----------------------------------------
+
+CHILD = r'''
+import io, json, sys
+import construct_build as cb
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+
+target, tmpdir = sys.argv[1], sys.argv[2]
+out = {}
+warn = io.StringIO()
+b = IRBuilder(cb.machine_ir(tmpdir), warn=warn)
+m = Machine.local(target, b, **b.local_options())
+c = b.result
+ext = m._ext
+out['warn'] = warn.getvalue().splitlines()
+out['diags'] = [[d.code, d.at] for d in c.diagnostics]
+out['devices'] = sorted(c.devices)
+out['paths'] = {k: v.path for k, v in c.devices.items()}
+out['pc'] = m.cpus[0].pc
+out['props'] = m.props['phandle-start']
+out['clocks'] = {
+    'sysclk': c.clocks['sysclk'].hz,
+    'refclk': c.clocks['refclk'].hz,
+    'timer_pclk': c.devices['timer0'].clock_in('pclk').hz,
+    'ssys_out': c.clock_outputs[('ssys', 'sys')].hz,
+    'uart_clk': c.devices['uart0'].clock_in('clk').hz,
+}
+out['gpio'] = {
+    'intc': ext._gpio_in_refs(c.devices['intc'].handle),
+    'cpu': ext._gpio_in_refs(c.devices['cpu0'].handle),
+}
+r = c.regions
+out['regions'] = {k: [v.addr, v.priority, v.container, v.alias_of,
+                      v.readonly] for k, v in sorted(r.items())}
+out['wdt_region'] = ext.sysbus_mmio_info(c.devices['wdt'].handle, 0)['path']
+out['hooks'] = {k: type(v).__name__ if hasattr(v, 'handle') else v
+                for k, v in c.hook_results.items()}
+out['counter_start'] = c.devices['counter0'].peripheral.start
+out['loaders'] = [d.path for d in c.loaders]
+out['report'] = [e.path for e in c.plan.report.entries]
+mem = m.memory
+out['ready'] = {
+    'misc': mem.read(cb.MISC, 4).hex(),
+    'scratch': [mem.write(cb.EXT + 0x1000, b'\x11\x22\x33\x44'),
+                mem.read(cb.EXT + 0x1000, 4).hex()][1],
+    'cfg': mem.read(cb.WDT + 0x40, 1).hex(),
+    'boot': mem.read(cb.ENTRY, 8).hex(),
+    'raw': mem.read(cb.RAW, 4).hex(),
+}
+out['stats'] = [ext._regblock_stats(c.devices['wdt'].handle),
+                ext._regblock_stats(c.devices['ghost'].handle)]
+spare = c.devices['spare']
+out['spare'] = [spare.path, spare.type, spare.props['num-lines'],
+                spare.realized]
+out['uart_migrate_clk'] = c.devices['uart0'].props['migrate-clk']
+# the timer's sysbus IRQ was connected as the named GPIO output list
+out['timer_gpio'] = ext.object_property_get_str(
+    c.devices['timer0'].handle, 'sysbus-irq[0]')
+# a sourced clock: clock_set_mul_div propagates to its children
+refclk = c.clocks['refclk']
+out['muldiv'] = [refclk.has_source,
+                 ext.clock_set_mul_div(refclk.handle, 4, 1),
+                 c.devices['timer0'].clock_in('pclk').hz,
+                 ext.clock_set_mul_div(refclk.handle, 8, 1),
+                 c.devices['timer0'].clock_in('pclk').hz]
+out['status'] = m.run()
+out['result'] = mem.read(cb.RESULT, 24).hex()
+out['stats_run'] = [ext._regblock_stats(c.devices['wdt'].handle),
+                    ext._regblock_stats(c.devices['ghost'].handle)]
+out['win'] = [mem.read(cb.WIN + 0x20, 4).hex(),
+              mem.read(0x3000_0000, 4).hex()]
+m.close()
+print(json.dumps(out))
+'''
+
+
+def run_child(timeout=180, script=CHILD, args=()):
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', script, _target(), TMP,
+                           *args],
+                          env=env, cwd=PKGDIR, check=False,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=timeout)
+    assert proc.returncode == 0, (
+        f'child exited with {proc.returncode}:\n{proc.stderr}')
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
+        f'a sanitizer reported an error:\n{proc.stderr}')
+    return json.loads(proc.stdout.splitlines()[-1]), proc.stderr
+
+
+def test_machine():
+    """The IR-built machine: construction, state at ready, guest run."""
+    out, stderr = run_child()
+    # qemu:D42, U283: REG-UNMODELLED surfaced, construction not failed
+    assert ['REG-UNMODELLED', 'wdt.registers.CNT'] in out['diags']
+    assert ['REG-UNMODELLED', 'ghost.registers.KEY'] in out['diags']
+    assert any('REG-UNMODELLED' in w and 'ghost.registers.KEY' in w
+               for w in out['warn']), out['warn']
+    assert len(out['warn']) == len(out['diags'])
+    assert out['devices'] == ['counter0', 'cpu0', 'ghost', 'intc', 'misc',
+                              'spare', 'ssys', 'timer0', 'uart0', 'wdt']
+    # qemu:D43: a hook constructed spare with its config's props; the
+    # lowering attached it as /machine/spare
+    assert out['spare'] == ['/machine/spare', 'or-irq', 3, True], \
+        out['spare']
+    # named GPIO output lowering: timer0's 'sysbus-irq[0]' list output
+    assert out['timer_gpio'] == '/machine/intc/unnamed-gpio-in[0]', \
+        out['timer_gpio']
+    # clock_set_mul_div on the sourced refclk propagates to timer0's pclk
+    assert out['muldiv'] == [True, True, cb.SYSCLK_HZ // 4, True,
+                             cb.SYSCLK_HZ // cb.REFCLK_MUL], out['muldiv']
+    assert out['paths']['cpu0'] == '/machine/cpu[0]'
+    assert out['paths']['uart0'] == '/machine/uart0'
+    assert out['report'] == ['wdt.registers.CH[0].CFG', 'clocks.sysclk']
+    assert out['props'] == 0x100
+    # the loader set the reset PC to the ELF entry
+    assert out['pc'] == cb.ENTRY, hex(out['pc'])
+    assert out['loaders'] == ['/machine/firmware.0']
+    # clocks: a derived clock reports its source; its children run at
+    # the period times period_mul (clock_set_mul_div); clock_out map
+    clk = out['clocks']
+    assert clk['sysclk'] == cb.SYSCLK_HZ
+    assert clk['refclk'] == cb.SYSCLK_HZ
+    assert clk['timer_pclk'] == cb.SYSCLK_HZ // cb.REFCLK_MUL
+    assert clk['ssys_out'] == 12_500_000, clk
+    assert clk['uart_clk'] == clk['ssys_out']
+    # IRQ links: two outputs into the or-irq, its GPIO output into the
+    # CPU's IRQ input
+    assert out['gpio']['intc'] == {'(unnamed)[0]': 1, '(unnamed)[1]': 1}, \
+        out['gpio']
+    assert out['gpio']['cpu'] == {'(unnamed)[0]': 1}, out['gpio']
+    # memory: [addr, priority, container, alias_of, readonly]
+    reg = out['regions']
+    sysmem = reg['boot'][2]
+    assert reg['boot'] == [0, 0, sysmem, None, True]
+    assert reg['sram'][:2] == [0x2000_0000, 0]
+    assert reg['sram_hi'][:2] == [0x2000_f000, 1]
+    assert reg['scratch'][:3] == [0x1000, 0, '/machine/ext[0]']
+    assert reg['sram_win'][3] == '/machine/sram[0]'
+    # an alias of the device's MMIO region 0 (the register block's)
+    assert reg['wdt_win'][3] == out['wdt_region'] == \
+        '/machine/wdt/TIMER0-block[0]', (reg, out['wdt_region'])
+    # qemu:D43 construct(ctx) returns: a mapping for python.init (the
+    # counter start) and for QOM props (uart0's migrate-clk, False in
+    # the IR), None (the machine-level timer hook), a device (spare),
+    # and a later hook that checked it unrealized and unparented
+    assert out['counter_start'] == cb.COUNTER_START
+    assert out['uart_migrate_clk'] is True
+    assert out['hooks'] == {
+        'counter_start': {'start': cb.COUNTER_START},
+        'uart_props': {'migrate-clk': True},
+        'timer_seen': None,
+        'spare_build': 'Device',
+        'spare_seen': None,
+    }, out['hooks']
+    rdy = out['ready']
+    assert rdy['misc'] == '00000000'
+    assert rdy['scratch'] == '11223344'
+    assert rdy['cfg'] == f'{cb.CFG_RESET:02x}'
+    assert rdy['boot'] == cb.program()[:8].hex()
+    assert rdy['raw'] == 'efbeadde'
+    # the guest: SCRATCH[0], CNT (unmodelled: 0), CFG, the counter, the
+    # raw word, the all-unmodelled block (0); then PSCI SYSTEM_OFF
+    assert out['status'] == 0
+    words = [int.from_bytes(bytes.fromhex(out['result'])[i:i + 4], 'little')
+             for i in range(0, 24, 4)]
+    assert words == [cb.SCRATCH, 0, cb.CFG_RESET, cb.COUNTER_START,
+                     cb.RAW_WORD, 0], [hex(w) for w in words]
+    # the alias of the register block shows SCRATCH[0]
+    assert out['win'][0] == cb.SCRATCH.to_bytes(4, 'little').hex()
+    assert out['win'][1] == 'efbeadde'
+    # the unmodelled registers were answered as uncovered accesses
+    # (D3): the guest's write and read of CNT, and of the ghost's KEY
+    assert out['stats'] == [{'uncovered_reads': 0, 'uncovered_writes': 0},
+                            {'uncovered_reads': 0, 'uncovered_writes': 0}]
+    assert out['stats_run'] == [{'uncovered_reads': 1,
+                                 'uncovered_writes': 1},
+                                {'uncovered_reads': 1,
+                                 'uncovered_writes': 1}], out['stats_run']
+    assert 'Traceback' not in stderr, stderr
+
+
+test_machine.machine = True
+
+BAD_CLOCK_OUT = r'''
+import dataclasses, json, sys
+import construct_build as cb
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+target, tmpdir = sys.argv[1], sys.argv[2]
+m = cb.machine_ir(tmpdir)
+devs = tuple(dataclasses.replace(d, clock_out={'sys': 'NOPE'})
+             if d.id == 'ssys' else d for d in m.devices)
+b = IRBuilder(dataclasses.replace(m, devices=devs), warn=None)
+try:
+    Machine.local(target, b, **b.local_options())
+    out = ['built']
+except Exception as e:
+    out = [type(e).__name__, type(e.__cause__).__name__, str(e.__cause__)]
+print(json.dumps(out))
+'''
+
+
+def test_bad_clock_out():
+    """A clock_out value that is no QOM output clock fails the build."""
+    out, _ = run_child(script=BAD_CLOCK_OUT)
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert "'NOPE'" in out[2], out
+
+
+test_bad_clock_out.machine = True
+
+BUS_ADDRESS = r'''
+import dataclasses, json, sys
+import construct_build as cb
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+target, tmpdir = sys.argv[1], sys.argv[2]
+b = IRBuilder(cb.bus_address_ir(), warn=None)
+m = Machine.local(target, b)
+c = b.result
+d = c.devices
+out = {
+    'rtc': [d['rtc'].path, d['rtc'].props['address']],
+    'sd': [d['sd'].path, d['sd'].props['cs']],
+    'i2c_kids': [x.path for x in d['i2c_ctl'].bus('i2c').devices],
+    'ssi_kids': [x.path for x in d['spi_ctl'].bus('ssi').devices],
+}
+m.close()
+print(json.dumps(out))
+'''
+
+BAD_BUS_ADDRESS = r'''
+import dataclasses, json, sys
+import construct_build as cb
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+target, tmpdir, case = sys.argv[1], sys.argv[2], sys.argv[3]
+m = cb.bus_address_ir()
+if case == 'noprop':
+    # an SSI peripheral on the I2C bus: it has no "address" property
+    devs = tuple(dataclasses.replace(x, bus='i2c0', bus_address=0x10)
+                 if x.id == 'sd' else x for x in m.devices)
+else:
+    # two SSI peripherals at one chip select: QEMU's realize refuses it
+    devs = m.devices + (dataclasses.replace(
+        next(x for x in m.devices if x.id == 'sd'), id='sd2'),)
+b = IRBuilder(dataclasses.replace(m, devices=devs), warn=None)
+try:
+    Machine.local(target, b)
+    out = ['built']
+except Exception as e:
+    out = [type(e).__name__, type(e.__cause__).__name__, str(e.__cause__)]
+print(json.dumps(out))
+'''
+
+
+def test_bus_address_machine():
+    """qemu:D43: bus_address lowered to the I2C/SSI address property."""
+    out, _ = run_child(script=BUS_ADDRESS)
+    assert out['rtc'] == ['/machine/rtc', cb.RTC_ADDR], out
+    assert out['sd'] == ['/machine/sd', cb.SD_CS], out
+    assert out['i2c_kids'] == ['/machine/rtc'], out
+    assert out['ssi_kids'] == ['/machine/sd'], out
+    # a device without the bus kind's property: SchemaError before
+    # realize
+    out, _ = run_child(script=BAD_BUS_ADDRESS, args=('noprop',))
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert "no 'address' property" in out[2], out
+    # an address QEMU refuses at realize: a construction error, no abort
+    out, _ = run_child(script=BAD_BUS_ADDRESS, args=('taken',))
+    assert out[0] == 'ConstructionError', out
+    assert 'in use' in out[2], out
+
+
+test_bus_address_machine.machine = True
+
+
+def main():
+    global PKGDIR, MODULE  # pylint: disable=global-statement
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pkgdir', default=PKGDIR)
+    parser.add_argument('--module', default=MODULE)
+    args = parser.parse_args()
+    PKGDIR, MODULE = args.pkgdir, args.module
+    reason = _skip_reason()
+    failed = ran = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith('test_') or not callable(fn):
+            continue
+        if getattr(fn, 'machine', False) and reason:
+            print(f'SKIP {name}: {reason}')
+            continue
+        try:
+            fn()
+            ran += 1
+            print(f'PASS {name}')
+        except Exception:  # pylint: disable=broad-except
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+    if failed:
+        return 1
+    return 0 if ran else 77
+
+
+if __name__ == '__main__':
+    sys.exit(main())

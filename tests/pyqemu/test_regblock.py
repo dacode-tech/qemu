@@ -327,7 +327,7 @@ def test_descriptor_errors():
     assert desc.hooks[0].field.name == 'F'
     assert desc.diagnostics == ()
     # construction hooks alone leave the block unhooked
-    desc = regblock.descriptor(node(hook('c', 'b', 'merge', 'construct')))
+    desc = regblock.descriptor(node(hook('c', 'b', 'construct', 'construct')))
     assert desc.hooks == () and desc.registers[0].flags == 0
     # the hooks' callables are imported by RegisterHooks, not before
     assert raises(UnsupportedHookError, regblock.RegisterHooks,

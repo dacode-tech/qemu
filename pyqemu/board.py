@@ -422,6 +422,20 @@ class CPU(_Wrapper):
         """cpu_reset(); the VM must be stopped."""
         self._machine._ext.cpu_reset(self.handle)
 
+    def _gpio_in(self, n: int, name: Optional[str] = None) -> 'IRQ':
+        """
+        The CPU's input GPIO line n (of the named list name), the target
+        of an IRQ wire (pyqemu.construct, U24: an Arm CPU's IRQ/FIQ
+        inputs); IndexError if it has none.  Private until a public CPU
+        wiring surface is decided.
+        """
+        ext = self._machine._ext
+        if name is None:
+            handle = ext.qdev_get_gpio_in(self.handle, n)
+        else:
+            handle = ext.qdev_get_gpio_in_named(self.handle, name, n)
+        return IRQ(self._machine, handle)
+
     def __repr__(self) -> str:
         if self.closed:
             return '<CPU closed>'
@@ -1197,6 +1211,21 @@ class Device(_Wrapper):
         self._lines.append((label, weakref.ref(line)))
         return line
 
+    def _connect_gpio_out(self, n: int, name: Optional[str],
+                          line: Optional[IRQ]) -> None:
+        """
+        Connect the output GPIO line n of the list name (None: the
+        unnamed list; sysbus IRQs are `irq_out`) to line, None
+        disconnects (pyqemu.construct, U24).  IndexError if the device
+        has no such line.  Private until a public GPIO output surface is
+        decided.
+        """
+        if line is not None and not isinstance(line, IRQ):
+            raise TypeError('line must be an IRQ or None')
+        self._machine._check_thread('Device._connect_gpio_out()')
+        self._machine._ext.qdev_connect_gpio_out_named(
+            self.handle, name, n, None if line is None else line.handle)
+
     def clock_in(self, name: str) -> Clock:
         """The input clock name, to connect; KeyError if none."""
         handle = self._machine._ext.qdev_get_clock_in(self.handle, name)
@@ -1785,6 +1814,42 @@ class Machine:
                     source=True)
         clk.hz = hz
         return clk
+
+    def _derived_clock(self, name: str, source: Clock, period_mul: int,
+                       period_div: int) -> Clock:
+        """
+        A clock owned by the machine as /machine/<name>, driven by source
+        (pyqemu.construct, U24; a derived ``ClockNode``), whose children
+        (the device inputs connected to it, and derived clocks) run with
+        its period * period_mul / period_div: QEMU's clock_set_mul_div()
+        applies to the children, as for stm32f405-soc's ``refclk``
+        (hw/arm/stm32f405_soc.c), so the clock itself reports its
+        source's child frequency.  ValueError for a bad name, a zero
+        divider or a multiplier or divider beyond 32 bits.  Private
+        until a public derived-clock surface is decided.
+        """
+        self._check_hook('_derived_clock()')
+        if not isinstance(name, str) or not _NAME.match(name):
+            raise ValueError(f'invalid clock name {name!r}')
+        if not isinstance(source, Clock):
+            raise TypeError('source must be a Clock')
+        for what, v in (('period_mul', period_mul),
+                        ('period_div', period_div)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise TypeError(f'{what} must be an int')
+            if not 0 <= v <= 0xffff_ffff:
+                raise ValueError(f'{what} {v} is out of range')
+        if period_div == 0:
+            raise ValueError('period_div must not be 0')
+        clk = Clock(self, self._ext.clock_new(self.handle, name))
+        self._ext.clock_set_mul_div(clk.handle, period_mul, period_div)
+        self._ext.clock_set_source(clk.handle, source.handle)
+        return clk
+
+    @property
+    def _target(self) -> str:
+        """The target name of this machine's extension (``arm``)."""
+        return self._ext.__name__.rsplit('_qemu_', 1)[-1]
 
     def attach(self, dev: Device, bus: Optional[Bus] = None,
                name: Optional[str] = None) -> None:

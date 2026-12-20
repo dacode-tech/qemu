@@ -149,7 +149,7 @@ def machine():
         firmware=(ir.FirmwareImage('fw.elf', 'elf', PROV),),
         overrides=(ir.Override('usart2.SR.TXE', 'merge',
                                {'access': ir.Access.RW}, 'erratum', PROV),),
-        hooks=(ir.Hook('c0', 'construct', 'usart2', 'm:f', 'merge'),),
+        hooks=(ir.Hook('c0', 'construct', 'usart2', 'm:f', 'construct'),),
         ports=(ir.PortDecl('uart0', 'uart', 'inout'),))
 
 
