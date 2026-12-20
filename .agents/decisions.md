@@ -680,6 +680,19 @@ validation/construction (`qemu:U283` surfaces
 change. U24 also implements the remaining deferred alias rules
 (self-alias, `alias_of` cycles, an alias containing its own container).
 
+## D43 — U24 construct-hook protocol and bus_address lowering
+Store: qemu:D43
+Signed: 2026-12-20, user
+Resolution: Single `construct(ctx)` hook for the construct phase (no
+`before`/`merge`/`replace`/`after`/`observe` modes on a construct-phase
+hook), returning `None`, a `Mapping` (QOM `props` or Python `init`) or
+an unrealized, unparented `Device` for a `qom` node; generic
+`bus_address` validation and lowering now (`i2c`/`i2c-bus` -> QOM
+`address`, `ssi`/`SSI`/`spi` -> QOM `cs`, uint8, `qom`-only, set
+before realize/attach).
+On sign-off: U24 (commit `baec23c3db`) implements it; the design note
+sections are updated.
+
 Format for a signed decision:
 
 ```

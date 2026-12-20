@@ -273,10 +273,11 @@ class DeviceNode:
 | `MemoryNode.container` | no (None) | the id of another `MemoryNode` of kind `container` in the same `memory` tuple, lowered to the helpers' `container=` (U269); `base` is then the offset inside that container and `base + size` must fit in it. An unknown id is `UnknownReferenceError`; a node of another kind, a self/cyclic containment, or an alias that would contain its own container is `SchemaError`. The lowering creates a container before the nodes inside it. Device MMIO goes into a container through `MMIOMapping.container` |
 | `MemoryNode.owner` | no (None) | must be None in v0: every helper-created region is machine-owned (U256), and no helper takes an owner. A device id is a `SchemaError` (U24 validation) until device-owned memory regions exist |
 | `priority` | no (0) | signed int; overlapping mappings in the same container with equal priority are a `SchemaError` (QEMU's memory core accepts overlap with distinct priorities, `docs/devel/memory.rst:200-219`; the high-level `MMIO.map` rejects an unprioritized overlap, `pyqemu/board.py:790-798`) |
-| `BusNode.kind/provider` | yes | `sysbus` has no provider; any other kind names a QOM bus type and a provider device id |
+| `BusNode.kind/provider/local_name` | yes | `sysbus` has no provider; any other kind names a QOM bus type and a provider device id, and requires `local_name` (the provider's child bus, `dev.bus(local_name)`; the schema defines no default — missing `local_name` is `SchemaError`, `qemu:D43`). `local_name` on a `sysbus` bus is None or a name |
 | `DeviceNode.id/role` | yes | `role=="cpu"` constructs through `m.add_cpu`; `role=="device"`/`"soc"` through `Device` + `m.attach` |
 | `impl` | yes before construction | may be `None` only in raw importer output; alias resolution or fallback must set it; `qom` requires `qom_type`, `python` requires `python`, `svd_stub` requires `registers`, `unimp` requires neither |
 | `DeviceNode.props` | no | scalar values only for spawn serialization; type/name checked by the Device wrapper before realize (`high-level-api.md:153-191`) |
+| `DeviceNode.bus_address` | no | non-MMIO bus address (signed `qemu:D43`, implemented by `qemu:U24`): an int (not bool) in `0..0xffffffff`, needs a non-`sysbus` `bus`, and only `qom` nodes sit on a non-sysbus bus. The bus kind picks the QOM property: `i2c`/`i2c-bus` -> `address` (`I2CSlave`, uint8), `ssi`/`SSI`/`spi` -> `cs` (`SSIPeripheral`, uint8, the chip select). The value must fit uint8; an unsupported bus kind or a sysbus is `SchemaError`, as is a `props` entry for the same property. Set through `Device.props` before attach/realize (type/range checked before QEMU); a taken chip select fails at realize as `ConstructionError` |
 | `mmio.region` | yes | non-negative int; must be < device MMIO count after realize; `size` matches the actual region |
 | `registers.peripheral` | yes | equals the owning `DeviceNode.id`; duplicate register names after expansion are `SchemaError` |
 | `clock_in`, `irq_out/irq_in` | no | every reference resolves; `impl=="python"` has no `irq_out` in v0 (U230 option B, `python-peripheral-api.md:10-12,448-456`) |
@@ -287,6 +288,27 @@ class DeviceNode:
 records the SVD source and is cross-checked against it. A QOM device's
 internal MMIO mappings are not duplicated here; the alias table's
 `mmio` mapper binds DTS `reg` to its region indices.
+
+`DeviceNode.bus_address` lowering (`qemu:D43`, `qemu:U24`): validated
+before QEMU is touched (`SchemaError` for bad type/value, a missing or
+`sysbus` bus, an unsupported bus kind, a value over uint8, or a `props`
+entry setting the same property). The explicit bus-kind table is
+`i2c`/`i2c-bus` -> `address` (I2C slave, uint8) and `ssi`/`SSI`/`spi`
+-> `cs` (SSI chip select, uint8). Lowering writes the property through
+`Device.props` before the device is attached or realized; a chip
+select already taken on the bus fails at realize as
+`ConstructionError`. A provided bus (`provider` set) requires its
+`local_name`; there is no default.
+
+Firmware validation (`qemu:U285`, `qemu:U24`): an ELF image is checked
+for ELF magic, `EI_DATA`, and an `EI_CLASS`/`e_machine` pair in a
+fail-closed target table (`arm`, `aarch64`, `i386`, `x86_64`,
+`riscv32`, `riscv64` — `pyqemu/construct.py` `_ELF_TARGETS`). A target
+the table does not list accepts no ELF image (`SchemaError`); this is a
+documented limitation until the table is extended. A raw image needs
+`load_address`, must lie in one RAM/ROM node (or an alias of one), and
+is refused with a `cpu` at address 0 (the `loader` device cannot set
+the PC to 0; leave `cpu` None when the CPU resets there).
 
 ### 2.3 Clocks, interrupts and ports
 
@@ -529,7 +551,7 @@ class Hook:
     phase: Literal["construct", "runtime"]
     target: str                      # node, register or field path
     callable: str                    # "module:function" or "module:Class.method"
-    mode: Literal["replace", "merge", "before", "after", "observe"]
+    mode: Literal["construct", "replace", "before", "after", "observe"]
     config: Mapping[str, int | bool | str] = field(default_factory=dict)
     provenance: Provenance | None = None
 
@@ -591,17 +613,20 @@ docstring):
   a collision it creates surfaces when a later target reads both ways.
 - **Device wiring.** A device's `clock_out` (mapping update), `bus` and
   `bus_address` (plain values; None means the system bus or no
-  address) are device `merge` keys, or part of a device `replace`/
-  `add`; there is no sub-target (`#` stays the hook separator).
+  address; `bus_address` follows the D43 bus-kind lowering of section
+  2.2) are device `merge` keys, or part of a device `replace`/`add`;
+  there is no sub-target (`#` stays the hook separator).
 - **`#` is reserved.** `#` is rejected in every element id — device,
   register, field and machine-level ids — so every element is
   addressable; importers sanitize any `#` at import and record
   provenance (signed `qemu:D42`, U284(4)). A machine-level element an
   `add`/`replace`/`merge` produces with `#` in its id is `SchemaError`
   (no target could name it: a non-`add` target with `#` is a hook path).
-  The schema rule is settled; `qemu:U24` implements the validation for
-  device, register and field ids (the `qemu:U278` override check enforces
-  it only for machine-level ids).
+  The schema rule is settled and implemented by `qemu:U24`: the
+  validation pass rejects `#` in device, register (including cluster
+  path), field, block and hook ids, and the `qemu:U278` override check
+  rejects it on machine-level ids and every element an override
+  creates.
 - **Operations.** `replace` (an element of the section's type, which
   may rename it unless the new id exists in the section), `merge`,
   `delete` (no cascade: no hook targets a machine element, and
@@ -664,21 +689,24 @@ docstring):
   still naming the old id is reported at its own override); a
   `container` that is not of kind `container`, and a container or
   clock-source cycle, are `SchemaError`.
-- **Left to the validation pass (`qemu:U24`).** References from
-  elements no override touched (including the dangling references a
-  `delete` or rename leaves in such untouched elements); the alias
-  rules of section 2.2 that U278 accepts: an alias of itself, an
-  `alias_of` cycle, and an alias that would contain its own container
+- **Validation pass (`qemu:U24`, implemented by `qemu:U285`).**
+  References from elements no override touched (including the dangling
+  references a `delete` or rename leaves in such untouched elements);
+  the alias rules of section 2.2 that U278 accepts: an alias of itself,
+  an `alias_of` cycle, and an alias that would contain its own container
   (section 2.2 makes the last a `SchemaError`); the OC8 keys'
   references (`clock_in`, `mmio.container`), line numbers against a
   controller's `num_lines` or a device's outputs, the 4 KiB RAM/ROM
   alignment (the board helpers check it), container fit, overlaps,
   duplicate ids; the rejection of an anonymous `IRQLink` (section above;
   importers must assign stable ids); the `#` check for device, register
-  and field ids (importers sanitize at import); and the resolution of
+  and field ids (importers sanitize at import); the resolution of
   `DeviceNode.clock_out` values (defined in section 2.2; resolved with
-  `dev.clock_out(value)` at construction). These rules are signed in
-  `qemu:D42`; `qemu:U24` implements the validation.
+  `dev.clock_out(value)` at construction); `DeviceNode.bus_address`
+  lowering and provider bus `local_name` (section 2.2, `qemu:D43`); and
+  the ELF `EI_CLASS`/`e_machine` fail-closed target table (section 2.2;
+  unlisted targets reject ELF firmware with `SchemaError`). These rules
+  are signed in `qemu:D42`/`qemu:D43` and implemented by `qemu:U24`.
 - **`RegisterSchemaError`.** No D38 target carries a register block, so
   none raises it: a wiring merge leaves `registers` untouched and
   unvalidated, and a bad block (for example a 12-bit register) is still
@@ -751,14 +779,39 @@ keeps its signature and returns the modelled masks only) and
 `RegBlockDescriptor.diagnostics`, in register offset order (fields in
 declaration order, then the uncovered bits), hook warnings last.
 
-`Hook` phases:
+`Hook` phases (signed `qemu:D43`, implemented by `qemu:U24`):
 
-- **construct**: runs once during `build(m)` (or during definition
-  resolution before it) inside the M1 hook/process context. It receives
-  the relevant IR fragment and may compute parameters, transform IR
-  data or call the high-level API to construct objects; it never runs
-  at runtime. Callables are import paths and config is scalar/JSON-like
-  so `Machine.spawn` can pass them (`high-level-api.md:357-361`).
+- **construct**: a construct-phase hook has `mode="construct"` and runs
+  once, as `construct(ctx)`, during `build(m)` just before its target
+  device is lowered (older construct-phase modes `before`, `merge`,
+  `replace`, `after` and `observe` are `UnsupportedHookError`). `ctx`
+  is a `pyqemu.construct.ConstructContext` with fields `machine`
+  (`pyqemu.board.Machine`), `construction` (the `Construction` so far,
+  so devices built earlier are available), `hook` (the IR `Hook`),
+  `binding` (its `HookBinding`), `node` (the target `DeviceNode`, with
+  earlier hooks' mappings applied), `device` (the unrealized `Device`
+  an earlier hook constructed, else None) and `config` (a dict copy of
+  the hook's `config`). Its return decides the lowering:
+  - `None`: the normal lowering proceeds;
+  - a `Mapping`: updates QOM `props` for a `qom` node or `python.init`
+    for a `python` node (values int, bool, str, plus None for `init`);
+  - a `pyqemu.board.Device` (only for a `qom` node): the hook's
+    unrealized, unparented device, used instead of
+    `Device(qom_type, **props)`; the lowering still wires, attaches,
+    maps and resolves its `clock_out` (the hook must not attach or map
+    it);
+  - anything else is `SchemaError`.
+  Several hooks on one device run in plan order (machine-level hooks
+  then device hooks, in tuple order); mappings add up, each sees the
+  earlier mappings, a mapping or second device after a hook
+  constructed the device is `SchemaError`, and `None` is always fine.
+  Construct hooks target only `qom`/`python` non-CPU devices
+  (`prepare` rejects registers, fields, `svd_stub`, `unimp` and CPU
+  targets with `UnsupportedHookError`); `validate_hooks` stays the
+  permissive U23 layer (it checks hook shape and the D43 mode rule),
+  while `construct.prepare` applies the construction target rules.
+  Callables are import paths and config is scalar so `Machine.spawn` can
+  pass them (`high-level-api.md:357-361`).
 - **runtime**: valid when the target device has `impl=="python"` (a
   `PyPeripheral` method: `read`, `write`, `reset`, `realize`,
   `unrealize`; `pyqemu/peripheral.py:248-279` and
@@ -778,9 +831,11 @@ declaration order, then the uncovered bits), hook warnings last.
   is called once after a successful realize; the device is not
   migratable in v0 (`pyqemu/peripheral.py:35-56`).
 - `mode` on a runtime hook is `replace`/`observe`/`before`/`after` for
-  method-level behaviour; per-register/field runtime Python hooks inside
-  a C/`svd_stub` block are allowed under OC6-B, using the same
-  BQL/GIL/no-exception boundary and a callback-cost measurement.
+  method-level behaviour; runtime `mode="construct"` and the old
+  `merge` mode are `UnsupportedHookError` (`qemu:D43`). Per-register/
+  field runtime Python hooks inside a C/`svd_stub` block are allowed
+  under OC6-B, using the same BQL/GIL/no-exception boundary and a
+  callback-cost measurement.
 
 ### 2.6 Alias table schema
 
@@ -1196,10 +1251,14 @@ The original format string must survive the error/exception object path
 (or be walkable through the original error chain); suppression state is
 per-machine/per-device (D1), never a new mutable global.
 
-Settled (`qemu:D42`, U282): `REG-UNMODELLED` stays warning-only.
-`build(m)` must surface `RegBlockDescriptor.diagnostics` (return or
-attach, `qemu:U283`) and must not fail on them; the C block continues to
-warn on access through the OC2 sink.
+Settled (`qemu:D42`, U282) and implemented (`qemu:U283`, `qemu:U24`):
+`REG-UNMODELLED` stays warning-only. The construct layer surfaces
+`RegBlockDescriptor.diagnostics` in `ConstructionPlan.diagnostics` and
+`Construction.diagnostics`, and `construct_from_ir` writes each warning
+once (stderr by default) without failing the build.
+`Machine.add_register_block` itself still returns the device and does
+not attach the diagnostics (accepted layering: the plan carries them;
+the C block continues to warn on access through the OC2 sink).
 
 ### 4.5 Python hooks and the D18 runtime boundary
 
@@ -2723,8 +2782,9 @@ in section 5). Pure Python; no C change.
   descriptor of a mixed block equals the one of the block without the
   unmodelled registers and that the model's answers match. A
   descriptor with no register (every register unmodelled) gives
-  `nregs == 0`, which `prb_spec_ok` accepts; that machine path was not
-  run.
+  `nregs == 0`, which `prb_spec_ok` accepts; the all-unmodelled machine
+  path is covered by the `qemu:U24` tests (section 7, "U24/machine
+  construction implementation").
 - **Tests.** `tests/pyqemu/test_ir.py` (`test_source_selection`,
   `test_source_mismatch`; 24 tests), `tests/pyqemu/test_overrides.py`
   (`TestHookDelete`, `test_compat_reexport`, `test_non_native_rules`,
@@ -2740,12 +2800,13 @@ in section 5). Pure Python; no C change.
   wide, size check on masks only, unfrozen selection value, no
   provenance fallback, a copied re-export, hook replace accepted,
   value on hook delete) each fail at least one test.
-- **Settled by `qemu:D42` (`qemu:U282`); implementation remains in
-  `qemu:U24`/`qemu:U283`.** `Machine.add_register_block` does not report
-  the descriptor's diagnostics yet. `REG-UNMODELLED` stays warning-only
-  per D3 (the section 2.7 exception for the D3 fallback); `build(m)`
-  must surface `RegBlockDescriptor.diagnostics` (return or attach,
-  `qemu:U283`) and must not fail on them.
+- **Settled by `qemu:D42` (`qemu:U282`); implemented by `qemu:U24`
+  and `qemu:U283`.** `REG-UNMODELLED` stays warning-only per D3 (the
+  section 2.7 exception for the D3 fallback); the construct layer
+  surfaces `RegBlockDescriptor.diagnostics` (plan and construction
+  diagnostics, warning only) and does not fail on them. The accepted
+  layering point remains: `Machine.add_register_block` itself returns
+  the device and does not attach the diagnostics (section 4.4).
 
 ### U278 D38 B implementation (2026-12-20)
 
@@ -2772,8 +2833,7 @@ Pure Python; no C change and no IR type change.
   later), the `#` reservation in machine-level ids, the `RegisterSchemaError` path through
   `pyqemu.regblock.descriptor`, interaction with device/register/hook
   overrides and supersession, immutability. Existing tests unchanged.
-- **Settled by `qemu:D42` (`qemu:U284`); implementation remains in
-  `qemu:U24`.**
+- **Settled by `qemu:D42` (`qemu:U284`); implemented by `qemu:U24`.**
   The error-class split in the implementation stands: override
   target/op/allowlist mistakes and anonymous-link/empty-id misuse are
   `OverrideError`; a value that produces invalid machine IR is
@@ -2786,7 +2846,109 @@ Pure Python; no C change and no IR type change.
   reserved and rejected in every element id, including device, register
   and field ids; U24 implements that validation (U284(4)). The deferred
   alias rules (self-alias, `alias_of` cycles, an alias containing its
-  own container) remain for U24.
+  own container) are implemented by U24 (validated in `prepare` before
+  QEMU is touched).
+
+### U24/machine construction implementation (2026-12-20)
+
+Commit `baec23c3db` `pyqemu: construct machines from a machine IR`
+implements `qemu:U24` with the folded `qemu:U283` diagnostics surfacing
+and `qemu:U285` validation pass, following signed `qemu:D42` and
+`qemu:D43`.
+
+- **New module `pyqemu/construct.py`** (module docstring `:1-235`):
+  `resolve_aliases` (`:348`), `validate_machine` (`:1232`),
+  `ConstructionPlan` (`:1265`) and `prepare` (`:1404`) in pure Python
+  before QEMU is touched; `ConstructContext` (`:1529`), `Construction`
+  (`:1554`), `construct_from_ir` (`:1819`) and `IRBuilder` (`:1843`)
+  for lowering inside `build(m)`. `Construction` carries the wrappers
+  keyed by IR id (`devices`, `regions`, `clocks`, `clock_outputs`,
+  `loaders`, `hook_results`) and the plan's `diagnostics`.
+- **Lowering stages** (`construct_from_ir`): target and machine `props`
+  check; construction hook import; clocks (`m.clock`, derived through
+  `m._derived_clock`); non-alias memory (`add_ram`/`add_rom`/
+  `add_container`, containers before contents); devices in dependency
+  order (QOM through `Device`/`attach`, Python through
+  `m.add_peripheral`, `svd_stub` through `m.add_register_block`,
+  `unimp` through `Device("unimplemented-device")`), with buses realized
+  through `provider.bus(local_name)` and controllers used as input-line
+  metadata; aliases (memory nodes and a device's MMIO region 0);
+  IRQ/GPIO links; firmware (ELF through the `loader` device; raw written
+  once with `Memory.write_rom`, plus a `loader` device when `cpu` is
+  set).
+- **`pyqemu/board.py` private helpers** (public surfaces not yet
+  decided): `_gpio_in` (`:425`), `_connect_gpio_out` (`:1214`),
+  `_derived_clock` (`:1818`) and `_target` (`:1850`).
+  **`pyqemu/qemu/_qemu.pyx` bindings**: `clock_set_mul_div` (`:1685`),
+  `clock_set_source` (`:1707`), `qdev_connect_gpio_out_named` (`:1304`)
+  and the `path` key of `sysbus_mmio_info` (`:1524`, used for
+  `Region(m, path)` of a device region 0 alias).
+- **`qemu:D42` rules implemented** (`pyqemu/overrides.py` and the
+  validation pass): OC8 bad values stay `OverrideError`, D38 value
+  errors are `SchemaError`; `#` is rejected in device, register
+  (cluster path included), field, block and hook ids; a normalized
+  anonymous `IRQLink` is `SchemaError` while override `add`/`replace`
+  with an anonymous link stays `OverrideError`; `DeviceNode.clock_out`
+  local names resolve to QOM output clock names with
+  `dev.clock_out(value)`, and `ClockRef.output` names the local output
+  defaulting to itself; the deferred alias rules (self-alias, `alias_of`
+  cycle, an alias containing its own container/render cycle) are
+  validated before QEMU.
+- **`qemu:D43` rules implemented** (sections 2.2 and 2.5): a
+  construct-phase hook has `mode="construct"` and one `construct(ctx)`
+  call returning None/a Mapping/a `qom` `Device`; old construct modes
+  and runtime `construct`/`merge` are `UnsupportedHookError`;
+  `construct.prepare` restricts targets to `qom`/`python` non-CPU
+  devices (`validate_hooks` stays the permissive U23 layer);
+  `bus_address` has the explicit bus-kind table `i2c`/`i2c-bus` ->
+  `address`, `ssi`/`SSI`/`spi` -> `cs`, uint8, `qom`-only, set through
+  `Device.props` before attach/realize; provider buses require
+  `local_name`.
+- **`qemu:U283` diagnostics**: `prepare` adds each
+  `RegBlockDescriptor.diagnostics` entry to
+  `ConstructionPlan.diagnostics` and `Construction.diagnostics`;
+  `construct_from_ir`
+  writes every warning once (`warn=sys.stderr` by default) and never
+  fails on them (warning-only per D3/`qemu:D42`). Accepted layering:
+  `Machine.add_register_block` itself still returns the device and does
+  not attach the diagnostics. The all-unmodelled block path
+  (`descriptor.registers == ()`, `nregs == 0`) is covered by
+  `tests/pyqemu/test_construct.py` and `construct_build.py`.
+- **`qemu:U285` validation** (`prepare` before QEMU):
+  `SchemaError` for ids/names/machine props/memory/bus/clock/device/
+  firmware shape and ranges, provider bus missing `local_name`,
+  unsupported `bus_address` bus kind/value, `props` colliding with the
+  `bus_address` property, `unimp`/`svd_stub`/CPU port limits, raw
+  firmware outside one RAM/ROM node or CPU+raw at address 0, and ELF
+  `EI_CLASS`/`e_machine` mismatch or a target absent from `_ELF_TARGETS`;
+  `DuplicateNameError` for repeated ids/names and `/machine` child
+  collisions; `UnknownReferenceError` for dangling references,
+  disabled devices and unknown named lines; `AddressOverlapError` for
+  equal-priority overlaps; `RegisterSchemaError` for register/field
+  widths, offsets, resets and ranges; `RegisterConflictError` for
+  overlapping registers/fields; `NormalizeError` for leftover
+  `dim`/`derived_from`; `UnsupportedHookError` for hook mode/target
+  rules and Python `irq_out`; `IRQ-UNCONNECTED` is a warning. An alias
+  of a device's MMIO region 0 is checked against the target's resolved
+  region size (the mapping's size, else the descriptor/peripheral
+  region size; unknown at `prepare` time is `SchemaError`).
+- **Residuals**: no DTS importer yet; alias table mappers
+  (`mmio`/`irq`/`clocks`) are not applied and raise a single
+  `ALIAS-MAPPER-UNUSED` warning per device; the construct hook protocol
+  is documented (section 2.5) rather than being an open choice; ELF
+  validation is fail-closed for targets absent from `_ELF_TARGETS`;
+  raw firmware written by `write_rom` is not restored on reset; a raw
+  image at address 0 with a CPU is refused; the U24 machine test
+  firmware is generated as an ELF32 at test time plus a raw data image;
+  no `aarch64` target matrix was run in the build tree; no full pyqemu
+  suite was run in this documentation worktree (see evidence below).
+- **Tests and evidence** (from `baec23c3db`): standalone
+  `tests/pyqemu/test_construct.py` 19 PASS + 3 SKIP without
+  `PYQEMU_PKGDIR`; meson `pyqemu-construct-arm-softmmu` 22/22 PASS;
+  full meson `--suite pyqemu` 20 OK, 0 fail, 4 skipped (protobuf
+  absent); standalone `test_overrides.py` 76 OK, `test_ir.py` 24 OK,
+  `test_svd.py` OK; ASan/UBSan child 22 PASS with no sanitizer reports;
+  checkpatch 0 errors and 1 expected `MAINTAINERS` warning.
 
 ## Pitfalls
 
@@ -2870,9 +3032,10 @@ Pure Python; no C change and no IR type change.
   and a `Device.destroy()` refusal; a device region as `container=` is
   refused. `qemu:U269` added `MemoryNode.container` (mapped to the
   helpers' `container=`) and `add_ram` `priority=`/`container=`, and
-  fixed `MemoryNode.owner` to None in v0. Open: the schema-side
-  construction of an MMIO `alias_of` (U24 lowering) and device-owned
-  memory regions (`owner` naming a device).
+  fixed `MemoryNode.owner` to None in v0. `qemu:U24` implements the
+  schema-side construction of an MMIO `alias_of` (a device's MMIO region
+  0) and validates its window against the resolved region size. Open:
+  device-owned memory regions (`owner` naming a device).
 - **Per-register/field runtime Python hooks**: accepted by the user
   under OC6-B as an explicit D18 exception (store finding `qemu:U258`
   resolved); the C implementation and callback-cost measurement are
@@ -2884,7 +3047,11 @@ Pure Python; no C change and no IR type change.
   model, work order `qemu:U280`, not yet implemented).
 - **OC2 rate-limited warning sink** and **OC4 SVD/DTS resolve/hash/cache**
   (including the `cpp` + `dtc -@` pre-compile step with user flags):
-  resolved in section 5, tracked as store debt, implemented by U22/U24.
+  resolved in section 5 and tracked as store debt. The OC2 sink is
+  delivered by `qemu:U259` and the SVD side of OC4 by U22; `qemu:U24`
+  lands the construction lowering. Residual: no DTS importer or DTS
+  preprocessing step yet; alias table mappers (`mmio`/`irq`/`clocks`)
+  are not applied and emit `ALIAS-MAPPER-UNUSED`.
 - **Catalog hashes/licences and `U105` cross-check** remain U22 work
   (D22; D24 amendment `.agents/decisions.md:393-417`).
 - **U23 deferred C path and signed choices**: the C `svd_stub`
@@ -2896,27 +3063,29 @@ Pure Python; no C change and no IR type change.
   implementation"), `qemu:D39` option A (no code change) and
   `qemu:D40` option B (work order `qemu:U279`, implemented: section 7,
   "U279 D40 B implementation"); U266 settles none of them.
-- **Settled from U279 by `qemu:D42` (`qemu:U282`); for
-  `qemu:U24`/`qemu:U283`**:
-  `REG-UNMODELLED` stays warning-only per D3; `build(m)` must surface
-  `RegBlockDescriptor.diagnostics` (return or attach, `qemu:U283`) and
-  must not fail on them. `Machine.add_register_block` does not surface
-  them yet (the C block still warns on access through the OC2 sink).
-- **Settled from U278 by `qemu:D42` (`qemu:U284`); for `qemu:U24`**: the
-  error-class split stands (class follows what is wrong, not where it
-  was caught: override target/op/allowlist and anonymous-link/empty-id
-  mistakes are `OverrideError`; an override value that produces invalid
-  machine IR is `SchemaError`, bad values of the OC8 keys stay
-  `OverrideError` while those of the D38 targets are `SchemaError`);
-  `DeviceNode.clock_out` value semantics are defined in section 2.2 and
-  resolved at construction with `dev.clock_out(value)`; importers assign
-  deterministic stable ids to generated IRQ links and the normalized
-  definition rejects an anonymous link (`SchemaError`, not
-  override-addressable); `#` is rejected in every element id, including
-  device, register and field ids (importers sanitize at import); and the
-  deferred alias rules (self-alias, `alias_of` cycles, an alias
-  containing its own container) remain. U24 implements the
-  validation/construction for these.
+- **Settled from U279 by `qemu:D42` (`qemu:U282`); implemented by
+  `qemu:U24`/`qemu:U283`**: `REG-UNMODELLED` stays warning-only per D3;
+  the construct layer surfaces `RegBlockDescriptor.diagnostics` in
+  `ConstructionPlan.diagnostics`/`Construction.diagnostics` and warns
+  without failing (`qemu:U283`; section 7, "U24/machine construction
+  implementation"). Accepted layering: `Machine.add_register_block`
+  itself still returns the device and does not attach the diagnostics
+  (the C block still warns on access through the OC2 sink).
+- **Settled from U278 by `qemu:D42` (`qemu:U284`); implemented by
+  `qemu:U24`**: the error-class split stands (class follows what is
+  wrong, not where it was caught: override target/op/allowlist and
+  anonymous-link/empty-id mistakes are `OverrideError`; an override
+  value that produces invalid machine IR is `SchemaError`, bad values
+  of the OC8 keys stay `OverrideError` while those of the D38 targets
+  are `SchemaError`); `DeviceNode.clock_out` values resolve at
+  construction with `dev.clock_out(value)`; the normalized definition
+  rejects an anonymous IRQ link (`SchemaError`, not override-addressable)
+  while importers are to assign deterministic stable ids; `#` is
+  rejected in every element id, including device, register and field
+  ids; and the deferred alias rules (self-alias, `alias_of` cycles, an
+  alias containing its own container) are validated before QEMU.
+  `DeviceNode.bus_address` lowers through the `qemu:D43` bus-kind table
+  (section 2.2), not a residual.
 
 ## References
 
