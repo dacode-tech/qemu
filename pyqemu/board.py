@@ -1323,12 +1323,11 @@ class Device(_Wrapper):
         its binding (``_binding``), or a register block's hook runner and
         its hook binding (``_binding`` holds either kind), so a wrapper
         kept past `Machine.close` does not keep them alive.  The
-        device's own reference is a separate one: a peripheral's is
-        released by its unrealize, by `Machine.close` or at finalize; a
-        hooked register block's only by its unrealize (`destroy`) or at
-        finalize, and neither runs at `Machine.close` (qemu_cleanup()
-        does not finalize devices), so it is leaked at exit with its
-        runner (no hook runs after the close).
+        device's own reference is a separate one, released by its
+        unrealize (`destroy`), by `Machine.close` (qemu_cleanup() does
+        not finalize devices, so the close releases it first: U229 for a
+        peripheral, U274 for a hooked register block's binding and its
+        runner; no hook runs after the close) or at finalize.
         """
         super().close()
         self._peripheral = None

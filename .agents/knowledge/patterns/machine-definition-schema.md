@@ -2136,9 +2136,10 @@ before field hooks; same `HookContext`, same result checks.
   reset, no Python), bracket the call with `pyqemu_pp_enter/leave` (so
   `pyqemu.board` refuses every wrapper call from a hook with
   `RuntimeError`), and catch `BaseException` in the method body. The
-  device holds one binding reference, released once at unrealize or
-  finalize by `_rh_release_cb` (now with the GIL, otherwise a pending
-  call; nothing once Python is finalizing or QEMU was cleaned up, as
+  device holds one binding reference, released once at unrealize,
+  finalize or `Machine.close()` (U274, residuals below) by
+  `_rh_release_cb` (now with the GIL, otherwise a pending call;
+  nothing once Python is finalizing or QEMU was cleaned up, as
   `_pp_release_cb`). The binding calls a `RegisterHooks` (pure Python,
   `pyqemu/regblock.py`), which imports the callables at construction
   and runs each phase through `_run_hook`, the hook call factored out of
@@ -2315,11 +2316,32 @@ Residuals:
 - No test runs a hooked access without the BQL (the
   `_peripheral_dispatch_without_bql` analogue); the C check
   (`prb_hook_ready`) and the trampoline check are there, not exercised.
-- `Machine.close()` does not release a hooked block's binding
-  (`qemu_cleanup()` neither unrealizes nor finalizes devices); the
-  reference is leaked at exit with its runner. Nothing runs from it
-  after close (no accesses, no reset); a `pyqemu_peripheral_close_all`
-  analogue was not added.
+- Resolved by `qemu:U274` (2026-12-20): `Machine.close()` used to
+  leave a hooked block's binding to unrealize/finalize, which
+  `qemu_cleanup()` never runs, so the binding, its runner and the hook
+  callables leaked to exit. `_Construction.close()` now calls
+  `pyqemu_regblock_close_all()` right after
+  `pyqemu_peripheral_close_all()` (U229) and before `qemu_cleanup()`,
+  on the building thread with the BQL and the GIL: it snapshots every
+  `pyqemu-regblock` in the QOM tree (with references, no Python in the
+  walk), then calls `prb_hook_release()` on each, which skips a block
+  without a binding or released already (unrealized, finalized), so
+  every binding is dropped exactly once; the count of releases is
+  `_Construction._regblocks_closed` (private, for tests, as
+  `_peripherals_closed`). The devices stay realized; after the close a
+  hooked access is `MEMTX_ACCESS_ERROR` and a reset calls no hook.
+  Not covered: a hooked block that is outside the QOM tree at close
+  and still alive (unparented, with a reference held elsewhere) keeps
+  its binding until finalize, as a peripheral does (`destroy` and the
+  failed-construction paths unrealize or finalize it). Test:
+  `test_hook_close` (`test_regblock.py`; the hook child adds `hkun`, a
+  hooked block unrealized in the tree before the close): the close
+  releases 3 bindings (`hk`, `hkbe`, `hkb`), their runners are freed
+  (weak references dead after `gc.collect()`), `hkun`'s binding is not
+  released again (its refcount unchanged), and the U257 child, without
+  a hooked block, reports 0. With the close-all call removed from
+  `_Construction.close()` it fails with
+  `[0, [False, False, False], [False, False, False], True, 0]`.
 - The x86_64-softmmu tree (no `CONFIG_REGISTER`) was not built for
   U266.
 - The measurement is one host, a sanitizer/-O0 build, and a loaded

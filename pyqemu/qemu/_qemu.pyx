@@ -355,6 +355,7 @@ cdef extern from "pyqemu-regblock.h":
     c_bool pyqemu_regblock_bind_hooks(qdev.DeviceState *dev,
                                       const PyqemuRegHookOps *ops,
                                       void *opaque, Error **errp)
+    unsigned pyqemu_regblock_close_all()
     c_bool pyqemu_regblock_hook_info(qdev.DeviceState *dev,
                                      unsigned *hooked_regs,
                                      c_bool *hook_ops, uint64_t *hook_calls,
@@ -3041,18 +3042,22 @@ def _regblock_peek(ObjectHandle dev not None, unsigned int index):
 # The callback table of a hooked pyqemu-regblock (pyqemu-regblock.c):
 # the device holds one reference to a _RegHookBinding, given by
 # _regblock_bind_hooks() and dropped by _rh_release_cb() exactly once,
-# from the device's unrealize or finalize.  The binding holds the hook
-# runner (pyqemu.regblock.RegisterHooks), whose access() runs one phase
-# and returns (MemTxResult, value) and whose reset() clears the hooks'
-# state.  The boundary is the one of the Python peripherals above (D4,
-# OC6-B): a trampoline is entered with the BQL held only (it checks
-# again: without it, MEMTX_ACCESS_ERROR or no reset, without Python),
-# takes the GIL ("with gil"; lock order BQL, GIL, on the same threads as
-# the peripheral callbacks, so the same no-deadlock argument holds),
-# marks the thread with pyqemu_pp_depth (pyqemu.board refuses every
-# wrapper call from a hook), and catches BaseException in the method
-# body, so no exception unwinds through C.  The release follows
-# _pp_release_cb(): now on a thread that holds the GIL, otherwise a
+# from the device's unrealize, from _Construction.close() right before
+# qemu_cleanup(), which neither unrealizes nor finalizes devices
+# (pyqemu_regblock_close_all(), U274), or from the device's finalize.
+# The binding holds the hook runner (pyqemu.regblock.RegisterHooks),
+# whose access() runs one phase and returns (MemTxResult, value) and
+# whose reset() clears the hooks' state.  The boundary is the one of
+# the Python peripherals above (D4, OC6-B): a trampoline is entered
+# with the BQL held only (it checks again: without it,
+# MEMTX_ACCESS_ERROR or no reset, without Python), takes the GIL
+# ("with gil"; lock order BQL, GIL, on the same threads as the
+# peripheral callbacks, so the same no-deadlock argument holds), marks
+# the thread with pyqemu_pp_depth (pyqemu.board refuses every wrapper
+# call from a hook), and catches BaseException in the method body, so
+# no exception unwinds through C.  The release follows
+# _pp_release_cb(): now on a thread that holds the GIL (the unrealize
+# or the close of the thread that built the machine), otherwise a
 # pending call; nothing once the interpreter is finalizing or QEMU was
 # cleaned up (the binding is leaked).
 
@@ -3362,6 +3367,7 @@ cdef class _Construction:
     cdef object _preconfig
     cdef object _poison_exc
     cdef readonly unsigned _peripherals_closed
+    cdef readonly unsigned _regblocks_closed
 
     def __cinit__(self):
         self._build = None
@@ -3511,6 +3517,9 @@ cdef class _Construction:
         # retire the Python peripherals (their unrealize(), then the
         # release of the binding) while Python may still be called
         self._peripherals_closed = pyqemu_peripheral_close_all()
+        # U274: and release the hook binding of every hooked register
+        # block (its runner and the hook callables) the same way
+        self._regblocks_closed = pyqemu_regblock_close_all()
         # the post-cleanup guard: every handle still held is leaked
         _cleaned_up = True
         qemu_cleanup(0)

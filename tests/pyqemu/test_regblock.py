@@ -435,6 +435,8 @@ isoa.reset()
 # qemu_cleanup() and this process's last output) end it
 mark('U259 end')
 m.close()
+# U274: no hooked block, no hook binding released at the close
+out['regblocks_closed'] = m._construction._regblocks_closed
 print(json.dumps(out))
 '''
 
@@ -681,7 +683,7 @@ test_rate_limit_devices.machine = True
 # --- U266: per-register/field hooks on the C block --------------------------
 
 HOOK_CHILD = r'''
-import json, sys
+import gc, json, sys, weakref
 import regblock_build as rb
 from pyqemu.board import *
 target = sys.argv[1]
@@ -723,6 +725,8 @@ def build(m):
                                         base=rb.HKBE_BASE)
     keep['hkb'] = m.add_register_block(rb.HKB_NODE, name='hkb',
                                        base=rb.HKB_BASE)
+    # U274: unrealized (in the QOM tree) before Machine.close()
+    keep['hkun'] = m.add_register_block(rb.HKB_NODE, name='hkun')
     # the no-hook fast path: the U257 block, and a hooked node's block
     # passed bare (its hooks left out)
     keep['blk'] = m.add_register_block(rb.LE_BLOCK, name='blk',
@@ -816,7 +820,24 @@ out['reset_calls'] = info(m, hk)['hook_calls'] - calls
 out['reset_state'] = states(hk, rb.HK_HOOK_IDS)
 out['reset_peek'] = [m._ext._regblock_peek(hk.handle, i) for i in range(7)]
 out['after_reset'] = access(m, rb.HK_BASE, (('r', 0x4, 4), ('r', 0x0, 4)))
+# U274: Machine.close() releases every hooked block's binding (and with
+# it the runner), once; a block unrealized before, still in the QOM
+# tree (its unrealize released it), is not released again
+un = keep['hkun']
+un_binding = un._binding
+m._ext.object_property_set_bool(un.handle, 'realized', False)
+un.close()
+del un, runner
+rc = sys.getrefcount(un_binding)
+bindings = [d._binding for d in (hk, hkbe, hkb)]
+runners = [weakref.ref(d.register_hooks) for d in (hk, hkbe, hkb)]
+out['close_before'] = [[b.released for b in bindings], un_binding.released]
 m.close()
+gc.collect()
+out['close_after'] = [m._construction._regblocks_closed,
+                      [b.released for b in bindings],
+                      [r() is None for r in runners],
+                      un_binding.released, sys.getrefcount(un_binding) - rc]
 print(json.dumps(out))
 '''
 
@@ -1008,6 +1029,24 @@ def test_hook_errors():
 
 
 test_hook_errors.machine = True
+
+
+def test_hook_close():
+    """U274: Machine.close() releases the hook binding of every hooked
+    register block, and with it the runner, exactly once; nothing for
+    a block released already or a machine without hooked blocks."""
+    out = hook_child()
+    # held by the devices until the close
+    assert out['close_before'] == [[False] * 3, True], out['close_before']
+    # hk, hkbe and hkb released by the close and their runners freed;
+    # hkun (unrealized before) not counted and not released again (no
+    # second drop of the device's reference)
+    assert out['close_after'] == [3, [True] * 3, [True] * 3, True, 0], \
+        out['close_after']
+    assert child()['regblocks_closed'] == 0
+
+
+test_hook_close.machine = True
 
 
 def test_hook_cost():

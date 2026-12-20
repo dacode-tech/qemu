@@ -67,7 +67,9 @@
  * (pyqemu.overrides.RegisterDispatcher, the model).  An access that
  * arrives while a hook runs (re-entrancy) is MEMTX_ACCESS_ERROR without
  * Python.  Every reset also resets the hooks' state (ops->reset); the
- * binding is released at unrealize or finalize.
+ * binding is released at unrealize or finalize, or at Machine.close()
+ * by pyqemu_regblock_close_all() (qemu_cleanup() neither unrealizes
+ * nor finalizes devices, U274).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -1049,8 +1051,8 @@ bool pyqemu_regblock_hook_info(DeviceState *dev, unsigned *hooked_regs,
 }
 
 /*
- * Release the hook binding, once (unrealize, finalize); no hook is
- * called after.  ops->release copes with any thread (_qemu.pyx).
+ * Release the hook binding, once (unrealize, finalize, close); no hook
+ * is called after.  ops->release copes with any thread (_qemu.pyx).
  */
 static void prb_hook_release(PyqemuRegBlock *p)
 {
@@ -1062,6 +1064,43 @@ static void prb_hook_release(PyqemuRegBlock *p)
     p->hook_released = true;
     p->hook_opaque = NULL;
     p->hook_ops->release(opaque);
+}
+
+/* Collect a referenced pointer to every register block; no hook runs. */
+static int prb_collect_one(Object *obj, void *opaque)
+{
+    GPtrArray *found = opaque;
+
+    if (object_dynamic_cast(obj, TYPE_PYQEMU_REGBLOCK)) {
+        g_ptr_array_add(found, object_ref(obj));
+    }
+    return 0;
+}
+
+unsigned pyqemu_regblock_close_all(void)
+{
+    g_autoptr(GPtrArray) found = g_ptr_array_new();
+    unsigned count = 0;
+    guint i;
+
+    assert(bql_locked());
+    /*
+     * Two passes, as pyqemu_peripheral_close_all(): the walk calls no
+     * Python; the releases, which may run Python finalizers, then run
+     * on the snapshot, whose references keep each block alive.
+     */
+    object_child_foreach_recursive(object_get_root(), prb_collect_one,
+                                   found);
+    for (i = 0; i < found->len; i++) {
+        PyqemuRegBlock *p = PYQEMU_REGBLOCK(g_ptr_array_index(found, i));
+
+        if (p->hook_bound && !p->hook_released) {
+            count++;
+        }
+        prb_hook_release(p);
+        object_unref(OBJECT(p));
+    }
+    return count;
 }
 
 static void prb_reset_regs(PyqemuRegBlock *p)

@@ -146,8 +146,9 @@ typedef struct PyqemuRegHookAccess {
  * register_reset() (no hook runs on reset), and raises nothing:
  * @access returns a MemTxResult (only MEMTX_* bits; anything else is
  * MEMTX_ERROR), @reset clears the hooks' state at every device reset,
- * and @release drops the binding, once, from unrealize or finalize
- * (possibly on the RCU thread, without the GIL).
+ * and @release drops the binding, once, from unrealize, finalize
+ * (possibly on the RCU thread, without the GIL) or
+ * pyqemu_regblock_close_all().
  */
 typedef struct PyqemuRegHookOps {
     uint32_t (*access)(void *opaque, unsigned phase, PyqemuRegHookAccess *a);
@@ -164,6 +165,17 @@ typedef struct PyqemuRegHookOps {
 bool pyqemu_regblock_bind_hooks(DeviceState *dev,
                                 const PyqemuRegHookOps *ops, void *opaque,
                                 Error **errp);
+
+/*
+ * At Machine.close(), right before qemu_cleanup(), which neither
+ * unrealizes nor finalizes devices (U274): release the hook binding of
+ * every pyqemu-regblock in the QOM tree, with the BQL held, as its
+ * unrealize would (a block released already is skipped).  No hook runs
+ * after: a hooked access is MEMTX_ACCESS_ERROR, a reset calls no hook;
+ * the devices stay realized in QEMU.  Returns the number of bindings
+ * released.
+ */
+unsigned pyqemu_regblock_close_all(void);
 
 /*
  * For tests (BQL held): the hook dispatch state of @dev.  @hooked_regs
