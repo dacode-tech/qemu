@@ -9,7 +9,7 @@ folded into section 10; `qemu:U27` (MemoryRegion bridge), `U28`
 (example, tests and callback-cost baseline) are implemented (section 10
 implementation notes); `U230` (IRQ path) is resolved by the user's
 2026-12-18 option B decision (Python peripherals have no `irq_out` or
-IRQ path in v0); `U225` (`accepts`) and `D32` remain open.
+IRQ path in v0); `U225` (`accepts`) remains open.
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -36,8 +36,7 @@ The U27 MMIO bridge, the U28 lifecycle, the U29 error/GIL boundary and
 the U30 example, tests and callback-cost baseline are implemented
 (section 10 implementation notes); `U230`'s IRQ path is resolved by the
 user's 2026-12-18 option B decision (no Python peripheral `irq_out` or
-IRQ path in v0); the remaining pieces (`U225` `accepts`, `D32`) stay
-open.
+IRQ path in v0); the remaining piece (`U225` `accepts`) stays open.
 
 ## 1. Decision baseline and relation to the high-level API
 
@@ -1337,7 +1336,7 @@ tests are `tests/pyqemu/test_peripheral.py` (15 scenarios, five new:
 - **U233/U30.** Each callback now adds one `bql_locked()` call and a
   thread-local increment/decrement; U30's D4 callback-cost baseline
   should include that.
-- **Still open/untouched at U29:** U225 (`accepts` deferred), D32; new
+- **Still open/untouched at U29:** U225 (`accepts` deferred); new
   low follow-ups: the main-thread assumption above, the guard covering
   `pyqemu.board` only (raw low-level extension and `SpawnedMachine`
   unguarded), and the pre-existing stale `_qemu.pyx` module docstring
@@ -1409,7 +1408,7 @@ and the U233 baseline; no C or extension code changed.
   `vcpu-c` checks only guest status, not the PL011 read value
   (`:153-154`); and the example header's bare invocation (`:18-19`) needs
   the ASan preload on sanitizer builds.
-- **Still open/untouched:** U225 (`accepts` deferred), D32; U230 (IRQ
+- **Still open/untouched:** U225 (`accepts` deferred); U230 (IRQ
   path) was resolved by the user's 2026-12-18 option B decision.
 
 ## Pitfalls
@@ -1492,8 +1491,8 @@ and the U233 baseline; no C or extension code changed.
   ninja rc=0, ASan/UBSan pytest 22 passed and the same meson result;
   U224/U240 were reproduced by the tests' old-order/forced-synchronous
   checks as reported. The U233 baseline is a debug ASan/UBSan
-  measurement, not release-representative; open items remain U225 and
-  D32 (U230 resolved by the user's 2026-12-18 option B decision).
+  measurement, not release-representative; open items remain U225
+  (U230 resolved by the user's 2026-12-18 option B decision).
 - Known skipped gates: no unit/qtest/functional/TCG run; the pre-patch
   base was not built; no aarch64 run.
 

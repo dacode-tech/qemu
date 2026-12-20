@@ -1679,13 +1679,22 @@ Checked in the U21 review worktree (branch `qemu/u21`; original base
   (`qemu-reviewer-heavy-primary`, `qemu-reviewer-secondary`) both
   APPROVE WITH COMMENTS after one REQUEST CHANGES round; low notes
   applied.
-- Open user choices pending sign-off: `qemu:D38` (v0 override target
-  scope against the section 2.5 wiring/memory prose), `qemu:D39`
-  (`reset_mask` treated as validation metadata vs applied on reset),
-  and `qemu:D40` (`SourceMismatch` placement, add-only hooks, no delete
-  cascade, whole-block `RegisterSchemaError`); see
-  `pyqemu/overrides.py:52-60,73-80,98-99,131-132,148-149`. Sections 2-5
-  and `.agents/decisions.md` are unchanged.
+- Resolved by the user on 2026-12-20 (signed work orders, not yet
+  implemented): `qemu:D38` option B extends the v0 override target
+  grammar to machine memory, clocks, buses and irq_links, controllers,
+  and device clock_out/bus/bus_address, in addition to the OC8 merge
+  allowlist (work order `qemu:U278` extends schema/IR validation and
+  lowerings and updates sections 2.5 and 5; `qemu:U24` consumes it);
+  `qemu:D39` option A resets to `reset` masked to register width and
+  treats `reset_mask` as validation metadata (current Python model,
+  matching QEMU `register_reset`; no implementation change);
+  `qemu:D40` option B moves `SourceSelection`/`SourceMismatch` into
+  `pyqemu.ir`, extends hook/override deletion, and reports per-register
+  diagnostics instead of one whole-block `RegisterSchemaError` (work
+  order `qemu:U279` with tests, updating sections 2.5 and 5; `qemu:U24`
+  consumes it). The U23 implementation and its tests still follow the
+  pre-sign-off shapes (`pyqemu/overrides.py:52-60,73-80,98-99,131-132,148-149`);
+  see `.agents/decisions.md` D38-D40.
 
 ### U257 generic register block (2026-12-19)
 
@@ -1717,9 +1726,11 @@ device, in the shared core next to `pyqemu-peripheral`
   with `RegisterDispatcher`, so there is one rule set. A non-native
   access or action is `RegisterSchemaError` and an overlap is
   `RegisterConflictError`; either fails the whole block, as in the
-  dispatcher (D40 open). `reset` is masked to the register width and
-  `reset_mask` is not applied (D39 open, same as the dispatcher). No SVD
-  is parsed at runtime.
+  dispatcher (D40 option B signed 2026-12-20: per-register diagnostics,
+  work order `qemu:U279`, not yet implemented). `reset` is masked to
+  the register width and `reset_mask` is validation metadata, not
+  applied (D39 option A signed 2026-12-20, same as the dispatcher). No
+  SVD is parsed at runtime.
 - **Construction.** `Machine.add_register_block(block, name=, base=,
   priority=, container=, size=, origin=)` (`pyqemu/board.py:1686-1777`)
   creates the device and calls `_regblock_configure`
@@ -2073,9 +2084,12 @@ OC6-B (the D18 exception) for the `svd_stub` register block: runtime
 Python hooks on registers and fields of a C block, through the QEMU
 Register API callbacks, with the Python-peripheral boundary and the
 no-hook fast path unchanged. The hook representation is the IR `Hook`
-as signed (section 2.5); no override target, reset rule,
-`SourceMismatch` placement or hook attachment shape changed (D38, D39
-and D40 stay open). Semantics are those of `RegisterDispatcher`
+as signed (section 2.5); U266 changes no override target, reset rule,
+`SourceMismatch` placement or hook attachment shape. Those choices were
+signed by the user on 2026-12-20 as `qemu:D38` option B (work order
+`qemu:U278`), `qemu:D39` option A (no code change) and `qemu:D40`
+option B (work order `qemu:U279`), none yet implemented. Semantics are
+those of `RegisterDispatcher`
 (U23): order before, default, replace, after, observe, register hooks
 before field hooks; same `HookContext`, same result checks.
 
@@ -2306,14 +2320,19 @@ command, then reverted:
 
 Residuals:
 
-- **Migration of a hooked block (open, not decided here).** The
-  register storage migrates (U261, unchanged); the hooks' Python
-  `state` does not, so a hook that keeps state (a counter, a W1S
+- **Migration of a hooked block (signed 2026-12-20, `qemu:D41` option
+  C).** The register storage migrates (U261, unchanged); the hooks'
+  Python `state` does not, so a hook that keeps state (a counter, a W1S
   shadow) restarts from what the destination has. The Python
   peripheral precedent (U227) makes such a device unmigratable; OC7-A
-  makes `svd_stub` blocks migratable. Choosing between a migration
-  blocker for hooked blocks, migrating registers only (today), or a
-  state hook is a user decision.
+  makes `svd_stub` blocks migratable. Signed `qemu:D41` option C: let a
+  Python hook declare serializable state that the register block
+  migrates with its registers, through a new VMState extension or a
+  capture/restore callback. Work order `qemu:U280` designs and
+  implements the hook-state serialization model, adds savevm/loadvm
+  coverage for a hooked register block, and updates this note's
+  sections 2.5, 5 and 7; heavy roster and dual review. Not implemented
+  yet.
 - No test runs a hooked access without the BQL (the
   `_peripheral_dispatch_without_bql` analogue); the C check
   (`prb_hook_ready`) and the trampoline check are there, not exercised.
@@ -2499,18 +2518,22 @@ Residuals:
   delivered by `qemu:U266` (U23 delivered the Python model, U257 the
   attachment point), with the no-hook C fast path preserved (section 7,
   "U266 per-register/field hooks"). Open from U266: whether a hooked
-  block migrates (its hooks' `state` is not in the VMState table).
+  block migrates (its hooks' `state` is not in the VMState table);
+  signed by the user on 2026-12-20 as `qemu:D41` option C (hook-state
+  model, work order `qemu:U280`, not yet implemented).
 - **OC2 rate-limited warning sink** and **OC4 SVD/DTS resolve/hash/cache**
   (including the `cpp` + `dtc -@` pre-compile step with user flags):
   resolved in section 5, tracked as store debt, implemented by U22/U24.
 - **Catalog hashes/licences and `U105` cross-check** remain U22 work
   (D22; D24 amendment `.agents/decisions.md:393-417`).
-- **U23 deferred C path and open choices**: the C `svd_stub`
+- **U23 deferred C path and signed choices**: the C `svd_stub`
   per-register/field hook path, its no-hook C fast path and the
   callback-cost measurement, deferred to store debt `qemu:U266` after
   `qemu:U257`, are delivered by U266; the U23 v0 scope and semantics
-  questions are open as `qemu:D38`, `qemu:D39` and `qemu:D40` (U266
-  follows the current shapes and settles none of them).
+  questions were signed by the user on 2026-12-20 as `qemu:D38` option
+  B (work order `qemu:U278`), `qemu:D39` option A (no code change) and
+  `qemu:D40` option B (work order `qemu:U279`), none yet implemented;
+  U266 follows the current shapes and settles none of them.
 
 ## References
 

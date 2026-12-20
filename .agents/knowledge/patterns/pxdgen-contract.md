@@ -385,12 +385,19 @@ acceptance criterion.
   `62a2ed6`; U7 `s27_nested_record_def`, `q_arm_cpu`; before, the
   definition was a `ctypedef` nested in the outer struct body, the
   field `ArchCPU.ARMISARegisters`, and Cython failed with `Expected an
-  identifier, found 'ctypedef'`). A C++ member type (`S::X`) keeps its
-  record scope: nested in a `cppclass` it is declared there and named
-  `S.X`; nested in a struct or union, which Cython cannot nest into, its
-  definition and every declaration naming it are commented out under a
-  `# pxdgen: unsupported: C++ member type` note. **Documented
-  limitation** (fork test `test_nested_record`).
+  identifier, found 'ctypedef'`). Currently a C++ member type (`S::X`)
+  keeps its record scope: nested in a `cppclass` it is declared there
+  and named `S.X`; nested in a struct or union, which Cython cannot nest
+  into, its definition and every declaration naming it are commented out
+  under a `# pxdgen: unsupported: C++ member type` note. **Documented
+  limitation** (fork test `test_nested_record`). Signed 2026-12-20 as
+  `qemu:D32` option A (not yet implemented): a C++ struct with non-C
+  children becomes a `cppclass` (fix the `is_cppclass()` FIXME), nested
+  member types become Cython-valid, at the cost of a broad C++ output
+  change. Work order `qemu:U176` (B3) implements the cppclass model in
+  the pxdgen fork, updates this contract's sections 3 and 4 and the
+  B1/B3 fixtures/goldens, and reruns the fork suite, U7 and
+  `ninja pxdgen`; heavy roster and heavy review.
 
 ### 5. Functions and variadics
 

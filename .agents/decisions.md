@@ -5,7 +5,7 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 30 dossiers are signed as of 2026-12-12; the
+Open decisions: none. All 41 dossiers are signed as of 2026-12-20; the
 signed record follows.
 
 ---
@@ -555,6 +555,17 @@ affected U7 goldens (`q_arm_cpu` and any other hit), updates
 `manifest.json` pins and the U7 README pin row, and runs the fork
 suite, full U7 and `ninja pxdgen`. Heavy roster and heavy review.
 
+## D32 — pxdgen C++ struct/union model: cppclass vs unsupported member marker
+Store: qemu:D32
+Signed: 2026-12-20, user
+Resolution: Option A. Make a C++ struct with non-C children a cppclass
+(fix the `is_cppclass()` FIXME); amend the contract; nested member
+types become Cython-valid at the cost of a broad C++ output change.
+On sign-off: U176 (B3) implements the cppclass model in the pxdgen
+fork, updates `.agents/knowledge/patterns/pxdgen-contract.md`
+sections 3 and 4 and the B1/B3 fixtures/goldens, and reruns the fork
+suite, U7 and `ninja pxdgen`. Heavy roster and heavy review.
+
 ## D33 — Protobuf runtime/codegen for the D6 P1 link protocol
 Store: qemu:D33
 Signed: 2026-12-17, user
@@ -586,6 +597,52 @@ means an unclocked sender.
 On sign-off: U46 implements nothing further; this decision is the gate
 for the U46 commit. U49 consumes the performance-mode `time_status()`
 keys as its data source.
+
+## D38 — U23 v0 override target scope: devices/registers/fields only vs broader wiring/memory targets
+Store: qemu:D38
+Signed: 2026-12-20, user
+Resolution: Option B. Extend the U23 v0 override target grammar now to
+machine memory, clocks, buses and irq_links, controllers, and device
+clock_out/bus/bus_address, in addition to the OC8 merge allowlist.
+On sign-off: new store task U278 extends the schema/IR validation and
+lowerings for these targets (including unknown-reference and schema
+errors) and updates
+`.agents/knowledge/patterns/machine-definition-schema.md` sections 2.5
+and 5; U24 consumes it.
+
+## D39 — U23 reset semantics: reset_mask metadata vs applied on reset
+Store: qemu:D39
+Signed: 2026-12-20, user
+Resolution: Option A. Reset to `reset` masked to register width and
+treat `reset_mask` as validation metadata (current Python model;
+matches QEMU register_reset).
+On sign-off: no implementation change;
+`.agents/knowledge/patterns/machine-definition-schema.md` records the
+signed rule and removes the open-question wording.
+
+## D40 — U23 representation and hook-model choices: SourceMismatch placement, add-only hooks, non-native block error
+Store: qemu:D40
+Signed: 2026-12-20, user
+Resolution: Option B. Move SourceSelection/SourceMismatch into
+`pyqemu.ir`, extend hook/override deletion, and report per-register
+diagnostics instead of one whole-block RegisterSchemaError.
+On sign-off: new store task U279 moves
+SourceSelection/SourceMismatch to pyqemu.ir, extends deletion and
+per-register diagnostics with tests, and updates
+`.agents/knowledge/patterns/machine-definition-schema.md` sections 2.5
+and 5; U24 consumes it.
+
+## D41 — U266 hooked register-block migration: Python hook state does not migrate
+Store: qemu:D41
+Signed: 2026-12-20, user
+Resolution: Option C. Add a hook-state model: let a Python hook declare
+serializable state that the register block migrates with its registers,
+through a new VMState extension or a capture/restore callback.
+On sign-off: new store task U280 designs and implements the
+hook-state serialization model, adds savevm/loadvm coverage for a
+hooked register block, and updates
+`.agents/knowledge/patterns/machine-definition-schema.md` sections
+2.5, 5 and 7; heavy roster and dual review.
 
 Format for a signed decision:
 
