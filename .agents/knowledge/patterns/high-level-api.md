@@ -114,7 +114,8 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 - **Wraps** `MemoryRegion` and `address_space_memory`.
 - **Surface:** `m.memory` (root container, `get_system_memory()`),
   `m.ram` (`machine->ram` from `-m`, `default_ram_id`),
-  `m.add_ram(name, base, size)`, `m.memory.read(addr, n)` /
+  `m.add_ram(name, base, size, priority=None, container=None)` (U269:
+  `priority=`/`container=` as `add_rom`), `m.memory.read(addr, n)` /
   `.write(addr, data)` (`address_space_read/write`,
   `MEMTXATTRS_UNSPECIFIED`). U256 adds `m.add_rom(name, base, size,
   priority=None, container=None)`, `m.add_container(...)` (same
@@ -125,7 +126,9 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   reports its own flag (False) while guest writes through it still fail.
   U270 adds `m.memory.write_rom(addr, data)`, `Region.unmap()` and
   `Region.remove()` (below).
-- **Construction:** a fork C helper (`pyqemu_board_add_ram`) allocates
+- **Construction:** a fork C helper (`pyqemu_board_add_ram`, the
+  low-level seam `_board_add_ram`; the high-level `add_ram` goes
+  through `pyqemu_board_add_region()` since U269) allocates
   the region, calls `memory_region_init_ram_flags_nomigrate(mr,
   OBJECT(machine), name, size, 0, &err)` and
   `vmstate_register_ram_global(mr)`, and maps it. Not
@@ -185,14 +188,23 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `memory_region_finalize()` of a container drops its subregions
   silently, so the device's destruction would unmap the machine's
   region behind the wrapper. Python refuses it with `ValueError` in
-  `_check_peripheral_map` (the `add_rom`/`add_container`/`add_alias`,
+  `_check_peripheral_map` (the `add_ram`/`add_rom`/`add_container`/
+  `add_alias`,
   `add_register_block` and `add_peripheral` mappings) and `MMIO.map`;
   the C backstops are `pyqemu_board_add_region()` (`QEMUError`) and
-  `_mmio_map_in()` (`ValueError`). Python checks name, range, 4 KiB ROM
+  `_mmio_map_in()` (`ValueError`). Python checks name, range, 4 KiB RAM/ROM
   alignment, window, fit, alias or device-region container and overlap
   first (`ValueError`), as `add_register_block` does for its mapping.
   These regions live as long as the machine unless U270's
   `Region.remove()` destroys one (below).
+- **IR mapping (U269):** a `MemoryNode` lowers to the helper of its
+  kind; `priority` maps to `priority=` (0 means no overlap, so `None`),
+  and `container` (a `container` node id) to `container=` the `Region`
+  built for that node, with `base` relative to it. `owner` must be None
+  in v0: every helper-created region is machine-owned and no helper
+  takes an owner (a device id is a U24 `SchemaError`). The lowering in
+  `tests/pyqemu/test_memory.py` (`build_memory`) shows the mapping;
+  the construction path is U24.
 - **ROM loading (U270):** `m.memory.write_rom(addr, data)` mirrors
   `Memory.write` (bytes-like `data` or `TypeError`, `_check_range`,
   `MemoryAccessError` on a non-zero `MemTxResult`) over the low-level

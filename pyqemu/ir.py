@@ -589,13 +589,18 @@ class PortDecl(_Frozen):
 
 @dataclass(frozen=True)
 class MemoryNode(_Frozen):
-    """A RAM, ROM, alias or container memory region."""
+    """
+    A RAM, ROM, alias or container memory region, mapped at base in the
+    system memory or, when container names another (container) node, at
+    offset base in it.  owner is None in v0 (machine-owned).
+    """
 
     id: str
     kind: Literal['ram', 'rom', 'alias', 'container']
     base: int
     size: int
     priority: int = 0
+    container: str | None = None
     owner: str | None = None
     alias_of: str | None = None
     alias_offset: int = 0

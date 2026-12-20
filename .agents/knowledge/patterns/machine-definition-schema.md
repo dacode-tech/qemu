@@ -220,7 +220,8 @@ class MemoryNode:
     base: int
     size: int
     priority: int = 0
-    owner: str | None = None        # device id; None = machine
+    container: str | None = None    # container MemoryNode id; None = system memory
+    owner: str | None = None        # must be None in v0 (machine-owned)
     alias_of: str | None = None     # required iff kind == "alias"
     alias_offset: int = 0
     read_only: bool = False         # implied true for rom/alias-of-rom
@@ -268,7 +269,9 @@ class DeviceNode:
 | Type/field | Required | Validation |
 |---|---|---|
 | `MemoryNode.id` | yes | unique among memory nodes and device mmio ids; `base >= 0`, `size > 0`, no uint64 wrap |
-| `MemoryNode.kind` | yes | `ram`/`rom` use the machine RAM helper; `ram` base/size multiples of 4096 (`pyqemu/board.py:200,1452-1454`); `alias` requires `alias_of` resolving to memory/MMIO (an MMIO target holds its device, U268); `container` can hold children and must be machine-owned (a device region container is refused, U268) |
+| `MemoryNode.kind` | yes | `ram`/`rom` use `Machine.add_ram`/`add_rom`; both take `priority=` and `container=` (U269); base and size multiples of 4096 (`_REGION_ALIGN`, `pyqemu/board.py` `add_ram`/`add_rom`); with `container`, the check is on `base` as the offset in the container, and the container's own address is not checked again, so a container at an unaligned address can place RAM/ROM at an unaligned guest address (pre-existing); `alias` requires `alias_of` resolving to memory/MMIO (an MMIO target holds its device, U268); `container` can hold children and must be machine-owned (a device region container is refused, U268) |
+| `MemoryNode.container` | no (None) | the id of another `MemoryNode` of kind `container` in the same `memory` tuple, lowered to the helpers' `container=` (U269); `base` is then the offset inside that container and `base + size` must fit in it. An unknown id is `UnknownReferenceError`; a node of another kind, a self/cyclic containment, or an alias that would contain its own container is `SchemaError`. The lowering creates a container before the nodes inside it. Device MMIO goes into a container through `MMIOMapping.container` |
+| `MemoryNode.owner` | no (None) | must be None in v0: every helper-created region is machine-owned (U256), and no helper takes an owner. A device id is a `SchemaError` (U24 validation) until device-owned memory regions exist |
 | `priority` | no (0) | signed int; overlapping mappings in the same container with equal priority are a `SchemaError` (QEMU's memory core accepts overlap with distinct priorities, `docs/devel/memory.rst:200-219`; the high-level `MMIO.map` rejects an unprioritized overlap, `pyqemu/board.py:790-798`) |
 | `BusNode.kind/provider` | yes | `sysbus` has no provider; any other kind names a QOM bus type and a provider device id |
 | `DeviceNode.id/role` | yes | `role=="cpu"` constructs through `m.add_cpu`; `role=="device"`/`"soc"` through `Device` + `m.attach` |
@@ -1291,9 +1294,9 @@ IR = MachineIR(
         SourceRef("stm32f405-svd", "svd"),
     ),
     memory=(
-        MemoryNode("flash", "rom", 0x0800_0000, 1 << 20, owner="soc"),
+        MemoryNode("flash", "rom", 0x0800_0000, 1 << 20),
         MemoryNode("flash_alias", "alias", 0x0, 1 << 20,
-                   alias_of="flash", owner="soc"),
+                   alias_of="flash"),
         MemoryNode("sram", "ram", 0x2000_0000, 128 << 10),
         MemoryNode("ccm", "ram", 0x1000_0000, 64 << 10),
     ),
@@ -1431,6 +1434,10 @@ IR = MachineIR(
     target="arm",
     memory=(
         MemoryNode("ram", "ram", 0x2000_0000, 64 << 10),
+        # MemoryNode.container (U269): a scratch RAM at offset 0x1000 in
+        # the "ext" container, so at guest 0x6000_1000
+        MemoryNode("ext", "container", 0x6000_0000, 64 << 10),
+        MemoryNode("scratch", "ram", 0x1000, 4 << 10, container="ext"),
     ),
     devices=(
         DeviceNode(
@@ -1833,17 +1840,17 @@ there.
 - Memory overlaps without an explicit priority are rejected by the
   high-level `MMIO.map` (`pyqemu/board.py:790-798`); equal-priority
   overlaps are a schema error, not a first-wins guess.
-- Schema level: a `MemoryNode` of kind `rom`, `alias` or `container`
-  carries `id`, `kind`, `base`, `size`, `priority`, `owner`,
-  `read_only` and, for an alias, `alias_of`/`alias_offset`; it has no
-  container (parent) field, so the schema cannot place a memory node
-  inside a container today, and only `MMIOMapping.container` places a
-  device mapping in one. The container field, `owner` naming a device
-  and an MMIO `alias_of` are open schema work (`qemu:U269`, findings
-  below).
-- High-level helper wiring (what a lowering would call): `Machine.add_rom`,
-  `add_alias` and `add_container` (U256, `high-level-api.md` Memory)
-  take a `container=` `Region` that the schema has no field for. An
+- Schema level: a `MemoryNode` carries `id`, `kind`, `base`, `size`,
+  `priority`, `container`, `owner`, `read_only` and, for an alias,
+  `alias_of`/`alias_offset`. `container` (U269) names a `container`
+  node and makes `base` relative to it; `MMIOMapping.container` does
+  the same for a device mapping. `owner` must be None in v0 (all
+  helper regions are machine-owned; a device id is a `SchemaError`).
+- High-level helper wiring (what a lowering would call): `Machine.add_ram`,
+  `add_rom`, `add_alias` and `add_container` (U256, U269,
+  `high-level-api.md` Memory) all take `priority=` and a `container=`
+  `Region`, to which `MemoryNode.priority`/`container` map (a nonzero
+  priority allows overlap). An
   alias target may be machine-owned, `m.ram` or a device's region
   (U268: the alias holds a reference on the device, and
   `Device.destroy()` of an aliased device is refused until
@@ -1867,9 +1874,11 @@ there.
   (`alias_of` naming an MMIO, allowed by section 2.2) is supported by
   `qemu:U268` at the `Machine.add_alias` level, with an owner reference
   and a `Device.destroy()` refusal; a device region as `container=` is
-  refused. Open: the schema-side construction of an MMIO `alias_of`,
-  `MemoryNode.owner` naming a device and a `MemoryNode` container field
-  (`qemu:U269`); `ram` nodes take no priority (`add_ram`).
+  refused. `qemu:U269` added `MemoryNode.container` (mapped to the
+  helpers' `container=`) and `add_ram` `priority=`/`container=`, and
+  fixed `MemoryNode.owner` to None in v0. Open: the schema-side
+  construction of an MMIO `alias_of` (U24 lowering) and device-owned
+  memory regions (`owner` naming a device).
 - **Per-register/field runtime Python hooks**: accepted by the user
   under OC6-B as an explicit D18 exception (store finding `qemu:U258`
   resolved); the C implementation and callback-cost measurement are

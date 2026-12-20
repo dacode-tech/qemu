@@ -57,6 +57,7 @@ REQUIRED = {
                  'reset_mask'),
     'Field': ('name', 'lsb', 'width', 'access'),
     'DeviceNode': ('id',),
+    'MemoryNode': ('id', 'kind', 'base', 'size'),
     'MachineIR': ('name', 'target'),
     'FirmwareImage': ('path', 'format', 'provenance'),
     'Diagnostic': ('severity', 'code', 'at', 'message'),
@@ -72,6 +73,9 @@ FIELDS = {
     'Field': ('name', 'lsb', 'width', 'access', 'on_read', 'on_write',
               'enum', 'write_constraint', 'dim', 'dim_increment',
               'provenance'),
+    'MemoryNode': ('id', 'kind', 'base', 'size', 'priority', 'container',
+                   'owner', 'alias_of', 'alias_offset', 'read_only',
+                   'provenance'),
     'DeviceNode': ('id', 'role', 'compatible', 'impl', 'qom_type', 'props',
                    'bus', 'bus_address', 'mmio', 'registers', 'python',
                    'clock_in', 'clock_out', 'irq_out', 'irq_in', 'hooks',
@@ -264,6 +268,23 @@ class TestValues(unittest.TestCase):
                               mmio=[ir.MMIOMapper(0)])
         self.assertEqual(alias.mmio, (ir.MMIOMapper(0),))
         self.assertEqual(alias.props['p'].source, 'dts:/x')
+
+    def test_memory_container(self):
+        # U269: a node inside a container node, base relative to it
+        node = ir.MemoryNode('sram2', 'ram', 0x2000, 0x1000,
+                             container='periph', priority=1)
+        self.assertEqual(node.container, 'periph')
+        self.assertEqual(node.priority, 1)
+        self.assertEqual(node.base, 0x2000)
+        self.assertIsNone(node.owner)
+        self.assertIsNone(ir.MemoryNode('r', 'ram', 0, 0x1000).container)
+        self.assertEqual(node, ir.MemoryNode('sram2', 'ram', 0x2000, 0x1000,
+                                             priority=1, container='periph'))
+        self.assertEqual(pickle.loads(pickle.dumps(node)), node)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            node.container = None  # type: ignore[misc]
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            node.priority = 0  # type: ignore[misc]
 
     def test_diagnostic(self):
         diag = ir.Diagnostic('warning', 'unmapped-register', 'usart2.CR4',

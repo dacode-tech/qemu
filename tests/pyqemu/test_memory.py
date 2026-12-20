@@ -23,6 +23,10 @@
 # (releasing an alias's reference once, so the aliased device can be
 # destroyed), every refusal of both and the C refusals behind the
 # Python checks; a second machine with main RAM (ram_size=) aliases it.
+# U269: Machine.add_ram takes priority= and container= like add_rom, and
+# MemoryNode.container maps to the helpers' container= (base relative to
+# the container): a RAM node inside the peripheral container at priority
+# 1, overlaid by add_ram at priority 2, with add_ram's refusals.
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -72,16 +76,16 @@ CHILD = r'''
 import json, sys
 import regblock_build as rb
 from pyqemu.board import *
-from pyqemu.ir import MemoryNode
+from pyqemu.ir import MemoryNode, SchemaError
 target = sys.argv[1]
 FLASH, SRAM, PERIPH = 0x0800_0000, 0x2000_0000, 0x4000_0000
 out = {}
 
 # A U21 memory map: a flash ROM aliased at 0 (the STM32 boot alias of
 # the schema's example A), an OTP ROM over the start of the flash at a
-# higher priority, SRAM, a window on the SRAM, and a peripheral
-# container.  MemoryNode has no parent field: device MMIO and the
-# helpers' container= put regions into a container.
+# higher priority, SRAM, a window on the SRAM, a peripheral container,
+# and a RAM inside it at an offset relative to it (U269: container=
+# names an earlier container node; priority 1, so it may be overlaid).
 NODES = (
     MemoryNode('flash', 'rom', FLASH, 0x10_0000),
     MemoryNode('flash_alias', 'alias', 0x0, 0x10_0000, alias_of='flash'),
@@ -90,25 +94,37 @@ NODES = (
     MemoryNode('sram_win', 'alias', 0x3000_0000, 0x100, alias_of='sram',
                alias_offset=0x100),
     MemoryNode('periph', 'container', PERIPH, 0x1_0000),
+    MemoryNode('sram2', 'ram', 0x2000, 0x2000, priority=1,
+               container='periph'),
 )
 
 
 def build_memory(m, nodes):
-    """MemoryNode -> the high-level helpers; priority 0 is not overlap."""
+    """
+    MemoryNode -> the high-level helpers; priority 0 is not overlap, a
+    container id names an earlier node.  A lowering rule of this test
+    helper, not product coverage: owner must be None in v0 (every helper
+    region is the machine's; schema 2.2, a SchemaError in U24).
+    """
     regions = {}
     for n in nodes:
+        if n.owner is not None:
+            raise SchemaError(f'{n.id}: owner must be None in v0')
         prio = n.priority or None
+        cont = regions[n.container] if n.container is not None else None
         if n.kind == 'ram':
-            assert prio is None
-            r = m.add_ram(n.id, n.base, n.size)
+            r = m.add_ram(n.id, n.base, n.size, priority=prio,
+                          container=cont)
         elif n.kind == 'rom':
-            r = m.add_rom(n.id, n.base, n.size, priority=prio)
+            r = m.add_rom(n.id, n.base, n.size, priority=prio,
+                          container=cont)
         elif n.kind == 'container':
-            r = m.add_container(n.id, n.base, n.size, priority=prio)
+            r = m.add_container(n.id, n.base, n.size, priority=prio,
+                                container=cont)
         else:
             r = m.add_alias(n.id, n.base, regions[n.alias_of],
                             offset=n.alias_offset, size=n.size,
-                            priority=prio)
+                            priority=prio, container=cont)
         regions[n.id] = r
     return regions
 
@@ -145,6 +161,38 @@ def build(m):
     inner = m.add_alias('sram_in_periph', 0x8000, r['sram'], size=0x1000,
                         container=periph)
     keep['inner'] = inner
+    # U269: add_ram at priority 2 over the upper half of sram2 (priority
+    # 1) in the container; a window on sram2's hidden half shows that
+    # the overlay, not sram2, takes the guest's accesses there
+    keep['ram3'] = m.add_ram('ram3', 0x3000, 0x1000, priority=2,
+                             container=periph)
+    hidden = m.add_alias('sram2_hidden', 0x7e00_0000, r['sram2'],
+                         offset=0x1000)
+    m.memory.write(PERIPH + 0x2000, b'S2S2')
+    m.memory.write(PERIPH + 0x3000, b'R3R3')
+    out['ram_prio'] = [rd(m, PERIPH + 0x2000), rd(m, PERIPH + 0x3000),
+                       rd(m, 0x7e00_0000)]
+    m.memory.write(0x7e00_0000, b'HIDE')
+    out['ram_prio'] += [rd(m, PERIPH + 0x3000), rd(m, 0x7e00_0000)]
+    hidden.close()
+    out['ram_refused'] = {
+        'overlap': outcome(m.add_ram, 'ram_dup', 0x3000, 0x1000,
+                           container=periph),
+        'misaligned': outcome(m.add_ram, 'ram_mis', 0x2800, 0x1000,
+                              priority=3, container=periph),
+        'no_fit': outcome(m.add_ram, 'ram_big', 0xf000, 0x2000,
+                          priority=3, container=periph),
+        'bad_priority': outcome(m.add_ram, 'ram_bp', 0x5000_2000, 0x1000,
+                                priority='1'),
+        'bad_container': outcome(m.add_ram, 'ram_bc', 0x5000_2000, 0x1000,
+                                 container='periph'),
+        'alias_container': outcome(m.add_ram, 'ram_ac', 0, 0x1000,
+                                   container=r['flash_alias']),
+        # build_memory's lowering rule (no helper takes an owner)
+        'owner': outcome(build_memory, m, (
+            MemoryNode('ram_own', 'ram', 0x5000_2000, 0x1000,
+                       owner='blk'),)),
+    }
     out['info'] = {k: info(v) for k, v in sorted(keep.items())}
     out['blk'] = [blk.mmio[0].container, rd(m, PERIPH + 0x100)]
     out['no_ram'] = m.ram is None
@@ -275,6 +323,8 @@ def build(m):
                        ['machine_lifetime']]
     out['dev_container'] = {
         'rom': outcome(m.add_rom, 'drom', 0, 0x1000, container=dev_region),
+        'ram': outcome(m.add_ram, 'dram', 0, 0x1000, priority=1,
+                       container=dev_region),
         'container': outcome(m.add_container, 'dc', 0, 0x4,
                              container=dev_region),
         'alias': outcome(m.add_alias, 'da', 0, r['sram'], size=0x4,
@@ -437,6 +487,7 @@ def build(m):
     out['after_refusals'] = [
         info(m.add_container('big', 0x5000_0000, 0x100))[:4],
         info(m.add_rom('dup', 0x5000_1000, 0x1000))[:4],
+        info(m.add_ram('ram_dup', 0x5000_2000, 0x1000))[:4],
     ]
     dev_region.close()
 
@@ -445,6 +496,7 @@ m = Machine._local(target, build, {}, [])
 # the machine-ready reset keeps ROM and RAM contents
 out['ready'] = [rd(m, FLASH), rd(m, 0x1000), rd(m, 0x3000_0000),
                 rd(m, PERIPH + 0x100), rd(m, 0x5100_0000)]
+out['ready_ram'] = [rd(m, PERIPH + 0x2000), rd(m, PERIPH + 0x3000)]
 # U270 on the ready machine: write_rom, unmap (an alias, the OTP ROM)
 # and remove
 rdy, rdyc = keep['rdy'], keep['rdyc']
@@ -596,6 +648,25 @@ def test_memory_map():
                               PERIPH, sysmem, False, False, None, 0, 0]
     assert info['inner'][2:5] == [0x1000, 0x8000, '/machine/periph[0]']
     assert info['inner'][7] == '/machine/sram[0]'
+    # U269: a RAM node inside the container, base relative, priority 1,
+    # and add_ram's overlay over it at priority 2
+    assert info['sram2'] == ['/machine/sram2[0]', 'sram2', 0x2000, 0x2000,
+                             '/machine/periph[0]', True, False, None, 0, 1]
+    assert info['ram3'] == ['/machine/ram3[0]', 'ram3', 0x1000, 0x3000,
+                            '/machine/periph[0]', True, False, None, 0, 2]
+    assert out['ram_prio'] == ['53325332', '52335233', '00000000',
+                               '52335233', '48494445'], out['ram_prio']
+    rref = out['ram_refused']
+    for key, kind, text in (
+            ('overlap', 'ValueError', 'overlaps the region ram3'),
+            ('misaligned', 'ValueError', 'multiples of 0x1000'),
+            ('no_fit', 'ValueError', 'does not fit'),
+            ('bad_priority', 'TypeError', 'priority must be an int'),
+            ('bad_container', 'TypeError', 'container must be a Region'),
+            ('alias_container', 'ValueError', 'is an alias'),
+            ('owner', 'SchemaError', 'owner must be None')):
+        assert rref[key][0] == kind and text in rref[key][1], \
+            (key, rref[key])
     # a device's region inside the container, at a relative offset
     assert out['blk'] == ['/machine/periph[0]', '11223344']
     # ROM: loaded through address_space_write_rom(), the OTP wins by
@@ -649,7 +720,8 @@ def test_memory_map():
     assert emb[2:] == [True, '/machine/mp/gic/gic_dist[0]', False], emb
     assert out['lifetime'] == [False, True, True]
     dc = out['dev_container']
-    for key in ('rom', 'container', 'alias', 'register_block', 'mmio_map'):
+    for key in ('rom', 'ram', 'container', 'alias', 'register_block',
+                'mmio_map'):
         assert dc[key][0] == 'ValueError' and \
             "device's region" in dc[key][1], (key, dc[key])
     assert dc['c_board'][0] == 'QEMUError' and \
@@ -687,7 +759,8 @@ def test_memory_map():
     assert ref['offset_none'] == ['TypeError', 'offset must be an int'], ref
     assert out['after_refusals'] == [
         ['/machine/big[0]', 'big', 0x100, 0x5000_0000],
-        ['/machine/dup[0]', 'dup', 0x1000, 0x5000_1000]]
+        ['/machine/dup[0]', 'dup', 0x1000, 0x5000_1000],
+        ['/machine/ram_dup[0]', 'ram_dup', 0x1000, 0x5000_2000]]
     # U270: the C refusals behind the Python checks
     cref = out['c_refused']
     for key, text in (('no_fit', 'does not fit in the container'),
@@ -750,6 +823,7 @@ def test_memory_map():
     # (the register block's reset shows through its alias too)
     assert out['ready'] == ['4f545021', '424f4f54', '11223344', '11223344',
                             '11223344']
+    assert out['ready_ram'] == ['53325332', '52335233'], out['ready_ram']
     assert out['after_hook'] == ['RuntimeError'] * 3
 
 

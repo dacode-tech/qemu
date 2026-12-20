@@ -1597,12 +1597,24 @@ class Machine:
         self._ncpus += 1
         return CPU(self, handle)
 
-    def add_ram(self, name: str, base: int, size: int) -> Region:
+    def add_ram(self, name: str, base: int, size: int,
+                priority: Optional[int] = None,
+                container: Optional[Region] = None) -> Region:
         """
         Allocate size bytes of RAM, owned by the machine, and map it at
-        base in the system memory.  ValueError for a bad name, a
-        misaligned or wrapping range, or an overlap with a mapped
-        region; QEMUError if the allocation fails.
+        base in the system memory, or at offset base in the container
+        `Region` container.  base and size are multiples of 4 KiB; with
+        container, base is the offset in it (the container's own address
+        is not checked).  priority and container as for
+        `add_container`: without priority, ValueError for an overlap
+        with a mapped region of the same container; with priority, the
+        region may overlap.  The container lives as long as the machine
+        (a device's region is refused).
+        ValueError for a bad name, a misaligned or wrapping range or one
+        that does not fit in container; QEMUError if the allocation
+        fails (a RAM block of that name exists).  The region lives as
+        long as the machine (`Region.unmap` takes it out of the memory
+        map; it is never removed).
         """
         self._check_hook('add_ram()')
         if not isinstance(name, str) or not _NAME.match(name):
@@ -1611,12 +1623,8 @@ class Machine:
         if base % _REGION_ALIGN or size % _REGION_ALIGN:
             raise ValueError(f'RAM {name}: base and size must be multiples '
                              f'of {_REGION_ALIGN:#x}')
-        other = self._ext.memory_region_overlap(base, size)
-        if other is not None:
-            raise ValueError(f'RAM {name} at {base:#x}+{size:#x} overlaps '
-                             f'the region {other or "(unnamed)"}')
-        path = self._ext._board_add_ram(self.handle, name, base, size)
-        return Region(self, path)
+        return self._add_region('ram', name, base, size, priority,
+                                container)
 
     def add_rom(self, name: str, base: int, size: int,
                 priority: Optional[int] = None,
@@ -1649,11 +1657,12 @@ class Machine:
         Create an empty container region of size bytes, owned by the
         machine, and map it at base in the system memory, or at offset
         base in the container `Region` container.  It holds the regions
-        mapped into it: `add_rom`, `add_alias` or `add_container` with
-        container=, `MMIO.map` and `add_register_block` with container=,
-        at offsets relative to it; an access that hits none of them is
-        unassigned.  Without priority, ValueError for an overlap with a
-        mapped region of the same container (QEMU accepts one silently);
+        mapped into it: `add_ram`, `add_rom`, `add_alias` or
+        `add_container` with container=, `MMIO.map` and
+        `add_register_block` with container=, at offsets relative to it;
+        an access that hits none of them is unassigned.  Without
+        priority, ValueError for an overlap with a mapped region of the
+        same container (QEMU accepts one silently);
         with priority, the region may overlap.  ValueError for a bad
         name, a wrapping range, a range that does not fit in container
         or a container that is an alias or does not live as long as the
@@ -1719,7 +1728,7 @@ class Machine:
                     alias_of: Optional[str] = None,
                     offset: int = 0) -> Region:
         """
-        The common checks and the C call of add_rom/_container/_alias;
+        The common checks and the C call of add_ram/_rom/_container/_alias;
         the container must live as long as the machine (a device's
         region is refused here and by the C backstop).
         """
@@ -2041,10 +2050,12 @@ class Machine:
     def _check_peripheral_map(self, region: MMIORegion, base: Any,
                               priority: Any, container: Any) -> None:
         """
-        MMIO.map()'s argument checks for base=, before the device (and
-        the checks of `_add_region`): range, priority, a container that
-        is an alias or a device's region (not of machine lifetime), fit
-        and overlap.
+        The shared mapping checks, before QEMU is changed: of
+        `_add_region` (add_ram, add_rom, add_container, add_alias), and
+        of MMIO.map(), add_peripheral and add_register_block with base=,
+        before the device.  Range, priority, a container that is an
+        alias or a device's region (not of machine lifetime), fit and,
+        without priority, overlap in the container.
         """
         _check_range(base, region.size)
         if priority is not None and (isinstance(priority, bool) or

@@ -139,7 +139,7 @@ the local verify and D26/D27, not `Machine.spawn`.
 |---|---|
 | `Machine.local(target, build, **opts)` | Build one machine in this process, VM stopped; `datadir`, `ram_size`, `props` |
 | `Machine.spawn(target, "module:function", **opts)` | Build in a child process, controlled over QMP; the multi-machine path |
-| `m.add_cpu(type, **props)` / `m.add_ram(name, base, size)` / `m.clock(name, hz)` | Hook-only construction of CPUs, RAM and source clocks |
+| `m.add_cpu(type, **props)` / `m.add_ram(name, base, size, priority=None, container=None)` / `m.clock(name, hz)` | Hook-only construction of CPUs, RAM and source clocks; `add_ram` maps at `base` in the system memory or in a machine-lifetime `container=` `Region` (a device's region is refused), and only a `priority=` lets it overlap |
 | `Device(type, **props)` | Create an unrealized device; hook-only |
 | `m.attach(dev, bus=None, name=None)` | Parent and realize a device; hook-only |
 | `dev.mmio[n].map(addr)` / `dev.irq_out[n].connect(line)` / `dev.gpio_in(n)` / `dev.clock_in(name).connect(clk)` | Wire the device: connect input clocks before realize; map MMIO and connect IRQ/GPIO through the wrappers |
