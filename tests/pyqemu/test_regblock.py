@@ -27,7 +27,11 @@
 # hook-call counter, the error boundary (exceptions, bad results, a
 # wrapper call from a hook), reset and destroy; test_hook_cost runs the
 # callback-cost measurement of regblock_bench.py with small counts
-# (guest loops on the vCPU thread and main-thread reads).
+# (guest loops on the vCPU thread and main-thread reads).  U274/U276:
+# Machine.close() releases every hook binding once; in two more
+# children, the state the release leaves (hooked access refused without
+# a hook, reset without a hook) and a Python finalizer that runs inside
+# the close loop and tears down a block the loop has still to reach.
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -74,7 +78,7 @@ from pyqemu.ir import (  # noqa: E402
 )
 from pyqemu.overrides import RegisterDispatcher  # noqa: E402
 from pyqemu.peripheral import (  # noqa: E402
-    MEMTX_DECODE_ERROR, MEMTX_ERROR, MEMTX_OK,
+    MEMTX_ACCESS_ERROR, MEMTX_DECODE_ERROR, MEMTX_ERROR, MEMTX_OK,
 )
 
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
@@ -828,25 +832,33 @@ un_binding = un._binding
 m._ext.object_property_set_bool(un.handle, 'realized', False)
 un.close()
 del un, runner
-rc = sys.getrefcount(un_binding)
+un_ref = weakref.ref(un_binding)
 bindings = [d._binding for d in (hk, hkbe, hkb)]
 runners = [weakref.ref(d.register_hooks) for d in (hk, hkbe, hkb)]
 out['close_before'] = [[b.released for b in bindings], un_binding.released]
 m.close()
 gc.collect()
+# hkun's binding: still alive while this child holds it (a second drop
+# of the device's reference would have freed it under the strong
+# reference held here, and cleared the weak one), freed once it is let
+# go (the device holds no reference any more)
+alive = un_ref() is un_binding
+released = un_binding.released
+del un_binding
+gc.collect()
 out['close_after'] = [m._construction._regblocks_closed,
                       [b.released for b in bindings],
                       [r() is None for r in runners],
-                      un_binding.released, sys.getrefcount(un_binding) - rc]
+                      released, alive, un_ref() is None]
 print(json.dumps(out))
 '''
 
 
-def run_hook_child(timeout=180):
+def run_hook_child(timeout=180, script=HOOK_CHILD):
     env = dict(os.environ)
     env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    proc = subprocess.run([sys.executable, '-c', HOOK_CHILD, _target()],
+    proc = subprocess.run([sys.executable, '-c', script, _target()],
                           env=env, cwd=PKGDIR, check=False,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, timeout=timeout)
@@ -1039,14 +1051,227 @@ def test_hook_close():
     # held by the devices until the close
     assert out['close_before'] == [[False] * 3, True], out['close_before']
     # hk, hkbe and hkb released by the close and their runners freed;
-    # hkun (unrealized before) not counted and not released again (no
-    # second drop of the device's reference)
-    assert out['close_after'] == [3, [True] * 3, [True] * 3, True, 0], \
-        out['close_after']
+    # hkun (unrealized before) not counted and not released again: its
+    # binding outlived the close under the child's own reference (no
+    # second drop of the device's reference) and was freed when the
+    # child dropped that (no reference leaked); weak references, not
+    # reference-count arithmetic, so no interpreter detail is assumed
+    assert out['close_after'] == [3, [True] * 3, [True] * 3, True, True,
+                                  True], out['close_after']
     assert child()['regblocks_closed'] == 0
 
 
 test_hook_close.machine = True
+
+
+# U276: the state pyqemu_regblock_close_all() leaves.  Machine.close()
+# runs qemu_cleanup() right after it, so nothing can be accessed there;
+# the test helper _regblock_close_all() runs the same release on a
+# machine that stays usable.
+POST_CLOSE_CHILD = r"""
+import json, sys
+import regblock_build as rb
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+keep = {}
+
+
+def access(m, ops):
+    res = []
+    for op in ops:
+        try:
+            if op[0] == 'r':
+                v = int.from_bytes(m.memory.read(rb.HK_BASE + op[1], op[2]),
+                                   'little')
+                res.append([0, v])
+            else:
+                m.memory.write(rb.HK_BASE + op[1],
+                               op[3].to_bytes(op[2], 'little'))
+                res.append([0, None])
+        except m._ext.MemoryAccessError as e:
+            res.append([e.result, None])
+    return res
+
+
+def build(m):
+    m.add_cpu(rb.CPU_TYPE)
+    keep['hk'] = m.add_register_block(rb.HK_NODE, name='hk',
+                                      base=rb.HK_BASE, size=rb.HK_SIZE)
+
+
+m = Machine._local(target, build, {}, [])
+ext = m._ext
+hk = keep['hk']
+runner, binding = hk.register_hooks, hk._binding
+
+
+def calls():
+    return ext._regblock_hook_info(hk.handle)['hook_calls']
+
+
+def peek():
+    return [ext._regblock_peek(hk.handle, i) for i in range(7)]
+
+
+def states():
+    return json.loads(json.dumps({i: runner.hook_state(i)
+                                  for i in rb.HK_HOOK_IDS}))
+
+
+# hooked accesses while bound: the hooks keep some state
+out['open'] = access(m, (('w', 0x0, 4, 0x22), ('r', 0x0, 4), ('r', 0x4, 4),
+                         ('w', 0x8, 4, 0x0300)))
+state, stored, before = states(), peek(), calls()
+out['state_kept'] = bool(state['ctrl_before']) and bool(state['cnt'])
+# the release; a second one releases nothing
+out['closed'] = [ext._regblock_close_all(), ext._regblock_close_all(),
+                 binding.released]
+# every hooked register refuses (CTRL, CNT, SET, EVT), nothing stored;
+# the register without hooks (PLAIN, 0x14) still works
+out['access'] = access(m, (('r', 0x0, 4), ('w', 0x0, 4, 0x33), ('r', 0x4, 4),
+                           ('w', 0x8, 4, 0x1), ('r', 0x18, 2), ('r', 0x14, 4),
+                           ('w', 0x14, 4, 0x5a5), ('r', 0x14, 4)))
+out['access_calls'] = calls() - before
+out['access_peek'] = [stored, peek()]
+# device and machine reset: the registers reset, no hook phase, and the
+# runner's state kept (its reset() is not called any more)
+hk.reset()
+out['dev_reset'] = [calls() - before, peek(), states() == state]
+access(m, (('w', 0x14, 4, 0x1),))
+m.reset()
+out['machine_reset'] = [calls() - before, peek(), states() == state]
+out['errors'] = [runner.failures, binding.errors]
+del runner, binding
+m.close()
+out['close'] = m._construction._regblocks_closed
+print(json.dumps(out))
+"""
+
+
+def test_hook_post_close():
+    """U276: after the close release, a hooked access is
+    MEMTX_ACCESS_ERROR without a hook, a reset calls no hook, a register
+    without hooks still works, and Machine.close() releases nothing
+    again."""
+    out = run_hook_child(script=POST_CLOSE_CHILD)
+    assert all(r == 0 for r, _ in out['open']), out['open']
+    assert out['state_kept'] is True
+    assert out['closed'] == [1, 0, True], out['closed']
+    acc = MEMTX_ACCESS_ERROR
+    assert out['access'] == [[acc, None]] * 5 + [
+        [0, 0x600d], [0, None], [0, 0x5a5]], out['access']
+    assert out['access_calls'] == 0
+    stored, after = out['access_peek']
+    assert after == stored[:5] + [0x5a5] + stored[6:], out['access_peek']
+    reset = [0x11, 0, 0, 0, 0, 0x600d, 0]
+    assert stored != reset
+    assert out['dev_reset'] == [0, reset, True], out['dev_reset']
+    assert out['machine_reset'] == [0, reset, True], out['machine_reset']
+    assert out['errors'] == [0, 0], out['errors']
+    assert out['close'] == 0
+
+
+test_hook_post_close.machine = True
+
+
+# U276: a finalizer that runs inside pyqemu_regblock_close_all(), from
+# the release of a binding (its runner, then the runner's hook state, is
+# freed there), while the loop still has blocks to release.  Each of fa
+# and fb holds, in a hook's state, a Fin aimed at the other: the first
+# Fin to run tears the other block down (unparent, which unrealizes it
+# and so releases its binding, nested, running the other Fin), then
+# waits for the RCU callbacks (the bus drops its reference to a device
+# that left it through call_rcu()) and drops its own reference, so only
+# the close loop's snapshot reference keeps that block alive until the
+# loop reaches it.  The blocks are not mapped: no flat view holds a
+# reference to them.
+FIN_CHILD = r"""
+import gc, json, sys, weakref
+import regblock_build as rb
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+keep = {}
+log = []
+NAMES = ('fa', 'fb', 'fc')
+
+
+def build(m):
+    m.add_cpu(rb.CPU_TYPE)
+    for name in NAMES:
+        keep[name] = m.add_register_block(rb.HKB_NODE, name=name)
+
+
+class Fin:
+    def __init__(self, name, other, handle):
+        self.name, self.other, self.handle = name, other, handle
+
+    def __del__(self):
+        rec = {'name': self.name, 'other': self.other,
+               'state': m._construction.state,
+               'released': {n: bindings[n].released for n in NAMES}}
+        try:
+            if not bindings[self.other].released:
+                ext.object_unparent(self.handle)
+                rec['other_released'] = bindings[self.other].released
+                # the bus drops its reference through call_rcu()
+                ext._drain_call_rcu()
+                rec['refcount'] = ext._refcount(self.handle)
+            ext.object_unref(self.handle)
+        except BaseException as e:
+            rec['error'] = f'{type(e).__name__}: {e}'
+        log.append(rec)
+
+
+m = Machine._local(target, build, {}, [])
+ext = m._ext
+bindings = {n: keep[n]._binding for n in NAMES}
+runners = {n: weakref.ref(keep[n].register_hooks) for n in NAMES}
+for name, other in (('fa', 'fb'), ('fb', 'fa')):
+    keep[name].register_hooks.hook_state('b_before')['fin'] = Fin(
+        name, other, ext.object_ref(keep[other].handle))
+del name, other
+m.close()
+gc.collect()
+out['closed'] = m._construction._regblocks_closed
+out['released'] = [bindings[n].released for n in NAMES]
+out['runners'] = [runners[n]() is None for n in NAMES]
+out['log'] = log
+print(json.dumps(out))
+"""
+
+
+def test_hook_close_finalizer():
+    """U276: a Python finalizer run by a binding's release inside the
+    close loop may tear down a block the loop has still to reach: the
+    loop's snapshot reference keeps it alive, it is released once (by
+    its unrealize, so not counted again) and every runner is freed."""
+    out = run_hook_child(script=FIN_CHILD)
+    # fc and the first of fa/fb counted; the other released from the Fin
+    assert out['closed'] == 2, out
+    assert out['released'] == [True] * 3, out
+    assert out['runners'] == [True] * 3, out
+    log = out['log']
+    assert len(log) == 2 and not any('error' in r for r in log), log
+    # the nested (passive) Fin ends first, inside the active one
+    passive, active = log
+    assert {passive['name'], active['name']} == {'fa', 'fb'}, log
+    assert passive['name'] == active['other'], log
+    assert 'refcount' not in passive, log
+    # both inside Machine.close(), after the construction was closed
+    assert passive['state'] == active['state'] == 'closed', log
+    # the active Fin ran while its own binding was released and the
+    # other's was not; its unparent released that one (nested)
+    assert active['released'][active['name']] is True, log
+    assert active['released'][active['other']] is False, log
+    assert active['other_released'] is True, log
+    # the Fin's own handle and the close loop's snapshot reference
+    assert active['refcount'] == 2, log
+    assert 'Exception ignored' not in out['_stderr'], out['_stderr']
+
+
+test_hook_close_finalizer.machine = True
 
 
 def test_hook_cost():

@@ -139,7 +139,9 @@ the hook runner (pyqemu.regblock.RegisterHooks) whose phases the
 device's Register API callbacks call through the trampolines below,
 with the boundary of the Python peripherals.  _regblock_stats() returns
 its uncovered-access counts; _regblock_peek() (tests) a stored value,
-_regblock_hook_info() (tests) its hook dispatch state.
+_regblock_hook_info() (tests) its hook dispatch state,
+_regblock_close_all() (tests) runs the hook release of Machine.close()
+without the qemu_cleanup() that follows it there.
 _mmio_map_in()/_mmio_unmap_in() and memory_region_overlap_in() map a
 sysbus device's MMIO region into a container named by its canonical QOM
 path.  _board_add_region() (U256) creates the machine's RAM, ROM,
@@ -3070,11 +3072,14 @@ cdef class _RegHookBinding:
     is also written to stderr; a hook's own failure is recorded by the
     runner (RegisterHooks.failures).  .released is set when the device
     dropped its reference; the runner is then no longer called or held.
+    A binding is weakly referenceable, so a test can see that the
+    device's reference is dropped once without counting references.
     """
     cdef object _impl
     cdef readonly int errors
     cdef readonly object last_error
     cdef readonly bint released
+    cdef object __weakref__
 
     def __init__(self):
         raise TypeError('_RegHookBinding comes from _regblock_bind_hooks()')
@@ -3213,6 +3218,21 @@ def _regblock_hook_info(ObjectHandle dev not None):
         _raise_error(err)
     return {'hooked_regs': hooked, 'hook_ops': bool(ops),
             'hook_calls': calls}
+
+
+def _regblock_close_all():
+    """
+    For tests: pyqemu_regblock_close_all(), the release that
+    _Construction.close() runs right before qemu_cleanup(), here on a
+    machine that stays usable, so the state it leaves can be observed
+    (a hooked access is MEMTX_ACCESS_ERROR, a reset calls no hook).
+    The number of bindings released; a later close() releases none of
+    them again.  Not from a Python callback.
+    """
+    _check_machine('_regblock_close_all()')
+    if pyqemu_pp_in_callback():
+        raise RuntimeError('_regblock_close_all() from a Python callback')
+    return pyqemu_regblock_close_all()
 
 
 def _in_peripheral_callback():

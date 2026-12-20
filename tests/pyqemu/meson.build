@@ -193,7 +193,9 @@ endforeach
 # destinations), one child process each.  U266: per-register/field
 # Python hooks against the same model in one more child, and the
 # callback-cost measurement of regblock_bench.py with small counts
-# (seven children; timings reported, not asserted).
+# (seven children; timings reported, not asserted).  U276: two more
+# children, the state after the close release and a finalizer inside
+# the close loop.
 foreach target, info : pyqemu_import_tests
   if target in pyqemu_highlevel_cpus
     test('pyqemu-regblock-' + target, python,

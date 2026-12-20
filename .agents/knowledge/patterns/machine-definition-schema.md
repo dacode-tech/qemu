@@ -2163,7 +2163,8 @@ before field hooks; same `HookContext`, same result checks.
   `_regblock_hook_info` (tests): how many registers have a callback in
   their `RegisterAccessInfo` (read from the tables, not the flags),
   whether the block's ops are the hooked ones, and the number of hook
-  phases called.
+  phases called. `_regblock_close_all()` (tests, U276) runs the release of
+  `Machine.close()` without the `qemu_cleanup()` that follows it there.
 
 Tests (`tests/pyqemu/test_regblock.py`, meson
 `pyqemu-regblock-arm-softmmu`; blocks and hooks in
@@ -2338,10 +2339,70 @@ Residuals:
   hooked block unrealized in the tree before the close): the close
   releases 3 bindings (`hk`, `hkbe`, `hkb`), their runners are freed
   (weak references dead after `gc.collect()`), `hkun`'s binding is not
-  released again (its refcount unchanged), and the U257 child, without
-  a hooked block, reports 0. With the close-all call removed from
-  `_Construction.close()` it fails with
-  `[0, [False, False, False], [False, False, False], True, 0]`.
+  released again, and the U257 child, without a hooked block, reports
+  0. With the close-all call removed from `_Construction.close()` it
+  failed with
+  `[0, [False, False, False], [False, False, False], True, 0]` (the
+  U274 shape, whose last element was a `sys.getrefcount()` difference;
+  U276 replaced it, below).
+- Resolved by `qemu:U276` (2026-12-20), the U274 review notes:
+  - **Post-close state.** `_regblock_close_all()` (`_qemu.pyx`, for
+    tests, refused without the BQL/machine or inside a callback) calls
+    `pyqemu_regblock_close_all()` on a machine that stays usable, since
+    `Machine.close()` runs `qemu_cleanup()` right after it.
+    `test_hook_post_close` (own child, the `hk` block): after the
+    release (1, then 0 on a second call), reads and writes of the
+    hooked CTRL, CNT, SET and EVT are `MEMTX_ACCESS_ERROR` with no hook
+    phase (`hook_calls` unchanged) and nothing stored; PLAIN (no hooks)
+    still reads and writes; a device reset and a machine reset restore
+    the reset values, call no hook and leave the runner's hook state as
+    it was (its `reset()` is not called); `binding.errors` stays 0; the
+    later `Machine.close()` releases 0. Mutants: without
+    `!p->hook_released` in `prb_hook_ready()` it fails on `hook_calls`
+    (the access results alone do not show it: `prb_hook_call()`
+    refuses too); without it in `prb_reset_hold()` the child stops on
+    UBSan (`_rh_reset_cb` on the NULL opaque).
+  - **Finalizer inside the close loop.** `test_hook_close_finalizer`
+    (own child, three unmapped `hkb` blocks `fa`, `fb`, `fc`): `fa`
+    and `fb` each hold, in a hook's `state`, an object whose `__del__`
+    runs when the runner is freed by its binding's release inside
+    `pyqemu_regblock_close_all()`, during `Machine.close()`. The first
+    to run unparents the other block (its unrealize releases that
+    binding, nested, and runs the second finalizer), waits for the RCU
+    callbacks (`_drain_call_rcu()`: the bus drops its reference to a
+    device that left it through `call_rcu()`), reads the QOM refcount
+    (2: its own handle and the loop's snapshot) and drops its handle,
+    so only the snapshot keeps the block alive until the loop reaches
+    it. Checked: 2 releases counted (`fc` and the first), every binding
+    released and every runner freed, both finalizers ran with the
+    construction `closed` and without an exception. Mutant: without
+    the snapshot's `object_ref()`/`object_unref()` the child stops on
+    ASan heap-use-after-free (`object_dynamic_cast_assert` from the
+    loop).
+  - **Refcount check.** `test_hook_close` no longer uses
+    `sys.getrefcount()`: `_RegHookBinding` is weakly referenceable,
+    and the child checks that `hkun`'s binding is still the referent of
+    its weak reference after the close while the child holds it (a
+    second drop of the device's reference would have freed it), then
+    that it is freed once the child lets go (no reference leaked).
+    Mutant: `close_all` calling `release` again for a block released
+    before (with the opaque kept) fails the test, but by the child
+    aborting (SEGV in the binding's dealloc when the child drops its
+    reference to the already freed object), not by the assertion: once
+    the reference is over-released the behaviour is undefined.
+  - **Remaining limits.** The post-close state is observed through the
+    helper, not after a real `Machine.close()`, after which no QEMU
+    object may be used; it is the same C function and the same flags.
+    The finalizer is an object in a hook's `state`, not a hook
+    callable: callables are imported by path (`module:function`), so
+    their module holds them and their finalizers never run at a
+    release; the object is freed by the same chain (`_rh_release_with_gil`
+    drops the runner, which drops its state). The test's finalizer drops
+    the BQL mid-loop (`_drain_call_rcu()`); a finalizer that does not
+    leaves the bus's RCU-deferred reference, so the snapshot is then
+    not the last one. A finalizer that makes a guest access to a block
+    the loop has not reached yet would run that block's hooks inside
+    the close; that is neither tested nor specified.
 - The x86_64-softmmu tree (no `CONFIG_REGISTER`) was not built for
   U266.
 - The measurement is one host, a sanitizer/-O0 build, and a loaded
