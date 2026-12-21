@@ -3107,7 +3107,12 @@ class _PortService:
       I/O.  A level event carries the virtual time at which the
       extension stamped it (the end of the callback that recorded it, or
       the ``set_level`` call outside callbacks).  A request's completion
-      (``done``) is handed back as a callback the same way.  At most
+      (``done``) is handed back as a callback the same way.  In
+      lockstep, `flush` orders the queue before each WAITING (U250): the
+      time thread, once it saw a park, waits there until every operation
+      queued before it was handed off, so a level event stamped inside
+      a quantum is on the wire before that quantum's WAITING (a request
+      frame is not; see `flush`).  At most
       ``PORT_QUEUE_MAX`` operations are queued; past that ``post``
       refuses and the handle counts the operation dropped (a guest that
       rings faster than the link drains loses operations, never
@@ -3129,6 +3134,12 @@ class _PortService:
         self._queue: Any = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._pending = 0
+        # U250: operations accepted by post() and handed off by the
+        # thread (a level sent or failed, a request taken, a drop), and
+        # the condition flush() waits on; both counters under _lock
+        self._posted = 0
+        self._handed = 0
+        self._cond = threading.Condition(self._lock)
         self._closed = False
         self.peer: Any = None
         self.clock: Callable[[], int] = lambda: 0
@@ -3237,9 +3248,39 @@ class _PortService:
                            else 'closed'] += 1
                 return False
             self._pending += 1
+            self._posted += 1
             # SimpleQueue.put() never blocks
             self._queue.put((handle, item))
         return True
+
+    def _hand_off(self) -> None:
+        with self._cond:
+            self._handed += 1
+            self._cond.notify_all()
+
+    def flush(self) -> None:
+        """
+        Wait until every operation accepted so far was handed off (U250):
+        a level event sent (or its send failed), a request taken (it is
+        handed off before its frame is written: request frames and
+        completions are not ordered by this), a drop counted, or an
+        operation whose serving raised.  Returns once that is so, the
+        service stopped, its thread ended, or the session is DOWN.
+        Operations accepted before start() are waited for too (the
+        thread is about to start; a failed start stops the service).
+        The lockstep time thread calls it (``PeerLink(before_waiting=)``)
+        after it saw a park and before it sends the park's WAITING;
+        never call it from a callback or the reader thread.  It does not
+        take the BQL.
+        """
+        with self._cond:
+            target = self._posted
+            while self._handed < target and not self._closed:
+                if self._started and not self._thread.is_alive():
+                    return
+                if self.peer is not None and self.peer.is_down:
+                    return
+                self._cond.wait(0.1)
 
     def _bump(self, key: str) -> None:
         with self._lock:
@@ -3251,53 +3292,76 @@ class _PortService:
             self.stats[key] = self.stats.get(key, 0) + 1
 
     def _run(self) -> None:
-        # pylint: disable=import-outside-toplevel
-        from .link import LinkError
         while True:
             handle, item = self._queue.get()
             if handle is None:
                 return
             with self._lock:
                 self._pending -= 1
-            owner = self._owners.get(id(handle))
-            if self._closed or owner is None or owner[2] is not handle:
-                self._count(handle, 'dropped')
-                continue
-            dev = owner[0]
+            handed = [False]
+
+            def hand_off() -> None:
+                if not handed[0]:
+                    handed[0] = True
+                    self._hand_off()
+            try:
+                self._serve(handle, item, hand_off)
+            finally:
+                # every taken operation is handed off exactly once, also
+                # when serving it raised (flush() must not wait for it)
+                hand_off()
+
+    def _serve(self, handle: PeripheralHandle, item: tuple,
+               hand_off: Callable[[], None]) -> None:
+        """One queued operation, on the service thread; hand_off() is
+        called before a request is sent (see flush), else by _run once
+        this returns."""
+        # pylint: disable=import-outside-toplevel
+        from .link import LinkError
+        owner = self._owners.get(id(handle))
+        if self._closed or owner is None or owner[2] is not handle:
+            self._count(handle, 'dropped')
+            return
+        dev = owner[0]
+        op, qname = '?', f'{handle.name}.?'
+        # exactly one terminal count per operation, written once
+        counted = False
+        try:
             op, port, *rest = item
             qname = f'{handle.name}.{port}'
-            # exactly one terminal count per operation, written once
-            counted = False
+            if op == 'level':
+                line, level, vtime = rest
+                self.peer.set_level(qname, line, level, vtime_ns=vtime)
+                counted = True
+                self._count(handle, 'sent')
+                return
+            addr, size, value, done = rest
+            # a request is handed off before it is sent: its response
+            # comes through the reader thread, which flush() must not
+            # wait for; its frame may follow a WAITING
+            hand_off()
+            result: Any = None
+            error: Any = None
             try:
-                if op == 'level':
-                    line, level, vtime = rest
-                    self.peer.set_level(qname, line, level, vtime_ns=vtime)
-                    counted = True
-                    self._count(handle, 'sent')
-                    continue
-                addr, size, value, done = rest
-                result: Any = None
-                error: Any = None
-                try:
-                    if op == 'read':
-                        result = self.peer.mmio_read(qname, addr, size)
-                    else:
-                        self.peer.mmio_write(qname, addr, size, value)
-                    counted = True
-                    self._count(handle, 'sent')
-                except LinkError as exc:
-                    error = exc
-                    counted = True
-                    self._count(handle, 'failed')
-                if done is not None:
-                    self._call(dev, done, (result, error))
-            except Exception as exc:  # pylint: disable=broad-except
-                if not counted:
-                    self._count(handle, 'failed')
-                if not isinstance(exc, LinkError) or counted:
-                    print(f'pyqemu: link port service: {op} on {qname} '
-                          f'failed: {type(exc).__name__}: {exc}',
-                          file=sys.stderr, flush=True)
+                if op == 'read':
+                    result = self.peer.mmio_read(qname, addr, size)
+                else:
+                    self.peer.mmio_write(qname, addr, size, value)
+                counted = True
+                self._count(handle, 'sent')
+            except LinkError as exc:
+                error = exc
+                counted = True
+                self._count(handle, 'failed')
+            if done is not None:
+                self._call(dev, done, (result, error))
+        except Exception as exc:  # pylint: disable=broad-except
+            if not counted:
+                self._count(handle, 'failed')
+            if not isinstance(exc, LinkError) or counted:
+                print(f'pyqemu: link port service: {op} on {qname} '
+                      f'failed: {type(exc).__name__}: {exc}',
+                      file=sys.stderr, flush=True)
 
     def start(self, peer: Any) -> None:
         """
@@ -3329,11 +3393,12 @@ class _PortService:
         queued already is counted dropped by the thread, which ends at
         the stop mark queued after it.
         """
-        with self._lock:
+        with self._cond:
             was_closed, self._closed = self._closed, True
             # under _lock: after every item post() accepted
             if self._started and not was_closed:
                 self._queue.put((None, None))
+            self._cond.notify_all()
         for _, _, handle in self._owners.values():
             if handle._service is self:  # pylint: disable=W0212
                 handle._service = None  # pylint: disable=W0212
@@ -3396,6 +3461,10 @@ class _ChildLink:
             raise
         ports = list(ports) + self.service.ports
         extra: Dict[str, Any] = {}
+        if self.vclock is not None:
+            # U250: what the peripherals queued before a park is sent
+            # before that park's WAITING
+            extra['before_waiting'] = self.service.flush
         if self.vclock is None:
             # advisory (U46): frames and CLOCK heartbeats carry this
             # machine's virtual time, read on the link threads

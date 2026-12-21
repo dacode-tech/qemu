@@ -39,7 +39,10 @@ thread (``link-<id>-time``), which blocks on the hook's wake fd.  It
 counts the lateness of received port events against its virtual time
 and reports it in a CLOCK before the next WAITING.  A GRANT before
 CLAIM, a GRANT of 0, a refused grant or a failed hook ends the session
-(BYE with the reason): lockstep failures are fatal to the run.  A peer
+(BYE with the reason): lockstep failures are fatal to the run.  With
+``before_waiting=`` (U250) the time thread calls it once it has seen a
+new park and before it sends that park's WAITING: a pyqemu child's port
+service sends there what its peripherals queued before the park.  A peer
 without a hook drops the time messages and never offers
 ``time.lockstep``.
 
@@ -173,10 +176,12 @@ class _TimeAdapter:
             if not callable(getattr(vclock, method, None)):
                 raise TypeError(f'vclock has no {method}()')
 
-    def __init__(self, peer: 'PeerLink', vclock: Any):
+    def __init__(self, peer: 'PeerLink', vclock: Any,
+                 before_waiting: Optional[Callable[[], None]] = None):
         self.check(vclock)
         self.peer = peer
         self.vc = vclock
+        self.before_waiting = before_waiting
         self._lock = threading.Lock()
         self.claimed = False
         self.announced: Optional[Tuple[int, int]] = None  # (vtime, grants)
@@ -295,11 +300,23 @@ class _TimeAdapter:
                     peer.bye(reason)
                     return
                 with self._lock:
+                    key = None
                     if self.claimed and snap['state'] == 'waiting' and \
                        snap['waits'] and \
                        snap['wait_grants'] == self.grants_received:
-                        self._announce((snap['wait_vtime_ns'],
-                                        snap['wait_grants']))
+                        key = (snap['wait_vtime_ns'], snap['wait_grants'])
+                    if key == self.announced:
+                        key = None
+                if key is None:
+                    continue
+                if self.before_waiting is not None:
+                    # U250: after the snapshot saw this park, outside
+                    # _lock (it may wait for other link threads): what
+                    # was queued before the park goes out first
+                    self.before_waiting()
+                with self._lock:
+                    if key[1] == self.grants_received:
+                        self._announce(key)
         except LinkDown:
             return
         except Exception as exc:  # pylint: disable=broad-except
@@ -360,6 +377,12 @@ class PeerLink(Endpoint):
         (see the module docstring); its ``now`` is the default clock.
     :param on_down: called as ``on_down(reason)`` when the session goes
         DOWN, on the thread that saw it.
+    :param before_waiting: with ``vclock``: called without arguments on
+        the time thread after it saw a new park and before it sends the
+        park's WAITING (U250).  It may block (the WAITING waits); it
+        must not raise (the session then closes), and must not wait for
+        the reader thread.  The CLAIM's first WAITING, sent by the
+        reader thread, does not call it.
     """
 
     # pylint: disable=too-many-instance-attributes
@@ -375,8 +398,12 @@ class PeerLink(Endpoint):
                  heartbeat_ms: int = DEFAULT_HEARTBEAT_MS,
                  heartbeat_misses: int = DEFAULT_HEARTBEAT_MISSES,
                  vclock: Any = None,
-                 on_down: Optional[Callable[[str], None]] = None):
+                 on_down: Optional[Callable[[str], None]] = None,
+                 before_waiting: Optional[Callable[[], None]] = None):
         # pylint: disable=too-many-locals
+        if before_waiting is not None and (vclock is None or
+                                           not callable(before_waiting)):
+            raise TypeError('before_waiting needs a vclock and a callable')
         if vclock is not None:
             _TimeAdapter.check(vclock)
             if clock is None:
@@ -394,7 +421,7 @@ class PeerLink(Endpoint):
         if vclock is not None:
             if caps is not None and 'time.lockstep' not in caps:
                 raise ValueError('a peer with a vclock offers time.lockstep')
-            self._time = _TimeAdapter(self, vclock)
+            self._time = _TimeAdapter(self, vclock, before_waiting)
             self._threads.append(self._time.thread)
             if caps is None:
                 caps = dict(wire.CAPS, **wire.TIME_CAPS)

@@ -1,23 +1,30 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Guests and hand-built peers for tests/pyqemu/test_lockstep.py (U47).
+# Guests, Python peripherals and hand-built peers for
+# tests/pyqemu/test_lockstep.py (U47, U250).
 #
 # - Build callables for Machine.spawn ("lockstep_build:count", ...): one
 #   Cortex-A15 running a small A32 program from RAM at 0.
+# - The link-port scenarios (U250) are spawned children too: their
+#   Python peripherals declare LINK_PORTS and are served by the G3 port
+#   service (U217, D44; served under the BQL by the link reader thread,
+#   sends queued and sent by the child's service thread):
+#   "gpio_src"/"gpio_sink" (T2: a GPIO line across the link, echoed
+#   back with the receiver's stamp) and "timer_target" (T3: a link MMIO
+#   read while WAITING raises an IRQ output into a QEMU device that
+#   arms a QEMU_CLOCK_VIRTUAL timer at that instant, whose interrupt the
+#   guest records).  Results are read over QMP (HMP xp of RAM and of the
+#   peripherals' registers).
 # - child_main(): a lockstep peer launched by the test itself (not by
-#   Machine.spawn) for the scenarios that need link ports: it builds the
-#   machine with Machine._local, connects the link through
-#   pyqemu.board._ChildLink with ports whose handlers only touch Python
-#   state (a GPIO line into and out of a Python peripheral, an MMIO
-#   target), runs, and prints one JSON line.  These handlers do not
-#   call QEMU, and the GPIO sender sends from its callback; the G3 port
-#   service of Python peripherals (U217, D44: LINK_PORTS served under
-#   the BQL by the link thread, sends queued) is not used here.  The
-#   test-only hook calls (_test_inject, _test_hold_park) are used here
-#   only, never by pyqemu itself.
+#   Machine.spawn) for the scenarios that need a scripted coordinator or
+#   the test-only hook calls (T6, T7, T8): it builds the machine with
+#   Machine._local, connects the link through pyqemu.board._ChildLink
+#   without ports, runs, and prints one JSON line.  The test-only hook
+#   call _test_hold_park is used here only, never by pyqemu itself.
 #
 # It imports pyqemu.board (pure Python) and never an extension itself.
-# The A32 encodings were checked with llvm-mc -triple=armv7a.
+# The A32 encodings were checked with llvm-mc -triple=armv7a
+# (-mcpu=cortex-a15 for TIMER, linked with ld.lld at 0).
 
 import json
 import resource
@@ -28,7 +35,14 @@ import sys
 import threading
 import time
 
-from pyqemu.board import AccessSize, MMIORegion, Peripheral
+from pyqemu.board import (
+    AccessSize,
+    Device,
+    LinkPort,
+    MMIORegion,
+    Peripheral,
+    PeripheralDecodeError,
+)
 
 CPU_TYPE = 'cortex-a15-arm-cpu'
 PERIPH_BASE = 0x4000_0000
@@ -40,17 +54,45 @@ COUNT = struct.pack('<2I', 0xe2800001, 0xeafffffd)
 # connected), as tests/pyqemu/test_vclock.py
 WFI = struct.pack('<7I', 0xe30003e8, 0xe3400000, 0xee0e0f12, 0xe3a00001,
                   0xee0e0f32, 0xe320f003, 0xeafffffd)
-# r1 = PERIPH_BASE; loop: r0 += 1; every 256 iterations "str r0, [r1]"
-# (a GPIO toggle across the link); b loop
+# r1 = PERIPH_BASE; loop (at 4): r0 += 1; every 256 iterations "str r0,
+# [r1]" (a GPIO toggle across the link); b loop.  The k-th store is
+# instruction 1024 * k from reset: one every GPIO_PERIOD instructions
 GPIO = struct.pack('<5I', 0xe3a01101, 0xe2800001, 0xe31000ff, 0x05810000,
                    0xeafffffb)
-PROGRAMS = {'count': COUNT, 'wfi': WFI, 'gpio': GPIO}
+GPIO_PERIOD = 1024
+# T3's target (U250).  Vectors at 0 (reset -> main, IRQ -> isr); main
+# (0x20): r1 = RNG_BASE, SHORTS = 1 (stop on VALRDY), INTENSET = 1, r0 =
+# 0, "cpsie i"; loop (0x3c): "add r0, r0, #1; b loop".  isr (0x44): r2:r3
+# = CNTVCT, then at RESULT: +4 r0, +8 lr (the interrupted PC + 4), +12/16
+# CNTVCT, +0 count += 1; INTENCLR = 1, EVENT_VALRDY = 0; "subs pc, lr,
+# #4".  The loop uses r0 only, the ISR r1-r3.
+RNG_BASE = 0x4000_d000
+RESULT = 0x8000
+TIMER = struct.pack(
+    '<33I',
+    0xea000006, 0xeafffffe, 0xeafffffe, 0xeafffffe,     # vectors
+    0xeafffffe, 0xeafffffe, 0xea000009, 0xeafffffe,
+    0xe30d1000, 0xe3441000, 0xe3a02001, 0xe5812200,     # 0x20 main
+    0xe5812304, 0xe3a00000, 0xf1080080,
+    0xe2800001, 0xeafffffd,                             # 0x3c loop
+    0xec532f1e, 0xe3a01902, 0xe5810004, 0xe581e008,     # 0x44 isr
+    0xe581200c, 0xe5813010, 0xe5912000, 0xe2822001,
+    0xe5812000, 0xe30d1000, 0xe3441000, 0xe3a02001,
+    0xe5812308, 0xe3a02000, 0xe5812100, 0xe25ef004)
+TIMER_LOOP = 0x3c
+PROGRAMS = {'count': COUNT, 'wfi': WFI, 'gpio': GPIO, 'timer': TIMER}
+# the event records a peripheral keeps (two words each from RECORDS)
+MAX_RECORDS = 1024
+RECORDS = 0x1000
+_RECORD_REGION = MMIORegion('regs', RECORDS + 8 * MAX_RECORDS,
+                            valid=AccessSize(4, 4), impl=AccessSize(4, 4))
 
 
 def _base(m, program):
-    m.add_cpu(CPU_TYPE)
+    cpu = m.add_cpu(CPU_TYPE)
     m.add_ram('sram', 0, 0x1_0000)
     m.memory.write(0, PROGRAMS[program])
+    return cpu
 
 
 def count(m):
@@ -68,34 +110,151 @@ def instructions(r0, pc):
     return 2 * r0 if pc == 0 else 2 * r0 - 1
 
 
-class GpioOut(Peripheral):
-    """A guest write toggles line 0 of the link port "gpio"."""
+class _Records(Peripheral):
+    """
+    Level events in order, read over QMP: 0x00 COUNT, 0x04 ORDER (1
+    while event i carried level i % 2 == 0), 0x08 the handle's "sent",
+    0x0c its "dropped", 0x10 its "queued"; from RECORDS two words per
+    event (the low and high half of its vtime_ns).  ``sends`` is
+    counted by the subclass.
+    """
 
-    REGIONS = (MMIORegion('regs', 0x10, valid=AccessSize(4, 4),
-                          impl=AccessSize(4, 4)),)
+    REGIONS = (_RECORD_REGION,)
 
     def __init__(self):
-        self.link = None
-        self.level = False
-        self.sent = []
+        self.vtimes = []
+        self.order = 1
+        self.sends = 0
 
     def reset(self, kind):
-        self.level = False
+        self.vtimes = []
+        self.order = 1
+        self.sends = 0
+
+    def _record(self, level, vtime_ns):
+        if level != (len(self.vtimes) % 2 == 0):
+            self.order = 0
+        if len(self.vtimes) < MAX_RECORDS:
+            self.vtimes.append(vtime_ns)
 
     def read(self, region, offset, size, attrs):
-        return 0
+        if offset >= RECORDS:
+            i, half = divmod(offset - RECORDS, 8)
+            v = self.vtimes[i] if i < len(self.vtimes) else 0
+            return (v >> 32) if half else v & 0xffff_ffff
+        stats = self.handle.stats
+        return {0x00: len(self.vtimes), 0x04: self.order,
+                0x08: stats['sent'], 0x0c: stats['dropped'],
+                0x10: stats['queued'], 0x14: self.sends}.get(offset, 0)
 
     def write(self, region, offset, value, size, attrs):
-        link = self.link
-        if link is None or link.is_down:
-            return
-        self.level = not self.level
-        # the vCPU thread inside an MMIO access: an icount-exact stamp
-        self.sent.append(link.clock())
-        try:
-            link.set_level('gpio', 0, self.level)
-        except Exception:  # pylint: disable=broad-except
-            pass
+        pass
+
+
+class GpioSrc(_Records):
+    """
+    T2's source: a guest write toggles line 0 of the link port "gpio"
+    (queued by the handle, stamped when the write callback returns);
+    0x14 counts them.  The records are the echoes received on "echo":
+    the sink's stamps of the moments it received each event.
+    """
+
+    LINK_PORTS = (LinkPort('gpio', 'gpio', 'out', 1),
+                  LinkPort('echo', 'gpio', 'in', 1))
+
+    def __init__(self):
+        super().__init__()
+        self.level = False
+
+    def reset(self, kind):
+        super().reset(kind)
+        self.level = False
+
+    def write(self, region, offset, value, size, attrs):
+        if offset == 0:
+            self.level = not self.level
+            self.sends += 1
+            self.handle.set_level('gpio', 0, self.level)
+
+    def link_event(self, port, line, level, vtime_ns):
+        self._record(level, vtime_ns)
+
+
+class GpioSink(_Records):
+    """
+    T2's sink: records each event on "gpio" (its vtime_ns, the sender's
+    stamp) and echoes its level on "echo" from the same callback, so the
+    echo carries the virtual time at which this side received the event
+    (stamped by the extension when the callback returns, under the BQL).
+    """
+
+    LINK_PORTS = (LinkPort('gpio', 'gpio', 'in', 1),
+                  LinkPort('echo', 'gpio', 'out', 1))
+
+    def link_event(self, port, line, level, vtime_ns):
+        self._record(level, vtime_ns)
+        self.sends += 1
+        self.handle.set_level('echo', 0, level)
+
+
+class TimerPort(Peripheral):
+    """
+    T3's target: the link port "regs" serves this region.  A read at a
+    non-zero offset returns the offset, counts it (0x00) and raises IRQ
+    output 0 (committed under the BQL when the callback returns), which
+    is the nRF51 RNG's "tep_start": the RNG arms its QEMU_CLOCK_VIRTUAL
+    timer then, at the current virtual time.
+    """
+
+    REGIONS = (MMIORegion('regs', 0x100, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    IRQ_OUTPUTS = 1
+    LINK_PORTS = (LinkPort('regs', 'mmio', 'in', region='regs'),)
+
+    def __init__(self):
+        self.reads = 0
+
+    def reset(self, kind):
+        self.reads = 0
+        self.handle.set_irq(0, False)
+
+    def read(self, region, offset, size, attrs):
+        if offset == 0:
+            return self.reads
+        self.reads += 1
+        self.handle.set_irq(0, True)
+        return offset
+
+    def write(self, region, offset, value, size, attrs):
+        raise PeripheralDecodeError(f'no write at {offset:#x}')
+
+
+def gpio_src(m):
+    """T2's peer a: the GPIO guest and a GpioSrc "src" at PERIPH_BASE."""
+    _base(m, 'gpio')
+    m.add_peripheral(GpioSrc(), name='src', base=PERIPH_BASE)
+
+
+def gpio_sink(m):
+    """T2's peer b: the counting loop and a GpioSink "sink"."""
+    _base(m, 'count')
+    m.add_peripheral(GpioSink(), name='sink', base=PERIPH_BASE)
+
+
+def timer_target(m):
+    """
+    T3's peer: the TIMER guest; an nRF51 RNG at RNG_BASE with a period
+    of 0 us (its timer is due at the instant it is started) whose IRQ is
+    the CPU's IRQ input; a TimerPort "tp" at PERIPH_BASE whose IRQ
+    output 0 starts the RNG.
+    """
+    cpu = _base(m, 'timer')
+    rng = Device('nrf51_soc.rng', period_unfiltered_us=0)
+    m.attach(rng, name='rng')
+    rng.mmio[0].map(RNG_BASE)
+    rng.irq_out[0].connect(cpu._gpio_in(0))  # pylint: disable=W0212
+    tp = m.add_peripheral(TimerPort(), name='tp', base=PERIPH_BASE)
+    tp.irq_out[0].connect(rng.gpio_in(0, 'tep_start'))
 
 
 def child_main():
@@ -103,47 +262,20 @@ def child_main():
     # pylint: disable=too-many-locals,too-many-statements
     # pylint: disable=import-outside-toplevel
     from pyqemu.board import Machine, _ChildLink
-    from pyqemu.link import Port, SocketTransport, load_schema
+    from pyqemu.link import SocketTransport, load_schema
     cfg = json.loads(sys.argv[1])
     link_fd = int(sys.argv[2])
-    out = {'events': [], 'reads': []}
+    out = {}
     load_schema(cfg['gendir'])
-    gpio_out = GpioOut()
 
     def build(m):
         _base(m, cfg['program'])
-        if cfg['program'] == 'gpio':
-            m.add_peripheral(gpio_out, name='gpio-out', base=PERIPH_BASE)
 
     m = Machine._local(cfg['target'], build, {'icount': cfg['icount']}, [])
-    state = {}
-
-    def on_gpio(line, level, vtime_ns):
-        out['events'].append([line, level, vtime_ns,
-                              state['link'].vclock.now()])
-
-    def on_read(addr, size):
-        vc = state['link'].vclock
-        snap = vc.snapshot()
-        if cfg.get('probe'):
-            vc._test_inject('probe')
-        out['reads'].append([addr, vc.now(), snap])
-        return addr & 0xffff_ffff
-
-    ports = []
-    for name in cfg.get('ports', ()):
-        if name == 'gpio_in':
-            ports.append(Port('gpio', 'gpio', 'in', 1, event=on_gpio))
-        elif name == 'gpio_out':
-            ports.append(Port('gpio', 'gpio', 'out', 1))
-        elif name == 'mmio':
-            ports.append(Port('regs', 'mmio', 'in', read=on_read,
-                              write=lambda a, s, v: None))
     sock = socket.socket(fileno=link_fd)
     link = _ChildLink(m, SocketTransport(sock, private=True), cfg['peer_id'],
-                      cfg.get('lockstep', True), ports,
+                      cfg.get('lockstep', True),
                       heartbeat_ms=cfg.get('heartbeat_ms', 1000))
-    state['link'] = link
     vc = link.vclock
     if cfg.get('second_attach'):
         try:
@@ -187,14 +319,12 @@ def child_main():
             return link.peer
         link.peer.start = start
     link.start(30)
-    gpio_out.link = link.peer
     if cfg.get('sleep_before_run'):
         time.sleep(cfg['sleep_before_run'])
     out['status'] = m.run()
     out['stop_reason'] = link.stop_reason
     out['final'] = vc.snapshot() if vc is not None else None
     out['time_status'] = link.peer.time_status()
-    out['sent'] = gpio_out.sent
     if vc is not None:
         vc.detach()
         out['post_grant_after_detach'] = vc.post_grant(1000)

@@ -1001,16 +1001,35 @@ inputs (`qemu:U300`); applying a received event's `vtime_ns` (it is
 passed to `link_event` and counted for lateness only; `qemu:U301`);
 re-sending line levels on DOWN, RESET or attach (`qemu:U302`; a line
 raised before the sink attached, or left high at a DOWN, stays as it
-was); `mem` and stream ports; the U47 hand
-peers still send from a callback. The machine IR lowering
+was); `mem` and stream ports. The machine IR lowering
 (`pyqemu/construct.py`, U24) refused `irq_out` on a `python` node as
 U230 option B did when U217 landed; `qemu:D45` (U303) opened it: a
 declared `irq_out` line (an int below the class's `IRQ_OUTPUTS`) lowers
 to `Device.irq_out[n].connect`, the D6 wire unchanged. Per-edge cost:
-each link event or served access takes the BQL and gives up and retakes the GIL
-on the link thread, a Python thread with its own thread state (not
+each link event or served access takes the BQL and gives up and retakes
+the GIL on the link thread, a Python thread with its own thread state (not
 measured). The ports are bound at the handshake: a
 peripheral added later has none.
+
+## U250 record (lockstep on the G3 endpoint)
+
+U250 (2026-12-21, branch `qemu/u250`, staged) moves the lockstep T2/T3
+scenarios onto spawned children with `LINK_PORTS`
+([`virtual-clock-hook`](virtual-clock-hook.md) section 13.5). No wire or
+schema change. It found that a level event queued by a peripheral could
+leave after the WAITING of the quantum it was stamped in: the service
+thread and the time thread are independent, so the receiver saw it a
+quantum late. `PeerLink` now takes `before_waiting=` (called on the time
+thread after it saw a park, before that park's WAITING), and a pyqemu
+child passes its port service's `flush` (`pyqemu/board.py`
+`_PortService.flush`).
+
+What section 6 ordering holds for the G3 endpoint since U250: every
+*level event* a peripheral queued before a park is on the wire before
+that park's WAITING. Not ordered: a *request* frame (handed off when
+the service thread takes it, before it is written, because its
+response comes through the reader thread) and request completions; the
+CLAIM's first WAITING (sent by the reader thread without a flush).
 
 ## Open choices / unverified
 

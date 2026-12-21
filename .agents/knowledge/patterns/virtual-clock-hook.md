@@ -1070,25 +1070,28 @@ policy side (SyncPolicy, time master, public spelling, numbers) is
 ### 13.2 Tests (`test_lockstep.py`, meson `pyqemu-lockstep-arm-softmmu`)
 
 Helpers in `tests/pyqemu/lockstep_build.py` (A32 programs checked with
-`llvm-mc -triple=armv7a`).  20 scenarios (19 + the D34 one):
+`llvm-mc -triple=armv7a`).  20 scenarios at U47 (19 + the D34 one);
+22 since U250 (`test_t7_second_attach`, `test_stub_events_before_waiting`;
+13.5):
 
 | # | Scenario | Evidence |
 |---|---|---|
 | T1 | `test_t1_quanta`: spawned counting loop, shift 3, 6 quanta of 100,003 ns | each `D_k` in `[k*q, k*q + 8)`, `I_k * 8 == D_k` from r0/PC over HMP, history checked |
 | T2 | `test_t2_determinism`: 100 MHz (shift 3) and 800 MHz (shift 0) peers, 10 quanta, two runs | identical WAITING sequences (relative to base) and registers; 8x instructions |
-| T2 | `test_t2_gpio_across`: hand peers, a Python peripheral write toggles a link GPIO | 244 events, none lost, receive minus send in [-45,184, +99,456] ns, within q + 8 |
+| T2 | `test_t2_gpio_across`: since U250 two spawned peers (13.5), a Python peripheral write toggles a `LINK_PORTS` GPIO, the sink echoes its receipt stamp | 244 events, none lost or dropped, stamps every 8,192 ns from base + 8,192, receive minus send in [-10,720, +99,456] ns, within q + 8 (U47 hand peers: [-45,184, +99,456]) |
 | T3 | `test_t3_waiting_spawned` | `query-status` in about 1 ms, registers and WAITING count unchanged, child CPU < 0.25 s per s (0.00 measured) |
-| T3 | `test_t3_link_read_while_waiting`: hand peer with an MMIO port, a stub requester | answered in about 5 ms, `rsp.vtime_ns == wait_vtime`, icount unchanged, the probe armed by the request fires on the next GRANT at `wait_vtime` and `wait_icount` |
+| T3 | `test_t3_link_read_while_waiting`: since U250 a spawned peer serving a `LINK_PORTS` MMIO port, a stub requester (13.5) | answered in 0.5-0.7 ms observed (the test bounds it at 2 s), `rsp.vtime_ns == wait_vtime`, registers unchanged; the nRF51 RNG timer the read arms at `wait_vtime` fires only on the next GRANT: the ISR interrupts the loop at the WAITING PC and r0 and reads CNTVCT two instructions later (U47: the test-only probe) |
 | T4 | `test_t4_idle`: WFI guest, quantum 10 us, timer at 16 us | every WAITING exactly at base + ledger (0 ns skew), no warp warning |
 | T5 | `test_t5_foreign_resume`: QMP `stop`/`cont`, `system_reset` while WAITING | no instruction (registers unchanged, then (0, 0) after the reset), no extra WAITING, the next quantum is exactly q/8 instructions |
 | T6 | `test_t6_grants_running_parking`: hand peer against a scripted coordinator | a grant during a held PARKING raises the horizon, not the guard; resumes without a WAITING at h1; back-to-back grants accumulate; no failure |
-| T7 | `test_check_icount`, `test_spawn_validation`, `test_t7_attach_refused`, `test_t3_link_read_while_waiting` | every refusal before a launch; `shift=auto,sleep=off` at the attach gives `lockstep: cannot attach ... fixed shift`; a second attach is refused |
+| T7 | `test_check_icount`, `test_spawn_validation`, `test_t7_attach_refused`, `test_t7_second_attach` (U250; was part of the hand-built T3) | every refusal before a launch; `shift=auto,sleep=off` at the attach gives `lockstep: cannot attach ... fixed shift`; a second attach is refused |
 | T8 | `test_t8_down_before_arm`: a BYE after WELCOME, delivered before the stop is armed | the launch fails with `LinkDown: lockstep: link DOWN before the run`; without the review fix the child reports ready and parks for good (60 s timeout) |
 | T8 | `test_t8_link_down_and_shutdown`, `test_t8_full_queue`, every hand peer's teardown | killing one peer stops the other (BYE, SIGTERM, exit 0); quitting a peer fails a running run; closing the coordinator first is clean; 65 grants: the 65th refused, BYE with the reason; `post_grant` after detach False; time thread joined before release |
 | D34 | `test_claim_gate_starts_at_run_until` | two spawns with 1.5 s pauses before `run_until()` under a 1,000 ms timeout pass; a declared, never-spawned peer fails `run_until()` after 1 s from its start and stops the spawned peer |
 | — | `test_policy`, `test_stub_lockstep`, `test_stub_failures` (no QEMU) | Q1/Q2 rules; claim gate (D34: no deadline before `run_until()`, a never-attaching peer fails it after the timeout, nothing declared is refused), rounds, partial grant, ledger invariant, late event, DOWN, REFUSE of a declared plain peer, GRANT before CLAIM, a hook failing on its own, a declared peer DOWN before its admission, a vclock without the hook's methods (TypeError) |
 | — | `test_performance_spawn` | a linked performance-mode peer is not claimed, keeps `shift=auto`, survives the coordinator's BYE |
 | verify | `test_two_instance_skew_overhead` | synchronization-design.md 13.5 |
+| U250 | `test_stub_events_before_waiting` (no QEMU): the real `_PortService` with stub hooks, a quantum run between the time thread's wake and its snapshot, a 0.3 s send | the event reaches b before its next GRANT (lateness exactly q); without `before_waiting` it is quanta late; a malformed operation and a dead service thread do not stall `flush()` |
 
 Commands (build tree `qemu-wt-u47-build`, ASan+UBSan, protobuf 7.37.0):
 
@@ -1097,7 +1100,8 @@ Current (after D34, 2026-12-18):
 - `ninja -C qemu-wt-u47-build pyqemu-arm-softmmu qemu-system-arm`: rc 0.
 - `./run meson test --suite pyqemu --no-rebuild`: 15 OK, 0 skipped
   (lockstep, vclock, rtc, link, link-net, isolation, subprocess
-  included); `pyqemu-lockstep-arm-softmmu` 20 of 20 scenarios; no
+  included); `pyqemu-lockstep-arm-softmmu` 20 of 20 scenarios (22 of
+  22 since U250); no
   sanitizer report in `meson-logs/testlog.txt`.
 - pytest `test_lockstep.py test_vclock.py test_rtc.py` under the
   ASan/UBSan environment: 40 passed.
@@ -1133,12 +1137,9 @@ Historical, not rerun after D34:
   by the child's service thread; an event recorded in a callback is
   stamped with the virtual time the wrapper reads under the BQL when
   the callback returns.  The
-  U47 hand peers (`tests/pyqemu/lockstep_build.py`) are unchanged: their
-  GPIO sender still calls `PeerLink.set_level` from a callback (a
-  synchronous write under the BQL), and T3's "timer armed by the
-  request" still uses the test-only probe; moving them onto the U217
-  service is not done.  A received event's `vtime_ns` is still only
-  counted for lateness, not applied (a D44 follow-up).
+  U47 hand peers of T2 and T3 were replaced by spawned peers on the
+  U217 service in U250 (13.5).  A received event's `vtime_ns` is still
+  only counted for lateness, not applied (`qemu:U301`).
 - The adapter reports a refused grant itself (BYE) instead of waiting
   for the hook's FAILED state: a grant refused before the main loop
   runs never reaches `apply_bh` when the stop comes first (T8).
@@ -1175,6 +1176,75 @@ Historical, not rerun after D34:
   the base tree after "at base `fe39885590`") found 0 failures in 112
   citations; the round-1 notes fail 55 of 111.  Citations into QEMU C
   sources and docs were not re-audited (U249).
+
+### 13.5 U250: T2 and T3 on spawned link-port peers (2026-12-21)
+
+Worktree `qemu-wt-u250`, branch `qemu/u250`, base `1198e3f158`,
+staged.  `test_t2_gpio_across` and `test_t3_link_read_while_waiting`
+now run two (T2) or one (T3) `Machine.spawn` children whose Python
+peripherals declare `LINK_PORTS` (`tests/pyqemu/lockstep_build.py`
+`gpio_src`, `gpio_sink`, `timer_target`); results are read over QMP
+(`xp`).  No `child_main` port, no `_test_inject('probe')`: the hand
+peer keeps only T6, T7 and T8 (scripted coordinator, `hold_park`,
+`second_attach`; the second-attach check moved to
+`test_t7_second_attach`).  T3's requester is still an in-test
+`PeerLink` client stub (an undeclared peer: a lockstep coordinator does
+not spawn one, and a declared one would be parked too); the serving
+peer is the spawned child.
+
+- T2: the sink's `link_event` echoes each level on an `out` port, so
+  the echo carries the sink's receipt time (stamped by the extension at
+  callback return).  Only the a->b crossing is timed, in both signs
+  (receipt minus stamp within q + 8); the echoes are counted.  Sender
+  stamps are exact: one every 1,024 instructions from base + 8,192 ns.
+- T3: the served read raises the peripheral's IRQ output into
+  `nrf51_soc.rng`'s `tep_start` (`period_unfiltered_us=0`, SHORTS stop),
+  a stock QEMU device that arms a `QEMU_CLOCK_VIRTUAL` timer at the
+  current time (`hw/misc/nrf51_rng.c` `calc_next_timeout`).  While
+  WAITING its VALRDY stays 0 and no ISR runs; after the next GRANT the
+  RNG interrupt reaches the guest before any instruction (ISR `lr - 4`
+  and r0 equal the WAITING PC and r0) and CNTVCT reads `wait_vtime +
+  16` (the vector branch and the `mrrc`).  This is Q8 (a) on a real
+  device timer instead of the hook's probe.
+- **Defect found and fixed.**  The G3 service thread sends queued level
+  events independently of the time thread's WAITING, so an event
+  stamped in quantum k could reach the coordinator after WAITING k and
+  the receiver after its GRANT k+1, over the lateness bound.  On base
+  the new T2 failed 4 of 18 runs (`peer b: an event 105376 ns late,
+  over the quantum tolerance of 100008 ns`).
+  - A first fix (flush inside the hook's `wake_clear()`) was rejected in
+    review: the hook also wakes on resume, so a whole quantum (post,
+    park) could run between that flush and the snapshot, and the
+    WAITING still overtook the event (reproduced with a 3 ms send delay
+    and 2 ms after the flush: 3 of 3 runs fail, about 192,000 ns late).
+  - The fix: `PeerLink(..., before_waiting=)` (`pyqemu/link/peer.py`):
+    the time thread calls it after its snapshot showed a new
+    announceable park and before it sends that park's WAITING, outside
+    the adapter lock.  `_ChildLink` passes `_PortService.flush`
+    (`pyqemu/board.py`), which waits until every operation accepted so
+    far is handed off.  Every park's operations were posted before the
+    park, which comes before the snapshot that saw it, so they are
+    covered.  Each taken operation is handed off exactly once, in a
+    `finally`, also when serving it raises; `flush()` returns when the
+    service stopped, its thread ended, or the session is DOWN, and it
+    also waits for operations posted between the handles' attach and
+    the thread's start.
+  - Evidence: `test_stub_events_before_waiting` (deterministic, no
+    QEMU; fails with the first fix's placement: 20,000 ns late), the
+    reviewer's 3 ms + 2 ms delays applied to the final code (2 ms between
+    `wake_clear()` and `snapshot()`): 6 of 6 T2 runs pass.
+- Guarantee and limits: a *level event* queued before a park is on the
+  wire before that park's WAITING.  A *request* is handed off when the
+  service thread takes it, before its frame is written (its response
+  comes through the reader thread, which the time thread must not wait
+  for), so a request frame queued in quantum k may follow WAITING k,
+  and its completion (`done`) comes whenever the response does.  A
+  level queued behind a slow request waits for that request (bounded by
+  its deadline).  The CLAIM's first WAITING is sent by the reader thread
+  without a flush; operations queued before the first GRANT are stamped
+  at the claim instant.  T2's own detection of the race is
+  probabilistic (about 1 run in 4 to 5 on base); the deterministic test
+  is the stub one.
 
 ## Pitfalls
 

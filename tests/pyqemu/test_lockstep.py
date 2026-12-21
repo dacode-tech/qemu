@@ -29,16 +29,20 @@
 #   linked peer is not claimed and survives its link DOWN) and the
 #   stored verify: a two-instance run at stated quanta that reports
 #   skew and overhead (the LOCKSTEP-NUMBERS line on stderr);
+# - spawned peers whose Python peripherals declare LINK_PORTS, served
+#   by the G3 port service (U217, D44; U250): T2 (a GPIO line across the
+#   link within one quantum, both directions, the receiver's stamp
+#   echoed back; every event sent before the WAITING of its quantum)
+#   and T3 (a link MMIO read while WAITING answered at the WAITING
+#   instant; the device timer it arms at that instant fires only on the
+#   next GRANT, before any instruction);
 # - hand-built peers (lockstep_build.child_main) for the scenarios that
-#   need link ports or the test-only hook calls: T2 (a GPIO line across
-#   the link within one quantum), T3 (a link MMIO read while WAITING
-#   answered at the WAITING instant; a timer armed by it does not fire
-#   before the next GRANT), T6 (grants accumulate, a grant during
-#   PARKING resumes without a WAITING; against a scripted coordinator),
-#   T7 (a second attach, an attach under shift=auto,sleep=off) and T8
-#   (a full grant queue fails the run; a link DOWN before the stop is
-#   armed fails the launch; post_grant after detach, the time thread
-#   joined before the release).
+#   need a scripted coordinator or the test-only hook calls: T6 (grants
+#   accumulate, a grant during PARKING resumes without a WAITING), T7 (a
+#   second attach, an attach under shift=auto,sleep=off) and T8 (a full
+#   grant queue fails the run; a link DOWN before the stop is armed
+#   fails the launch; post_grant after detach, the time thread joined
+#   before the release).
 #
 # Run it with the build tree's pyvenv (protobuf installed, e.g. "meson
 # compile pyvenv_pyqemu_group", and the schema generated: "meson compile
@@ -98,10 +102,6 @@ SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
 SHIFT = 3
 UNIT = 1 << SHIFT
 HZ_SHIFT3 = 125_000_000     # icount_shift_for(): 8 ns, shift 3
-# D34: the claim gate's deadline starts at run_until(), so spawned peers
-# (claimed before it) use the policy default; hand-built peers launch
-# while run_until() already waits, and ASan children start in seconds
-HAND_CLAIM_MS = 60_000
 RUN_TIMEOUT = 120
 
 link = None     # pyqemu.link, once the runtime is known
@@ -618,6 +618,174 @@ def test_stub_failures():
     wait_for(lambda: not link_threads(), 10, 'link threads to end')
 
 
+class _LazyVClock(FakeVClock):
+    """
+    FakeVClock whose quanta run late: a grant only resumes (state
+    running, a wake, as the hook's resume does), and the quantum runs
+    -- ``on_grant`` (once: a guest queuing a port event) and the park --
+    inside the next snapshot().  So a whole quantum falls between the
+    time thread's wake_clear() and its snapshot(): the interleaving in
+    which a flush done at the wake would miss the event.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.on_grant = None
+        self.pending = False
+
+    def post_grant(self, advance_ns):
+        with self.lock:
+            if self.detached:
+                return False
+            self.posted.append(advance_ns)
+            self.grants += 1
+            self.ledger += advance_ns
+            self.horizon += advance_ns
+            self.state = 'running'
+            self.pending = True
+        self._wake()
+        return True
+
+    def snapshot(self):
+        with self.lock:
+            run, self.pending = self.pending, False
+        if run:
+            hook, self.on_grant = self.on_grant, None
+            if hook is not None:
+                hook()
+            self.park()
+        return super().snapshot()
+
+
+class _SlowSender:
+    """A PeerLink whose set_level takes ``delay`` s to reach the wire."""
+
+    def __init__(self, peer, delay):
+        self._peer = peer
+        self._delay = delay
+
+    def __getattr__(self, name):
+        return getattr(self._peer, name)
+
+    def set_level(self, *args, **kwargs):
+        time.sleep(self._delay)
+        return self._peer.set_level(*args, **kwargs)
+
+
+def _ordered_run(flush, delay=0.3):
+    """
+    The U250 ordering with the real G3 port service (pyqemu.board.
+    _PortService) and stub hooks: in a's first quantum (stamp 5000 ns),
+    run between the time thread's wake and its snapshot (_LazyVClock),
+    its peripheral queues a level event, whose send takes ``delay`` s;
+    a parks at once.  With ``flush`` the time thread waits for the send
+    before the WAITING (before_waiting=service.flush, as _ChildLink
+    does); without it the WAITING goes first and the run moves on.
+    Returns b's lateness counters once the event arrived (or 'late' if
+    the coordinator already failed the run on it: the control only).
+    """
+    # pylint: disable=import-outside-toplevel,protected-access
+    import types
+    from pyqemu.board import _PortService
+    from pyqemu.peripheral import LinkPort, PeripheralHandle
+    q = 10_000
+    stub = Stub(time_limit_ns=0)
+    service = None
+    try:
+        stub.coord.declare('a')
+        stub.coord.declare('b')
+        stub.coord.connect('a', 'src.gpio', 'b', 'sink.gpio')
+        got = []
+        lp = LinkPort('gpio', 'gpio', 'out', 1)
+        handle = PeripheralHandle('src', 0, (lp,))
+        periph = types.SimpleNamespace(handle=handle)
+        machine = types.SimpleNamespace(
+            _ext=types.SimpleNamespace(_in_peripheral_callback=lambda: 0),
+            _linked=[('src', types.SimpleNamespace(closed=False), periph,
+                      handle, ((lp, None),))])
+        service = _PortService(machine, 'a')
+        va, vb = _LazyVClock(5000), FakeVClock(5000)
+        va.on_grant = lambda: handle.set_level('gpio', 0, True)
+        c_end, p_end = link.socketpair()
+        stub.coord.attach(c_end)
+        a = link.PeerLink(p_end, 'a', service.ports, vclock=va,
+                          before_waiting=service.flush if flush else None)
+        stub.peers.append(a)
+        a.start(5)
+        service.start(a)
+        service.peer = _SlowSender(a, delay)
+        b = stub.peer('b', vb, ports=[link.Port(
+            'sink.gpio', 'gpio', 'in', 1,
+            event=lambda line, level, vt: got.append(vt))])
+        try:
+            st = stub.coord.run_until(3 * q, 30)
+            assert st['failure'] is None
+        except link.LockstepError as exc:
+            # the control on a slow host: the coordinator saw it late
+            assert not flush and ' late' in exc.reason, exc.reason
+            return q, 1, 'late'
+        wait_for(lambda: got, 10, 'the event at b')
+        assert got == [5000] and handle.stats['sent'] == 1
+        ts = b.time_status()
+        return q, ts['events'], ts['max_lateness_ns']
+    finally:
+        if service is not None:
+            service.stop()
+            service.join(5)
+        stub.close()
+
+
+@needs_link
+def test_stub_events_before_waiting():
+    # U250: an event a peripheral queued in a quantum reaches the
+    # coordinator before that quantum's WAITING, however slow its send:
+    # b sees it before its next GRANT, at most one quantum late.  The
+    # same run without the time thread's flush is the control: the
+    # WAITING overtakes the event, which reaches b quanta later
+    q, events, late = _ordered_run(flush=True)
+    assert (events, late) == (1, q), late
+    q, events, late = _ordered_run(flush=False)
+    assert events == 1 and (late == 'late' or late > q), late
+    # the flush never spins on an operation that cannot be handed off:
+    # a malformed one is handed off when serving it raises, and after
+    # the service thread died flush() returns at once
+    # pylint: disable=import-outside-toplevel,protected-access
+    import types
+    from pyqemu.board import _PortService
+    from pyqemu.peripheral import LinkPort, PeripheralHandle
+    lp = LinkPort('gpio', 'gpio', 'out', 1)
+    handle = PeripheralHandle('src', 0, (lp,))
+    service = _PortService(types.SimpleNamespace(
+        _ext=types.SimpleNamespace(_in_peripheral_callback=lambda: 0),
+        _linked=[('src', types.SimpleNamespace(closed=False),
+                  types.SimpleNamespace(handle=handle), handle,
+                  ((lp, None),))]), 'x')
+
+    class Dying:
+        is_down = False
+        clock = staticmethod(lambda: 0)
+
+        @staticmethod
+        def set_level(*args, **kwargs):
+            raise SystemExit('the service thread dies')
+    try:
+        service.start(Dying())
+        assert service.post(handle, ('level',))         # malformed
+        t0 = time.monotonic()
+        service.flush()
+        assert time.monotonic() - t0 < 1.0
+        assert handle.stats['failed'] == 1 and service.alive
+        handle.set_level('gpio', 0, True)               # kills it
+        wait_for(lambda: not service.alive, 5, 'the thread to end')
+        assert service.post(handle, ('level', 'gpio', 0, True, 0))
+        t0 = time.monotonic()
+        service.flush()
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        service.stop()
+        service.join(5)
+
+
 # --- Spawned peers ----------------------------------------------------------
 
 def board():
@@ -1063,6 +1231,188 @@ def test_two_instance_skew_overhead():
           file=sys.stderr)
 
 
+# --- Spawned link-port peers (U250) -----------------------------------------
+
+def xp_words(p, addr, n):
+    """n 32-bit words at the guest physical addr, over QMP (HMP xp: RAM,
+    or registers through a device's read callback)."""
+    out = p.qmp('human-monitor-command',
+                **{'command-line': f'xp /{n}wx {addr:#x}'})
+    words = []
+    for line in out.splitlines():
+        if ':' in line:
+            words += [int(w, 16) for w in line.split(':', 1)[1].split()]
+    assert len(words) == n, out
+    return words
+
+
+def periph(p):
+    """The registers of a lockstep_build._Records peripheral."""
+    keys = ('count', 'order', 'sent', 'dropped', 'queued', 'sends')
+    return dict(zip(keys, xp_words(p, lb.PERIPH_BASE, len(keys))))
+
+
+def records(p, n):
+    """The first n vtime records of a lockstep_build._Records."""
+    if not n:
+        return []
+    w = xp_words(p, lb.PERIPH_BASE + lb.RECORDS, 2 * n)
+    return [w[i] | w[i + 1] << 32 for i in range(0, 2 * n, 2)]
+
+
+@machine
+def test_t2_gpio_across():
+    # T2 (U250): a GPIO line from a's guest (a Python peripheral write,
+    # its LINK_PORTS "gpio" out) to b's Python peripheral (its "gpio" in
+    # port) is received within one quantum (plus one instruction) of
+    # its stamp, early or late (b's receipt time minus a's stamp, both
+    # signs bounded); b echoes each event from its link_event callback,
+    # so the echo carries b's virtual time at the receipt back to a
+    # (only the a->b crossing is timed; the echoes are counted).  No
+    # event is lost, none is dropped, the stamps are the guest's store
+    # instants.  Both peers are Machine.spawn children served by the G3
+    # port service: no hand-built peer, no test-only hook.  The race
+    # U250 fixed (an event sent after its quantum's WAITING) shows here
+    # only now and then (about 1 run in 4 to 5 on base 1198e3f158);
+    # test_stub_events_before_waiting is its deterministic test
+    q = 100_000
+    coord, fails = lockstep_coord(q)
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3)
+        coord.declare('b', cpu_hz=HZ_SHIFT3)
+        coord.connect('a', 'src.gpio', 'b', 'sink.gpio')
+        coord.connect('b', 'sink.echo', 'a', 'src.echo')
+        with spawn(coord, 'a', 'gpio_src') as a, \
+                spawn(coord, 'b', 'gpio_sink') as b:
+            st = coord.run_until(2_000_000, RUN_TIMEOUT)
+            assert st['failure'] is None
+            base = st['peers']['a']['base_vtime_ns']
+
+            def settled():
+                # both peers WAITING: the queued events and the echoes
+                # are still delivered (served under each child's BQL)
+                pa, pb = periph(a), periph(b)
+                return pa['sends'] == pa['sent'] == pb['count'] == \
+                    pb['sends'] == pb['sent'] == pa['count']
+            wait_for(settled, 30, 'the events and their echoes')
+            pa, pb = periph(a), periph(b)
+            stamps = records(b, pb['count'])
+            recv = records(a, pa['count'])
+            status = coord.time_status()
+            coord.close()
+        check_exit(a)
+        check_exit(b)
+        assert not fails, fails
+        n = len(stamps)
+        assert n >= 50, n
+        assert len(recv) == n
+        for p in (pa, pb):
+            assert p['dropped'] == 0 and p['queued'] == p['sent']
+            assert p['order'] == 1, p
+        # the sender's stamps: the store instants of a busy guest, one
+        # every GPIO_PERIOD instructions, inside the granted time
+        period = lb.GPIO_PERIOD * UNIT
+        assert all(y - x == period for x, y in zip(stamps, stamps[1:])), \
+            stamps[:4]
+        assert stamps[0] - base == period
+        assert stamps[-1] <= base + 2_000_000 + UNIT
+        diffs = [r - s for s, r in zip(stamps, recv)]
+        assert max(abs(d) for d in diffs) <= q + UNIT, (min(diffs),
+                                                        max(diffs))
+        # what b's adapter reported (U250: a's events are sent before
+        # the WAITING of the quantum they were stamped in, so none
+        # reaches b after its next GRANT)
+        late = status['peers']['b']
+        assert late['max_lateness_ns'] <= q + UNIT
+        NUMBERS['t2_gpio'] = {'events': n, 'max_ns': max(diffs),
+                              'min_ns': min(diffs),
+                              'events_late': late['events_late'],
+                              'max_lateness_ns': late['max_lateness_ns'],
+                              'first_stamp_rel_ns': stamps[0] - base}
+    finally:
+        coord.close()
+
+
+@machine
+def test_t3_link_read_while_waiting():
+    # T3 (link side, U250): a link MMIO read while WAITING is served by
+    # the spawned child's Python peripheral (G3 port service) at once,
+    # stamped with the WAITING instant; registers and the WAITING count
+    # do not move.  The read raises the peripheral's IRQ output into
+    # the nRF51 RNG's tep_start, which arms the RNG's QEMU_CLOCK_VIRTUAL
+    # timer due at that instant: it fires only on the next GRANT, before
+    # any instruction (Q8 (a)), and its interrupt reaches the guest's
+    # ISR at the WAITING position and CNTVCT.  The serving peer is a
+    # spawned G3 child; the requester "cpu" is a PeerLink client stub
+    # in this process (undeclared, so never claimed: a lockstep
+    # coordinator refuses to spawn an undeclared peer, and a declared
+    # one would be parked like the target).  The latency bound (2 s) is
+    # loose for slow hosts; the measured value goes to NUMBERS
+    q = 100_000
+    coord, fails = lockstep_coord(q)
+    req = None
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3)
+        coord.connect('cpu', 'bus', 'a', 'tp.regs')
+        with spawn(coord, 'a', 'timer_target') as a:
+            c_end, p_end = link.socketpair()
+            coord.attach(c_end)
+            req = link.PeerLink(p_end, 'cpu',
+                                [link.Port('bus', 'mmio', 'out')])
+            req.start(30)
+            st = coord.run_until(q, RUN_TIMEOUT)
+            wait_vt = st['peers']['a']['virtual_ns']
+            sess = coord.session('a')
+            waits = sess.stats['waiting']
+            before = regs(a)
+            assert before[0] > 0 and before[1] in (lb.TIMER_LOOP,
+                                                   lb.TIMER_LOOP + 4)
+            assert xp_words(a, lb.RESULT, 1) == [0]
+            lat = []
+            for addr in (0x10, 0x20, 0x30):
+                env = link.wire.make(req.pb, 'MSG_MMIO_READ_REQ',
+                                     port=req.bound['bus'])
+                env.mmio_read_req.addr = addr
+                env.mmio_read_req.size = 4
+                t0 = time.monotonic()
+                rsp, _ = req.request(env, deadline_ms=10_000)
+                lat.append(time.monotonic() - t0)
+                assert rsp.mmio_read_rsp.value == addr
+                assert rsp.vtime_ns == wait_vt
+                time.sleep(0.2)
+            assert max(lat) < 2.0, lat
+            NUMBERS['t3_link_read_latency_s'] = round(max(lat), 4)
+            time.sleep(0.3)
+            # still WAITING: nothing ran, the timer armed at wait_vt by
+            # the first read has not fired (VALRDY clear, no ISR)
+            assert xp_words(a, lb.PERIPH_BASE, 1) == [3]
+            assert xp_words(a, lb.RNG_BASE + 0x100, 1) == [0]
+            assert xp_words(a, lb.RESULT, 1) == [0]
+            assert regs(a) == before
+            assert sess.stats['waiting'] == waits
+            assert coord.time_status()['peers']['a']['virtual_ns'] == wait_vt
+            coord.run_until(2 * q, RUN_TIMEOUT)
+            count, r0, lr, lo, hi = xp_words(a, lb.RESULT, 5)
+            coord.close()
+        check_exit(a)
+        assert not fails
+        # the timer fired on the GRANT: the ISR ran once, interrupting
+        # the loop exactly where it stood WAITING (lr - 4 is the
+        # interrupted PC), and read CNTVCT (16 ns ticks) two
+        # instructions after the WAITING instant (the vector's branch,
+        # then the mrrc itself)
+        assert count == 1
+        assert (r0, lr - 4) == before, ((r0, lr), before)
+        cnt_ns = (lo | hi << 32) * 16
+        at = wait_vt + 2 * UNIT
+        NUMBERS['t3_timer_cntvct_minus_wait_ns'] = cnt_ns - wait_vt
+        assert at - 16 < cnt_ns <= at, (cnt_ns, wait_vt)
+    finally:
+        coord.close()
+        if req is not None:
+            req.close()
+
+
 # --- Hand-built peers -------------------------------------------------------
 
 class Child:
@@ -1108,112 +1458,6 @@ def check_teardown(out):
     assert out['post_grant_after_detach'] is False
     assert out['time_thread_alive'] is False
     assert out['released'] is True
-
-
-@machine
-def test_t2_gpio_across():
-    # T2: a GPIO line from a's guest (a Python peripheral write) to b's
-    # link port crosses within one quantum (plus one instruction); no
-    # event is lost and none is later than the quantum
-    q = 100_000
-    coord, fails = lockstep_coord(q, HAND_CLAIM_MS)
-    kids = []
-    try:
-        coord.declare('a', cpu_hz=HZ_SHIFT3)
-        coord.declare('b', cpu_hz=HZ_SHIFT3)
-        coord.connect('a', 'gpio', 'b', 'gpio')
-        kids.append(Child({'peer_id': 'a', 'program': 'gpio',
-                           'ports': ['gpio_out']}, coord))
-        kids.append(Child({'peer_id': 'b', 'program': 'count',
-                           'ports': ['gpio_in']}, coord))
-        st = coord.run_until(2_000_000, RUN_TIMEOUT)
-        assert st['failure'] is None
-        coord.close()
-        (a, _), (b, _) = (k.result() for k in kids)
-        sent, got = a['sent'], b['events']
-        assert len(sent) >= 50, len(sent)
-        assert len(got) == len(sent)
-        diffs = []
-        for stamp, (line, level, vtime, recv) in zip(sent, got):
-            assert line == 0 and vtime == stamp
-            diffs.append(recv - vtime)
-        assert [ev[1] for ev in got] == [i % 2 == 0 for i in range(len(got))]
-        assert max(abs(d) for d in diffs) <= q + UNIT, max(diffs)
-        late = b['time_status']
-        assert late['events'] == len(got)
-        NUMBERS['t2_gpio'] = {'events': len(got), 'max_ns': max(diffs),
-                              'min_ns': min(diffs),
-                              'events_late': late['events_late']}
-        check_teardown(a)
-        check_teardown(b)
-        assert not fails
-    finally:
-        coord.close()
-        for kid in kids:
-            kid.kill()
-
-
-@machine
-def test_t3_link_read_while_waiting():
-    # T3 (link side): a link MMIO read while WAITING is answered at once,
-    # stamped with the WAITING instant; vtime and the icount do not move;
-    # a timer armed at that instant by the request (the test probe)
-    # fires only on the next GRANT, at the same instant (Q8 (a))
-    q = 100_000
-    coord, fails = lockstep_coord(q, HAND_CLAIM_MS)
-    kid = None
-    req = None
-    try:
-        coord.declare('a', cpu_hz=HZ_SHIFT3)
-        coord.connect('cpu', 'bus', 'a', 'regs')
-        kid = Child({'peer_id': 'a', 'program': 'count', 'ports': ['mmio'],
-                     'probe': True, 'second_attach': True}, coord)
-        c_end, p_end = link.socketpair()
-        coord.attach(c_end)
-        req = link.PeerLink(p_end, 'cpu', [link.Port('bus', 'mmio', 'out')])
-        req.start(30)
-        st = coord.run_until(q, RUN_TIMEOUT)
-        wait_vt = st['peers']['a']['virtual_ns']
-        lat = []
-        for addr in (0x10, 0x20, 0x30):
-            env = link.wire.make(req.pb, 'MSG_MMIO_READ_REQ',
-                                 port=req.bound['bus'])
-            env.mmio_read_req.addr = addr
-            env.mmio_read_req.size = 4
-            t0 = time.monotonic()
-            rsp, _ = req.request(env, deadline_ms=10_000)
-            lat.append(time.monotonic() - t0)
-            assert rsp.mmio_read_rsp.value == addr
-            assert rsp.vtime_ns == wait_vt
-            time.sleep(0.2)
-        assert max(lat) < 2.0, lat
-        NUMBERS['t3_link_read_latency_s'] = round(max(lat), 4)
-        st = coord.run_until(2 * q, RUN_TIMEOUT)
-        coord.close()
-        out, _ = kid.result()
-        reads = out['reads']
-        assert len(reads) == 3
-        for _, now, snap in reads:
-            assert now == wait_vt
-            assert snap['state'] == 'waiting'
-            assert snap['wait_vtime_ns'] == wait_vt
-            assert snap['probe_fires'] == 0
-            assert snap['wait_icount'] == reads[0][2]['wait_icount']
-        final = out['final']
-        # the probes armed while WAITING fired on the next GRANT, at the
-        # WAITING instant, before any instruction
-        assert final['probe_fires'] >= 1
-        assert final['probe_vtime_ns'] == wait_vt
-        assert final['probe_icount'] == reads[0][2]['wait_icount']
-        assert 'already has a virtual-clock hook' in out['second_attach']
-        check_teardown(out)
-        assert not fails
-    finally:
-        coord.close()
-        if req is not None:
-            req.close()
-        if kid is not None:
-            kid.kill()
 
 
 class RawCoordinator:
@@ -1330,6 +1574,25 @@ def test_t7_attach_refused():
         assert 'RuntimeError: lockstep: cannot attach the virtual-clock ' \
             'hook' in err, err
         assert 'fixed shift' in err
+    finally:
+        kid.kill()
+
+
+@machine
+def test_t7_second_attach():
+    # T7: a second attach of the hook to a machine that has one is
+    # refused (the machine's thread, before the run)
+    kid = Child({'peer_id': 'a', 'program': 'count', 'heartbeat_ms': 0,
+                 'second_attach': True})
+    raw = RawCoordinator(kid.ours)
+    try:
+        raw.handshake()
+        raw.send('MSG_CLAIM')
+        raw.waiting()
+        raw.send('MSG_BYE', reason='test done')
+        out, _ = kid.result()
+        assert 'already has a virtual-clock hook' in out['second_attach']
+        check_teardown(out)
     finally:
         kid.kill()
 
