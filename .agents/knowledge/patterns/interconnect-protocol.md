@@ -1022,7 +1022,8 @@ thread and the time thread are independent, so the receiver saw it a
 quantum late. `PeerLink` now takes `before_waiting=` (called on the time
 thread after it saw a park, before that park's WAITING), and a pyqemu
 child passes its port service's `flush` (`pyqemu/board.py`
-`_PortService.flush`).
+`_PortService.flush`). The `before_waiting=` spelling was confirmed by
+the user 2026-12-22 (U305; kept, no rename).
 
 What section 6 ordering holds for the G3 endpoint since U250: every
 *level event* a peripheral queued before a park is on the wire before
