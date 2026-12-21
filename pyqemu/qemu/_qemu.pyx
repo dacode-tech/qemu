@@ -176,12 +176,12 @@ link clock of a performance-mode child (U46, pyqemu.board._ChildLink).
 
 from libc.stdint cimport (int32_t, int64_t, intptr_t, uint8_t, uint16_t,
                           uint32_t, uint64_t)
-from libc.string cimport strcmp
+from libc.string cimport memcpy, strcmp
 from cpython.mem cimport PyMem_Free, PyMem_Malloc
 from cpython.pystate cimport PyThreadState
 from cpython.ref cimport Py_DECREF, Py_INCREF
 
-from glib.gmem cimport g_free, g_malloc0
+from glib.gmem cimport g_free, g_malloc, g_malloc0
 from glib.gslist cimport (GSList, gconstpointer, gint, gpointer,
                           g_slist_free, g_slist_length, g_slist_nth_data,
                           g_slist_prepend, g_slist_sort_with_data)
@@ -332,6 +332,7 @@ cdef extern from "pyqemu-regblock.h":
         int endianness
         unsigned nregs
         const PyqemuRegSpec *regs
+        const char *hook_state
     c_bool pyqemu_regblock_configure(qdev.DeviceState *dev,
                                      const PyqemuRegBlockSpec *spec,
                                      Error **errp)
@@ -354,6 +355,11 @@ cdef extern from "pyqemu-regblock.h":
                            PyqemuRegHookAccess *a) noexcept
         void (*reset)(void *opaque) noexcept
         void (*release)(void *opaque) noexcept
+        # U280 (D41 C): the declared hook state
+        c_bool (*save_state)(void *opaque, uint8_t **buf, size_t *len,
+                             Error **errp) noexcept
+        c_bool (*load_state)(void *opaque, const uint8_t *buf, size_t len,
+                             Error **errp) noexcept
     c_bool pyqemu_regblock_bind_hooks(qdev.DeviceState *dev,
                                       const PyqemuRegHookOps *ops,
                                       void *opaque, Error **errp)
@@ -3024,7 +3030,7 @@ def _peripheral_dispatch_without_bql(ObjectHandle dev not None,
 
 
 def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
-                        int endianness, regs, prefix):
+                        int endianness, regs, prefix, hook_state=None):
     """
     Give the unrealized pyqemu-regblock dev its descriptor: one MMIO
     region name (a non-empty str) of size bytes, endianness 1 (big) or
@@ -3032,7 +3038,11 @@ def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
     ro, wo, w1c, cor), width in bits, optionally followed by flags (the
     PYQEMU_REG_* flags of a hooked register, U266; 0 without), and the
     log prefix prefix (a non-empty str: the device id)
-    (pyqemu.regblock.RegBlockDescriptor).
+    (pyqemu.regblock.RegBlockDescriptor), and hook_state, None or the
+    canonical hook-state declaration of the block's hooks (a non-empty
+    str, pyqemu.regblock.RegisterHooks.state_schema; U280, D41 C): it
+    goes into the descriptor fingerprint and makes the block migrate the
+    hooks' declared state through the binding.
     The device copies everything.  TypeError, ValueError or
     OverflowError for a bad argument; QEMUError if the device refuses.
     """
@@ -3045,10 +3055,18 @@ def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
     cdef bytes bname
     cdef bytes bprefix
     cdef bytes breg
+    cdef bytes bstate = None
     if not isinstance(name, str) or not isinstance(prefix, str):
         raise TypeError('name and prefix must be str')
     if not name or not prefix:
         raise ValueError('name and prefix must not be empty')
+    if hook_state is not None:
+        if not isinstance(hook_state, str):
+            raise TypeError('hook_state must be None or a str')
+        if not hook_state or '\0' in hook_state:
+            raise ValueError('hook_state must be a non-empty str without '
+                             'NUL')
+        bstate = hook_state.encode()
     bname = name.encode()
     bprefix = prefix.encode()
     # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
@@ -3089,6 +3107,9 @@ def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
         spec.endianness = endianness
         spec.nregs = n
         spec.regs = cregs
+        spec.hook_state = NULL
+        if bstate is not None:
+            spec.hook_state = bstate
         if not pyqemu_regblock_configure(d, &spec, &err):
             _raise_error(err)
     finally:
@@ -3130,8 +3151,14 @@ def _regblock_peek(ObjectHandle dev not None, unsigned int index):
 # qemu_cleanup(), which neither unrealizes nor finalizes devices
 # (pyqemu_regblock_close_all(), U274), or from the device's finalize.
 # The binding holds the hook runner (pyqemu.regblock.RegisterHooks),
-# whose access() runs one phase and returns (MemTxResult, value) and
-# whose reset() clears the hooks' state.  The boundary is the one of
+# whose access() runs one phase and returns (MemTxResult, value),
+# whose reset() clears the hooks' state, and, for a block with a
+# hook-state declaration (U280, D41 C), whose capture_state() returns
+# the declared state as bytes and restore_state(bytes) restores it, all
+# or nothing; the device calls those two from its migration save and
+# load, with the BQL held, on the migration thread or the main loop.  A
+# failure there becomes the migration's error (Error **), never an
+# exception across C.  The boundary is the one of
 # the Python peripherals above (D4, OC6-B): a trampoline is entered
 # with the BQL held only (it checks again: without it,
 # MEMTX_ACCESS_ERROR or no reset, without Python), takes the GIL
@@ -3152,13 +3179,19 @@ cdef class _RegHookBinding:
     the phases whose runner call itself failed (raised, or returned a
     bad value: MEMTX_ERROR), .last_error describes the latest, the first
     is also written to stderr; a hook's own failure is recorded by the
-    runner (RegisterHooks.failures).  .released is set when the device
+    runner (RegisterHooks.failures).  A hook-state save or load whose
+    runner call failed (U280) is not an access: it fails the migration
+    with its message (Error **), is counted in .state_errors, not
+    .errors, and also sets .last_error; it writes nothing to stderr
+    (the migration reports it).
+    .released is set when the device
     dropped its reference; the runner is then no longer called or held.
     A binding is weakly referenceable, so a test can see that the
     device's reference is dropped once without counting references.
     """
     cdef object _impl
     cdef readonly int errors
+    cdef readonly int state_errors
     cdef readonly object last_error
     cdef readonly bint released
     cdef object __weakref__
@@ -3196,6 +3229,64 @@ cdef class _RegHookBinding:
         except BaseException as e:
             self._failed(e)
 
+    cdef c_bool _save_state(self, uint8_t **buf, size_t *n,
+                            Error **errp) noexcept:
+        """
+        U280: the runner's capture_state() (bytes) into a g_malloc()ed
+        buffer the device owns.  Any failure (an exception, a result that
+        is not bytes) sets *errp and leaves *buf; nothing is raised.
+        """
+        cdef bytes data
+        cdef size_t size
+        cdef uint8_t *out
+        try:
+            if self._impl is None:
+                raise RuntimeError('the register hooks were released')
+            res = self._impl.capture_state()
+            if type(res) is not bytes:
+                raise TypeError(f'capture_state() returned '
+                                f'{type(res).__name__}, not bytes')
+            data = res
+            size = len(data)
+            out = <uint8_t *>g_malloc(size if size else 1)
+            if size:
+                memcpy(out, <const char *>data, size)
+            buf[0] = out
+            n[0] = size
+            return True
+        except BaseException as e:
+            self._state_failed(e, errp)
+        return False
+
+    cdef c_bool _load_state(self, const uint8_t *buf, size_t n,
+                            Error **errp) noexcept:
+        """
+        U280: the runner's restore_state() of the n bytes at buf (copied
+        into a bytes object first; buf is the device's).  The runner
+        restores all or nothing; any failure sets *errp, nothing raised.
+        """
+        try:
+            if self._impl is None:
+                raise RuntimeError('the register hooks were released')
+            data = (<const char *>buf)[:n] if n else b''
+            self._impl.restore_state(data)
+            return True
+        except BaseException as e:
+            self._state_failed(e, errp)
+        return False
+
+    cdef void _state_failed(self, object exc, Error **errp) noexcept:
+        """The message of a failed save/load into *errp (U280)."""
+        cdef bytes msg = b'the hook runner failed'
+        try:
+            self.state_errors += 1
+            self.last_error = f'{type(exc).__name__}: {exc}'
+            msg = self.last_error.encode(errors='replace').replace(b'\0',
+                                                                   b'?')
+        except BaseException:
+            pass
+        pyqemu_board_error(errp, msg)
+
     cdef uint32_t _failed(self, object exc) noexcept:
         try:
             self.errors += 1
@@ -3228,6 +3319,32 @@ cdef void _rh_reset_cb(void *opaque) noexcept with gil:
     pyqemu_pp_leave()
 
 
+cdef c_bool _rh_save_state_cb(void *opaque, uint8_t **buf, size_t *n,
+                              Error **errp) noexcept with gil:
+    cdef c_bool ok
+    if not main_loop.bql_locked():
+        pyqemu_board_error(errp, b'the hook state is saved with the BQL '
+                                 b'held only')
+        return False
+    pyqemu_pp_enter()
+    ok = (<_RegHookBinding>opaque)._save_state(buf, n, errp)
+    pyqemu_pp_leave()
+    return ok
+
+
+cdef c_bool _rh_load_state_cb(void *opaque, const uint8_t *buf, size_t n,
+                              Error **errp) noexcept with gil:
+    cdef c_bool ok
+    if not main_loop.bql_locked():
+        pyqemu_board_error(errp, b'the hook state is loaded with the BQL '
+                                 b'held only')
+        return False
+    pyqemu_pp_enter()
+    ok = (<_RegHookBinding>opaque)._load_state(buf, n, errp)
+    pyqemu_pp_leave()
+    return ok
+
+
 cdef void _rh_release_cb(void *opaque) noexcept nogil:
     """The device's drop of its binding reference, as _pp_release_cb()."""
     if _cleaned_up or not Py_IsInitialized() or pyqemu_py_finalizing():
@@ -3253,13 +3370,17 @@ cdef PyqemuRegHookOps _rh_ops
 _rh_ops.access = _rh_access_cb
 _rh_ops.reset = _rh_reset_cb
 _rh_ops.release = _rh_release_cb
+_rh_ops.save_state = _rh_save_state_cb
+_rh_ops.load_state = _rh_load_state_cb
 
 
 def _regblock_bind_hooks(ObjectHandle dev not None, impl):
     """
     Bind the hook runner impl (pyqemu.regblock.RegisterHooks: access(
     phase, reg, offset, size, is_write, data, stored, value) -> (result,
-    value) and reset()) to the configured, unrealized pyqemu-regblock
+    value), reset() and, for a block configured with hook_state,
+    capture_state() and restore_state(data)) to the configured,
+    unrealized pyqemu-regblock
     dev whose descriptor has a hooked register; the binding (a new
     _RegHookBinding).  TypeError for a bad impl; QEMUError if the device
     refuses.

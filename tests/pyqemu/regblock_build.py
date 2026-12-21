@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Register blocks and access scripts for tests/pyqemu/test_regblock.py
-# (U257, U259, U261, U266).  Imported by the test (pure Python) and by
+# (U257, U259, U261, U266, U280).  Imported by the test (pure Python) and by
 # its child processes inside the pyqemu-board construction hook; it never
 # imports an extension itself.  The hook_* functions are the U266
 # runtime hooks, imported by path ("regblock_build:hook_log") both by
@@ -15,6 +15,7 @@ from pyqemu.ir import (
     RegisterBlock, WriteAction,
 )
 from pyqemu.peripheral import MEMTX_DECODE_ERROR, PeripheralAccessError
+from pyqemu.regblock import migrate_state
 
 CPU_TYPE = 'cortex-a15-arm-cpu'
 BASE = 0x4000_0000
@@ -373,3 +374,110 @@ def hook_count(ctx):
 def hooked_ir(*nodes):
     """A MachineIR of hooked svd_stub nodes for RegisterDispatcher."""
     return MachineIR('m', 'arm', devices=nodes)
+
+
+# --- U280 (D41 C): hook-state migration of a hooked block -----------------
+#
+# HM_NODE: CNT has a replace hook counting the reads (declared n), SH an
+# observe hook with declared state of every type, UND an observe hook
+# without a declaration (its state does not migrate), BAD an observe
+# hook that can put a value of another type or an undeclared key into
+# its declared state (the capture then fails), PLAIN no hook.  HMU_NODE
+# is a hooked block whose hooks declare nothing: no hook-state data in
+# the stream, the U261 fingerprint.
+
+HM_BASE = 0x4000_b000
+HM_SIZE = 0x20
+HMU_BASE = 0x4000_c000
+HMU_SIZE = 0x4
+
+
+@migrate_state(n=int)
+def hook_mig_counter(ctx):
+    """replace: a read returns the reads since reset (or restore)."""
+    if ctx.is_write:
+        return ctx.value & 0xff
+    ctx.state['n'] = ctx.state.get('n', 0) + 1
+    return ctx.state['n']
+
+
+@migrate_state(last=int, armed=bool, tag=str, raw=bytes)
+def hook_mig_shadow(ctx):
+    """observe: every write noted in state of each declarable type."""
+    if ctx.is_write:
+        ctx.state['last'] = ctx.value
+        ctx.state['armed'] = not ctx.state.get('armed', False)
+        ctx.state['tag'] = f'w{ctx.value:x}'
+        ctx.state['raw'] = ctx.state.get('raw', b'') + bytes(
+            [ctx.value & 0xff])
+
+
+@migrate_state(last=int, armed=bool, tag=str)
+def hook_mig_shadow2(ctx):
+    """hook_mig_shadow under another declaration (no raw)."""
+    if ctx.is_write:
+        ctx.state['last'] = ctx.value
+
+
+@migrate_state(last=int)
+def hook_mig_bad(ctx):
+    """observe: 0xf10a stores a float, 0x0e an undeclared key."""
+    if ctx.is_write:
+        if ctx.value == 0xf10a:
+            ctx.state['last'] = 1.5
+        elif ctx.value == 0x0e:
+            ctx.state['extra'] = 1
+        else:
+            ctx.state['last'] = ctx.value
+
+
+HM_BLOCK = RegisterBlock('HM', 'hm', 'little', 32, registers=(
+    reg('CNT', 0x0, 32, Access.RW, 0),
+    reg('SH', 0x4, 32, Access.RW, 0),
+    reg('UND', 0x8, 32, Access.RW, 0),
+    reg('BAD', 0xc, 32, Access.RW, 0),
+    reg('PLAIN', 0x10, 32, Access.RW, 0x600d),
+))
+
+
+def hm_node(shadow='hook_mig_shadow'):
+    """HM_NODE, with SH's hook callable shadow."""
+    return DeviceNode('hm', impl='svd_stub', registers=HM_BLOCK, hooks=(
+        Hook('hm_cnt', 'runtime', 'hm.CNT', _RB + 'hook_mig_counter',
+             'replace'),
+        Hook('hm_sh', 'runtime', 'hm.SH', _RB + shadow, 'observe'),
+        Hook('hm_und', 'runtime', 'hm.UND', _RB + 'hook_count', 'observe'),
+        Hook('hm_bad', 'runtime', 'hm.BAD', _RB + 'hook_mig_bad',
+             'observe'),
+    ))
+
+
+HM_NODE = hm_node()
+HM_HOOK_IDS = ('hm_cnt', 'hm_sh', 'hm_und', 'hm_bad')
+HMU_NODE = DeviceNode('hmu', impl='svd_stub', registers=RegisterBlock(
+    'HMU', 'hmu', 'little', 32, registers=(reg('R', 0x0, 32, Access.RW, 0),)),
+    hooks=(Hook('hmu_obs', 'runtime', 'hmu.R', _RB + 'hook_log',
+                'observe'),))
+# the source's guest accesses: (block, op, offset[, value]), 32 bits
+HM_OPS = (
+    ('hm', 'r', 0x0), ('hm', 'r', 0x0), ('hm', 'r', 0x0),
+    ('hm', 'w', 0x0, 0x1234),
+    ('hm', 'w', 0x4, 0x11), ('hm', 'w', 0x4, 0xa5), ('hm', 'w', 0x4, 0x5a),
+    ('hm', 'w', 0x8, 0x77),
+    ('hm', 'w', 0x10, 0xbeef),
+    ('hmu', 'w', 0x0, 0x42),
+)
+# the stored values after HM_OPS (descriptor order) and at reset
+HM_EXPECT = {'hm': [0x34, 0x5a, 0x77, 0, 0xbeef], 'hmu': [0x42]}
+HM_RESET = {'hm': [0, 0, 0, 0, 0x600d], 'hmu': [0]}
+# the declared state after HM_OPS (bytes as hex, as the child reports)
+HM_STATE = {'hm_cnt': {'n': 3},
+            'hm_sh': {'last': 0x5a, 'armed': True, 'tag': 'w5a',
+                      'raw': '11a55a'},
+            'hm_bad': {}}
+
+
+def hm_nodes(variant):
+    """The (base, size, node) list of a hook-state migration machine."""
+    sh = 'hook_mig_shadow2' if variant == 'hdecl' else 'hook_mig_shadow'
+    return [(HM_BASE, HM_SIZE, hm_node(sh)), (HMU_BASE, HMU_SIZE, HMU_NODE)]

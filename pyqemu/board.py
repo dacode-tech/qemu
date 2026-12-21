@@ -2069,17 +2069,22 @@ class Machine:
         of the hooked registers only, with the BQL and the GIL held and
         no exception crossing C (a hook failure fails the access with
         its MemTxResult; `pyqemu.regblock`).  Every device reset gives
-        the hooks a fresh ``state``; the hooks' state does not migrate.
+        the hooks a fresh ``state``.  The state of a hook whose callable
+        declares it with `pyqemu.regblock.migrate_state` migrates with
+        the registers (U280, D41 C; a capture or restore failure fails
+        the migration); an undeclared hook's state is fresh on the
+        destination, as after a reset.
         A block without hooks takes the plain C path.  An access that
         lies inside no register reads 0 or is ignored, logged as a guest
         error and counted (D3).  The
         register state migrates with the machine (OC7-A, U261) behind a
         descriptor check: a destination block that receives the state
         of a source block with another descriptor (layout, masks, reset
-        values, size, endianness, names, or another realize order of
-        the blocks) refuses it.  The check is per incoming section: a
-        destination block that the stream has no state for (more blocks
-        than the source) is not detected and keeps its reset values.
+        values, size, endianness, names, hook-state declarations, or
+        another realize order of the blocks) refuses it.  The check is
+        per incoming section: a destination block that the stream has
+        no state for (more blocks than the source) is not detected and
+        keeps its reset values.
 
         Checked before QEMU is called: the descriptor's own errors
         (`SchemaError`, `RegisterSchemaError`, `RegisterConflictError`,
@@ -2112,9 +2117,10 @@ class Machine:
         hooks = _RegisterHooks(desc) if desc.hooks else None
         dev = Device('pyqemu-regblock')
         try:
-            self._ext._regblock_configure(dev.handle, desc.name, desc.size,
-                                          desc.endianness, desc.c_specs(),
-                                          desc.device)
+            self._ext._regblock_configure(
+                dev.handle, desc.name, desc.size, desc.endianness,
+                desc.c_specs(), desc.device,
+                hooks.state_schema if hooks is not None else None)
             if hooks is not None:
                 dev._binding = self._ext._regblock_bind_hooks(dev.handle,
                                                               hooks)

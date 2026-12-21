@@ -69,6 +69,14 @@ typedef struct PyqemuRegSpec {
  * name (the IR block id), @prefix the prefix of the device's log
  * messages (the IR device id, as RegisterDispatcher's diagnostics).
  * Both are copied, and so are the registers.
+ *
+ * @hook_state (qemu:U280, D41 C) is NULL or "" for a block whose hooks
+ * declare no migratable state; otherwise the canonical text of the
+ * hooks' state declaration (pyqemu.regblock.RegisterHooks.state_schema),
+ * which needs a hooked register.  It is not interpreted here: it goes
+ * into the descriptor fingerprint, and the block then migrates the hook
+ * state that PyqemuRegHookOps.save_state captures in the
+ * "pyqemu-regblock/hook-state" subsection.
  */
 typedef struct PyqemuRegBlockSpec {
     const char *name;
@@ -77,6 +85,7 @@ typedef struct PyqemuRegBlockSpec {
     int endianness;
     unsigned nregs;
     const PyqemuRegSpec *regs;
+    const char *hook_state;
 } PyqemuRegBlockSpec;
 
 /*
@@ -149,18 +158,35 @@ typedef struct PyqemuRegHookAccess {
  * and @release drops the binding, once, from unrealize, finalize
  * (possibly on the RCU thread, without the GIL) or
  * pyqemu_regblock_close_all().
+ *
+ * The hook-state migration of qemu:U280 (D41 C), needed only by a block
+ * configured with a hook-state declaration (PyqemuRegBlockSpec.hook_state)
+ * and called only for such a block, with the BQL held, from the
+ * migration code (any thread that holds the BQL):
+ * - @save_state captures the declared hook state: on success *@buf is a
+ *   g_malloc()ed buffer of *@len bytes that the caller owns and frees;
+ *   on failure false with @errp set and *@buf untouched.
+ * - @load_state restores it from the @len bytes at @buf (borrowed for
+ *   the call); all or nothing: on failure false with @errp set and the
+ *   hooks' state unchanged.
  */
 typedef struct PyqemuRegHookOps {
     uint32_t (*access)(void *opaque, unsigned phase, PyqemuRegHookAccess *a);
     void (*reset)(void *opaque);
     void (*release)(void *opaque);
+    bool (*save_state)(void *opaque, uint8_t **buf, size_t *len,
+                       Error **errp);
+    bool (*load_state)(void *opaque, const uint8_t *buf, size_t len,
+                       Error **errp);
 } PyqemuRegHookOps;
 
 /*
  * Bind the hook callbacks @ops/@opaque to the configured, unrealized
  * pyqemu-regblock @dev whose descriptor has a hooked register; once,
  * with the BQL held.  The device keeps @opaque until @ops->release.
- * Realize refuses a hooked block without a binding.
+ * Realize refuses a hooked block without a binding.  A block with a
+ * hook-state declaration also needs @ops->save_state and
+ * @ops->load_state.
  */
 bool pyqemu_regblock_bind_hooks(DeviceState *dev,
                                 const PyqemuRegHookOps *ops, void *opaque,

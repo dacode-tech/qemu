@@ -89,14 +89,52 @@ is ``MEMTX_ERROR``).  Every device reset gives each hook a fresh
 
 The rate-limited warning sink of uncovered accesses (``qemu:U259``) and
 the VMState table with its descriptor check (``qemu:U261``) are in the
-device (pyqemu/qemu/pyqemu-regblock.c).  The hooks' ``state`` is not in
-the VMState table: only the register storage migrates.
+device (pyqemu/qemu/pyqemu-regblock.c).
+
+Hook-state migration (``qemu:U280``, signed ``qemu:D41`` option C)
+------------------------------------------------------------------
+
+A hook callable declares the part of its ``ctx.state`` that migrates
+with the register block, with the `migrate_state` decorator::
+
+    @migrate_state(count=int, armed=bool, name=str, raw=bytes)
+    def hook(ctx): ...
+
+The declared keys are ``state`` keys (non-empty str), each with one of
+the types ``int``, ``bool``, ``str``, ``bytes`` (an ``int`` is any
+Python int, never a ``bool``).  The declaration is read when
+`RegisterHooks` imports the callables (a bad one is
+`UnsupportedHookError` before QEMU is touched) and applies to every hook
+that uses the callable, each with its own state.  Its canonical text,
+`RegisterHooks.state_schema`, goes into the C block's descriptor
+fingerprint, so a destination whose declarations differ refuses the
+stream like one of another layout.  The rule:
+
+- **Declared hooks migrate.**  At save, `RegisterHooks.capture_state`
+  encodes, per declared hook, the declared keys present in its state
+  (canonical JSON; ``bytes`` as hex).  A declared hook whose state has
+  an undeclared key, or a declared key of another type, fails the
+  capture with `HookStateError`, which fails the migration (the source
+  keeps running, nothing is lost silently).
+- **Restore is all or nothing.**  At load, after the register storage
+  of the same block, `RegisterHooks.restore_state` decodes and checks
+  everything (the hook ids, keys and types against the declarations, no
+  duplicate key) before it changes anything; then every hook gets a
+  fresh state, as at a reset, holding the restored keys of a declared
+  hook.  A malformed or mismatched stream is `HookStateError`, which
+  fails the incoming migration and leaves the hooks' state as it was.
+- **Undeclared hooks do not migrate.**  A hook whose callable declares
+  nothing has a fresh state on the destination, as after a device reset
+  (the reset rule of U266).  A block without any declaration migrates
+  exactly as before (no hook-state data in the stream, the U261
+  fingerprint).
 
 The module imports only `pyqemu.ir`, `pyqemu.overrides`,
 `pyqemu.peripheral` and `pyqemu.svd` (pure Python) and has no module
 level mutable state (D1, OC11): a `RegisterHooks` owns its hook state.
 """
 
+import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -113,6 +151,7 @@ from .peripheral import MEMTX_ERROR, MEMTX_OK
 from .svd import SvdPeripheral
 
 __all__ = ('RegSpec', 'RegHook', 'RegBlockDescriptor', 'RegisterHooks',
+           'HookStateError', 'migrate_state', 'HOOK_STATE_MAX',
            'descriptor', 'REG_HOOKED', 'REG_HOOK_BEFORE',
            'REG_HOOK_REPLACE', 'REG_HOOK_AFTER', 'PHASE_READ_BEFORE',
            'PHASE_POST_READ', 'PHASE_PRE_WRITE', 'PHASE_POST_WRITE')
@@ -133,6 +172,116 @@ PHASE_READ_BEFORE = 0
 PHASE_POST_READ = 1
 PHASE_PRE_WRITE = 2
 PHASE_POST_WRITE = 3
+
+# U280: the attribute migrate_state sets, the declarable types and the
+# largest encoded hook state (PRB_HS_MAX in pyqemu-regblock.c)
+_STATE_ATTR = '__pyqemu_migrate_state__'
+_STATE_TYPES = {int: 'int', bool: 'bool', str: 'str', bytes: 'bytes'}
+HOOK_STATE_MAX = 1 << 20
+
+
+class HookStateError(ValueError):
+    """
+    The declared hook state of a register block cannot be captured or
+    restored (U280): a state that does not fit its declaration, or an
+    incoming hook state that is malformed or of other declarations.
+    """
+
+
+def _decl_problem(decl) -> str | None:
+    """Why decl is no valid {key: type} declaration, or None (U280)."""
+    if not isinstance(decl, dict) or not decl:
+        return 'it needs at least one key=type'
+    for key, typ in decl.items():
+        if not isinstance(key, str) or not key:
+            return f'the key {key!r} is not a non-empty str'
+        # identity, not "in": an unhashable value must not raise here
+        if not any(typ is t for t in _STATE_TYPES):
+            return (f'{key}={typ!r} is not one of int, bool, str, '
+                    f'bytes')
+    return None
+
+
+def migrate_state(**fields) -> Callable:
+    """
+    Decorator: the hook callable declares the ``ctx.state`` keys that
+    migrate with its register block (module doc, U280), each with its
+    type, one of ``int``, ``bool``, ``str``, ``bytes``.  At least one
+    key, no empty key.  `TypeError` for a bad declaration (any value,
+    hashable or not); the callable is returned unchanged but for the
+    declaration attribute.
+    """
+    why = _decl_problem(fields)
+    if why is not None:
+        raise TypeError(f'migrate_state(): {why}')
+    decl = dict(fields)
+
+    def mark(fn):
+        setattr(fn, _STATE_ATTR, decl)
+        return fn
+    return mark
+
+
+def _declaration(hook: Hook, fn: Callable) -> dict | None:
+    """
+    The checked {key: type} declaration of fn, or None (U280).  A
+    declaration attribute that `migrate_state` would refuse (set by
+    hand) is `UnsupportedHookError`, never another exception.
+    """
+    decl = getattr(fn, _STATE_ATTR, None)
+    if decl is None:
+        return None
+    why = _decl_problem(decl)
+    if why is not None:
+        raise UnsupportedHookError(
+            f'{hook.callable!r}: bad hook-state declaration: {why}',
+            at=hook.target)
+    return dict(decl)
+
+
+def _depth_ok(data: bytes, limit: int) -> bool:
+    """
+    Whether the JSON text data nests no deeper than limit arrays or
+    objects, without recursion (U280): json.loads recurses per level,
+    and the restore runs in the incoming-migration coroutine, on a
+    small coroutine stack where a deep blob would overflow it before
+    Python's own recursion limit.  Brackets inside strings (with their
+    escapes) do not count.  Linear in len(data).
+    """
+    depth = 0
+    in_str = esc = False
+    for c in data:
+        if in_str:
+            if esc:
+                esc = False
+            elif c == 0x5c:         # backslash
+                esc = True
+            elif c == 0x22:         # quote
+                in_str = False
+        elif c == 0x22:
+            in_str = True
+        elif c in (0x5b, 0x7b):     # [ {
+            depth += 1
+            if depth > limit:
+                return False
+        elif c in (0x5d, 0x7d):     # ] }
+            depth -= 1
+    return True
+
+
+def _typed(value, typ) -> bool:
+    if typ is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    return type(value) is typ   # pylint: disable=unidiomatic-typecheck
+
+
+def _no_dup(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise HookStateError(f'duplicate key {k!r} in the hook state')
+        out[k] = v
+    return out
 
 
 @dataclass(frozen=True)
@@ -331,6 +480,11 @@ class RegisterHooks:
     with its MemTxResult), ``last_failure`` is the latest
     `pyqemu.overrides.HookFailure`; the first is also written to
     stderr.
+
+    The hooks whose callables carry a `migrate_state` declaration have
+    their state migrated (U280, module doc): `state_schema` is the
+    declaration text for the descriptor fingerprint, `capture_state` and
+    `restore_state` are what the device calls at save and load.
     """
 
     def __init__(self, desc: RegBlockDescriptor, *,
@@ -341,6 +495,7 @@ class RegisterHooks:
         self.failures = 0
         self.last_failure: HookFailure | None = None
         self._state: dict = {}
+        self._decl: dict = {}
         self._hooks: dict = {}
         self._regs: dict = {}
         for h in desc.hooks:
@@ -349,6 +504,9 @@ class RegisterHooks:
                 raise UnsupportedHookError(
                     f'{h.hook.callable!r} did not resolve to a callable',
                     at=h.hook.target)
+            decl = _declaration(h.hook, fn)
+            if decl is not None:
+                self._decl[h.hook.id] = decl
             self._state[h.hook.id] = {}
             self._regs[h.index] = h.register
             modes = self._hooks.setdefault(
@@ -367,6 +525,137 @@ class RegisterHooks:
     def hook_state(self, hook_id: str) -> dict:
         """The ``state`` dict of the hook ``hook_id``."""
         return self._state[hook_id]
+
+    @property
+    def state_schema(self) -> str | None:
+        """
+        The canonical text of the hooks' state declarations (U280): JSON
+        ``{hook id: {key: type name}}`` with sorted keys and no spaces,
+        or None when no hook declares state.  It goes into the C block's
+        descriptor fingerprint.
+        """
+        if not self._decl:
+            return None
+        # (every declaration was checked by _declaration at construction)
+        return json.dumps(
+            {hid: {k: _STATE_TYPES[t] for k, t in decl.items()}
+             for hid, decl in self._decl.items()},
+            sort_keys=True, separators=(',', ':'))
+
+    def capture_state(self) -> bytes:
+        """
+        The declared hook state as bytes (U280, module doc): canonical
+        JSON ``{hook id: {key: value}}`` of every declared hook, with the
+        declared keys present in its state (``bytes`` as hex).
+        `HookStateError` if no hook declares state, if a declared hook's
+        state has an undeclared key or a value of another type, or if
+        the result exceeds `HOOK_STATE_MAX` bytes.
+        """
+        if not self._decl:
+            raise HookStateError(f'{self.device}: no hook declares state')
+        out = {}
+        for hid, decl in self._decl.items():
+            state = self._state[hid]
+            if not isinstance(state, dict):
+                raise HookStateError(f'{self.device}: hook {hid}: the state '
+                                     f'is not a dict')
+            enc = {}
+            for key, value in state.items():
+                if key not in decl:
+                    raise HookStateError(
+                        f'{self.device}: hook {hid}: state key {key!r} is '
+                        f'not declared')
+                typ = decl[key]
+                if not _typed(value, typ):
+                    raise HookStateError(
+                        f'{self.device}: hook {hid}: state key {key!r} is '
+                        f'{type(value).__name__}, declared '
+                        f'{_STATE_TYPES[typ]}')
+                enc[key] = value.hex() if typ is bytes else value
+            out[hid] = enc
+        try:
+            data = json.dumps(out, sort_keys=True, separators=(',', ':'),
+                              ensure_ascii=True).encode('ascii')
+        except ValueError as e:     # an int beyond the str conversion limit
+            raise HookStateError(f'{self.device}: {e}') from None
+        if len(data) > HOOK_STATE_MAX:
+            raise HookStateError(f'{self.device}: the hook state of '
+                                 f'{len(data)} bytes exceeds '
+                                 f'{HOOK_STATE_MAX}')
+        return data
+
+    def restore_state(self, data: bytes) -> None:
+        """
+        Restore the state `capture_state` produced (U280), all or
+        nothing: everything is decoded and checked against the
+        declarations first; then every hook gets a fresh state, holding
+        the restored keys of a declared hook.  `HookStateError` (the
+        state unchanged) for data that is not bytes, not JSON, has
+        duplicate keys, other hook ids than the declared ones, an
+        undeclared key or a value of another type, or for JSON that
+        nests deeper than the format's two levels (checked without
+        recursion before decoding: the load runs on a coroutine stack).
+        """
+        if not self._decl:
+            raise HookStateError(f'{self.device}: no hook declares state')
+        if type(data) is not bytes:     # pylint: disable=unidiomatic-typecheck
+            raise HookStateError(f'{self.device}: the hook state is '
+                                 f'{type(data).__name__}, not bytes')
+        if len(data) > HOOK_STATE_MAX:
+            raise HookStateError(f'{self.device}: the hook state of '
+                                 f'{len(data)} bytes exceeds '
+                                 f'{HOOK_STATE_MAX}')
+        # {hook id: {key: scalar}}: two levels; deeper is never valid,
+        # and is refused before json.loads could recurse into it
+        if not _depth_ok(data, 2):
+            raise HookStateError(f'{self.device}: the hook state nests '
+                                 f'deeper than its two levels')
+        try:
+            doc = json.loads(data.decode('ascii'),
+                             object_pairs_hook=_no_dup)
+        except HookStateError as e:
+            raise HookStateError(f'{self.device}: {e}') from None
+        except (ValueError, RecursionError) as e:
+            raise HookStateError(f'{self.device}: the hook state is not '
+                                 f'valid: {type(e).__name__}: {e}') from None
+        if not isinstance(doc, dict) or set(doc) != set(self._decl):
+            raise HookStateError(
+                f'{self.device}: the hook state is not of the declared hooks '
+                f'{sorted(self._decl)}')
+        new = {}
+        for hid, decl in self._decl.items():
+            enc = doc[hid]
+            if not isinstance(enc, dict):
+                raise HookStateError(f'{self.device}: hook {hid}: the state '
+                                     f'is not an object')
+            state = {}
+            for key, value in enc.items():
+                if key not in decl:
+                    raise HookStateError(
+                        f'{self.device}: hook {hid}: state key {key!r} is '
+                        f'not declared')
+                typ = decl[key]
+                if typ is bytes:
+                    if not isinstance(value, str):
+                        raise HookStateError(
+                            f'{self.device}: hook {hid}: state key {key!r} '
+                            f'is not hex bytes')
+                    try:
+                        value = bytes.fromhex(value)
+                    except ValueError:
+                        raise HookStateError(
+                            f'{self.device}: hook {hid}: state key {key!r} '
+                            f'is not hex bytes') from None
+                elif not _typed(value, typ):
+                    raise HookStateError(
+                        f'{self.device}: hook {hid}: state key {key!r} is '
+                        f'{type(value).__name__}, declared '
+                        f'{_STATE_TYPES[typ]}')
+                state[key] = value
+            new[hid] = state
+        # checked: commit, a fresh state for every hook (as reset())
+        for k in self._state:
+            self._state[k] = new.get(k, {})
 
     def _fail(self, failure: HookFailure) -> None:
         self.failures += 1

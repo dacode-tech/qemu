@@ -35,6 +35,12 @@
 # U279 (D40 B): a register whose rule has no Register API mask is left
 # out of the descriptor with a per-register/field diagnostic, and the
 # model answers it as the C block answers an uncovered access.
+# U280 (D41 C): the hooks' declared state migrates with a hooked block:
+# the declaration, capture and restore rules in this process, and a QMP
+# migration roundtrip of a hooked block (registers and declared hook
+# state restored, the hooks dispatching on), with the failure paths
+# (another declaration, a malformed, oversized or foreign hook state, a
+# raising restore, a bad capture, a released binding).
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -412,6 +418,16 @@ def build(m):
                              2, [], 'x')
     out['no_prefix'] = outcome(ext._regblock_configure, raw.handle, 'X', 4,
                                2, [], '')
+    # U280: a hook-state declaration needs a hooked register; a bad
+    # hook_state argument is refused before the device
+    out['state_unhooked'] = outcome(ext._regblock_configure, raw.handle,
+                                    'X', 4, 2,
+                                    [('A', 0, 32, 0, 0, 0, 0, 0)], 'x',
+                                    '{"h":{"n":"int"}}')
+    out['state_empty'] = outcome(ext._regblock_configure, raw.handle, 'X',
+                                 4, 2, [], 'x', '')
+    out['state_type'] = outcome(ext._regblock_configure, raw.handle, 'X',
+                                4, 2, [], 'x', b'x')
     out['first'] = outcome(ext._regblock_configure, raw.handle, 'X', 4, 2,
                            [], 'x')
     out['twice'] = outcome(ext._regblock_configure, raw.handle, 'X', 4, 2,
@@ -607,6 +623,10 @@ def test_device():
     assert out['no_prefix'][0] == 'ValueError'
     assert out['first'] == 'ok'
     assert out['twice'][0] == 'QEMUError'
+    assert out['state_unhooked'][0] == 'QEMUError' and \
+        'needs a hooked register' in out['state_unhooked'][1], out
+    assert out['state_empty'][0] == 'ValueError', out
+    assert out['state_type'][0] == 'TypeError', out
     assert out['not_regblock'][0] == 'QEMUError'
     # destroy, re-add, rollback
     assert out['tmp_read'] == [0x11223344]
@@ -1544,6 +1564,38 @@ class MigChild:
             self.proc.wait()
 
 
+def fingerprint(desc, schema=None):
+    """
+    The descriptor fingerprint of pyqemu-regblock.c (prb_fingerprint(),
+    U261), with the U280 hook-state suffix when schema is set: SHA-256
+    over 64-bit big-endian integers and length-prefixed strings.
+    """
+    h = hashlib.sha256()
+
+    def u64(v):
+        h.update(v.to_bytes(8, 'big'))
+
+    def text(t):
+        b = t.encode()
+        u64(len(b))
+        h.update(b)
+    text('pyqemu-regblock descriptor v1')
+    text(desc.name)
+    text(desc.device)
+    u64(desc.size)
+    u64(1 if desc.endian == 'big' else 0)
+    u64(len(desc.registers))
+    for r in sorted(desc.registers, key=lambda r: r.offset):
+        text(r.name)
+        for v in (r.offset, r.width, r.reset, r.ro, r.wo, r.w1c, r.cor,
+                  r.flags):
+            u64(v)
+    if schema:
+        text('pyqemu-regblock hook-state v1')
+        text(schema)
+    return h.digest()
+
+
 def test_migration():
     """The stored verify of U261: a QMP migration roundtrip keeps the
     register state; a destination of another descriptor refuses it."""
@@ -1562,6 +1614,14 @@ def test_migration():
         # saving read the storage, not the registers: EVT (clear on
         # read) is still set on the source
         assert src_done['peek'] == rb.MIG_EXPECT, src_done
+        # U280: blocks without a hook-state declaration keep the U261
+        # fingerprint and send no hook-state subsection
+        with open(stream, 'rb') as f:
+            data = f.read()
+        for _, blk in rb.mig_blocks('source'):
+            fp = fingerprint(regblock.descriptor(blk, size=rb.MIG_SIZE))
+            assert data.count(fp) == 1, blk.peripheral
+        assert b'hook-state' not in data
 
         dst = MigChild('same', tmp, children)
         assert dst.ready['peek'] == rb.MIG_RESET, dst.ready
@@ -1602,6 +1662,392 @@ def test_migration():
 
 
 test_migration.machine = True
+
+
+# --- U280 (D41 C): hook-state migration of a hooked block ------------------
+
+HMIG_CHILD = r"""
+import json, sys
+import regblock_build as rb
+from pyqemu.board import *
+target, variant, qmp = sys.argv[1:4]
+devs = []
+
+
+def build(m):
+    m.add_cpu(rb.CPU_TYPE, **{'start-powered-off': True})
+    for base, size, node in rb.hm_nodes(variant):
+        devs.append((node.id, len(node.registers.registers),
+                     m.add_register_block(node, name=node.id, base=base,
+                                          size=size)))
+
+
+def peek(m):
+    return {name: [m._ext._regblock_peek(d.handle, i) for i in range(n)]
+            for name, n, d in devs}
+
+
+def plain(v):
+    return v.hex() if isinstance(v, bytes) else v
+
+
+def states():
+    out = {}
+    for name, n, d in devs:
+        hooks = d.register_hooks
+        for hid in hooks._state:
+            st = hooks.hook_state(hid)
+            out[hid] = {k: plain(v) for k, v in st.items()
+                        if k not in ('thread', 'log')}
+            if 'log' in st:
+                out[hid]['log'] = len(st['log'])
+    return out
+
+
+def report(**kw):
+    print(json.dumps(kw), flush=True)
+
+
+def access(m, block, op, off, value=None):
+    base = rb.HM_BASE if block == 'hm' else rb.HMU_BASE
+    if op == 'r':
+        return int.from_bytes(m.memory.read(base + off, 4), 'little')
+    m.memory.write(base + off, value.to_bytes(4, 'little'))
+    return None
+
+
+args = ['-qmp', f'unix:{qmp},server=on,wait=off']
+if not variant.startswith('hsrc'):
+    args += ['-incoming', 'defer']
+m = Machine._local(target, build, {}, args)
+hm = devs[0][2].register_hooks
+reads = []
+if variant.startswith('hsrc'):
+    for op in rb.HM_OPS:
+        reads.append(access(m, *op))
+if variant == 'hsrc-badvalue':
+    access(m, 'hm', 'w', 0xc, 0xf10a)
+elif variant == 'hsrc-badtype':
+    hm.capture_state = lambda: 'not bytes'
+elif variant == 'hsrc-raise':
+    def capture():
+        raise KeyboardInterrupt('capture interrupted')
+    hm.capture_state = capture
+elif variant == 'hsrc-closed':
+    m._ext._regblock_close_all()
+elif variant == 'hraise':
+    def restore(data):
+        raise KeyboardInterrupt('restore interrupted')
+    hm.restore_state = restore
+report(phase='ready', peek=peek(m), states=states(), reads=reads,
+       schema=[d.register_hooks.state_schema for _, _, d in devs])
+status = m.run()
+after = peek(m)
+after_states = states()
+calls = m._ext._regblock_hook_info(devs[0][2].handle)['hook_calls']
+post = []
+if variant != 'hsrc-closed':
+    # the hooks still dispatch after the load: CNT counts on from the
+    # restored n, SH appends to the restored raw
+    post = [access(m, 'hm', 'r', 0x0), access(m, 'hm', 'w', 0x4, 0x01),
+            access(m, 'hm', 'r', 0x10)]
+final = states()
+binding = devs[0][2]._binding
+m.close()
+report(phase='done', status=status, peek=after, states=after_states,
+       post=post, final=final, calls=calls, errors=binding.errors,
+       state_errors=binding.state_errors, last_error=binding.last_error)
+"""
+
+
+class HMigChild(MigChild):
+    """A machine of the hook-state migration test (HMIG_CHILD)."""
+
+    # pylint: disable-next=super-init-not-called
+    def __init__(self, variant, tmp, children, timeout=120):
+        self.qmp = None
+        self.qmp_path = os.path.join(tmp, f'{variant}.qmp')
+        self.out_path = os.path.join(tmp, f'{variant}.out')
+        self.err_path = os.path.join(tmp, f'{variant}.err')
+        env = dict(os.environ)
+        env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        with open(self.out_path, 'w', encoding='utf-8') as out, \
+                open(self.err_path, 'w', encoding='utf-8') as err:
+            # pylint: disable-next=consider-using-with
+            self.proc = subprocess.Popen(
+                [sys.executable, '-c', HMIG_CHILD, _target(), variant,
+                 self.qmp_path], env=env, cwd=PKGDIR,
+                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        children.append(self)
+        self.ready = json.loads(self._first_line(timeout))
+        self.qmp = QMP(self.qmp_path, timeout)
+
+
+def _fresh_states():
+    return {hid: {} for hid in rb.HM_HOOK_IDS + ('hmu_obs',)}
+
+
+def test_hook_state_migration():
+    """
+    The stored verify of U280 (D41 C): a QMP migration roundtrip of a
+    hooked block restores its registers and its hooks' declared state,
+    the hooks dispatch on from it; undeclared state is fresh; another
+    declaration, a malformed or oversized hook state, a raising restore,
+    a bad capture and a released binding each fail cleanly.
+    """
+    tmp = tempfile.mkdtemp(prefix='pyqemu-u280-')
+    stream = os.path.join(tmp, 'state.mig')
+    schema = regblock.RegisterHooks(
+        regblock.descriptor(rb.HM_NODE, size=rb.HM_SIZE)).state_schema
+    children = []
+
+    def incoming(variant, path, status):
+        dst = HMigChild(variant, tmp, children)
+        assert dst.ready['peek'] == rb.HM_RESET, dst.ready
+        assert dst.ready['states'] == _fresh_states(), dst.ready
+        dst.qmp.cmd('migrate-incoming', uri=f'file:{path}',
+                    **{'exit-on-error': False})
+        info = dst.qmp.wait_migration()
+        assert info['status'] == status, (variant, info)
+        return dst, info.get('error-desc', '')
+
+    def outgoing(variant, path):
+        src = HMigChild(variant, tmp, children)
+        src.qmp.cmd('migrate', uri=f'file:{path}')
+        info = src.qmp.wait_migration()
+        return src, info
+
+    try:
+        src, info = outgoing('hsrc', stream)
+        assert src.ready['schema'] == [schema, None], src.ready
+        assert src.ready['peek'] == rb.HM_EXPECT, src.ready
+        assert src.ready['reads'][:3] == [1, 2, 3], src.ready
+        want = dict(_fresh_states(), **rb.HM_STATE)
+        want['hm_und'] = {'n': 1}
+        want['hmu_obs'] = {'log': 1}
+        assert src.ready['states'] == want, src.ready
+        assert info['status'] == 'completed', info
+        src_done = src.finish()
+        assert src_done['errors'] == 0, src_done
+
+        with open(stream, 'rb') as f:
+            data = f.read()
+        hm_desc = regblock.descriptor(rb.HM_NODE, size=rb.HM_SIZE)
+        hmu_desc = regblock.descriptor(rb.HMU_NODE, size=rb.HMU_SIZE)
+        # the declaring block's fingerprint has the U280 suffix, the
+        # other hooked block keeps the U261 one; one subsection
+        assert data.count(fingerprint(hm_desc, schema)) == 1
+        assert fingerprint(hm_desc) not in data
+        assert data.count(fingerprint(hmu_desc)) == 1
+        # the subsection's id in the stream (length-prefixed; the vmdesc
+        # JSON at the end names it too)
+        sub = b'pyqemu-regblock/hook-state'
+        assert data.count(bytes([len(sub)]) + sub) == 1
+        blob = json.dumps({'hm_bad': {}, 'hm_cnt': {'n': 3},
+                           'hm_sh': rb.HM_STATE['hm_sh']}, sort_keys=True,
+                          separators=(',', ':')).encode()
+        at = data.index(blob)
+        assert int.from_bytes(data[at - 4:at], 'big') == len(blob)
+
+        # the roundtrip: registers and declared hook state restored
+        dst, _ = incoming('hsame', stream, 'completed')
+        assert dst.qmp.cmd('query-status')['status'] == 'paused'
+        done = dst.finish()
+        assert done['peek'] == rb.HM_EXPECT, done
+        restored = dict(_fresh_states(), **rb.HM_STATE)
+        assert done['states'] == restored, done
+        # no hook ran during the load; then the hooks dispatch on
+        assert done['calls'] == 0, done
+        assert done['post'] == [4, None, 0xbeef], done
+        final = dict(restored)
+        final['hm_cnt'] = {'n': 4}
+        final['hm_sh'] = {'last': 1, 'armed': False, 'tag': 'w1',
+                          'raw': '11a55a01'}
+        assert done['final'] == final, done
+        assert (done['errors'], done['state_errors']) == (0, 0), done
+
+        # another declaration: refused by the fingerprint
+        bad, desc = incoming('hdecl', stream, 'failed')
+        assert 'pyqemu-regblock hm ' in desc and \
+            'another descriptor' in desc, desc
+        done = bad.finish()
+        assert done['states'] == _fresh_states(), done
+        assert done['peek']['hm'] == rb.HM_RESET['hm'], done
+
+        # a malformed hook state (same length, so the framing holds), an
+        # oversized length, other hook ids, a 100000-deep nesting (it
+        # must fail cleanly, not overflow the coroutine stack of the
+        # load), a stream cut inside the hook state, and a section whose
+        # subsection was cut out (fingerprint kept): the load fails, the
+        # hooks keep their fresh state, and the registers of the block,
+        # loaded before the subsection, are the source's (the documented
+        # residual)
+        end = at + len(blob)
+        sub_at = data.index(bytes([len(sub)]) + sub) - 1
+        assert data[sub_at] == 0x05     # QEMU_VM_SUBSECTION
+        deep = 100000
+        cases = (
+            ('type', data.replace(b'"armed":true', b'"armed":"xy"'),
+             "state key 'armed' is str, declared bool", True),
+            ('size', data[:at - 4] + b'\x7f\xff\xff\xff' + data[at:],
+             'exceeds 1048576 bytes', False),
+            ('ids', data.replace(b'"hm_cnt":', b'"hm_cnX":'),
+             'not of the declared hooks', True),
+            ('deep', data[:at - 4] + deep.to_bytes(4, 'big') +
+             b'[' * deep + data[end:],
+             'nests deeper than its two levels', True),
+            ('cut', data[:at + 10], 'the hook state is truncated', False),
+            ('nosub', data[:sub_at] + data[end:],
+             'has no hook state although the descriptor declares one',
+             False),
+        )
+        for name, patched, why, runner in cases:
+            path = os.path.join(tmp, f'{name}.mig')
+            with open(path, 'wb') as f:
+                f.write(patched)
+            bad, desc = incoming('hsame', path, 'failed')
+            assert why in desc and 'pyqemu-regblock hm' in desc, \
+                (name, desc)
+            done = bad.finish()
+            assert done['states'] == _fresh_states(), (name, done)
+            assert done['peek']['hm'] == rb.HM_EXPECT['hm'], (name, done)
+            # only a failure of the runner itself counts in state_errors
+            assert (done['errors'], done['state_errors']) == (
+                0, int(runner)), (name, done)
+            if runner:
+                assert 'hook state is not restored' in desc, (name, desc)
+
+        # a restore that raises a BaseException: caught at the boundary
+        bad, desc = incoming('hraise', stream, 'failed')
+        assert 'KeyboardInterrupt: restore interrupted' in desc, desc
+        done = bad.finish()
+        assert done['states'] == _fresh_states(), done
+        assert done['peek']['hm'] == rb.HM_EXPECT['hm'], done
+        assert done['state_errors'] == 1, done
+        assert done['last_error'] == \
+            'KeyboardInterrupt: restore interrupted', done
+
+        # capture failures fail the save; the source keeps working
+        for variant, why in (
+                ('hsrc-badvalue', "state key 'last' is float, declared "
+                                  "int"),
+                ('hsrc-badtype', 'capture_state() returned str, not bytes'),
+                ('hsrc-raise', 'KeyboardInterrupt: capture interrupted'),
+                ('hsrc-closed', 'the hooks were released')):
+            path = os.path.join(tmp, f'{variant}.mig')
+            src, info = outgoing(variant, path)
+            assert info['status'] == 'failed', (variant, info)
+            desc = info.get('error-desc', '')
+            assert why in desc and 'pyqemu-regblock hm ' in desc, \
+                (variant, desc)
+            done = src.finish()
+            peek = json.loads(json.dumps(rb.HM_EXPECT))
+            if variant == 'hsrc-badvalue':
+                peek['hm'][3] = 0xf10a
+            assert done['peek'] == peek, (variant, done)
+            assert done['state_errors'] == int(variant != 'hsrc-closed'), \
+                (variant, done)
+            if variant != 'hsrc-closed':
+                assert done['post'] == [4, None, 0xbeef], (variant, done)
+    finally:
+        for c in children:
+            c.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+test_hook_state_migration.machine = True
+
+
+def test_hook_state_model():
+    """U280, pure Python: the declaration, capture and restore rules."""
+    assert raises(TypeError, regblock.migrate_state)
+    assert raises(TypeError, regblock.migrate_state, x=float)
+    assert raises(TypeError, regblock.migrate_state, x=None)
+    # unhashable or empty: still TypeError, at decoration
+    assert raises(TypeError, regblock.migrate_state, x=[int])
+    assert raises(TypeError, regblock.migrate_state, **{'': int})
+    assert issubclass(regblock.HookStateError, ValueError)
+    desc = regblock.descriptor(rb.HM_NODE, size=rb.HM_SIZE)
+    hooks = regblock.RegisterHooks(desc)
+    assert hooks.state_schema == (
+        '{"hm_bad":{"last":"int"},"hm_cnt":{"n":"int"},'
+        '"hm_sh":{"armed":"bool","last":"int","raw":"bytes","tag":"str"}}')
+
+    def bad_decl(path):
+        fn = regblock_bench_noop()
+        fn.__pyqemu_migrate_state__ = {'k': float}
+        return fn
+    assert raises(UnsupportedHookError, regblock.RegisterHooks, desc,
+                  resolver=bad_decl)
+    # hand-set declarations: unhashable type, empty key, not a dict
+    for decl in ({'k': [int]}, {'': int}, [('k', int)], {}):
+        def hand(path, decl=decl):
+            fn = regblock_bench_noop()
+            fn.__pyqemu_migrate_state__ = decl
+            return fn
+        assert raises(UnsupportedHookError, regblock.RegisterHooks, desc,
+                      resolver=hand), decl
+    # no declaration: no schema, nothing to capture or restore
+    plain = regblock.RegisterHooks(regblock.descriptor(rb.HK_NODE,
+                                                       size=rb.HK_SIZE))
+    assert plain.state_schema is None
+    assert raises(regblock.HookStateError, plain.capture_state)
+    assert raises(regblock.HookStateError, plain.restore_state, b'{}')
+
+    empty = hooks.capture_state()
+    assert empty == b'{"hm_bad":{},"hm_cnt":{},"hm_sh":{}}', empty
+    hooks.hook_state('hm_cnt')['n'] = 7
+    hooks.hook_state('hm_sh').update(last=1 << 70, armed=False, tag='é',
+                                     raw=b'\x00\xff')
+    hooks.hook_state('hm_und')['n'] = 9
+    data = hooks.capture_state()
+    again = regblock.RegisterHooks(desc)
+    again.hook_state('hm_und')['n'] = 3
+    again.restore_state(data)
+    assert again.hook_state('hm_cnt') == {'n': 7}
+    assert again.hook_state('hm_sh') == {'last': 1 << 70, 'armed': False,
+                                         'tag': 'é', 'raw': b'\x00\xff'}
+    # an undeclared hook gets a fresh state, as at reset
+    assert again.hook_state('hm_und') == {}
+    assert again.capture_state() == data
+
+    # capture failures
+    for hid, key, value in (('hm_cnt', 'n', True), ('hm_cnt', 'n', 1.0),
+                            ('hm_sh', 'armed', 1), ('hm_sh', 'raw', 'x'),
+                            ('hm_sh', 'tag', b'x'), ('hm_cnt', 'm', 1)):
+        h = regblock.RegisterHooks(desc)
+        h.hook_state(hid)[key] = value
+        assert raises(regblock.HookStateError, h.capture_state), (hid, key)
+    h = regblock.RegisterHooks(desc)
+    h.hook_state('hm_sh')['raw'] = bytes(regblock.HOOK_STATE_MAX)
+    assert raises(regblock.HookStateError, h.capture_state)
+
+    # restore failures leave the state as it was
+    def blob(**hooks_state):
+        doc = {'hm_bad': {}, 'hm_cnt': {}, 'hm_sh': {}}
+        doc.update(hooks_state)
+        return json.dumps(doc).encode()
+    for bad in ('text', b'\xff', b'not json', b'[]', b'{}',
+                b'{"hm_bad":{},"hm_cnt":{},"hm_sh":{},"hm_sh":{}}',
+                b'{"hm_bad":{},"hm_cnt":{"n":1,"n":2},"hm_sh":{}}',
+                blob(hm_und={}), blob(hm_cnt=[]),
+                blob(hm_cnt={'m': 1}), blob(hm_cnt={'n': True}),
+                blob(hm_cnt={'n': 1.5}), blob(hm_sh={'armed': 0}),
+                blob(hm_sh={'raw': 'zz'}), blob(hm_sh={'raw': 12}),
+                blob(hm_sh={'tag': 5}), b'[' * 100000, b'{' * 1000000,
+                b'{"hm_bad":{},"hm_cnt":{"n":[1]},"hm_sh":{}}',
+                b' ' * (regblock.HOOK_STATE_MAX + 1)):
+        again.restore_state(data)
+        assert raises(regblock.HookStateError, again.restore_state, bad), \
+            bad[:40]
+        assert again.capture_state() == data, bad[:40]
+
+
+def regblock_bench_noop():
+    def noop(ctx):
+        return None
+    return noop
 
 
 def main():

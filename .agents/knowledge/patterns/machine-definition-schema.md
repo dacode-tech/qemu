@@ -836,6 +836,20 @@ declaration order, then the uncovered bits), hook warnings last.
   field runtime Python hooks inside a C/`svd_stub` block are allowed
   under OC6-B, using the same BQL/GIL/no-exception boundary and a
   callback-cost measurement.
+- **Hook-state migration** (signed `qemu:D41` option C, implemented by
+  `qemu:U280`; section 7, "U280 D41 C hook-state migration"). A
+  register/field runtime hook on a C/`svd_stub` block migrates the part
+  of its `ctx.state` its callable declares with
+  `pyqemu.regblock.migrate_state(key=type, ...)` (types `int`, `bool`,
+  `str`, `bytes`); the IR `Hook` is unchanged. The declaration is part
+  of the block's descriptor fingerprint (another declaration refuses
+  the stream). At save, a declared hook's state must hold only declared
+  keys of the declared types, else the save fails (`HookStateError`);
+  at load, after the block's registers, the declared state is restored
+  all or nothing (a malformed, oversized or foreign hook state fails
+  the load and leaves the hooks' state unchanged). A hook without a
+  declaration starts fresh on the destination, as after a reset. A
+  Python peripheral (`impl=="python"`) stays unmigratable.
 
 ### 2.6 Alias table schema
 
@@ -1426,6 +1440,11 @@ Real-file rules resolved 2026-12-19: see 3.1.1.
   the same BQL/GIL/no-exception boundary as `pyqemu/peripheral.py`
   (`pyqemu/peripheral.py:23-56,83-113`). The implementing work includes
   a callback-cost measurement.
+- **Migration of the hooks' state: signed `qemu:D41` option C,
+  delivered by `qemu:U280`** (2026-12-21). A hook declares the state
+  that migrates with its block (`pyqemu.regblock.migrate_state`); the
+  rule is in section 2.5 ("Hook-state migration") and section 7 ("U280
+  D41 C hook-state migration").
 
 ### OC7 — Reset and migration semantics for generated stateful blocks (resolved 2026-12-19)
 
@@ -1444,6 +1463,14 @@ Real-file rules resolved 2026-12-19: see 3.1.1.
   check (section 7, "U261 VMState table"); no `svd_stub` block is
   unmigratable any more. The Python peripheral shim stays unmigratable
   (U227).
+- **Hooked blocks: `qemu:D41` option C, delivered by `qemu:U280`**
+  (2026-12-21). The settled rule: a hooked block migrates its register
+  storage (U261) and, in the subsection `pyqemu-regblock/hook-state`
+  after it, the state its hooks declare (section 2.5, "Hook-state
+  migration"); a block with a declaration has the declaration in its
+  fingerprint, a block without one keeps the U261 fingerprint and
+  stream. Undeclared hook state is fresh on the destination, as after a
+  reset; capture and restore failures fail the migration cleanly.
 
 ### OC8 — Override merge/delete semantics and mismatch source selection (resolved 2026-12-19)
 
@@ -2646,19 +2673,10 @@ command, then reverted:
 
 Residuals:
 
-- **Migration of a hooked block (signed 2026-12-20, `qemu:D41` option
-  C).** The register storage migrates (U261, unchanged); the hooks'
-  Python `state` does not, so a hook that keeps state (a counter, a W1S
-  shadow) restarts from what the destination has. The Python
-  peripheral precedent (U227) makes such a device unmigratable; OC7-A
-  makes `svd_stub` blocks migratable. Signed `qemu:D41` option C: let a
-  Python hook declare serializable state that the register block
-  migrates with its registers, through a new VMState extension or a
-  capture/restore callback. Work order `qemu:U280` designs and
-  implements the hook-state serialization model, adds savevm/loadvm
-  coverage for a hooked register block, and updates this note's
-  sections 2.5, 5 and 7; heavy roster and dual review. Not implemented
-  yet.
+- **Migration of a hooked block: resolved by `qemu:U280`** (signed
+  `qemu:D41` option C). The register storage migrates (U261) and so
+  does the hook state a hook declares; see "U280 D41 C hook-state
+  migration" below.
 - No test runs a hooked access without the BQL (the
   `_peripheral_dispatch_without_bql` analogue); the C check
   (`prb_hook_ready`) and the trampoline check are there, not exercised.
@@ -3042,6 +3060,231 @@ peripheral access is asserted to return 0 at ready (`test_machine`
 reads the `misc` unimp region) but its `LOG_UNIMP` log line is not
 asserted; the register-block uncovered warning path is asserted.
 
+### U280 D41 C hook-state migration (2026-12-21)
+
+Implements the signed `qemu:D41` option C for the `svd_stub` register
+block: a Python hook declares serializable state that the block
+migrates with its registers. The model combines a VMState extension
+(a subsection of the U261 vmsd) with a capture/restore callback pair on
+the U266 binding. Worktree `qemu-wt-u280`, branch `qemu/u280`, base
+`51e3e970eb`.
+
+- **Declaration** (`pyqemu/regblock.py:205`, module docstring "Hook-state
+  migration"). `@migrate_state(key=type, ...)` on the hook callable,
+  types `int` (any Python int, never a bool), `bool`, `str`, `bytes`; at
+  least one key, no empty key. The decorator refuses a bad declaration
+  (any value, hashable or not) with `TypeError`; a hand-set attribute
+  of that kind is `UnsupportedHookError` at construction (both through
+  `_decl_problem`, `:191`). The decorator sets an attribute on the
+  callable; the IR `Hook` is unchanged (no schema change, no override
+  change). The
+  declaration is read when `RegisterHooks` imports the callables, before
+  QEMU is touched (a bad one is `UnsupportedHookError`), and applies to
+  every hook using the callable, each with its own state.
+  `RegisterHooks.state_schema` (`:530`) is its canonical text: JSON
+  `{hook id: {key: type name}}`, sorted keys, no spaces; None when no
+  hook declares state.
+- **Capture** (`RegisterHooks.capture_state`, `:545`). Canonical JSON
+  `{hook id: {key: value}}` of every declared hook, with the declared
+  keys present in its state (`bytes` as hex; ASCII only). A declared
+  hook whose state has an undeclared key or a value of another type, or
+  a result over `HOOK_STATE_MAX` (1 MiB), is `HookStateError` (a
+  `ValueError`).
+- **Restore** (`RegisterHooks.restore_state`, `:587`), all or nothing:
+  the size is bounded (1 MiB); the JSON nesting depth is checked
+  without recursion before decoding (`_depth_ok`, `:242`, a linear
+  scan that skips strings and escapes; at most two levels, `{hook id:
+  {key: scalar}}`, `:610`), because the load runs in the
+  incoming-migration coroutine on a small coroutine stack where
+  `json.loads`' recursion on a crafted deep blob overflowed the stack
+  (an ASan abort of the destination at 100000 `[`, review round 1)
+  before Python's recursion limit; then the bytes are decoded and
+  checked (exactly the declared hook ids; declared keys; types; valid
+  hex; no duplicate JSON key); only then does every hook get a fresh
+  state, as at a reset, holding the restored keys of a declared hook.
+  Any failure is
+  `HookStateError` and the state is unchanged.
+- **C transport** (`pyqemu/qemu/pyqemu-regblock.c`). The spec carries
+  `hook_state`, the declaration text (`pyqemu-regblock.h`,
+  `PyqemuRegBlockSpec.hook_state`; non-empty needs a hooked register,
+  `:767`). `prb_fingerprint` appends `PRB_FP_HOOK_STATE_TAG`
+  (`pyqemu-regblock hook-state v1`) and the text, length-prefixed,
+  only when it is set (`:850`): the register count fixes where the
+  register part ends, so the suffix is unambiguous, and every block
+  without a declaration keeps its U261 fingerprint (`PRB_FP_TAG`
+  unchanged). The subsection `prb_hs_vmstate`
+  (`pyqemu-regblock/hook-state`, version 1, `:1389`; `.needed` only for
+  a declaring block) follows the register arrays, so the fingerprint is
+  checked and the registers are loaded first. Its one field is a custom
+  `VMStateInfo`: `prb_hs_save` (`:1298`) calls
+  `PyqemuRegHookOps.save_state` and writes a 32-bit big-endian length
+  and the bytes; `prb_hs_load` (`:1335`) reads the length, refuses one
+  over `PRB_HS_MAX` (1 MiB) before allocating, reads the bytes and calls
+  `load_state`. Binding a declaring block requires both callbacks
+  (`:1063`). The main vmsd's `pre_load_errp`/`post_load_errp`
+  (`prb_pre_load` `:1407`, `prb_post_load` `:1415`) fail the load of a
+  declaring block whose section carried no subsection (only a damaged
+  or crafted stream: the fingerprint proves both sides declare state),
+  so such a load cannot succeed with fresh hooks.
+- **Boundary** (`pyqemu/qemu/_qemu.pyx`, `_RegHookBinding._save_state`
+  `:3231`, `_load_state` `:3260`, trampolines `_rh_save_state_cb`
+  `:3321`, `_rh_load_state_cb` `:3334`). `noexcept with gil`; the BQL
+  is checked first (without it: an error, no Python); bracketed by
+  `pyqemu_pp_enter/leave` (no wrapper call from the runner);
+  `BaseException` is caught and its `Type: message` goes into the
+  migration's `Error **` via `pyqemu_board_error`. Accounting: a save
+  or load whose runner call failed counts in
+  `_RegHookBinding.state_errors` (`:3193`), not in `.errors` (which
+  stays the per-access count), and sets `.last_error`; it writes nothing
+  to stderr (the migration reports it). Failures the C side detects
+  without calling the runner (released binding, size, truncation,
+  missing subsection) count nowhere but the migration error. Save: the runner's
+  `capture_state()` must return `bytes`, copied into a `g_malloc()`
+  buffer that the device owns and frees; load: the device's buffer is
+  borrowed for the call and copied into a `bytes`. Lock order BQL, GIL
+  as for every hook (the save runs on the migration thread with the BQL;
+  the load in the incoming coroutine on the main loop thread; the
+  building thread released the GIL in `_run_main_loop`).
+  `_regblock_configure(..., hook_state=None)` (`:3033`) and
+  `Machine.add_register_block` pass `RegisterHooks.state_schema`.
+- **Failure rule.** A capture failure (bad state, a runner that raises
+  or returns no `bytes`, a binding released by `Machine.close()`,
+  over 1 MiB) fails the save: `pyqemu-regblock <dev> (block <name>):
+  the hook state is not saved: <Type>: <message>`; the source keeps
+  running and its state is untouched. A restore failure fails the
+  incoming migration: `... the incoming hook state is not restored:
+  ...`, or `... of <n> bytes exceeds 1048576 bytes; not loaded`, or
+  `... is truncated`, or `... has no hook state although the
+  descriptor declares one; not loaded`. The hooks' state is unchanged,
+  but the block's registers (and earlier sections) are loaded already,
+  as for any
+  failed incoming migration (U261). A destination with another
+  declaration refuses the stream at the fingerprint, before anything of
+  that block is loaded.
+- **Not migrated.** The state of a hook whose callable declares nothing
+  is fresh on the destination, as after a device reset (U266 reset rule;
+  the incoming machine was reset before the load). The runner's and
+  the binding's failure counters are host-side diagnostics.
+- **Compatibility.** The stream and fingerprint of every block without
+  a declaration (unhooked, or hooked with undeclared hooks) are
+  unchanged: U261/U266 streams load as before. A block with a
+  declaration has a new fingerprint, so a stream from a build or a
+  machine without that exact declaration is refused, by design (as any
+  descriptor change, U261 residuals). The hook-state encoding is
+  versioned by the subsection version (1) and the fingerprint tag.
+- **D1.** No new global: the declaration flag is per device, the
+  runner owns the state; the only static is the immutable `_rh_ops`
+  table, which gained two entries.
+
+Tests (`tests/pyqemu/test_regblock.py`, meson
+`pyqemu-regblock-arm-softmmu`; blocks and hooks in
+`tests/pyqemu/regblock_build.py`, `HM_*`, `hook_mig_*`):
+
+- `test_hook_state_model` (pure Python, also standalone): decorator
+  refusals, a bad declaration refused at construction, the exact
+  `state_schema`, no-declaration runners refuse capture/restore, a
+  roundtrip with a 70-bit int, a non-ASCII str and bytes, undeclared
+  hook state reset by the restore, six capture failures, the 1 MiB
+  bound, unhashable/empty-key declarations (decorator `TypeError`,
+  hand-set `UnsupportedHookError`), and 20 malformed restores each
+  failing with `HookStateError` and leaving the state unchanged (not
+  bytes, non-ASCII, not JSON, wrong ids, duplicate keys, wrong types,
+  bad hex, a list value, 100000 `[` and 1000000 `{` refused by the depth
+  check, oversize).
+- `test_hook_state_migration` (QMP, one child per machine, as U261):
+  the source block `hm` (a replace hook counting reads, an observe hook
+  with state of all four types, an undeclared observe hook, a hook that
+  can break its declaration, a plain register) and `hmu` (hooked, no
+  declaration) are driven by guest accesses, then `migrate`d to a file.
+  The stream holds `hm`'s fingerprint with the suffix (computed in the
+  test from the documented input), `hmu`'s U261 fingerprint, the
+  subsection id once, and the canonical blob after its length. The
+  `-incoming defer` destination completes, ends `paused`, and has the
+  source's registers and declared hook state, undeclared state fresh,
+  no hook phase run by the load; then the hooks dispatch on (`CNT`
+  reads 4, `SH` appends to the restored bytes). Failures, each a
+  `failed` migration with the message and a child that exits cleanly:
+  another declaration (refused at the fingerprint, block at reset);
+  patched streams with a wrongly typed value, a 0x7fffffff length,
+  another hook id, a 100000-deep `[` blob (fails cleanly, no stack
+  overflow), a stream cut inside the hook state, and a section whose
+  subsection was removed with the fingerprint kept; in each the hooks'
+  state stays fresh and the block's registers are the source's (loaded
+  before the subsection: the residual below is asserted), and
+  `state_errors` is 1 only where the runner failed; a restore that
+  raises `KeyboardInterrupt` (caught at the boundary, `last_error`
+  set); sources whose capture meets a float in an `int` key, a runner
+  returning `str`, a runner raising `KeyboardInterrupt`, and a binding
+  released by `_regblock_close_all()` (the source keeps working).
+- `test_device` additionally: `_regblock_configure` with a hook-state
+  declaration but no hooked register is refused by the device
+  (`needs a hooked register`), an empty or non-str `hook_state` by the
+  binding (`ValueError`/`TypeError`).
+- `test_migration` (U261) additionally checks that the unhooked blocks'
+  fingerprints equal the documented U261 input and that the stream has
+  no hook-state subsection.
+
+Verification, fresh ASan+UBSan arm-softmmu tree
+`/media/2TB/mouse/qemu/qemu-wt-u280-build` (configured as the U25 tree:
+`CYTHON=.../pxdgen-venv/bin/cython configure --target-list=arm-softmmu
+--enable-debug --enable-asan --enable-ubsan --enable-python-bindings
+--enable-pxdgen --disable-docs --pxdgen-libclang=... --pxdgen-program=...`;
+dtc/keycodemapdb/berkeley-* subprojects copied from `qemu-wt-u25`), meson
+test environment (`LD_PRELOAD=libasan.so`, `abort_on_error=1`,
+`halt_on_error=1`); every child's stderr is checked for sanitizer
+reports:
+
+| Command | Result |
+|---|---|
+| `ninja pyqemu-arm-softmmu qemu-system-arm` | rc 0, no compiler warnings |
+| `./run meson test --no-rebuild pyqemu-regblock-arm-softmmu` | 1 OK; 17/17 test functions PASS |
+| `./run meson test --no-rebuild --suite pyqemu` | 20 OK, 0 Fail, 4 Skipped (performance, lockstep, link, link-net: no protobuf runtime) |
+| standalone `test_regblock.py` (no `PYQEMU_PKGDIR`) | 5 PASS, 12 SKIP |
+| standalone `test_overrides.py` / `test_ir.py` / `test_construct.py` | 76 OK / 24 OK / 19 PASS + 3 SKIP |
+| `scripts/checkpatch.pl --no-signoff <staged diff>` | 0 errors, 0 warnings |
+| `git diff --cached --check` | clean |
+
+Mutants, each built and run with the `pyqemu-regblock-arm-softmmu`
+command, then reverted:
+
+| Mutant | Failing tests |
+|---|---|
+| `prb_hs_needed()` always false (no subsection) | `test_hook_state_migration` |
+| the declaration left out of the fingerprint | `test_hook_state_migration` |
+| `restore_state` commits a hook's state before checking it | `test_hook_state_migration`, `test_hook_state_model` |
+| no depth check before `json.loads` (review round 1) | `test_hook_state_migration` (the 100000-deep destination dies: `ConnectionResetError` on its QMP socket) |
+
+Deep-nesting probe (review round 1), the ASan tree with the meson
+environment, a script that builds a source stream and destinations
+with N `[` as the hook-state blob: with the fix, N = 5000, 100000 and
+1000000 each end `failed` with `HookStateError: hm: the hook state
+nests deeper than its two levels`, the destination exits 0 and no
+sanitizer report; with the depth check removed, N = 5000 fails cleanly
+(`JSONDecodeError`) and N = 100000 kills the destination
+(`ConnectionResetError`).
+
+Residuals:
+
+- **Undeclared state is not refused.** A hook that keeps state without
+  a declaration still starts fresh on the destination (opt-in model, as
+  "let a hook declare" reads). A strict mode (fail the save when an
+  undeclared hook's state is not empty) is possible; it would make
+  existing hooked blocks with stateful undeclared hooks unmigratable, so
+  it is a user decision, not taken.
+- The registers of a block are loaded before its hook state; a failed
+  hook-state load leaves them loaded (the migration failed; the
+  destination must not be run). Asserted by the tests.
+- The refusal of a binding without `save_state`/`load_state` for a
+  declaring block (`pyqemu_regblock_bind_hooks`, `:1063`) is not
+  exercised: the only binder, `_rh_ops`, always has both.
+- No savevm/loadvm through HMP (needs a snapshot-capable disk); the
+  QMP `file:` migration covers the same vmsd save/load code.
+- The hook state of a running vCPU-thread access is not interleaved
+  with the save: the save runs with the BQL held and the vCPUs stopped;
+  a hook mid-access cannot be captured (`hook_cur` is NULL then).
+- Only arm-softmmu was built; the x86_64 tree (no `CONFIG_REGISTER`)
+  was not.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -3117,7 +3360,8 @@ asserted; the register-block uncovered warning path is asserted.
   as `pyqemu-regblock` (section 7, "U257 generic register block"); its
   rate-limited sink (OC2) by `qemu:U259` and its VMState table (OC7-A)
   by `qemu:U261` (both section 7); its per-register/field Python hooks
-  (OC6-B) by `qemu:U266` (section 7).
+  (OC6-B) by `qemu:U266` (section 7); the migration of its hooks'
+  declared state (`qemu:D41` C) by `qemu:U280` (section 7).
 - **ROM/alias/container memory construction gap**: delivered by
   `qemu:U256` (`Machine.add_rom`/`add_alias`/`add_container`,
   `tests/pyqemu/test_memory.py`). An alias of a device MMIO region
@@ -3135,10 +3379,13 @@ asserted; the register-block uncovered warning path is asserted.
   resolved); the C implementation and callback-cost measurement are
   delivered by `qemu:U266` (U23 delivered the Python model, U257 the
   attachment point), with the no-hook C fast path preserved (section 7,
-  "U266 per-register/field hooks"). Open from U266: whether a hooked
-  block migrates (its hooks' `state` is not in the VMState table);
-  signed by the user on 2026-12-20 as `qemu:D41` option C (hook-state
-  model, work order `qemu:U280`, not yet implemented).
+  "U266 per-register/field hooks"). The U266 question whether a
+  hooked block's hook state migrates was signed as `qemu:D41` option C
+  and is delivered by `qemu:U280` (section 7, "U280 D41 C hook-state
+  migration"): declared hook state migrates with the registers.
+  Open from U280: whether a hook that keeps *undeclared* state should
+  make the save fail instead of starting fresh on the destination
+  (a strict mode; a user decision, not taken).
 - **OC2 rate-limited warning sink** and **OC4 SVD/DTS resolve/hash/cache**
   (including the `cpp` + `dtc -@` pre-compile step with user flags):
   resolved in section 5 and tracked as store debt. The OC2 sink is

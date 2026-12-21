@@ -195,7 +195,8 @@ endforeach
 # callback-cost measurement of regblock_bench.py with small counts
 # (seven children; timings reported, not asserted).  U276: two more
 # children, the state after the close release and a finalizer inside
-# the close loop.
+# the close loop.  U280: a QMP migration roundtrip of a hooked block
+# with declared hook state and its failure paths (fourteen children).
 foreach target, info : pyqemu_import_tests
   if target in pyqemu_highlevel_cpus
     test('pyqemu-regblock-' + target, python,

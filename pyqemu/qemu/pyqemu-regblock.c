@@ -45,6 +45,22 @@
  * stays register_reset(); the uncovered-access counters and the OC2
  * sink are host-side diagnostics and do not migrate.
  *
+ * Hook-state migration (D41 C, qemu:U280): a block whose hooks declare
+ * migratable state (PyqemuRegBlockSpec.hook_state, the canonical text
+ * of the declaration) has that text in its fingerprint (a suffix, so
+ * the fingerprint of every other block is the U261 one) and sends the
+ * subsection prb_hs_vmstate ("pyqemu-regblock/hook-state"), after the
+ * register arrays: a 32-bit big-endian length and that many bytes that
+ * the binding's save_state captures and load_state restores (all or
+ * nothing).  The bytes are opaque here; their size is bounded by
+ * PRB_HS_MAX on both sides, so a stream cannot make the destination
+ * allocate more.  A capture failure fails the save, a restore failure
+ * fails the load, each with the hook runner's message; neither leaves
+ * an exception or a partial hook state behind.  A section of a declaring
+ * block without the subsection (a damaged or crafted stream) fails the
+ * load in post_load.  The stream of a block without a declaration is
+ * unchanged.
+ *
  * Per-register/field Python hooks (OC6-B, the D18 exception, qemu:U266):
  * a block whose descriptor has no PYQEMU_REG_HOOKED register is the
  * no-hook fast path, unchanged: ops.read/ops.write are prb_read()/
@@ -146,6 +162,14 @@ typedef enum PrbWarnKey {
 #define PRB_FP_LEN 32
 /* its input starts with this tag; a change of the input renames it */
 #define PRB_FP_TAG "pyqemu-regblock descriptor v1"
+/*
+ * U280: the fingerprint input of a block with a hook-state declaration
+ * goes on with this tag and the declaration; a change of that suffix
+ * renames it
+ */
+#define PRB_FP_HOOK_STATE_TAG "pyqemu-regblock hook-state v1"
+/* the largest hook-state blob saved or accepted on load (U280) */
+#define PRB_HS_MAX (1u << 20)
 
 typedef struct PyqemuReg {
     RegisterInfo info;
@@ -234,6 +258,10 @@ struct PyqemuRegBlock {
 
     /* U266: the descriptor has a hooked register */
     bool hooked;
+    /* U280: the hooks declare migratable state (the subsection is sent) */
+    bool hook_state;
+    /* U280: the incoming section's hook state was restored (load only) */
+    bool hook_state_loaded;
     /* the hook binding (pyqemu_regblock_bind_hooks), released once */
     const PyqemuRegHookOps *hook_ops;
     void *hook_opaque;
@@ -665,6 +693,7 @@ static int prb_cmp(const void *a, const void *b)
 
 static bool prb_spec_ok(const PyqemuRegBlockSpec *spec, Error **errp)
 {
+    bool hooked = false;
     unsigned i;
 
     if (!spec->name || !*spec->name || !spec->prefix || !*spec->prefix) {
@@ -731,6 +760,12 @@ static bool prb_spec_ok(const PyqemuRegBlockSpec *spec, Error **errp)
                        spec->name, s->name, s->flags);
             return false;
         }
+        hooked |= s->flags & PYQEMU_REG_HOOKED;
+    }
+    if (spec->hook_state && *spec->hook_state && !hooked) {
+        error_setg(errp, "register block %s: a hook-state declaration "
+                   "needs a hooked register", spec->name);
+        return false;
     }
     return true;
 }
@@ -779,7 +814,11 @@ static void prb_fp_str(GChecksum *c, const char *s)
  * unambiguous and the same on every host.  The names are in it because
  * a sysbus device's migration section is matched by realize order only
  * (the bus has no device path): two blocks of one layout but another
- * order are refused, not swapped.
+ * order are refused, not swapped.  A block with a hook-state
+ * declaration (U280) appends PRB_FP_HOOK_STATE_TAG and the declaration,
+ * both length-prefixed: the register count fixes where the register
+ * part ends, so the suffix is unambiguous, and a block without one
+ * keeps its U261 fingerprint.
  */
 static void prb_fingerprint(PyqemuRegBlock *p, const PyqemuRegBlockSpec *spec,
                             const PrbKey *key)
@@ -806,6 +845,10 @@ static void prb_fingerprint(PyqemuRegBlock *p, const PyqemuRegBlockSpec *spec,
         prb_fp_u64(c, s->w1c);
         prb_fp_u64(c, s->cor);
         prb_fp_u64(c, s->flags);
+    }
+    if (spec->hook_state && *spec->hook_state) {
+        prb_fp_str(c, PRB_FP_HOOK_STATE_TAG);
+        prb_fp_str(c, spec->hook_state);
     }
     g_checksum_get_digest(c, p->fp, &len);
     assert(len == sizeof(p->fp));
@@ -934,6 +977,7 @@ bool pyqemu_regblock_configure(DeviceState *dev,
         }
     }
     prb_fingerprint(p, spec, key);
+    p->hook_state = spec->hook_state && *spec->hook_state;
 
     if (p->hooked) {
         /* U266: the hooked ops; registers without hooks still go plain */
@@ -1013,6 +1057,11 @@ bool pyqemu_regblock_bind_hooks(DeviceState *dev,
     }
     if (!ops || !ops->access || !ops->reset || !ops->release || !opaque) {
         error_setg(errp, "incomplete register hook callback table");
+        return false;
+    }
+    if (p->hook_state && (!ops->save_state || !ops->load_state)) {
+        error_setg(errp, "register block %s declares hook state but the "
+                   "hook callback table cannot save or load it", p->name);
         return false;
     }
     p->hook_ops = ops;
@@ -1241,6 +1290,142 @@ static const VMStateInfo prb_fp_info = {
 };
 
 /*
+ * U280 (D41 C): the declared hook state, captured by the binding at
+ * save time: a 32-bit big-endian length, then the bytes.  Saved only for
+ * a block with a hook-state declaration (prb_hs_needed()), after its
+ * register arrays.
+ */
+static bool prb_hs_save(QEMUFile *f, void *pv, size_t size,
+                        const VMStateField *field, JSONWriter *vmdesc,
+                        Error **errp)
+{
+    ERRP_GUARD();
+    PyqemuRegBlock *p = container_of(pv, PyqemuRegBlock, hook_state);
+    g_autofree uint8_t *buf = NULL;
+    size_t len = 0;
+
+    if (!p->hook_bound || p->hook_released) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): the hook "
+                   "state cannot be saved: the hooks were released",
+                   p->prefix, p->name);
+        return false;
+    }
+    if (!p->hook_ops->save_state(p->hook_opaque, &buf, &len, errp)) {
+        error_prepend(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): the hook "
+                      "state is not saved: ", p->prefix, p->name);
+        return false;
+    }
+    if (len > PRB_HS_MAX) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): the hook "
+                   "state of %zu bytes exceeds %u bytes; not saved",
+                   p->prefix, p->name, len, PRB_HS_MAX);
+        return false;
+    }
+    qemu_put_be32(f, len);
+    qemu_put_buffer(f, buf, len);
+    return true;
+}
+
+/*
+ * The load side: the length is checked against PRB_HS_MAX before any
+ * allocation, the bytes are read whole, then the binding restores the
+ * hooks' state all or nothing.  The register arrays of the section are
+ * loaded already; a failure fails the incoming migration.
+ */
+static bool prb_hs_load(QEMUFile *f, void *pv, size_t size,
+                        const VMStateField *field, Error **errp)
+{
+    ERRP_GUARD();
+    PyqemuRegBlock *p = container_of(pv, PyqemuRegBlock, hook_state);
+    g_autofree uint8_t *buf = NULL;
+    uint32_t len;
+
+    len = qemu_get_be32(f);
+    if (qemu_file_get_error(f)) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s: the hook state is "
+                   "truncated", p->prefix);
+        return false;
+    }
+    if (len > PRB_HS_MAX) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): the incoming "
+                   "hook state of %" PRIu32 " bytes exceeds %u bytes; not "
+                   "loaded", p->prefix, p->name, len, PRB_HS_MAX);
+        return false;
+    }
+    buf = g_malloc(len ? len : 1);
+    if (qemu_get_buffer(f, buf, len) != len) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s: the hook state is "
+                   "truncated", p->prefix);
+        return false;
+    }
+    if (!p->hook_state || !p->hook_bound || p->hook_released) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): no hook "
+                   "state can be restored here", p->prefix, p->name);
+        return false;
+    }
+    if (!p->hook_ops->load_state(p->hook_opaque, buf, len, errp)) {
+        error_prepend(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): the "
+                      "incoming hook state is not restored: ", p->prefix,
+                      p->name);
+        return false;
+    }
+    p->hook_state_loaded = true;
+    return true;
+}
+
+static const VMStateInfo prb_hs_info = {
+    .name = "pyqemu-regblock-hook-state",
+    .load = prb_hs_load,
+    .save = prb_hs_save,
+};
+
+static bool prb_hs_needed(void *opaque)
+{
+    PyqemuRegBlock *p = opaque;
+
+    return p->hook_state;
+}
+
+static const VMStateDescription prb_hs_vmstate = {
+    .name = TYPE_PYQEMU_REGBLOCK "/hook-state",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = prb_hs_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SINGLE(hook_state, PyqemuRegBlock, 0, prb_hs_info, bool),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * U280: the section of a block with a hook-state declaration must carry
+ * the subsection.  The fingerprint proves both sides declare the same
+ * state, so only a damaged or crafted stream lacks it; without this
+ * check its load would succeed with fresh hooks.  pre_load clears the
+ * mark, prb_hs_load() sets it, post_load (after the subsections) checks.
+ */
+static bool prb_pre_load(void *opaque, Error **errp)
+{
+    PyqemuRegBlock *p = opaque;
+
+    p->hook_state_loaded = false;
+    return true;
+}
+
+static bool prb_post_load(void *opaque, int version_id, Error **errp)
+{
+    PyqemuRegBlock *p = opaque;
+
+    if (p->hook_state && !p->hook_state_loaded) {
+        error_setg(errp, TYPE_PYQEMU_REGBLOCK " %s (block %s): the incoming "
+                   "state has no hook state although the descriptor "
+                   "declares one; not loaded", p->prefix, p->name);
+        return false;
+    }
+    return true;
+}
+
+/*
  * OC7-A (U261): the register state.  The arrays are not VMS_ALLOC: the
  * destination's own, of the same counts (the fingerprint checked them),
  * are filled in place, so every RegisterInfo.data stays valid.
@@ -1249,6 +1434,8 @@ static const VMStateDescription prb_vmstate = {
     .name = TYPE_PYQEMU_REGBLOCK,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load_errp = prb_pre_load,
+    .post_load_errp = prb_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BUFFER_UNSAFE_INFO(fp, PyqemuRegBlock, 0, prb_fp_info,
                                    PRB_FP_LEN),
@@ -1261,6 +1448,10 @@ static const VMStateDescription prb_vmstate = {
         VMSTATE_VARRAY_UINT32(data64, PyqemuRegBlock, n64, 0,
                               vmstate_info_uint64, uint64_t),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &prb_hs_vmstate,
+        NULL
     },
 };
 
