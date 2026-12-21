@@ -1424,21 +1424,23 @@ two-child test are in interconnect-protocol.md (U217 record).
 - **IRQ outputs.** `Peripheral.IRQ_OUTPUTS` (0..`MAX_IRQ_OUTPUTS` = 64,
   checked before QEMU and again by the shim) outputs are registered by
   the shim's realize with `sysbus_init_irq()` after the regions
-  (`pyqemu/qemu/pyqemu-peripheral.c:505-510`), so they are
+  (`pyqemu/qemu/pyqemu-peripheral.c:557-562`), so they are
   `Device.irq_out[n]`. `Machine.add_peripheral` gives the instance a
   new `PeripheralHandle` (`self.handle`) whose level list the binding
   shares; `handle.set_irq(n, level)` changes only that list.
 - **Deferred commit.** Every trampoline but realize calls
   `_PeripheralBinding._commit()` after the Python body
-  (`pyqemu/qemu/_qemu.pyx:2730-2770`): for each line whose level
+  (`pyqemu/qemu/_qemu.pyx:2762-2819`): for each line whose level
   differs from the last committed one it calls
   `pyqemu_peripheral_set_irq()` with the GIL released and the BQL held;
   the shim keeps the committed level and calls `qemu_set_irq()` only on
   a change. Python itself still calls no QEMU function; the commit runs
   after `pyqemu_pp_leave()`, so a nested callback reached through
-  `qemu_set_irq()` (a future Python GPIO input, U300) takes the GIL and
-  marks the thread itself. A level set outside a callback (in `build`
-  after `add_peripheral` returned, or another thread) or in `realize()`
+  `qemu_set_irq()` (a Python GPIO input, U300 below) takes the GIL and
+  marks the thread itself; the commit records the level in flight
+  before the shim call, so it is re-entrant (U300 review). A level set
+  outside a callback (in `build` after `add_peripheral` returned, or
+  another thread) or in `realize()`
   (no commit after realize: `build` has not connected the outputs yet)
   is committed after the device's next callback, normally the
   machine-ready reset, whose `reset()` may set it again first.
@@ -1469,6 +1471,112 @@ two-child test are in interconnect-protocol.md (U217 record).
 - **Tests:** `tests/pyqemu/test_peripheral.py` `test_irq_output_commit`,
   `test_irq_output_and_link_port_checks`, `test_link_hand_off`;
   `tests/pyqemu/test_link_port.py` (two spawned children).
+- **GPIO inputs (U300):** the D44 follow-up is implemented; its public
+  spelling is `Peripheral.GPIO_INPUTS`, `Peripheral.gpio_input(line,
+  level)`, `PeripheralHandle.input_level(n)` / `.gpio_inputs` and
+  `MAX_GPIO_INPUTS` (U300 notes below; interconnect-protocol.md U217
+  record).
+
+### U300 implementation notes (2026-12-22, D44)
+
+`qemu:U300` adds GPIO inputs to the Python peripheral under D44 (the
+follow-up "peripheral GPIO inputs: C device IRQ output -> Python ->
+link"). No D6 wire or schema change, no new dependency, no QEMU core
+change; the U26/U29 callback rules are unchanged.
+
+- **Public spelling (chosen as the smallest shape next to U217's
+  `IRQ_OUTPUTS`; recorded for review):** `Peripheral.GPIO_INPUTS = n`
+  (int, default 0, at most `MAX_GPIO_INPUTS` = 64, a pyqemu limit,
+  checked before QEMU by `pyqemu.peripheral._gpio_inputs()` and again by
+  the shim); the inputs are the device's *unnamed* qdev inputs, so a
+  driver connects to `Device.gpio_in(n)` like any C device's input
+  (`IRQOut.connect` for a sysbus IRQ, the private `_connect_gpio_out`
+  for a named/unnamed GPIO output). `Peripheral.gpio_input(line,
+  level)` is the callback (default: nothing); `PeripheralHandle
+  .input_level(n)` the level last seen and `.gpio_inputs` the count.
+  There is no declarative input-to-port binding: forwarding to the link
+  is `self.handle.set_level(port, line, level)` inside `gpio_input`.
+  Named input lists are not offered.
+- **Shim (`pyqemu/qemu/pyqemu-peripheral.c`).** `pyqemu_peripheral_bind()`
+  takes `ngpio_in` and refuses inputs without the new
+  `PyqemuPeripheralOps.gpio_in` entry (`:298`); realize calls
+  `qdev_init_gpio_in()` after the IRQ outputs (`:564`). The handler
+  `pp_gpio_in()` (`:502`) drops an edge driven without the BQL (D4),
+  keeps the last level per input and calls `ops->gpio_in` only on a
+  change and only while `realize_ok` (bound, realized, not retired); a
+  level driven while not ready is recorded, never replayed.
+  `pyqemu_peripheral_gpio_in_level()` (`:690`) is the test read-back.
+- **Wrapper (`pyqemu/qemu/_qemu.pyx`).** `_pp_gpio_in_cb` (`:2928`) is a
+  `with gil` trampoline like the others: BQL check, binding not
+  released, `pyqemu_pp_enter()`, `_PeripheralBinding._gpio()` (`:2728`:
+  sets the shared input level list, calls `gpio_input`, every exception
+  recorded as `<Class>.gpio_input() raised ...`), `pyqemu_pp_leave()`,
+  then `_commit()`. Because the commit stamps the events `gpio_input`
+  recorded with `QEMU_CLOCK_VIRTUAL` read right after the callback,
+  inside the driver's `qemu_set_irq()`, a forwarded link event carries
+  the virtual time of the edge (interconnect-protocol.md section 6).
+  The release drops the binding's reference to the shared list
+  (`b._inputs = None`) with the other binding state; the handle's list
+  keeps the last levels.
+- **Threads and re-entry.** The callback runs on whatever thread drove
+  the edge, with the BQL: a vCPU (guest write to a C device; `run()`
+  released the GIL), the main thread inside a QEMU call that kept the
+  GIL (`with gil` re-enters), or another peripheral's `_commit()`, which
+  released the GIL around `pyqemu_peripheral_set_irq()` and is outside
+  its depth mark, so the nested callback marks the thread itself. A
+  peripheral's own output wired to its own input re-enters it from its
+  own commit (tested). The commit is therefore re-entrant on the same
+  binding and line (review round): a nested callback may change the
+  level being committed (a self-wired req/ack, an A->B->A loop where A
+  lowers its request on B's ack). `_commit()` writes `_committed[i]`
+  *before* it calls the shim with the GIL released, so the nested
+  commit compares against the level in flight and commits the newer one
+  itself; the outer call never writes back after the shim returns (only
+  a refusal, where nothing can nest, restores the old value). The shim
+  records its level before `qemu_set_irq()`, so it nests the same way.
+  Before this fix the outer call overwrote the nested result: Python
+  said low, the shim and the line high, and the next request was not
+  delivered. A model that inverts such a loop recurses without bound,
+  as a C combinational loop would; bounding it is the open follow-up
+  `qemu:U309`.
+- **Teardown.** The input `IRQState`s are QOM children of the device;
+  a connected output's strong link keeps one alive, with the device as
+  its opaque. `Device.destroy` already refuses a device whose input a
+  connected output or a foreign handle references (`_gpio_in_refs`),
+  so the handler never runs on a finalized device; `Machine.close`
+  retires every peripheral (`pyqemu_peripheral_close_all()`), after
+  which an edge (e.g. one driven by the commit after the retiring
+  `unrealize()`) is recorded by the shim and never reaches Python.
+  finalize frees the level array; `device_finalize()` frees the lines
+  after it.
+- **Not done:** named input lists; a machine-IR `irq_in` on `python`
+  nodes (D45 deferred it "until U300"; U300's verify does not include
+  `pyqemu/construct.py` lowering: open follow-up `qemu:U310`); a bound
+  on inverting self-loop recursion (`qemu:U309`); applying a received
+  event's `vtime_ns` (U301) and the level resync (U302).
+- **Stamp proof limit:** the tests show the stamp comes from the
+  trampoline's commit (equal to the stopped virtual clock on the main
+  thread, not the service clock; inside `[start, end]` and
+  non-decreasing on the vCPU); that the commit runs inside the driver's
+  `qemu_set_irq()`, at the edge's virtual time, is by construction
+  (U217's stamping mechanism), not separately measured.
+- **Tests:** `tests/pyqemu/test_peripheral.py`
+  `test_gpio_input_declarations` (pure Python) and
+  `test_gpio_input_from_c_device` (a PL061's outputs into a `Tap`, on
+  the main thread and on the vCPU from the guest; the stamps; the
+  guard inside `gpio_input`; re-entry from its own and from an
+  `IrqRegs` commit; a raising callback; destroy refused while driven,
+  allowed once disconnected, the disconnected output reaching nothing;
+  no edge after the retirement at close),
+  `test_gpio_input_nested_commit` (self-wired and A->B->A req/ack
+  loops: Python level, shim level and input level agree, a second
+  request is delivered; failed before the `_commit()` fix);
+  `tests/pyqemu/test_link_port.py`
+  `test_c_gpio_output_to_link` (two spawned children: A's guest drives
+  its PL061, A's `Tap` forwards on `tap.lines`, B's `Sink` receives the
+  four edges in order with non-zero non-decreasing `vtime_ns`). The
+  peripherals and the `GPIO_TOGGLE` guests are in
+  `tests/pyqemu/link_build.py`.
 
 ## Pitfalls
 
@@ -1526,6 +1634,19 @@ two-child test are in interconnect-protocol.md (U217 record).
   thread that waits for the BQL must not hold the GIL.
 - Never send on the link from a peripheral callback (it holds the BQL
   and would wait for I/O): queue through `self.handle` (U217).
+- `Machine._ext` itself is refused inside a callback (the U29 guard):
+  test probes that need `_in_peripheral_callback()` there capture the
+  extension module before the machine runs (U300).
+- A Python peripheral whose output is wired back to its own GPIO input
+  re-enters from its own commit; an inverting loop never settles (U300;
+  bounding it is `qemu:U309`).
+- A commit that can nest (U300) must record the level in flight before
+  it releases the GIL for the shim call and must not write back after
+  it: a nested commit of the same line would otherwise be overwritten
+  (`test_gpio_input_nested_commit`).
+- A PL061 with its default `pullups=0xff` drives every output high in
+  its reset hold phase: a GPIO input it drives sees an edge at the
+  machine-ready reset (the U300 tests use `pullups=0`).
 - Do not free or replace a Python object while a guest mapping can call
   its region callbacks; unmap/disable before releasing the binding.
 - Use `object_property_try_add()` (not deprecated `object_property_add()`
@@ -1560,6 +1681,17 @@ two-child test are in interconnect-protocol.md (U217 record).
   (U230 resolved by the user's 2026-12-18 option B decision).
 - Known skipped gates: no unit/qtest/functional/TCG run; the pre-patch
   base was not built; no aarch64 run.
+- U300 (staged on `qemu/u300`, arm-softmmu debug ASan/UBSan build):
+  `ninja pyqemu-arm-softmmu qemu-system-arm` rc=0 without compiler
+  warnings; `scripts/checkpatch.pl --no-signoff` 0 errors / 0 warnings;
+  `test_peripheral.py` 28 PASS and `test_link_port.py` 6 PASS with
+  libasan preloaded (review round); meson `--suite pyqemu` 25 OK / 0
+  fail. With `pyqemu/` reverted to the base (tests kept) the three
+  first new tests failed (no `_gpio_inputs`, no `MAX_GPIO_INPUTS`,
+  "pyqemu-peripheral has no input GPIO (unnamed)[0]");
+  `test_gpio_input_nested_commit` failed on the first U300 extension
+  (Python low, shim high, one edge only) and passes with the
+  re-entrant `_commit()`.
 
 ## References
 

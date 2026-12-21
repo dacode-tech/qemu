@@ -1,7 +1,7 @@
 /*
  * The pyqemu-peripheral device type: the MemoryRegion bridge (U27), the
- * qdev lifecycle (U28) and the IRQ outputs (U217, D44) of a Python
- * peripheral
+ * qdev lifecycle (U28), the IRQ outputs (U217, D44) and the GPIO inputs
+ * (U300) of a Python peripheral
  *
  * Fork-only, private to the Python extensions: the type lives in the
  * shared core libpyqemu-core.so next to pyqemu-board.c.  This file has
@@ -70,9 +70,16 @@ typedef struct PyqemuMemAttrs {
  *   wait for a lock that a thread waiting for the BQL may hold (the
  *   GIL, U240): a thread that does not hold the GIL defers the drop.
  *
+ * - gpio_in (U300, D44) is called when GPIO input @n changes to @level
+ *   (an edge: the shim keeps the last level and drops a repeat), from
+ *   the qemu_irq handler of the input, so from inside the qemu_set_irq()
+ *   of whatever drives it: a C device, or the IRQ commit of another
+ *   Python peripheral.  Only between a successful realize and the
+ *   retirement; needed only when the peripheral has GPIO inputs.
+ *
  * Lock order: the BQL, then the GIL.  read/write/realize/reset/
- * unrealize take the GIL under the BQL; a thread that holds the GIL
- * never waits for the BQL while a peripheral callback can run.
+ * unrealize/gpio_in take the GIL under the BQL; a thread that holds the
+ * GIL never waits for the BQL while a peripheral callback can run.
  */
 typedef struct PyqemuPeripheralOps {
     MemTxResult (*read)(void *opaque, unsigned region, hwaddr addr,
@@ -85,6 +92,7 @@ typedef struct PyqemuPeripheralOps {
     void (*reset)(void *opaque, unsigned kind);
     void (*unrealize)(void *opaque);
     void (*release)(void *opaque);
+    void (*gpio_in)(void *opaque, unsigned n, bool level);
 } PyqemuPeripheralOps;
 
 /*
@@ -107,6 +115,9 @@ typedef struct PyqemuRegionSpec {
 /* The most IRQ outputs of one peripheral (a pyqemu limit, not QEMU's). */
 #define PYQEMU_PERIPHERAL_MAX_IRQS 64
 
+/* The most GPIO inputs of one peripheral (a pyqemu limit, U300). */
+#define PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS 64
+
 /* pyqemu_peripheral_flags() bits */
 #define PYQEMU_PERIPHERAL_BOUND     (1 << 0)
 #define PYQEMU_PERIPHERAL_REGIONS   (1 << 1)
@@ -120,11 +131,14 @@ typedef struct PyqemuRegionSpec {
  * failure nothing is kept and @errp is set.  At most QDEV_MAX_MMIO
  * regions and PYQEMU_PERIPHERAL_MAX_IRQS outputs; realize registers the
  * outputs with sysbus_init_irq() (sysbus IRQ 0..@nirqs - 1), all at
- * level 0.
+ * level 0.  @ngpio_in (at most PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS, and
+ * then ops->gpio_in is needed) unnamed GPIO inputs are registered by
+ * realize with qdev_init_gpio_in(), all at level 0 (U300).
  */
 bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
                             void *opaque, const PyqemuRegionSpec *specs,
-                            unsigned n, unsigned nirqs, Error **errp);
+                            unsigned n, unsigned nirqs, unsigned ngpio_in,
+                            Error **errp);
 
 /*
  * Commit @level on IRQ output @n of the pyqemu-peripheral @dev, with
@@ -142,6 +156,13 @@ bool pyqemu_peripheral_set_irq(DeviceState *dev, unsigned n, bool level);
  * device, outputs not registered, no such output).  BQL held.
  */
 int pyqemu_peripheral_irq_level(DeviceState *dev, unsigned n);
+
+/*
+ * The last level (0 or 1) GPIO input @n of @dev was driven to, as the
+ * shim saw it, or -1 (another device, inputs not registered, no such
+ * input).  BQL held.  For tests (U300).
+ */
+int pyqemu_peripheral_gpio_in_level(DeviceState *dev, unsigned n);
 
 /*
  * Release the binding of the pyqemu-peripheral @dev that is not realized

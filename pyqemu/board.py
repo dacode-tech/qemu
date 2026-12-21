@@ -147,6 +147,7 @@ import weakref
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .peripheral import (
+    MAX_GPIO_INPUTS,
     MAX_IRQ_OUTPUTS,
     MAX_LINK_PORTS,
     MAX_REGIONS,
@@ -167,6 +168,7 @@ from .peripheral import (
     PeripheralDecodeError,
     PeripheralHandle,
     ResetType,
+    _gpio_inputs,
     _irq_outputs,
     _link_ports,
     _regions,
@@ -189,8 +191,9 @@ from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
            'RTCPolicy', 'SpawnedMachine', 'SyncPolicy',
-           # Python peripherals (U27, U217), from pyqemu.peripheral
-           'MAX_IRQ_OUTPUTS', 'MAX_LINK_PORTS', 'MAX_REGIONS',
+           # Python peripherals (U27, U217, U300), from pyqemu.peripheral
+           'MAX_GPIO_INPUTS', 'MAX_IRQ_OUTPUTS', 'MAX_LINK_PORTS',
+           'MAX_REGIONS',
            'PORT_QUEUE_MAX',
            'MEMTX_ACCESS_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ERROR', 'MEMTX_OK', 'AccessSize', 'Attrs', 'Endian',
@@ -1217,7 +1220,11 @@ class Device(_Wrapper):
                       IRQOut, 'IRQ output')
 
     def gpio_in(self, n: int, name: Optional[str] = None) -> IRQ:
-        """The input GPIO line n (of the named list name); IndexError."""
+        """
+        The input GPIO line n (of the named list name); IndexError.  A
+        Python peripheral's unnamed lines are its ``GPIO_INPUTS`` once it
+        is realized (U300).
+        """
         ext = self._machine._ext
         if name is None:
             handle = ext.qdev_get_gpio_in(self.handle, n)
@@ -1519,7 +1526,8 @@ class Machine:
         if ext is not None and ext._in_peripheral_callback():
             raise RuntimeError('a Python peripheral callback (realize, '
                                'reset, read, write, unrealize, link_event, '
-                               'a link done) must not call QEMU or the '
+                               'a link done, gpio_input) must not call '
+                               'QEMU or the '
                                'pyqemu.board wrappers')
 
     @_ext.setter
@@ -1961,7 +1969,8 @@ class Machine:
         subclass) in a new pyqemu-peripheral sysbus device: bind it,
         attach the device as /machine/<name> (see `attach`), and return
         the `Device`, whose ``mmio[n]`` are the peripheral's REGIONS in
-        order, whose ``irq_out[n]`` are its IRQ_OUTPUTS (U217) and whose
+        order, whose ``irq_out[n]`` are its IRQ_OUTPUTS (U217), whose
+        ``gpio_in(n)`` are its GPIO_INPUTS (U300) and whose
         ``peripheral`` is the instance; the instance's ``handle`` is a
         new `PeripheralHandle` until the device releases the binding
         (its unrealize in `Device.destroy`, `close`, a failed
@@ -1974,9 +1983,10 @@ class Machine:
         the regions through ``dev.mmio``.
 
         Checked before QEMU is called: TypeError for a non-Peripheral or
-        bad REGIONS, IRQ_OUTPUTS or LINK_PORTS, ValueError for a class
-        without its own reset(), more than MAX_REGIONS (32) regions,
-        duplicate region names, more than MAX_IRQ_OUTPUTS outputs, bad
+        bad REGIONS, IRQ_OUTPUTS, GPIO_INPUTS or LINK_PORTS, ValueError
+        for a class without its own reset(), more than MAX_REGIONS (32)
+        regions, duplicate region names, more than MAX_IRQ_OUTPUTS
+        outputs or MAX_GPIO_INPUTS inputs, bad
         link ports (`LinkPort`, a region REGIONS does not have, more than
         MAX_LINK_PORTS, duplicate names), link ports without name=, a
         bad name, or base= without a region; the mapping's own checks
@@ -2008,6 +2018,7 @@ class Machine:
                              f'bound to a device already (one live binding '
                              f'per instance; destroy that device first)')
         nirqs = _irq_outputs(peripheral)
+        ngpio = _gpio_inputs(peripheral)
         ports = _link_ports(peripheral, regions)
         if name is not None and (not isinstance(name, str) or
                                  not _NAME.match(name)):
@@ -2030,7 +2041,8 @@ class Machine:
         specs = [(r.name, r.size, r.endian.value, r.valid.min, r.valid.max,
                   r.valid.unaligned, r.impl.min, r.impl.max,
                   r.impl.unaligned) for r in regions]
-        handle = PeripheralHandle(name, nirqs, tuple(p for p, _ in ports))
+        handle = PeripheralHandle(name, nirqs, tuple(p for p, _ in ports),
+                                  gpio_inputs=ngpio)
 
         def released() -> None:
             # the device dropped the binding: the instance is free again
@@ -2045,7 +2057,8 @@ class Machine:
                 dev.handle, peripheral, specs, PeripheralAccessError, Attrs,
                 reset_type=ResetType, irqs=nirqs, irq_levels=handle._levels,
                 unstamped=handle._unstamped, stamp=handle._stamp,
-                on_release=released)
+                on_release=released, gpio_inputs=ngpio,
+                gpio_levels=handle._inputs)
         except BaseException:
             dev.close()
             raise

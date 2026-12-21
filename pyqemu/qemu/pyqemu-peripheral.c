@@ -1,7 +1,7 @@
 /*
  * The pyqemu-peripheral device type: the MemoryRegion bridge (U27), the
- * qdev lifecycle (U28) and the IRQ outputs (U217, D44) of a Python
- * peripheral
+ * qdev lifecycle (U28), the IRQ outputs (U217, D44) and the GPIO inputs
+ * (U300) of a Python peripheral
  *
  * One generic sysbus device type, registered once with the shared core;
  * the Python class identity lives in the binding of each instance, not
@@ -49,6 +49,16 @@
  * the changed ones with pyqemu_peripheral_set_irq() under the BQL once
  * the callback returned.  The committed level of each line is kept
  * here, so only a change reaches qemu_set_irq().
+ * GPIO inputs (U300, D44): bind gives their count; realize registers
+ * them with qdev_init_gpio_in() after the outputs, so they are
+ * Device.gpio_in(0..n-1).  The handler keeps the last level of each
+ * input and calls ops->gpio_in only on a change, with the BQL held and
+ * only while realize_ok: a retired peripheral is not called.  It runs
+ * inside the driver's qemu_set_irq(), which may be the IRQ commit of
+ * another (or the same) Python peripheral; that commit runs with the
+ * GIL released, so the callback takes it itself.  The inputs stay
+ * allocated until device_finalize(): Device.destroy refuses a device
+ * whose input a connected output still references.
  * The vmsd is unmigratable, so savevm and migration fail instead of
  * silently skipping the Python state (U227); the type is not
  * hotpluggable (U232b).
@@ -114,6 +124,11 @@ struct PyqemuPeripheral {
     unsigned nirqs;
     /* sysbus_init_irq() ran for every output (realize) */
     bool irqs_init;
+    /* the GPIO inputs (qdev "unnamed-gpio-in[n]") and their last levels */
+    bool *gpio_level;
+    unsigned ngpio_in;
+    /* qdev_init_gpio_in() ran (realize) */
+    bool gpio_init;
 };
 
 static bool pp_size_ok(unsigned min, unsigned max)
@@ -245,7 +260,8 @@ static bool pp_spec_ok(const PyqemuRegionSpec *s, unsigned i, Error **errp)
 
 bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
                             void *opaque, const PyqemuRegionSpec *specs,
-                            unsigned n, unsigned nirqs, Error **errp)
+                            unsigned n, unsigned nirqs, unsigned ngpio_in,
+                            Error **errp)
 {
     PyqemuPeripheral *p;
     unsigned i;
@@ -272,6 +288,15 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
     }
     if (nirqs > PYQEMU_PERIPHERAL_MAX_IRQS) {
         error_setg(errp, "at most %d IRQ outputs", PYQEMU_PERIPHERAL_MAX_IRQS);
+        return false;
+    }
+    if (ngpio_in > PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS) {
+        error_setg(errp, "at most %d GPIO inputs",
+                   PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS);
+        return false;
+    }
+    if (ngpio_in && !ops->gpio_in) {
+        error_setg(errp, "GPIO inputs need a gpio_in callback");
         return false;
     }
     for (i = 0; i < n; i++) {
@@ -303,6 +328,8 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
     p->irqs = g_new0(qemu_irq, nirqs);
     p->irq_level = g_new0(bool, nirqs);
     p->nirqs = nirqs;
+    p->gpio_level = g_new0(bool, ngpio_in);
+    p->ngpio_in = ngpio_in;
     p->ops = ops;
     p->cb_opaque = opaque;
     p->bound = true;
@@ -465,6 +492,31 @@ bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
     return true;
 }
 
+/*
+ * The qemu_irq handler of GPIO input @n (U300): the opaque is the
+ * device.  An edge reaches ops->gpio_in with the BQL held (D4: never
+ * without; an edge driven without it is dropped and not recorded) and
+ * only while the peripheral is ready; a level driven while it is not
+ * is recorded, so no stale edge reaches it later.
+ */
+static void pp_gpio_in(void *opaque, int n, int level)
+{
+    PyqemuPeripheral *p = opaque;
+    bool l = level != 0;
+
+    if (!bql_locked() || n < 0 || (unsigned)n >= p->ngpio_in) {
+        return;
+    }
+    if (p->gpio_level[n] == l) {
+        return;
+    }
+    p->gpio_level[n] = l;
+    if (!p->bound || !p->realize_ok || p->released) {
+        return;
+    }
+    p->ops->gpio_in(p->cb_opaque, n, l);
+}
+
 static void pp_realize(DeviceState *dev, Error **errp)
 {
     PyqemuPeripheral *p = PYQEMU_PERIPHERAL(dev);
@@ -508,6 +560,10 @@ static void pp_realize(DeviceState *dev, Error **errp)
         sysbus_init_irq(sbd, &p->irqs[i]);
     }
     p->irqs_init = true;
+    if (p->ngpio_in) {
+        qdev_init_gpio_in(dev, pp_gpio_in, p->ngpio_in);
+    }
+    p->gpio_init = true;
     /*
      * No unrealize follows a failure here (hw/core/qdev.c): realize_ok
      * stays false, so nothing reaches the peripheral, and the regions
@@ -631,6 +687,21 @@ int pyqemu_peripheral_irq_level(DeviceState *dev, unsigned n)
     return p->irq_level[n];
 }
 
+int pyqemu_peripheral_gpio_in_level(DeviceState *dev, unsigned n)
+{
+    PyqemuPeripheral *p;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(dev), TYPE_PYQEMU_PERIPHERAL)) {
+        return -1;
+    }
+    p = PYQEMU_PERIPHERAL(dev);
+    if (!p->gpio_init || n >= p->ngpio_in) {
+        return -1;
+    }
+    return p->gpio_level[n];
+}
+
 bool pyqemu_peripheral_savevm_blocked(Error **errp)
 {
     assert(bql_locked());
@@ -664,6 +735,15 @@ static void pp_finalize(Object *obj)
     p->irq_level = NULL;
     p->nirqs = 0;
     p->irqs_init = false;
+    /*
+     * The input lines themselves are freed by device_finalize(), after
+     * this; nothing references them any more (Device.destroy refuses a
+     * device whose input is still connected).
+     */
+    g_free(p->gpio_level);
+    p->gpio_level = NULL;
+    p->ngpio_in = 0;
+    p->gpio_init = false;
 }
 
 /*

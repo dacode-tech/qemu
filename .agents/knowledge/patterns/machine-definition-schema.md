@@ -280,7 +280,7 @@ class DeviceNode:
 | `DeviceNode.bus_address` | no | non-MMIO bus address (signed `qemu:D43`, implemented by `qemu:U24`): an int (not bool) in `0..0xffffffff`, needs a non-`sysbus` `bus`, and only `qom` nodes sit on a non-sysbus bus. The bus kind picks the QOM property: `i2c`/`i2c-bus` -> `address` (`I2CSlave`, uint8), `ssi`/`SSI`/`spi` -> `cs` (`SSIPeripheral`, uint8, the chip select). The value must fit uint8; an unsupported bus kind or a sysbus is `SchemaError`, as is a `props` entry for the same property. Set through `Device.props` before attach/realize (type/range checked before QEMU); a taken chip select fails at realize as `ConstructionError` |
 | `mmio.region` | yes | non-negative int; must be < device MMIO count after realize; `size` matches the actual region |
 | `registers.peripheral` | yes | equals the owning `DeviceNode.id`; duplicate register names after expansion are `SchemaError` |
-| `clock_in`, `irq_out/irq_in` | no | every reference resolves; an `impl=="python"` node (signed `qemu:D45`, U303) has no `clock_in`/`clock_out`/`irq_in` (inputs wait for `qemu:U300`) and declares the `irq_out` it wires (declare only those; a declared output no link uses is accepted with an `IRQ-UNCONNECTED` warning): `IRQOutput(name, line)` with `line` an int sysbus IRQ index (`Device.irq_out[line]`, below `MAX_IRQ_OUTPUTS` and below the class's `IRQ_OUTPUTS`, checked by `prepare` and again at `build`), `name` a local label for links and overrides; a named/`NAME[N]` line or a `gpio`-kind link source on it is `SchemaError`; `svd_stub`/`unimp` have no `irq_out` |
+| `clock_in`, `irq_out/irq_in` | no | every reference resolves; an `impl=="python"` node (signed `qemu:D45`, U303) has no `clock_in`/`clock_out`/`irq_in` (the runtime GPIO inputs exist since `qemu:U300`, `GPIO_INPUTS`; their IR `irq_in` lowering is the open follow-up `qemu:U310`) and declares the `irq_out` it wires (declare only those; a declared output no link uses is accepted with an `IRQ-UNCONNECTED` warning): `IRQOutput(name, line)` with `line` an int sysbus IRQ index (`Device.irq_out[line]`, below `MAX_IRQ_OUTPUTS` and below the class's `IRQ_OUTPUTS`, checked by `prepare` and again at `build`), `name` a local label for links and overrides; a named/`NAME[N]` line or a `gpio`-kind link source on it is `SchemaError`; `svd_stub`/`unimp` have no `irq_out` |
 | `DeviceNode.clock_out` | no | mapping from the device's local output name (key) to its QOM output clock name (value, the name passed to `Device.clock_out()`/`qdev_get_clock_out`; `high-level-api.md:283,308`; `include/hw/core/qdev-clock.h:59-66`). Lowering validates/resolves it at construction with `dev.clock_out(value)` (U24). A `ClockRef.output` names the local output, resolved through this map and defaulting to the same string when no map entry exists (parallels `IRQOutput(name, line)`; signed `qemu:D42`, U284(2)) |
 | `enabled` | no (true) | false nodes are skipped; an override cannot silently re-enable without an explicit override |
 
@@ -391,7 +391,10 @@ A Python peripheral's declared `irq_out` (signed `qemu:D45`, U303,
 superseding the IR side of U230 option B) is a `kind=="irq"` source:
 the line is its sysbus IRQ index, below the class's `IRQ_OUTPUTS`
 (D44/U217), and the link lowers to `Device.irq_out[n].connect(...)`
-exactly as a QOM sysbus source; it has no input line until `qemu:U300`.
+exactly as a QOM sysbus source.  Its GPIO inputs (`GPIO_INPUTS`,
+`Device.gpio_in(n)`) exist at runtime since `qemu:U300`, but the IR
+declares no `irq_in` on a `python` node yet: that lowering is the open
+follow-up `qemu:U310`.
 
 `PortDecl` is the only D6 interface in the IR: a named, typed endpoint
 with no transport, timing or wire-protocol data. D6 owns the port

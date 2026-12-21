@@ -21,6 +21,10 @@
 #   results are read over QMP (RAM and the peripherals' registers);
 #   both children exit 0 without sanitizer reports, and the
 #   coordinator relayed the traffic.
+# - U300: in child A a C device (a PL061 driven by A's guest) drives
+#   the GPIO inputs of a Python peripheral that forwards each edge on a
+#   gpio link port; child B's peripheral receives the four edges in
+#   order, each stamped with a non-zero, non-decreasing virtual time;
 # - link DOWN under a running child (the coordinator closes while A's
 #   guest writes B's register in a loop): A's later writes complete as
 #   errors, the machine keeps running and quits cleanly;
@@ -314,6 +318,46 @@ def test_register_access_and_interrupt():
         check_exit(b)
         # no port service failure, and the service thread was joined
         assert 'link port service' not in a.output + b.output
+        no_extension()
+    finally:
+        for p in (a, b):
+            if p is not None:
+                p.kill()
+        coord.close()
+    assert not link_threads(), link_threads()
+
+
+@machine
+def test_c_gpio_output_to_link():
+    # U300's verify over the real endpoint: in child A a C device (a
+    # PL061 driven by A's guest) drives the GPIO inputs of a Python Tap,
+    # whose gpio_input forwards each edge on its "lines" gpio port; the
+    # coordinator relays them to child B's Sink, which sees the four
+    # edges in order, each with a non-zero virtual time, none earlier
+    # than the one before
+    coord = link.Coordinator()
+    coord.connect('a', 'tap.lines', 'b', 'sink.lines')
+    a = b = None
+    try:
+        b = spawn(coord, 'b', 'gpio_sink')
+        coord.wait_peer('b', 10)
+        a = spawn(coord, 'a', 'gpio_source')
+        coord.wait_peer('a', 10)
+        wait_for(lambda: xp(a, lb.RESULT) == lb.MAGIC, what="A's guest")
+        wait_for(lambda: xp(b, lb.BASE) >= 4, what="B's events")
+        assert xp(a, lb.TAP_BASE) == 4                  # A's Tap: 4 edges
+        assert xp(a, lb.TAP_BASE + 4) == 0              # inputs low again
+        # (line, level): (0, 1), (0, 0), (1, 1), (1, 0), two bits each
+        assert xp(b, lb.BASE + 4) == 0b_01_11_00_10
+        assert xp(b, lb.BASE) == 4
+        assert xp(b, lb.BASE + 8) == 1                  # the stamps
+        assert xp(b, lb.BASE + 0xc) == 0
+        a.close()
+        b.close()
+        check_exit(a)
+        check_exit(b)
+        assert 'link port service' not in a.output + b.output
+        assert 'raised' not in a.output + b.output
         no_extension()
     finally:
         for p in (a, b):

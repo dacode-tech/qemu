@@ -18,7 +18,12 @@
 # commit of IRQ levels after a callback (main thread, reset hold, vCPU
 # with the guest's ISR), the IRQ_OUTPUTS/LINK_PORTS checks, and the BQL
 # hand-off of the link port service from a thread without the BQL (a
-# live and a retired device, a raising callback, _without_bql()).
+# live and a retired device, a raising callback, _without_bql()); and
+# the GPIO inputs (U300, D44): a C device's (PL061) outputs into a
+# Python peripheral's gpio_input on the main and the vCPU thread, the
+# link events it queues stamped with the edge's virtual time, re-entry
+# from its own and another peripheral's IRQ commit, a raising callback,
+# destroy refused while driven, no edge after the retirement.
 #
 # Machine.local() initializes QEMU in its process, once, so every
 # machine scenario runs in a fresh child process that builds one
@@ -1917,6 +1922,314 @@ print(json.dumps(out))
     assert out['waiting'] is True and out['late_joined'] is True
     assert out['late'] == ['ok', 0]
     assert 'link callback() raised ValueError: injected' in out['_stderr']
+
+
+# --- GPIO inputs: a C device's output into Python (U300, D44) -------------
+
+def test_gpio_input_declarations():
+    # GPIO_INPUTS is checked in Python before QEMU; the handle's input
+    # levels are pure Python, set by the extension only
+    class P(pp.Peripheral):
+        def reset(self, kind):
+            pass
+
+    p = P()
+    assert pp._gpio_inputs(p) == 0  # pylint: disable=protected-access
+    for value, exc in ((pp.MAX_GPIO_INPUTS + 1, ValueError),
+                       (-1, ValueError), (1.5, TypeError),
+                       (True, TypeError)):
+        p.GPIO_INPUTS = value
+        assert raises(exc, pp._gpio_inputs, p), value  # pylint: disable=W0212
+    p.GPIO_INPUTS = pp.MAX_GPIO_INPUTS
+    assert pp._gpio_inputs(p) == 64  # pylint: disable=protected-access
+    h = pp.PeripheralHandle('t', 0, (), gpio_inputs=2)
+    assert (h.gpio_inputs, h.input_level(1)) == (2, False)
+    assert raises(ValueError, h.input_level, 2)
+    assert raises(TypeError, h.input_level, True)
+    assert pp.PeripheralHandle('t', 0, ()).gpio_inputs == 0
+    # the default callback does nothing
+    assert P().gpio_input(0, True) is None
+
+
+@machine
+def test_gpio_input_from_c_device():
+    # U300's verify, on one local machine: a C device's GPIO output (a
+    # PL061's) drives a Python peripheral's GPIO input; each edge enters
+    # Python as a callback (gpio_input, BQL and GIL, the thread marked,
+    # wrappers refused) on the thread that drove it: the main thread
+    # (a write to the PL061 from here) and the vCPU (the guest's
+    # writes).  The handle's input levels and the shim's follow; a link
+    # level event the callback queues is stamped by the trampoline's
+    # commit (U217's mechanism), not by the service clock.  Limit: the
+    # test cannot single out the edge's instant: outside run() the
+    # virtual clock is stopped (the stamp equals it, and the service
+    # clock's -1 is not used), and in run() the stamps are only shown
+    # to lie in [start, end], non-decreasing.  That the commit runs
+    # inside the driver's qemu_set_irq() is by construction.
+    # Re-entry: the Tap mirrors input 0 on its own IRQ output, wired
+    # back to its input 2 (re-entered from its own commit), and a Python
+    # IrqRegs' output drives input 3 (a callback reached from another
+    # peripheral's commit).  A raising
+    # gpio_input is recorded and the machine goes on.  Teardown: a
+    # peripheral whose input a C output still drives is not destroyed;
+    # once disconnected it is, and the C output reaches nothing; at
+    # close the retired Tap's unrealize() toggles its looped output and
+    # the edge never reaches gpio_input.
+    out = run_child(CALLBACK_GUARD + r'''
+import threading
+import link_build as lb
+holder = {}
+seen = []
+guard = {}
+
+
+def probe(p, line, level):
+    m = holder['m']
+    seen.append([line, level,
+                 threading.current_thread() is threading.main_thread(),
+                 bool(holder['ext']._in_peripheral_callback()),
+                 p.handle.input_level(line)])
+    if 'memory' not in guard:
+        guard['memory'] = err(lambda: m.memory.read(0, 4))
+    if line == 3 and not level:
+        raise ValueError('injected')
+
+
+class Svc:
+    """The link service as the handle sees it: what it posts is kept."""
+
+    def __init__(self, ext):
+        self.ext = ext
+        self.items = []
+
+    def in_callback(self):
+        return bool(self.ext._in_peripheral_callback())
+
+    def post(self, handle, item):
+        self.items.append(list(item))
+        return True
+
+    def clock(self):
+        return -1
+
+
+class TooMany(lb.Tap):
+    GPIO_INPUTS = MAX_GPIO_INPUTS + 1
+
+
+tap = lb.Tap(probe=probe, mirror=True, loop_on_unrealize=True)
+lonely = lb.Tap()
+src = lb.IrqRegs()
+devs = {}
+
+
+def build(m):
+    holder['m'] = m
+    holder['ext'] = m._ext      # m._ext itself is refused in a callback
+    m.add_cpu(lb.CPU_TYPE, **{'psci-conduit': lb.PSCI_CONDUIT_HVC})
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, lb.GPIO_TOGGLE)
+    before = peripherals(m)
+    out['too_many'] = outcome(m.add_peripheral, TooMany(), name='x')
+    out['unchanged'] = peripherals(m) == before
+    gpio = lb.pl061(m)
+    s = m.add_peripheral(src, name='src', base=lb.BASE)
+    t = devs['tap'] = m.add_peripheral(tap, name='tap', base=lb.TAP_BASE)
+    out['built'] = [m._ext._peripheral_gpio_in_level(t.handle, n)
+                    for n in range(5)]
+    gpio._connect_gpio_out(0, None, t.gpio_in(0))
+    gpio._connect_gpio_out(1, None, t.gpio_in(1))
+    t.irq_out[0].connect(t.gpio_in(2))
+    s.irq_out[0].connect(t.gpio_in(3))
+    # teardown: an input a C output drives keeps its device
+    t2 = m.add_peripheral(lonely, name='lonely', base=lb.TAP_BASE + 0x100)
+    gpio._connect_gpio_out(2, None, t2.gpio_in(0))
+    out['destroy_connected'] = outcome(t2.destroy)
+    gpio._connect_gpio_out(2, None, None)
+    out['destroy'] = outcome(t2.destroy)
+    out['lonely_handle'] = lonely.handle is None
+
+
+m = Machine.local(target, build)
+ext = m._ext
+dev = devs.pop('tap')
+svc = Svc(ext)
+tap.handle._service = svc
+g = lb.PL061_BASE
+
+
+def levels():
+    return [ext._peripheral_gpio_in_level(dev.handle, n) for n in range(4)]
+
+
+# the main thread drives the PL061: out0 rises
+now = ext._virtual_clock_now()
+out['dir'] = write(m, g + 0x400, bytes([7, 0, 0, 0]))
+out['rise'] = write(m, g + 0x3fc, bytes([1, 0, 0, 0]))
+out['main_items'] = [it[:4] + [it[4] == now] for it in svc.items]
+out['main_levels'] = levels()
+out['main_handle'] = [tap.handle.input_level(n) for n in range(4)]
+out['main_irq'] = ext._peripheral_irq_level(dev.handle, 0)
+# the same level again: no edge
+n_seen = len(seen)
+out['again'] = write(m, g + 0x3fc, bytes([1, 0, 0, 0]))
+out['again_seen'] = len(seen) - n_seen
+# the disconnected output 2 of the destroyed Tap reaches nothing
+out['line2'] = [write(m, g + 0x10, bytes([4, 0, 0, 0])),
+                write(m, g + 0x10, bytes([0, 0, 0, 0]))]
+out['lonely_edges'] = lonely.edges
+# a Python peripheral's commit drives input 3; the lowering raises
+out['src_up'] = write(m, lb.BASE, bytes([1, 0, 0, 0]))
+out['src_down'] = write(m, lb.BASE, bytes([0, 0, 0, 0]))
+out['src_levels'] = [levels()[3], tap.handle.input_level(3)]
+out['errors'] = [dev._binding.errors, dev._binding.last_error]
+# out0 falls again before the guest runs
+write(m, g + 0x3fc, bytes([0, 0, 0, 0]))
+out['main_seen'] = list(seen)
+del seen[:]
+svc.items.clear()
+start = ext._virtual_clock_now()
+# the guest: out0 rises, out0 falls and out1 rises, out1 falls
+out['status'] = m.run()
+end = ext._virtual_clock_now()
+out['result'] = m.memory.read(lb.RESULT, 4).hex()
+out['vcpu_seen'] = list(seen)
+out['vcpu_items'] = [it[:4] for it in svc.items]
+stamps = [it[4] for it in svc.items]
+out['stamps'] = [start <= stamps[0], stamps == sorted(stamps),
+                 stamps[-1] <= end, start < end]
+out['vcpu_levels'] = levels()
+out['guard'] = guard
+edges = len(tap.edges)
+m.close()
+out['close'] = [tap.unrealized, tap.after_unrealize, len(tap.edges) - edges,
+                tap.handle is None, dev._binding is None or
+                dev._binding.released]
+print(json.dumps(out))
+''', timeout=120)
+    assert out['too_many'] == 'ValueError' and out['unchanged'] is True
+    assert out['built'] == [False, False, False, False, None]
+    assert out['destroy_connected'] == 'RuntimeError'
+    assert out['destroy'] == 'ok' and out['lonely_handle'] is True
+    assert out['dir'] == 'ok' and out['rise'] == 'ok'
+    # one event, stamped by the commit with the (stopped) virtual clock,
+    # not with the service clock (-1)
+    assert out['main_items'] == [['level', 'lines', 0, True, True]]
+    # input 0 high, mirrored on the IRQ output, which drove input 2
+    assert out['main_levels'] == [True, False, True, False]
+    assert out['main_handle'] == [True, False, True, False]
+    assert out['main_irq'] is True
+    assert out['again'] == 'ok' and out['again_seen'] == 0
+    assert out['line2'] == ['ok', 'ok'] and out['lonely_edges'] == []
+    assert out['src_up'] == 'ok' and out['src_down'] == 'ok'
+    assert out['src_levels'] == [False, False]
+    assert out['errors'][0] == 1
+    assert 'gpio_input: ValueError: injected' in out['errors'][1]
+    assert 'gpio_input() raised ValueError: injected' in out['_stderr']
+    # [line, level, main thread, marked, handle level inside]: input 2
+    # re-entered from the Tap's own commit, input 3 from IrqRegs'
+    assert out['main_seen'] == [
+        [0, True, True, True, True], [2, True, True, True, True],
+        [3, True, True, True, True], [3, False, True, True, False],
+        [0, False, True, True, False], [2, False, True, True, False]]
+    assert out['status'] == 0 and out['result'] == '0ed00d60'
+    assert out['vcpu_seen'] == [
+        [0, True, False, True, True], [2, True, False, True, True],
+        [0, False, False, True, False], [2, False, False, True, False],
+        [1, True, False, True, True], [1, False, False, True, False]]
+    assert out['vcpu_items'] == [['level', 'lines', 0, True],
+                                 ['level', 'lines', 0, False],
+                                 ['level', 'lines', 1, True],
+                                 ['level', 'lines', 1, False]]
+    assert out['stamps'] == [True, True, True, True]
+    assert out['vcpu_levels'] == [False, False, False, False]
+    assert out['guard'] == {'memory': ['RuntimeError', True]}
+    # retired at close: the looped edge of unrealize() reached nothing
+    assert out['close'] == [True, 0, 0, True, True]
+
+
+@machine
+def test_gpio_input_nested_commit():
+    # U300 review: the IRQ commit is re-entrant.  A GPIO edge driven by
+    # a peripheral's commit runs a callback that changes the very line
+    # being committed: a self-wired req/ack (output 0 -> own input 0,
+    # gpio_input lowers output 0) and a cross-peripheral loop (A.out ->
+    # B.in, B.out -> A.in; B follows A, A lowers its request on B's
+    # ack).  The nested commit must not be lost: the Python level, the
+    # shim's committed level and the input levels agree (all low), and
+    # a second request is delivered as a new edge.
+    out = run_child(r'''
+class Loop(Peripheral):
+    REGIONS = (MMIORegion('r', 0x10, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    IRQ_OUTPUTS = 1
+    GPIO_INPUTS = 1
+
+    def __init__(self, ack):
+        self.ack = ack
+        self.edges = []
+
+    def reset(self, kind):
+        self.handle.set_irq(0, False)
+
+    def write(self, region, offset, value, size, attrs):
+        self.handle.set_irq(0, value & 1)
+
+    def gpio_input(self, line, level):
+        self.edges.append(level)
+        if self.ack == 'lower':
+            if level:
+                self.handle.set_irq(0, False)
+        else:
+            self.handle.set_irq(0, level)
+
+
+me = Loop('lower')
+a = Loop('lower')
+b = Loop('follow')
+devs = {}
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    for name, p, base in (('self', me, pb.BASE), ('a', a, pb.BASE + 0x100),
+                          ('b', b, pb.BASE + 0x200)):
+        devs[name] = m.add_peripheral(p, name=name, base=base)
+    s = devs['self']
+    s.irq_out[0].connect(s.gpio_in(0))
+    devs['a'].irq_out[0].connect(devs['b'].gpio_in(0))
+    devs['b'].irq_out[0].connect(devs['a'].gpio_in(0))
+
+
+m = Machine.local(target, build)
+ext = m._ext
+
+
+def state(name, p):
+    h = devs[name].handle
+    return [p.handle.irq(0), ext._peripheral_irq_level(h, 0),
+            ext._peripheral_gpio_in_level(h, 0), list(p.edges)]
+
+
+for rnd in ('first', 'second'):
+    out[rnd] = {
+        'self': [write(m, pb.BASE, bytes([1, 0, 0, 0])),
+                 state('self', me)],
+        'cross': [write(m, pb.BASE + 0x100, bytes([1, 0, 0, 0])),
+                  state('a', a), state('b', b)]}
+out['errors'] = [devs[n]._binding.errors for n in ('self', 'a', 'b')]
+m.close()
+print(json.dumps(out))
+''')
+    low1 = [False, False, False, [True, False]]
+    assert out['first'] == {
+        'self': ['ok', low1],
+        'cross': ['ok', low1, low1]}, out['first']
+    low2 = [False, False, False, [True, False, True, False]]
+    assert out['second'] == {
+        'self': ['ok', low2],
+        'cross': ['ok', low2, low2]}, out['second']
+    assert out['errors'] == [0, 0, 0]
 
 
 # --- Without pytest (the meson suite) --------------------------------------

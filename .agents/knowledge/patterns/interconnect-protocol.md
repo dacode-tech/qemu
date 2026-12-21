@@ -887,6 +887,16 @@ names them):**
   ports. `Device.irq_out[n]` of a Python peripheral are its IRQ outputs.
 - `pyqemu.link.PeerLink.set_level(port, line, level, vtime_ns=None)`:
   an explicit stamp for a queued event (the default stays the clock).
+- U300 (GPIO inputs, D44 follow-up): `Peripheral.GPIO_INPUTS` (int,
+  default 0; the device's unnamed qdev inputs, `Device.gpio_in(n)`),
+  `Peripheral.gpio_input(line, level)` (callback on each edge, default
+  nothing), `PeripheralHandle.input_level(n)` and `.gpio_inputs`,
+  `MAX_GPIO_INPUTS` (64, a pyqemu limit). Forwarding to the link is the
+  existing `handle.set_level(port, line, level)` inside `gpio_input`;
+  no new port kind or descriptor field. Private: `_peripheral_bind(...,
+  gpio_inputs=0, gpio_levels=None)`, `_peripheral_gpio_in_level(dev,
+  n)`; C: `pyqemu_peripheral_bind(..., nirqs, ngpio_in, errp)`,
+  `PyqemuPeripheralOps.gpio_in`, `pyqemu_peripheral_gpio_in_level()`.
 - Private extension entries: `_peripheral_bind(..., irqs=0,
   irq_levels=None, unstamped=None, stamp=None, on_release=None)`,
   `_peripheral_irq_level(dev, n)`,
@@ -897,12 +907,12 @@ names them):**
 
 **Interrupt model (D44 1).** `pyqemu_peripheral_bind()` takes the
 output count; realize calls `sysbus_init_irq()` for each after the MMIO
-regions (`pyqemu/qemu/pyqemu-peripheral.c:505-510`). A callback sets
+regions (`pyqemu/qemu/pyqemu-peripheral.c:557-562`). A callback sets
 pure-Python levels in a list the handle shares with the binding; every
 trampoline but realize (read, write, reset, unrealize, link callback)
 calls `_PeripheralBinding._commit()` after the body
-(`pyqemu/qemu/_qemu.pyx:2730-2770`), which calls
-`pyqemu_peripheral_set_irq()` (`pyqemu/qemu/pyqemu-peripheral.c:599`)
+(`pyqemu/qemu/_qemu.pyx:2762-2819`), which calls
+`pyqemu_peripheral_set_irq()` (`pyqemu/qemu/pyqemu-peripheral.c:655`)
 for each changed line with the GIL released (a connected input may run
 another Python callback) and the BQL held; the shim keeps the committed
 level and calls `qemu_set_irq()` only on a change. The reset hold phase
@@ -919,14 +929,14 @@ handle's `_stamp()`, which queues the recorded events with that time
 the link clock (`_virtual_clock_now`/`_VClock.now`, any thread).
 
 **Port service (D44 3).** `pyqemu.board._PortService`
-(`pyqemu/board.py:3084`) builds the `Port`s of the peripherals recorded
+(`pyqemu/board.py:3097`) builds the `Port`s of the peripherals recorded
 by `add_peripheral` and is created by `_ChildLink`, whose docstring no
 longer calls this "E6 work". A served mmio request and a received
 irq/gpio event run on the link reader thread:
 `_peripheral_link_dispatch` / `_peripheral_link_call`
-(`pyqemu/qemu/_qemu.pyx:3224-3307`) refuse a caller that holds the
+(`pyqemu/qemu/_qemu.pyx:3321-3404`) refuse a caller that holds the
 BQL or is in a callback, release the GIL, take the BQL (hand-declared
-`nogil` `bql_lock`, `:529`), re-check under it that the device is
+`nogil` `bql_lock`, `:537`), re-check under it that the device is
 still realized and bound (`PYQEMU_PERIPHERAL_READY`) and QEMU not
 cleaned up, then dispatch to the region (`pyqemu_peripheral_dispatch`,
 the path of a guest access: `valid` checks, the shim's bounds check,
@@ -950,7 +960,7 @@ attaches the handles before it starts the thread (an early callback's
 operations wait in the queue); if the thread cannot start, the handles
 are detached and `_ChildLink.start()` runs `finish()` before
 re-raising. `_ChildLink.finish()`
-(`pyqemu/board.py:3482`) stops the service (handles detached, new work
+(`pyqemu/board.py:3564`) stops the service (handles detached, new work
 refused), then ends the session and joins the reader and service
 threads inside `_without_bql()`, because a link thread may be waiting
 for the BQL in a hand-off; it is exception-safe (session closed, hook
@@ -997,8 +1007,9 @@ locks on a live and a retired device, a raising link callback,
 `_without_bql()` joining a thread that waits for the BQL).
 
 **Not done (D44 follow-ups and limits):** Python peripheral GPIO
-inputs (`qemu:U300`); applying a received event's `vtime_ns` (it is
-passed to `link_event` and counted for lateness only; `qemu:U301`);
+inputs were added by `qemu:U300` (record below); applying a received
+event's `vtime_ns` (it is passed to `link_event` and counted for
+lateness only; `qemu:U301`);
 re-sending line levels on DOWN, RESET or attach (`qemu:U302`; a line
 raised before the sink attached, or left high at a DOWN, stays as it
 was); `mem` and stream ports. The machine IR lowering
@@ -1010,6 +1021,41 @@ each link event or served access takes the BQL and gives up and retakes
 the GIL on the link thread, a Python thread with its own thread state (not
 measured). The ports are bound at the handshake: a
 peripheral added later has none.
+
+## U300 record (GPIO inputs: a C device's output to the link)
+
+U300 (2026-12-22, branch `qemu/u300`, staged) adds GPIO inputs to the
+Python peripheral under D44; the public spelling is in the U217 record
+above and the mechanics in python-peripheral-api.md (U300 notes). No
+wire or schema change (`link.proto` untouched), no new dependency, no
+QEMU core change, and the callback rules are unchanged: a C device's
+`qemu_set_irq()` reaches the shim's qdev input handler, which calls
+`gpio_input(line, level)` on an edge as a peripheral callback (BQL,
+then GIL; thread marked; no QEMU call; exceptions recorded). A level
+event the callback queues with `handle.set_level` is stamped by the
+trampoline's commit, which runs inside the driver's `qemu_set_irq()`
+right after the callback, so the `vtime_ns` on the wire is the virtual
+time of the edge (section 6), and it is queued without blocking for
+the child's service thread. This is the "QEMU IRQ outputs to third
+parties" path without G1: a C output reaches the link only through a
+Python peripheral that forwards it; G1 stays deferred (D21, D44).
+Teardown: `Device.destroy` refuses a peripheral whose input a
+connected output still references; after the retirement at
+`Machine.close` an edge reaches no Python, so no event is queued.
+Tests: `tests/pyqemu/test_link_port.py` `test_c_gpio_output_to_link`
+(child A: guest -> PL061 -> `Tap.gpio_input` -> `tap.lines`; child B:
+`Sink.link_event` sees the four edges in order with non-zero,
+non-decreasing stamps) and `tests/pyqemu/test_peripheral.py`
+`test_gpio_input_from_c_device` (exact stamp on a stopped machine,
+vCPU edges, re-entry, guard, teardown). Not done: named input lists,
+machine-IR `irq_in` on `python` nodes (D45 deferred it until U300; not
+part of U300's verify: follow-up `qemu:U310`), a bound on the
+recursion of an inverting GPIO input self-loop (`qemu:U309`), U301,
+U302. Review round: the IRQ commit is re-entrant (a GPIO edge driven
+by a commit can run a callback that changes the line being committed);
+`_PeripheralBinding._commit()` records the level it hands to the shim
+before the call, so a nested commit is never overwritten
+(`test_gpio_input_nested_commit`: self-wired and A->B->A loops).
 
 ## U250 record (lockstep on the G3 endpoint)
 
@@ -1036,10 +1082,9 @@ CLAIM's first WAITING (sent by the reader thread without a flush).
 
 - Not implemented: the pipe/stdio transport (deferred by the user
   2026-12-18); the conformance suite and fault-injection transport
-  (U40); `mem` and stream ports of a Python peripheral, its GPIO
-  inputs, the application of a received event's `vtime_ns` and the
-  line-level resync on DOWN/RESET/attach (D44 follow-ups; the U217
-  record).
+  (U40); `mem` and stream ports of a Python peripheral, the
+  application of a received event's `vtime_ns` and the line-level
+  resync on DOWN/RESET/attach (D44 follow-ups; the U217 record).
   The advisory CLOCK sender of performance mode is implemented by U46
   (`PeerLink._ping`: one CLOCK per heartbeat PING from every peer
   without a vclock; synchronization-design.md section 14).

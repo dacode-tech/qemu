@@ -17,6 +17,12 @@
 # - Build callables for Machine.spawn ("link_build:initiator",
 #   "target", "writer"): one
 #   Cortex-A15, RAM at 0 with the program, the peripheral at BASE.
+# - Tap and Sink (U300, D44): Tap has GPIO inputs that a C device's
+#   outputs (a PL061's) drive; it forwards inputs 0 and 1 as level
+#   events on its "lines" gpio link port (stamped with the virtual time
+#   of the edge).  Sink receives them on its own "lines" port.  The
+#   build callables "gpio_source" (child A: the GPIO_TOGGLE_SPIN guest
+#   toggles the PL061's outputs) and "gpio_sink" (child B).
 #
 # It imports pyqemu.board (pure Python) and never an extension itself.
 # The A32 programs were assembled with llvm-mc -triple=armv7a
@@ -99,6 +105,26 @@ WRITER = struct.pack(
     0xe5901014, 0xe2811001, 0xe5801014, 0xe3a01002,     # 0x10 loop
     0xe5801018, 0xe5901004, 0xe3110002, 0x0afffffc,     # 0x24 w
     0xeafffff6)
+
+# U300: r0 = PL061_BASE; GPIODIR = 3; DATA (offset 0x3fc, every bit
+# enabled) = 1 (out0 rises), = 2 (out0 falls, out1 rises), = 0 (out1
+# falls); store MAGIC at RESULT, then PSCI SYSTEM_OFF ("hvc #0").
+# GPIO_TOGGLE_SPIN spins after the store instead.  Listing:
+#   movw r0, #0; movt r0, #0x4001; mov r1, #3; str r1, [r0, #0x400]
+#   mov r1, #1; str r1, [r0, #0x3fc]; mov r1, #2; str r1, [r0, #0x3fc]
+#   mov r1, #0; str r1, [r0, #0x3fc]
+#   movw r2, #0x8000; movw r1, #0xd00e; movt r1, #0x600d; str r1, [r2]
+#   mov r0, #8; movt r0, #0x8400; hvc #0; b .
+PL061_BASE = 0x4001_0000
+TAP_BASE = 0x4000_2000
+_GPIO_TOGGLE_BODY = (
+    0xe3000000, 0xe3440001, 0xe3a01003, 0xe5801400,     # 0x00
+    0xe3a01001, 0xe58013fc, 0xe3a01002, 0xe58013fc,     # 0x10
+    0xe3a01000, 0xe58013fc, 0xe3082000, 0xe30d100e,     # 0x20
+    0xe346100d, 0xe5821000)                             # 0x30
+GPIO_TOGGLE = struct.pack('<18I', *_GPIO_TOGGLE_BODY,
+                          0xe3a00008, 0xe3480400, 0xe1400070, 0xeafffffe)
+GPIO_TOGGLE_SPIN = struct.pack('<15I', *_GPIO_TOGGLE_BODY, 0xeafffffe)
 
 _REGS = (MMIORegion('regs', 0x100, valid=AccessSize(4, 4),
                     impl=AccessSize(4, 4)),)
@@ -292,3 +318,131 @@ def writer(m):
     m.add_ram('sram', 0, 0x1_0000)
     m.memory.write(0, WRITER)
     m.add_peripheral(Bridge('initiator'), name='br', base=BASE)
+
+
+class Tap(Peripheral):
+    """
+    U300: GPIO_INPUTS 4, IRQ_OUTPUTS 1, the "lines" gpio link port (out,
+    2 lines).  Inputs 0 and 1 are forwarded on "lines" (set_level in
+    gpio_input: stamped with the virtual time of the edge); with mirror,
+    input 0 is also mirrored on IRQ output 0 (committed when gpio_input
+    returns).  edges records every (line, level) gpio_input saw;
+    after_unrealize counts those that came after unrealize() (none
+    must).  With loop_on_unrealize, unrealize() toggles IRQ output 0
+    (wired back to an input by the test, an edge during the
+    retirement).  The probe, if set, runs inside gpio_input.  Registers
+    (32-bit): 0x0 EDGES (R), 0x4 LEVELS (R: the input levels, bit n).
+    """
+
+    REGIONS = (MMIORegion('tap', 0x10, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    GPIO_INPUTS = 4
+    IRQ_OUTPUTS = 1
+    LINK_PORTS = (LinkPort('lines', 'gpio', 'out', 2),)
+
+    def __init__(self, probe=None, mirror=False, loop_on_unrealize=False):
+        self.probe = probe
+        self.mirror = mirror
+        self.loop_on_unrealize = loop_on_unrealize
+        self.edges = []
+        self.unrealized = False
+        self.after_unrealize = 0
+
+    def reset(self, kind):
+        self.handle.set_irq(0, False)
+
+    def unrealize(self):
+        self.unrealized = True
+        if self.loop_on_unrealize:
+            self.handle.set_irq(0, not self.handle.irq(0))
+
+    def read(self, region, offset, size, attrs):
+        if offset == 0x0:
+            return len(self.edges)
+        if offset == 0x4:
+            return sum(int(self.handle.input_level(n)) << n
+                       for n in range(self.GPIO_INPUTS))
+        raise PeripheralDecodeError(f'no register at {offset:#x}')
+
+    def gpio_input(self, line, level):
+        self.edges.append((line, level))
+        if self.unrealized:
+            self.after_unrealize += 1
+        if self.probe is not None:
+            self.probe(self, line, level)
+        if line < 2:
+            self.handle.set_level('lines', line, level)
+        if line == 0 and self.mirror:
+            self.handle.set_irq(0, level)
+
+
+class Sink(Peripheral):
+    """
+    U300: receives the "lines" gpio link port (in, 2 lines).  Registers
+    (32-bit): 0x0 EVENTS (R), 0x4 LOG (R: event i as bits 2i (line)
+    and 2i+1 (level), the first 16), 0x8 VTIME (R: 1 if every event
+    carried a non-zero virtual time, none earlier than the one before),
+    0xc LEVELS (R: the last level of each line, bit n).
+    """
+
+    REGIONS = (MMIORegion('sink', 0x10, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    LINK_PORTS = (LinkPort('lines', 'gpio', 'in', 2),)
+
+    def __init__(self):
+        self.events = []
+
+    def reset(self, kind):
+        pass
+
+    def read(self, region, offset, size, attrs):
+        if offset == 0x0:
+            return len(self.events)
+        if offset == 0x4:
+            return sum((line | int(level) << 1) << (2 * i)
+                       for i, (line, level, _) in
+                       enumerate(self.events[:16]))
+        if offset == 0x8:
+            stamps = [v for _, _, v in self.events]
+            return int(all(stamps) and stamps == sorted(stamps))
+        if offset == 0xc:
+            levels = {}
+            for line, level, _ in self.events:
+                levels[line] = level
+            return sum(int(v) << n for n, v in levels.items())
+        raise PeripheralDecodeError(f'no register at {offset:#x}')
+
+    def link_event(self, port, line, level, vtime_ns):
+        self.events.append((line, level, vtime_ns))
+
+
+def pl061(m):
+    """A PL061 at PL061_BASE without pull-ups: its outputs are driven by
+    the guest only (no edge at reset)."""
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.board import Device
+    gpio = Device('pl061', pullups=0)
+    m.attach(gpio, name='gpio')
+    gpio.mmio[0].map(PL061_BASE)
+    return gpio
+
+
+def gpio_source(m):
+    """Child A of U300: the GPIO_TOGGLE_SPIN guest, a PL061 whose outputs
+    0 and 1 drive the GPIO inputs 0 and 1 of a Tap "tap"."""
+    _cpu(m)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, GPIO_TOGGLE_SPIN)
+    gpio = pl061(m)
+    tap = m.add_peripheral(Tap(), name='tap', base=TAP_BASE)
+    for n in (0, 1):
+        # pylint: disable-next=protected-access
+        gpio._connect_gpio_out(n, None, tap.gpio_in(n))
+
+
+def gpio_sink(m):
+    """Child B of U300: the idle TARGET guest and a Sink "sink"."""
+    _cpu(m)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, TARGET)
+    m.add_peripheral(Sink(), name='sink', base=BASE)

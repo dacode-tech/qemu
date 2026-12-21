@@ -138,7 +138,10 @@ _peripheral_link_call(), the second amendment of the rules above: they
 run on a link thread that holds neither lock and take the BQL
 themselves, with the GIL released while they wait for it; and
 _without_bql() runs a function on the machine's thread with the BQL
-released, so that thread can join the link threads.
+released, so that thread can join the link threads.  U300: a
+peripheral may have GPIO inputs, whose edges call its gpio_input()
+through a trampoline under the BQL, then commit as the others
+(_peripheral_gpio_in_level() reads the shim's level).
 The generic SVD-backed register block (U257): _regblock_configure()
 gives an unrealized pyqemu-regblock device (pyqemu-regblock.c) its
 construction-time descriptor (pyqemu.regblock); guest accesses then run
@@ -289,6 +292,8 @@ cdef extern from "pyqemu-peripheral.h":
         void (*reset)(void *opaque, unsigned kind) noexcept
         void (*unrealize)(void *opaque) noexcept
         void (*release)(void *opaque) noexcept
+        # U300: an edge on a GPIO input, BQL held
+        void (*gpio_in)(void *opaque, unsigned n, c_bool level) noexcept
     ctypedef struct PyqemuRegionSpec:
         const char *name
         uint64_t size
@@ -306,15 +311,18 @@ cdef extern from "pyqemu-peripheral.h":
         PYQEMU_PERIPHERAL_RELEASED
     enum:
         PYQEMU_PERIPHERAL_MAX_IRQS
+        PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS
     c_bool pyqemu_peripheral_bind(qdev.DeviceState *dev,
                                   const PyqemuPeripheralOps *ops,
                                   void *opaque,
                                   const PyqemuRegionSpec *specs, unsigned n,
-                                  unsigned nirqs, Error **errp)
+                                  unsigned nirqs, unsigned ngpio_in,
+                                  Error **errp)
     # U217 (D44): the deferred IRQ commit; no GIL while it runs
     c_bool pyqemu_peripheral_set_irq(qdev.DeviceState *dev, unsigned n,
                                      c_bool level) nogil
     int pyqemu_peripheral_irq_level(qdev.DeviceState *dev, unsigned n)
+    int pyqemu_peripheral_gpio_in_level(qdev.DeviceState *dev, unsigned n)
     c_bool pyqemu_peripheral_unbind(qdev.DeviceState *dev, Error **errp)
     unsigned pyqemu_peripheral_close_all()
     int pyqemu_peripheral_flags(qdev.DeviceState *dev) nogil
@@ -466,8 +474,8 @@ cdef extern from "Python.h":
 # if there is one.
 #
 # pyqemu_pp_depth is the number of Python peripheral callbacks
-# (realize, reset, read, write, unrealize, and U217's link_event and
-# link done callbacks) running on this thread: the
+# (realize, reset, read, write, unrealize, U217's link_event and link
+# done callbacks, and U300's gpio_input) running on this thread: the
 # wrapper-level in_callback flag of python-peripheral-api.md section 5,
 # read by pyqemu.board before every call it makes (U29).  Thread-local,
 # so a callback on a vCPU thread never marks another thread, and per
@@ -2626,6 +2634,13 @@ cdef class _PeripheralBinding:
     realize the trampoline commits the lines that changed (_commit()),
     and stamps the link events the callback recorded with the virtual
     time it reads itself.
+
+    GPIO inputs (U300, D44): .ngpio_in lines that the shim registers
+    with qdev_init_gpio_in(); an edge driven by a C device (or another
+    peripheral's IRQ commit) records the level in the pure-Python list
+    it shares with the handle and calls the peripheral's
+    gpio_input(line, level) as a callback, then commits as above, so a
+    link event it records is stamped with the virtual time of the edge.
     """
     cdef object _impl
     cdef object _access_error
@@ -2641,6 +2656,9 @@ cdef class _PeripheralBinding:
     cdef readonly unsigned nirqs
     cdef object _levels
     cdef list _committed
+    cdef readonly unsigned ngpio_in
+    # the handle's GPIO input levels, items set by _gpio() only
+    cdef object _inputs
     # the handle's events recorded inside callbacks, and its stamp(vtime)
     cdef object _unstamped
     cdef object _stamp
@@ -2707,6 +2725,20 @@ cdef class _PeripheralBinding:
         except BaseException as e:
             self._lifecycle_failed(e, 'unrealize', NULL)
 
+    cdef void _gpio(self, unsigned n, c_bool level) noexcept:
+        """
+        U300: GPIO input n changed to level (the shim filtered repeats):
+        record it, then gpio_input(n, level); an exception is recorded
+        like a reset's, and the edge stays recorded.
+        """
+        try:
+            if self._impl is None or self._inputs is None:
+                return
+            self._inputs[n] = bool(level)
+            self._impl.gpio_input(n, bool(level))
+        except BaseException as e:
+            self._lifecycle_failed(e, 'gpio_input', NULL)
+
     cdef void _lifecycle_failed(self, object exc, str where,
                                 Error **errp) noexcept:
         """
@@ -2740,10 +2772,24 @@ cdef class _PeripheralBinding:
         itself); the Python list is read before.  A level that the shim
         refused (outputs not registered yet) is committed again after
         the next callback.  A failure is a recorded error.
+
+        Re-entrant (U300 review): qemu_set_irq() may reach a GPIO input
+        of this or another Python peripheral, whose callback may change
+        this binding's levels (a self-wired or an A->B->A req/ack loop)
+        and whose own _commit() of this binding then runs nested, inside
+        the pyqemu_peripheral_set_irq() below.  So _committed[i] is the
+        level handed to the shim *before* the call: the nested commit
+        compares against it and commits a newer level itself, and the
+        outer one never writes a stale value back after the call.  The
+        shim records the level before it calls qemu_set_irq(), so its
+        own record nests the same way.  Only a refusal (outputs not
+        registered; nothing can nest then) restores the previous value.
+        A release reached meanwhile (_dev cleared) ends the loop.
         """
         cdef qdev.DeviceState *d = self._dev
         cdef unsigned i
         cdef c_bool level
+        cdef c_bool old
         cdef c_bool ok
         cdef int64_t vtime
         if d == NULL:
@@ -2758,13 +2804,17 @@ cdef class _PeripheralBinding:
             return
         try:
             for i in range(self.nirqs):
+                if self._dev == NULL:
+                    return
                 level = bool(self._levels[i])
-                if level == self._committed[i]:
+                old = self._committed[i]
+                if level == old:
                     continue
+                self._committed[i] = level
                 with nogil:
                     ok = pyqemu_peripheral_set_irq(d, i, level)
-                if ok:
-                    self._committed[i] = level
+                if not ok and self._committed[i] == level:
+                    self._committed[i] = old
         except BaseException as e:
             self._lifecycle_failed(e, 'irq commit', NULL)
 
@@ -2875,6 +2925,23 @@ cdef void _pp_unrealize_cb(void *opaque) noexcept with gil:
     (<_PeripheralBinding>opaque)._commit()
 
 
+cdef void _pp_gpio_in_cb(void *opaque, unsigned n,
+                         c_bool level) noexcept with gil:
+    # U300: reached from the qemu_set_irq() of the input's driver: a C
+    # device (a vCPU or the main loop, without the GIL; or the main
+    # thread inside a QEMU call that kept it: "with gil" re-enters), or
+    # the commit of another peripheral, which released the GIL for it.
+    # The depth makes this a callback on this thread (the guard), and
+    # the commit after it runs outside the depth, as the others do.
+    cdef _PeripheralBinding b = <_PeripheralBinding>opaque
+    if not main_loop.bql_locked() or b.released:
+        return
+    pyqemu_pp_enter()
+    b._gpio(n, level)
+    pyqemu_pp_leave()
+    b._commit()
+
+
 cdef void _pp_release_cb(void *opaque) noexcept nogil:
     """
     Drop the device's reference to the binding, and its peripheral.  On
@@ -2906,6 +2973,7 @@ cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
     b._reset_type = None
     b._dev = NULL
     b._levels = None
+    b._inputs = None
     b._unstamped = None
     b._stamp = None
     b._on_release = None
@@ -2923,6 +2991,7 @@ _pp_ops.realize = _pp_realize_cb
 _pp_ops.reset = _pp_reset_cb
 _pp_ops.unrealize = _pp_unrealize_cb
 _pp_ops.release = _pp_release_cb
+_pp_ops.gpio_in = _pp_gpio_in_cb
 
 # enum device_endian (system/memory.h); the legacy native value is refused
 _ENDIANNESS = {1: 'big', 2: 'little'}
@@ -2931,7 +3000,8 @@ _ENDIANNESS = {1: 'big', 2: 'little'}
 def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
                      attrs, reset_type=None, unsigned int irqs=0,
                      list irq_levels=None, list unstamped=None, stamp=None,
-                     on_release=None):
+                     on_release=None, unsigned int gpio_inputs=0,
+                     list gpio_levels=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -2954,7 +3024,11 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     inside callbacks: when it is not empty after a callback, stamp(vtime)
     is called with the virtual time read under the BQL.  on_release()
     runs once when the device drops the binding (the handle clears the
-    instance's handle there).
+    instance's handle there).  gpio_inputs is the number of GPIO inputs
+    (U300; at most PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS), registered by the
+    realize as the unnamed qdev inputs 0..gpio_inputs-1; an edge on one
+    sets gpio_levels[n] (a list of gpio_inputs levels, never replaced)
+    and calls impl.gpio_input(n, level) as a callback.
     TypeError, ValueError or OverflowError for a bad argument; QEMUError
     if the shim refuses.
     """
@@ -2982,6 +3056,15 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     if irqs > PYQEMU_PERIPHERAL_MAX_IRQS:
         raise ValueError(f'{irqs} IRQ outputs; at most '
                          f'{PYQEMU_PERIPHERAL_MAX_IRQS}')
+    if gpio_inputs > PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS:
+        raise ValueError(f'{gpio_inputs} GPIO inputs; at most '
+                         f'{PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS}')
+    if gpio_levels is None:
+        gpio_levels = [False] * gpio_inputs
+    if len(gpio_levels) != gpio_inputs:
+        raise ValueError('gpio_levels must have one level per GPIO input')
+    if gpio_inputs and not callable(getattr(impl, 'gpio_input', None)):
+        raise TypeError('a peripheral with GPIO inputs needs gpio_input()')
     if irq_levels is None:
         irq_levels = [False] * irqs
     if len(irq_levels) != irqs:
@@ -3037,13 +3120,15 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding.nirqs = irqs
         binding._levels = irq_levels
         binding._committed = [False] * irqs
+        binding.ngpio_in = gpio_inputs
+        binding._inputs = gpio_levels
         binding._unstamped = unstamped
         binding._stamp = stamp
         binding._on_release = on_release
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)
         if not pyqemu_peripheral_bind(d, &_pp_ops, <void *>binding, cspecs,
-                                      n, irqs, &err):
+                                      n, irqs, gpio_inputs, &err):
             binding._dev = NULL
             Py_DECREF(binding)
             _raise_error(err)
@@ -3182,6 +3267,18 @@ def _peripheral_irq_level(ObjectHandle dev not None, unsigned int n):
     """
     _check_bql('_peripheral_irq_level()')
     cdef int level = pyqemu_peripheral_irq_level(_get_device(dev), n)
+    return None if level < 0 else bool(level)
+
+
+def _peripheral_gpio_in_level(ObjectHandle dev not None, unsigned int n):
+    """
+    The level GPIO input n of the pyqemu-peripheral dev was last driven
+    to, as the shim saw it (U300): True/False, or None before its
+    realize registered the inputs or for an input it does not have.
+    Needs the BQL.
+    """
+    _check_bql('_peripheral_gpio_in_level()')
+    cdef int level = pyqemu_peripheral_gpio_in_level(_get_device(dev), n)
     return None if level < 0 else bool(level)
 
 
@@ -3742,7 +3839,8 @@ def _regblock_close_all():
 def _in_peripheral_callback():
     """
     Whether a Python peripheral callback (realize, reset, read, write,
-    unrealize, or a link_event/done callback of U217) runs on this
+    unrealize, a link_event/done callback of U217, or a gpio_input of
+    U300) runs on this
     thread: pyqemu.board then refuses every wrapper call with
     RuntimeError before it reaches C (U29), and a PeripheralHandle
     records a link event for the trampoline to stamp instead of reading

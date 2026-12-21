@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-pyqemu.peripheral: the Python side of a Python peripheral (U27, U28).
+pyqemu.peripheral: the Python side of a Python peripheral (U27, U28,
+U217, U300).
 
 The descriptors and error classes of a peripheral implemented in Python
 and hosted by the fork's generic ``pyqemu-peripheral`` sysbus device
@@ -95,6 +96,23 @@ IRQ outputs and link ports (U217, D44, amending U230 option B):
   I/O.  The queue holds at most `PORT_QUEUE_MAX` operations; past that,
   and without a link (a local machine, or a spawn without ``link=``),
   operations are dropped and counted (``handle.stats``).
+- ``GPIO_INPUTS = n`` (U300, D44) gives the device n unnamed qdev GPIO
+  inputs (``Device.gpio_in(0..n-1)``, at most `MAX_GPIO_INPUTS`), all
+  low at first, which a C device's IRQ/GPIO output (or another
+  peripheral's ``irq_out``) is connected to.  Each change of an input's
+  level (an edge: a repeated level is dropped) calls
+  ``gpio_input(line, level)`` as a callback, under the BQL, inside the
+  driver's ``qemu_set_irq()``; ``self.handle.input_level(line)`` is the
+  level last seen.  A level event the callback queues with
+  ``self.handle.set_level`` is stamped with the virtual time of the edge
+  (the commit after the callback reads it), so forwarding an input to
+  an ``out`` gpio/irq link port is ``self.handle.set_level(port, line,
+  level)`` in ``gpio_input``.  The IRQ levels it sets are committed when
+  it returns, as for any callback; a peripheral's own output connected
+  to its own input re-enters it from that commit (a model that inverts
+  such a loop never settles, like a combinational loop).  Before the
+  realize and once the device was retired (destroyed, the machine
+  closing) no edge reaches the instance.
 
 The handle (``self.handle``, a `PeripheralHandle`) is bound by
 ``Machine.add_peripheral`` and cleared when the device releases its
@@ -112,6 +130,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 __all__ = ('MEMTX_OK', 'MEMTX_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ACCESS_ERROR', 'MAX_REGIONS', 'MAX_IRQ_OUTPUTS',
+           'MAX_GPIO_INPUTS',
            'MAX_LINK_PORTS', 'PORT_QUEUE_MAX', 'AccessSize', 'Attrs',
            'Endian', 'LinkPort', 'MMIORegion', 'Peripheral',
            'PeripheralAccessDenied', 'PeripheralAccessError',
@@ -127,6 +146,8 @@ MEMTX_ACCESS_ERROR = 1 << 2
 MAX_REGIONS = 32
 # PYQEMU_PERIPHERAL_MAX_IRQS (pyqemu-peripheral.h): a pyqemu limit
 MAX_IRQ_OUTPUTS = 64
+# PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS (pyqemu-peripheral.h): a pyqemu limit
+MAX_GPIO_INPUTS = 64
 # the link ports of one peripheral (a pyqemu limit)
 MAX_LINK_PORTS = 64
 # the operations a child's link port service queues (a pyqemu limit)
@@ -389,6 +410,8 @@ class PeripheralHandle:
 
     - `set_irq`/`irq`: the pure-Python level of an IRQ output, committed
       to QEMU after the next callback of the device returns.
+    - `input_level`: the level last seen on a GPIO input (U300), set by
+      the extension before ``gpio_input`` is called.
     - `set_level`: queue a level event on an ``irq``/``gpio`` link port
       that sends (``out``/``inout``).  Called inside a callback it only
       records the event: when the callback returns, the extension reads
@@ -417,11 +440,12 @@ class PeripheralHandle:
     """
 
     def __init__(self, name: Optional[str], irqs: int,
-                 ports: tuple):
+                 ports: tuple, gpio_inputs: int = 0):
         self.name = name
         # the lists the extension's binding shares: items set or
         # appended and cleared, never replaced
         self._levels: List[bool] = [False] * irqs
+        self._inputs: List[bool] = [False] * gpio_inputs
         self._unstamped: List[tuple] = []
         self._ports: Dict[str, LinkPort] = {p.name: p for p in ports}
         self._service: Any = None
@@ -437,6 +461,18 @@ class PeripheralHandle:
     def irq_outputs(self) -> int:
         """The number of IRQ outputs."""
         return len(self._levels)
+
+    @property
+    def gpio_inputs(self) -> int:
+        """The number of GPIO inputs."""
+        return len(self._inputs)
+
+    def input_level(self, n: int) -> bool:
+        """The level last seen on GPIO input n (False before any edge)."""
+        _check_int('the GPIO input', n)
+        if not 0 <= n < len(self._inputs):
+            raise ValueError(f'GPIO input {n} of {len(self._inputs)}')
+        return self._inputs[n]
 
     @property
     def link_ports(self) -> tuple:
@@ -544,16 +580,19 @@ class Peripheral:
     """
     The base class of a Python peripheral; see the module docstring.
     A subclass sets ``REGIONS`` (at most `MAX_REGIONS`), optionally
-    ``IRQ_OUTPUTS`` (at most `MAX_IRQ_OUTPUTS`) and ``LINK_PORTS`` (at
-    most `MAX_LINK_PORTS` `LinkPort` descriptors), and overrides
-    ``reset`` and the accessors it implements: the default ``read`` and
-    ``write`` raise `PeripheralDecodeError`; the default ``realize``,
-    ``unrealize`` and ``link_event`` do nothing.  ``handle`` is the
-    `PeripheralHandle` once ``Machine.add_peripheral`` bound it.
+    ``IRQ_OUTPUTS`` (at most `MAX_IRQ_OUTPUTS`), ``GPIO_INPUTS`` (at
+    most `MAX_GPIO_INPUTS`) and ``LINK_PORTS`` (at most
+    `MAX_LINK_PORTS` `LinkPort` descriptors), and overrides ``reset``
+    and the accessors it implements: the default ``read`` and ``write``
+    raise `PeripheralDecodeError`; the default ``realize``,
+    ``unrealize``, ``link_event`` and ``gpio_input`` do nothing.
+    ``handle`` is the `PeripheralHandle` once ``Machine.add_peripheral``
+    bound it.
     """
 
     REGIONS: tuple = ()
     IRQ_OUTPUTS: int = 0
+    GPIO_INPUTS: int = 0
     LINK_PORTS: tuple = ()
     handle: Optional[PeripheralHandle] = None
 
@@ -586,6 +625,15 @@ class Peripheral:
         (its name in LINK_PORTS), stamped with the sender's virtual time
         (0: unclocked).  A callback: BQL and GIL held, no QEMU call, the
         IRQ levels it sets are committed when it returns.
+        """
+
+    def gpio_input(self, line: int, level: bool) -> None:
+        """
+        GPIO input line changed to level (U300): a callback, run inside
+        the qemu_set_irq() of the input's driver (BQL and GIL held, no
+        QEMU call); the link events it queues are stamped with the
+        virtual time of the edge, the IRQ levels it sets are committed
+        when it returns.  An exception is written to stderr and dropped.
         """
 
 
@@ -623,6 +671,16 @@ def _irq_outputs(obj: Any) -> int:
     if not 0 <= n <= MAX_IRQ_OUTPUTS:
         raise ValueError(f'{type(obj).__name__}: {n} IRQ outputs; at most '
                          f'{MAX_IRQ_OUTPUTS}')
+    return n
+
+
+def _gpio_inputs(obj: Any) -> int:
+    """obj's checked GPIO_INPUTS: TypeError, ValueError."""
+    n = obj.GPIO_INPUTS
+    _check_int(f'{type(obj).__name__}.GPIO_INPUTS', n)
+    if not 0 <= n <= MAX_GPIO_INPUTS:
+        raise ValueError(f'{type(obj).__name__}: {n} GPIO inputs; at most '
+                         f'{MAX_GPIO_INPUTS}')
     return n
 
 
