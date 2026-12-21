@@ -7,9 +7,11 @@ subject to heavy validation (`qemu:U221`), with findings `U224`-`U233`
 folded into section 10; `qemu:U27` (MemoryRegion bridge), `U28`
 (realize/reset/unrealize), `U29` (error and GIL boundary) and `U30`
 (example, tests and callback-cost baseline) are implemented (section 10
-implementation notes); `U230` (IRQ path) is resolved by the user's
-2026-12-18 option B decision (Python peripherals have no `irq_out` or
-IRQ path in v0); `U225` (`accepts`) remains open.
+implementation notes); `U230` (IRQ path) was resolved by the user's
+2026-12-18 option B decision (no `irq_out` in v0), which D44 (signed
+2026-12-21) supersedes: `qemu:U217` adds IRQ outputs with a deferred
+commit and the G3 link ports (`LINK_PORTS`, section 10 U217 notes);
+`U225` (`accepts`) remains open.
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -34,9 +36,10 @@ section 10 records the 2026-12-17 Q1-Q7 resolutions and the heavy
 validation findings `U224`-`U233`, which are folded into the body.
 The U27 MMIO bridge, the U28 lifecycle, the U29 error/GIL boundary and
 the U30 example, tests and callback-cost baseline are implemented
-(section 10 implementation notes); `U230`'s IRQ path is resolved by the
-user's 2026-12-18 option B decision (no Python peripheral `irq_out` or
-IRQ path in v0); the remaining piece (`U225` `accepts`) stays open.
+(section 10 implementation notes); `U230`'s IRQ path, resolved by the
+user's 2026-12-18 option B decision, is superseded by D44 (U217: IRQ
+outputs with a deferred commit, link ports); the remaining piece
+(`U225` `accepts`) stays open.
 
 ## 1. Decision baseline and relation to the high-level API
 
@@ -131,9 +134,9 @@ IRQ path in v0); the remaining piece (`U225` `accepts`) stays open.
 - `TYPE_SYS_BUS_DEVICE` is the base because it gives `sysbus_init_mmio`
   (`include/hw/core/sysbus.h:71-86`), the existing U18
   `Device.mmio[n].map()`/`gpio_in` wiring
-  (`pyqemu/board.py:617-871`; `irq_out` remains for existing C
-  qdev/sysbus devices, while a Python peripheral cannot expose `irq_out`
-  in v0, U230 option B), and reset traversal: the machine
+  (`pyqemu/board.py:617-871`; a Python peripheral's `irq_out` are its
+  `IRQ_OUTPUTS` since U217/D44, which superseded U230 option B), and
+  reset traversal: the machine
   registers the default sysbus as resettable
   (`hw/core/machine.c:1755-1766`), so devices on the sysbus tree are
   reset with the machine.
@@ -168,10 +171,11 @@ IRQ path in v0); the remaining piece (`U225` `accepts`) stays open.
   `.peripheral` view of the Python instance) so `.handle`, `.path`,
   `.props`, `.mmio`, `.gpio_in`, `.clock_in`, `.clock_out`, `.reset` and
   `.destroy` keep their U18 semantics and lifetime
-  (`high-level-api.md:144-183`). A Python peripheral exposes no IRQ
-  outputs in v0: `pyqemu-peripheral` does not call `sysbus_init_irq`,
-  there is no Python IRQ-set helper, and `.irq_out` remains a C
-  qdev/sysbus device facility only (U230 option B). `PyPeripheral(MyClass)`
+  (`high-level-api.md:144-183`). U230 option B (no IRQ outputs in v0)
+  is superseded by D44: since U217 a peripheral declares
+  `IRQ_OUTPUTS`, `pyqemu-peripheral` calls `sysbus_init_irq` for them in
+  realize, and they are `.irq_out[n]` (section 10, U217 notes).
+  `PyPeripheral(MyClass)`
   is the binding descriptor the future IR/L3 override uses
   (`pyqemu-adoption-plan.md:272`); `add_peripheral` is its in-hook
   implementation.
@@ -391,7 +395,8 @@ class MMIORegion:
 | realize | shim `DeviceClass.realize` | held / held | initialize region MRs, `sysbus_init_mmio`, then `Peripheral.realize()`; a raise sets `Error **`, returns false, and does **not** get a QEMU `unrealize` call (`hw/core/qdev.c:528-533,643-644`) |
 | map | after realize, in `add_peripheral` or `Device.mmio[n].map` | held / held | not mapped before realization; overlap validated first |
 | MMIO | memory core dispatch | BQL held by core for `read`/`write`; GIL taken at boundary | `read`/`write`; `accepts` is also reachable off-BQL (`system/physmem.c:3681-3712`), deferred or guarded (section 10, Q4/U225) |
-| reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state; no IRQ drive (no Python IRQ path in v0, U230 option B) |
+| reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state; the IRQ levels it sets are committed after it (U217/D44) |
+| link port | link reader/service thread (U217/D44) | taken by the hand-off / taken under the BQL | an mmio request dispatches to the region (read/write above); an irq/gpio event calls `link_event()`; a `done` completion; all as callbacks with IRQ commit |
 | unrealize | shim `DeviceClass.unrealize` or `device_unparent` | held / held | unmap/disable regions, `Peripheral.unrealize()`, release the Python ref exactly once |
 | finalize | QOM finalization (may run on the RCU thread) | held / no GIL (`util/rcu.c:309`) | free shim arrays/regions; Python ref release is `with gil` and a no-op after cleanup/interpreter finalization (U228) |
 
@@ -444,17 +449,12 @@ class MMIORegion:
   `docs/devel/reset.rst:219-228`) and does not use the deprecated
   `DeviceClass.legacy_reset` (`include/hw/core/qdev.h:973-985`). One
   Python `reset(kind)` callback is called in hold, where it restores
-  local state. Driving outputs/IRQ reset levels conflicts with the
-  no-QEMU-calls rule (section 5): U230 was resolved by the user's
-  2026-12-18 option B decision (drop `irq_out` from Python peripherals
-  in v0). A `Peripheral`-hosted device has no IRQ outputs and no IRQ
-  path in v0: the shim does not call `sysbus_init_irq`, there is no
-  Python IRQ-set helper, callbacks make no QEMU/QOM/memory/wrapper calls
-  (no IRQ helper exception), and reset does not drive IRQ levels.
-  `Device.irq_out` remains for existing C qdev/sysbus devices; the
-  example below exposes no `irq_out` (section 10, U230). Revisit the IRQ
-  path when an IRQ-producing Python peripheral or U217 needs it; no code
-  change was in scope. `ResetType` is
+  local state. Driving outputs/IRQ reset levels conflicted with the
+  no-QEMU-calls rule (section 5); U230 option B (no `irq_out` in v0,
+  2026-12-18) was superseded by D44 (2026-12-21, U217): `reset()` sets
+  pure-Python levels through `self.handle.set_irq()`, and the trampoline
+  commits them with `qemu_set_irq()` when the hold callback returns, so
+  callbacks still make no QEMU call. `ResetType` is
   mapped to a Python enum (`COLD`, `SNAPSHOT_LOAD`, `WAKEUP`,
   `S390_CPU_INITIAL`, `S390_CPU_NORMAL`); an unknown value maps to
   `COLD`. Reset never frees the Python object, regions or handles
@@ -633,9 +633,12 @@ class MMIORegion:
   Python may touch only the peripheral's own instance state and pure
   Python helpers. It must not:
   - call QEMU/QOM/memory APIs, or the high-level `Machine`, `Device`,
-    `Memory`, `Region`, `Clock` or `Bus` wrappers; there is no IRQ
-    helper exception (U230 resolved by the user's 2026-12-18 option B
-    decision: Python peripherals have no `irq_out` or IRQ path in v0);
+    `Memory`, `Region`, `Clock` or `Bus` wrappers. The `PeripheralHandle`
+    (`self.handle`, U217/D44) is not an exception: its `set_irq` only
+    sets a Python level (committed by the trampoline after the
+    callback), and its link operations only queue work for the link
+    service thread (no I/O and no clock read in the callback: the
+    trampoline stamps a recorded event under the BQL afterwards);
   - create, realize, unmap, destroy or reset any device or region;
   - block on I/O, locks, threads, `time.sleep` or wait for the main loop;
     or call another QEMU entry point.
@@ -793,11 +796,9 @@ def build(m):
     # or: dev = m.add_peripheral(PyPeripheral(Counter, start=7),
     #                           name="counter0")
     #     dev.mmio[0].map(0x4000_1000, priority=0)
-    # Python peripherals have no irq_out and no IRQ path in v0 (U230
-    # resolved 2026-12-18, option B): the shim never calls
-    # sysbus_init_irq, there is no Python IRQ-set helper, and callbacks
-    # make no QEMU calls. Device.irq_out remains for C qdev/sysbus
-    # devices.
+    # U217/D44 (superseding U230 option B): a class with
+    # IRQ_OUTPUTS = n gets dev.irq_out[0..n-1]; callbacks call
+    # self.handle.set_irq(i, level), committed after they return.
 ```
 
 `Attrs` mirrors the `MemTxAttrs` fields (`secure`, `space`, `user`,
@@ -1084,7 +1085,9 @@ destroy) are sound; R1/R4, R5 and R7 were amended.
   remains for existing C qdev/sysbus devices; a Python peripheral cannot
   expose `irq_out` in v0. Revisit the IRQ path when an IRQ-producing
   Python peripheral or U217 needs it; no code change was in scope for
-  this decision (sections 4, 5 and 7).
+  this decision (sections 4, 5 and 7). **Superseded by D44 (user,
+  2026-12-21):** U217 implements IRQ outputs with a deferred commit
+  (U217 notes below).
 - **U231 — MMIO region count.** `sysbus_init_mmio()` asserts
   `num_mmio < QDEV_MAX_MMIO` (32) (`hw/core/sysbus.c:186`,
   `include/hw/core/sysbus.h:10`); `add_peripheral` rejects more than 32
@@ -1411,6 +1414,62 @@ and the U233 baseline; no C or extension code changed.
 - **Still open/untouched:** U225 (`accepts` deferred); U230 (IRQ
   path) was resolved by the user's 2026-12-18 option B decision.
 
+### U217 implementation notes (2026-12-21, D44)
+
+`qemu:U217` implements D44 in `pyqemu/qemu/pyqemu-peripheral.c/.h`,
+`pyqemu/qemu/_qemu.pyx`, `pyqemu/peripheral.py`, `pyqemu/board.py` and
+`pyqemu/link/peer.py`; the public spelling, the port service and the
+two-child test are in interconnect-protocol.md (U217 record).
+
+- **IRQ outputs.** `Peripheral.IRQ_OUTPUTS` (0..`MAX_IRQ_OUTPUTS` = 64,
+  checked before QEMU and again by the shim) outputs are registered by
+  the shim's realize with `sysbus_init_irq()` after the regions
+  (`pyqemu/qemu/pyqemu-peripheral.c:505-510`), so they are
+  `Device.irq_out[n]`. `Machine.add_peripheral` gives the instance a
+  new `PeripheralHandle` (`self.handle`) whose level list the binding
+  shares; `handle.set_irq(n, level)` changes only that list.
+- **Deferred commit.** Every trampoline but realize calls
+  `_PeripheralBinding._commit()` after the Python body
+  (`pyqemu/qemu/_qemu.pyx:2730-2770`): for each line whose level
+  differs from the last committed one it calls
+  `pyqemu_peripheral_set_irq()` with the GIL released and the BQL held;
+  the shim keeps the committed level and calls `qemu_set_irq()` only on
+  a change. Python itself still calls no QEMU function; the commit runs
+  after `pyqemu_pp_leave()`, so a nested callback reached through
+  `qemu_set_irq()` (a future Python GPIO input, U300) takes the GIL and
+  marks the thread itself. A level set outside a callback (in `build`
+  after `add_peripheral` returned, or another thread) or in `realize()`
+  (no commit after realize: `build` has not connected the outputs yet)
+  is committed after the device's next callback, normally the
+  machine-ready reset, whose `reset()` may set it again first.
+- **Event stamps.** `handle.set_level()` inside a callback reads no
+  clock: it records the event, and `_commit()` reads
+  `QEMU_CLOCK_VIRTUAL` itself under the BQL and stamps the recorded
+  events with it (the wrapper reads QEMU, Python does not; D44's
+  no-QEMU rule holds without an exception). Outside a callback it
+  stamps with the link clock.
+- **Binding lifetime.** The handle is the instance's from
+  `add_peripheral` until the device releases the binding (the release
+  calls the handle's hook, which clears `Peripheral.handle`); a second
+  `add_peripheral` of an instance with a live binding is refused
+  before QEMU. `Machine._linked` is pruned by `Device.close` and
+  cleared at `Machine.close`, so it keeps no peripheral alive.
+- **Reset.** The hold phase commits what `reset()` set (reset.rst
+  allows driving outputs in hold). The committed level survives a reset
+  if the model does not change it.
+- **Link callbacks.** `link_event()` and the `done` completions run as
+  callbacks under the BQL hand-off of the link thread
+  (`_peripheral_link_call`): same guard, same exception barrier (a raise
+  is counted, written to stderr as `<Class>.link callback() raised`),
+  then the commit.
+- **Not changed:** the callback rules (no QEMU, no wrapper, no
+  blocking); `accepts` (U225); unrealize/close still release the binding
+  exactly once (a commit after `unrealize()` still reaches the shim, a
+  line left high at close stays high).
+- **Tests:** `tests/pyqemu/test_peripheral.py` `test_irq_output_commit`,
+  `test_irq_output_and_link_port_checks`, `test_link_hand_off`;
+  `tests/pyqemu/test_link_port.py` (two spawned children).
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are
@@ -1461,6 +1520,12 @@ and the U233 baseline; no C or extension code changed.
   concurrency with the GIL (`include/system/memory.h:2031-2039`).
 - Do not call `error_fatal`/`error_abort`/`exit()` from Python-reachable
   code (`binding-boundary.md:223-227`).
+- A link thread waits for the BQL in a port hand-off; the machine's
+  thread holds the BQL outside `run()`, so joining a link thread there
+  deadlocks unless the BQL is released (`_without_bql()`, U217), and a
+  thread that waits for the BQL must not hold the GIL.
+- Never send on the link from a peripheral callback (it holds the BQL
+  and would wait for I/O): queue through `self.handle` (U217).
 - Do not free or replace a Python object while a guest mapping can call
   its region callbacks; unmap/disable before releasing the binding.
 - Use `object_property_try_add()` (not deprecated `object_property_add()`

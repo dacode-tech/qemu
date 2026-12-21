@@ -532,9 +532,11 @@ class PeerLink(Endpoint):
             raise UnsupportedError(f'port {name} is an input')
         return port
 
-    def _req(self, name: str, port: Port, **fields: Any) -> Any:
+    def _req(self, name: str, port: Port, vtime_ns: Optional[int] = None,
+             **fields: Any) -> Any:
         env = wire.make(self.pb, name, port=self.bound[port.name],
-                        vtime_ns=self.clock())
+                        vtime_ns=self.clock() if vtime_ns is None
+                        else vtime_ns)
         for key, value in fields.items():
             setattr(wire.body(env, name), key, value)
         return env
@@ -582,13 +584,23 @@ class PeerLink(Endpoint):
             self.request(env, data[off:off + wire.MAX_MEM_CHUNK],
                          deadline_ms=deadline_ms)
 
-    def set_level(self, port: str, line: int, level: bool) -> None:
-        """Send a GPIO_LEVEL or IRQ event (by the port's kind)."""
+    def set_level(self, port: str, line: int, level: bool,
+                  vtime_ns: Optional[int] = None) -> None:
+        """
+        Send a GPIO_LEVEL or IRQ event (by the port's kind), stamped with
+        ``vtime_ns`` (U217: the virtual time at which a queued event was
+        made, a uint64), or with the clock now when it is None.
+        """
         p = self._out(port, wire.LINE_KINDS)
         if not 0 <= line < p.width:
             raise ValueError(f'line {line} of a {p.width}-line port')
+        if vtime_ns is not None and (isinstance(vtime_ns, bool) or
+                                     not isinstance(vtime_ns, int) or
+                                     not 0 <= vtime_ns < 1 << 64):
+            raise ValueError(f'vtime_ns {vtime_ns!r} is not a uint64')
         name = 'MSG_GPIO_LEVEL' if p.wire_kind == 'PORT_GPIO' else 'MSG_IRQ'
-        self.send(self._req(name, p, line=line, level=bool(level)))
+        self.send(self._req(name, p, vtime_ns, line=line,
+                            level=bool(level)))
 
     def stream_send(self, port: str, data: bytes) -> None:
         """

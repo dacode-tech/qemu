@@ -1122,15 +1122,23 @@ Historical, not rerun after D34:
 
 ### 13.3 Divergences and gaps
 
-- **G3 gap (U217).** The link ports of a QEMU peer are served on the
-  link thread (`PeerLink` handlers), not on the main loop.  The hand
-  peers' handlers touch Python state only; the GPIO sender calls
-  `PeerLink.set_level` from a Python peripheral callback (vCPU thread,
-  BQL held, a synchronous socket write).  A port request that must act
-  on QEMU (a device register, a timer armed by the request) needs the
-  E6 main-loop port service; T3's "timer armed by the request" uses the
-  test-only probe (`_test_inject`) from the handler instead.
-  `Machine.spawn` exposes no ports: only the hand peers have them.
+- **G3 gap (U217), closed by U217/D44.** The link ports of a QEMU peer
+  are served on the link threads, not on the main loop: since U217 a
+  Python peripheral's `LINK_PORTS` are the spawned child's ports, and
+  the reader thread hands a request or event to QEMU by taking the BQL
+  itself (GIL released while it waits; `_peripheral_link_dispatch`,
+  `_peripheral_link_call`), so a port request can act on a device
+  register and raise IRQ outputs (interconnect-protocol.md, U217
+  record).  What a peripheral sends is queued in its callback and sent
+  by the child's service thread; an event recorded in a callback is
+  stamped with the virtual time the wrapper reads under the BQL when
+  the callback returns.  The
+  U47 hand peers (`tests/pyqemu/lockstep_build.py`) are unchanged: their
+  GPIO sender still calls `PeerLink.set_level` from a callback (a
+  synchronous write under the BQL), and T3's "timer armed by the
+  request" still uses the test-only probe; moving them onto the U217
+  service is not done.  A received event's `vtime_ns` is still only
+  counted for lateness, not applied (a D44 follow-up).
 - The adapter reports a refused grant itself (BYE) instead of waiting
   for the hook's FAILED state: a grant refused before the main loop
   runs never reaches `apply_bh` when the stop comes first (T8).

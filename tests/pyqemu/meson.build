@@ -309,6 +309,21 @@ if pyqemu_protoc.found()
            env: pyqemu_test_env,
            suite: 'pyqemu',
            timeout: 300)
+      # The G3 link port of a Python peripheral (U217, D44): two
+      # spawned pyqemu-board children, each with a Python peripheral
+      # with IRQ outputs and link ports, exchange a register access and
+      # an interrupt through the real link endpoint (the coordinator in
+      # the test process); link DOWN; the LinkPort checks without QEMU.
+      # Same prerequisites and skip as pyqemu-lockstep.
+      test('pyqemu-link-port-' + target, python,
+           args: [files('test_link_port.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--gendir', meson.project_build_root(),
+                  '--module', info['module']],
+           depends: [info['ext'], pyqemu_link_schema],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 300)
     endif
   endforeach
 endif

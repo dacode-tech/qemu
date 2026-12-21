@@ -54,18 +54,69 @@ The lifecycle (U28), with the same threading and no-QEMU rules:
 The device is not migratable: savevm and migration of a machine with a
 Python peripheral fail (no Python state is serialized).  ``accepts``
 (valid.accepts) is deferred: it can be reached without the BQL (U225).
+
+IRQ outputs and link ports (U217, D44, amending U230 option B):
+
+- ``IRQ_OUTPUTS = n`` gives the device n sysbus IRQ outputs
+  (``Device.irq_out[0..n-1]``, at most `MAX_IRQ_OUTPUTS`), all low at
+  first.  A callback (or a link callback below) sets a line with
+  ``self.handle.set_irq(i, level)``: that only changes a pure-Python
+  level; when the callback returns, the extension commits the lines
+  that changed with QEMU's ``qemu_set_irq()``, under the BQL, so Python
+  itself never calls QEMU.  ``reset()`` runs in the hold phase of the
+  reset, where driving outputs is allowed (docs/devel/reset.rst): a
+  model lowers its lines there.  A level set outside a callback (in
+  ``build`` after ``add_peripheral`` returned, or from another thread)
+  and a level set in ``realize()`` are committed after the device's
+  next callback returns; inside ``build`` that is the machine-ready
+  reset, whose ``reset()`` may set the line again first.  So a level a
+  model wants at start is set by ``reset()``, after ``build`` connected
+  the outputs.
+- ``LINK_PORTS`` declares the ports the peripheral exports on the D6
+  link of a spawned machine (`LinkPort`, like ``REGIONS``; checked in
+  Python before QEMU is called).  Inside a child spawned with
+  ``Machine.spawn(..., link=, peer_id=)`` each port appears on the link
+  as ``<device name>.<port name>`` (``Machine.add_peripheral`` needs
+  ``name=`` then).  An ``mmio`` port with direction ``in`` (or
+  ``inout``) serves link MMIO requests on one of the regions: the
+  link thread takes the BQL and dispatches the access to the region,
+  so it reaches ``read``/``write`` exactly as a guest access does.  An
+  ``irq`` or ``gpio`` port with direction ``in`` (or ``inout``) calls
+  ``link_event(port, line, level, vtime_ns)`` for each level event it
+  receives, under the BQL, as a callback.  The other directions are
+  initiated through the handle: ``self.handle.set_level(port, line,
+  level)`` queues a level event (inside a callback it is stamped, when
+  the callback returns, with the virtual time the extension reads under
+  the BQL; outside one with the link's clock at the call),
+  ``self.handle.mmio_read``/``mmio_write`` queue an initiator
+  request whose result comes back as a callback (``done(value,
+  error)``).  Nothing is sent from the callback itself: a link service
+  thread of the child sends the queue, so a callback never waits for
+  I/O.  The queue holds at most `PORT_QUEUE_MAX` operations; past that,
+  and without a link (a local machine, or a spawn without ``link=``),
+  operations are dropped and counted (``handle.stats``).
+
+The handle (``self.handle``, a `PeripheralHandle`) is bound by
+``Machine.add_peripheral`` and cleared when the device releases its
+binding; it is None before and after.  One instance has at most one
+live binding: a second ``add_peripheral`` of it is refused while the
+first device holds it.  The handle's methods are pure Python, call no
+QEMU function and may be called from any callback.
 """
 
 import enum
 import re
+import threading
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 __all__ = ('MEMTX_OK', 'MEMTX_ERROR', 'MEMTX_DECODE_ERROR',
-           'MEMTX_ACCESS_ERROR', 'MAX_REGIONS', 'AccessSize', 'Attrs',
-           'Endian', 'MMIORegion', 'Peripheral', 'PeripheralAccessDenied',
-           'PeripheralAccessError', 'PeripheralBusError',
-           'PeripheralDecodeError', 'ResetType')
+           'MEMTX_ACCESS_ERROR', 'MAX_REGIONS', 'MAX_IRQ_OUTPUTS',
+           'MAX_LINK_PORTS', 'PORT_QUEUE_MAX', 'AccessSize', 'Attrs',
+           'Endian', 'LinkPort', 'MMIORegion', 'Peripheral',
+           'PeripheralAccessDenied', 'PeripheralAccessError',
+           'PeripheralBusError',
+           'PeripheralDecodeError', 'PeripheralHandle', 'ResetType')
 
 # include/exec/memattrs.h
 MEMTX_OK = 0
@@ -74,6 +125,16 @@ MEMTX_DECODE_ERROR = 1 << 1
 MEMTX_ACCESS_ERROR = 1 << 2
 # QDEV_MAX_MMIO (include/hw/core/sysbus.h): sysbus_init_mmio() asserts it
 MAX_REGIONS = 32
+# PYQEMU_PERIPHERAL_MAX_IRQS (pyqemu-peripheral.h): a pyqemu limit
+MAX_IRQ_OUTPUTS = 64
+# the link ports of one peripheral (a pyqemu limit)
+MAX_LINK_PORTS = 64
+# the operations a child's link port service queues (a pyqemu limit)
+PORT_QUEUE_MAX = 1024
+# the wire's PortDecl.width is a uint32
+_MAX_WIDTH = (1 << 32) - 1
+_LINK_KINDS = ('mmio', 'irq', 'gpio')
+_LINK_DIRS = ('in', 'out', 'inout')
 
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
 _ACCESS_SIZES = (1, 2, 4, 8)
@@ -245,16 +306,256 @@ class Attrs:
     unspecified: bool = False
 
 
+@dataclass(frozen=True)
+class LinkPort:
+    """
+    One link port of a peripheral (U217, D44): a ``name`` (letters,
+    digits, ``_.-``; unique in the peripheral), a ``kind`` (``mmio``,
+    ``irq`` or ``gpio``), a ``direction`` (``in``: the peripheral is the
+    target/sink, ``out``: the initiator/source, ``inout``: both), a
+    ``width`` (the number of lines of an ``irq``/``gpio`` port, 1 or
+    more; 0 for ``mmio``) and, for an ``mmio`` port that serves requests
+    (``in``/``inout``), the ``region`` it serves: an index into
+    ``REGIONS`` or a region name (checked against ``REGIONS`` by
+    ``Machine.add_peripheral``).  A served request's address is an
+    offset in that region.  An ``out`` port, and a line port, has no
+    region.
+    """
+
+    name: str
+    kind: str
+    direction: str
+    width: int = 0
+    region: Optional[Union[int, str]] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _NAME.match(self.name):
+            raise ValueError(f'invalid link port name {self.name!r}')
+        if self.kind not in _LINK_KINDS:
+            raise ValueError(f'link port {self.name}: kind {self.kind!r} is '
+                             f'not one of {", ".join(_LINK_KINDS)}')
+        if self.direction not in _LINK_DIRS:
+            raise ValueError(f'link port {self.name}: direction '
+                             f'{self.direction!r} is not one of '
+                             f'{", ".join(_LINK_DIRS)}')
+        _check_int(f'link port {self.name}: width', self.width)
+        if self.kind == 'mmio':
+            if self.width != 0:
+                raise ValueError(f'link port {self.name}: an mmio port has '
+                                 f'width 0')
+            if self.direction == 'out':
+                if self.region is not None:
+                    raise ValueError(f'link port {self.name}: an out mmio '
+                                     f'port serves no region')
+            elif self.region is None:
+                raise ValueError(f'link port {self.name}: an {self.direction}'
+                                 f' mmio port names the region it serves')
+        else:
+            if not 0 < self.width <= _MAX_WIDTH:
+                raise ValueError(f'link port {self.name}: a {self.kind} port '
+                                 f'has 1 to {_MAX_WIDTH} lines, not '
+                                 f'{self.width}')
+            if self.region is not None:
+                raise ValueError(f'link port {self.name}: a {self.kind} port '
+                                 f'serves no region')
+        if self.region is not None and (
+                isinstance(self.region, bool) or
+                not isinstance(self.region, (int, str))):
+            raise TypeError(f'link port {self.name}: region must be an index '
+                            f'or a region name')
+
+    @property
+    def serves(self) -> bool:
+        """Whether the port receives (direction in or inout)."""
+        return self.direction in ('in', 'inout')
+
+    @property
+    def sends(self) -> bool:
+        """Whether the port initiates (direction out or inout)."""
+        return self.direction in ('out', 'inout')
+
+
+class PeripheralHandle:
+    """
+    The handle of a bound peripheral (``Peripheral.handle``, U217): its
+    IRQ output levels and its link operations.  Made by
+    ``Machine.add_peripheral``; it is the instance's ``handle`` from
+    then until the device releases its binding (`Device.destroy`,
+    `Machine.close`, a failed ``add_peripheral``), when ``handle``
+    becomes None again; one instance has at most one live binding.
+    Every method is pure Python, calls no QEMU function and may be
+    called from the peripheral's callbacks (with the BQL and the GIL
+    held) or any other thread.
+
+    - `set_irq`/`irq`: the pure-Python level of an IRQ output, committed
+      to QEMU after the next callback of the device returns.
+    - `set_level`: queue a level event on an ``irq``/``gpio`` link port
+      that sends (``out``/``inout``).  Called inside a callback it only
+      records the event: when the callback returns, the extension reads
+      the virtual clock under the BQL it holds, stamps the events the
+      callback recorded with it and hands them to the link service
+      (QEMU is read by the wrapper, never by Python; D44).  Called
+      outside a callback, the event is stamped with the link's clock at
+      once.
+    - `mmio_read`/`mmio_write`: queue a request on an ``mmio`` link port
+      that sends; ``done(value, error)`` is called back as a callback of
+      the peripheral (BQL and GIL held, IRQ levels committed after it)
+      with the value read (None for a write) and None, or None and the
+      exception (a ``pyqemu.link`` error, e.g. ``BusError``, or
+      ``LinkDown``).  Once the device was retired (unrealized, or the
+      machine closing), ``done`` is not called.
+
+    The link service queues at most ``PORT_QUEUE_MAX`` operations of a
+    child; past that, without a link service, or once it stopped, an
+    operation is dropped (``done`` is not called).  ``linked`` says
+    whether a link service took the handle; ``stats`` counts
+    ``queued``, ``sent``, ``dropped`` and ``failed`` operations under a
+    leaf lock (held for an increment only): every operation that was
+    not dropped at once ends in exactly one of ``sent``, ``failed`` and
+    ``dropped``.  Lines and addresses are checked here (ValueError,
+    TypeError, KeyError for an unknown port).
+    """
+
+    def __init__(self, name: Optional[str], irqs: int,
+                 ports: tuple):
+        self.name = name
+        # the lists the extension's binding shares: items set or
+        # appended and cleared, never replaced
+        self._levels: List[bool] = [False] * irqs
+        self._unstamped: List[tuple] = []
+        self._ports: Dict[str, LinkPort] = {p.name: p for p in ports}
+        self._service: Any = None
+        self._lock = threading.Lock()
+        self.stats: Dict[str, int] = {'queued': 0, 'sent': 0,
+                                      'dropped': 0, 'failed': 0}
+
+    def _count(self, key: str, n: int = 1) -> None:
+        with self._lock:
+            self.stats[key] += n
+
+    @property
+    def irq_outputs(self) -> int:
+        """The number of IRQ outputs."""
+        return len(self._levels)
+
+    @property
+    def link_ports(self) -> tuple:
+        """The declared link ports."""
+        return tuple(self._ports.values())
+
+    @property
+    def linked(self) -> bool:
+        """Whether a link service serves the ports."""
+        return self._service is not None
+
+    def _irq_index(self, n: Any) -> int:
+        _check_int('the IRQ output', n)
+        if not 0 <= n < len(self._levels):
+            raise ValueError(f'IRQ output {n} of {len(self._levels)}')
+        return n
+
+    def set_irq(self, n: int, level: Any) -> None:
+        """Set the level of IRQ output n (committed after the callback)."""
+        self._levels[self._irq_index(n)] = bool(level)
+
+    def irq(self, n: int) -> bool:
+        """The level last set on IRQ output n (not necessarily committed)."""
+        return self._levels[self._irq_index(n)]
+
+    def _port(self, name: str, kinds: tuple) -> LinkPort:
+        if not isinstance(name, str):
+            raise TypeError('the port name must be a str')
+        port = self._ports.get(name)
+        if port is None:
+            raise KeyError(f'no link port {name!r}')
+        if port.kind not in kinds:
+            raise ValueError(f'link port {name} is a {port.kind} port')
+        if not port.sends:
+            raise ValueError(f'link port {name} does not send (direction '
+                             f'{port.direction})')
+        return port
+
+    def _post(self, item: tuple) -> bool:
+        service = self._service
+        if service is None or not service.post(self, item):
+            self._count('dropped')
+            return False
+        self._count('queued')
+        return True
+
+    def _stamp(self, vtime_ns: int) -> None:
+        """
+        The extension, after a callback of the device returned, with the
+        BQL held: stamp the events recorded inside callbacks with
+        vtime_ns and queue them.
+        """
+        with self._lock:
+            items = list(self._unstamped)
+            self._unstamped.clear()
+        for port, line, level in items:
+            self._post(('level', port, line, level, vtime_ns))
+
+    def set_level(self, port: str, line: int, level: Any) -> None:
+        """Queue a level event on line of the irq/gpio port."""
+        p = self._port(port, ('irq', 'gpio'))
+        _check_int('line', line)
+        if not 0 <= line < p.width:
+            raise ValueError(f'line {line} of the {p.width}-line port {port}')
+        service = self._service
+        if service is None:
+            self._count('dropped')
+        elif service.in_callback():
+            # stamped by the extension when the callback returns
+            with self._lock:
+                self._unstamped.append((port, line, bool(level)))
+        else:
+            self._post(('level', port, line, bool(level), service.clock()))
+
+    def _check_access(self, port: str, addr: Any, size: Any) -> None:
+        self._port(port, ('mmio',))
+        _check_int('addr', addr)
+        _check_int('size', size)
+        if not 0 <= addr <= _UINT64:
+            raise ValueError(f'address {addr:#x} is out of range')
+        if size not in _ACCESS_SIZES:
+            raise ValueError(f'access size {size} is not 1, 2, 4 or 8')
+
+    def mmio_read(self, port: str, addr: int, size: int,
+                  done: Callable[[Any, Any], None]) -> None:
+        """Queue a read of size bytes at addr; done(value, error)."""
+        self._check_access(port, addr, size)
+        if not callable(done):
+            raise TypeError('done must be callable')
+        self._post(('read', port, addr, size, 0, done))
+
+    def mmio_write(self, port: str, addr: int, size: int, value: int,
+                   done: Optional[Callable[[Any, Any], None]] = None) -> None:
+        """Queue a write of the size-byte value at addr."""
+        self._check_access(port, addr, size)
+        _check_int('value', value)
+        if not 0 <= value < (1 << (8 * size)):
+            raise ValueError(f'value {value:#x} does not fit {size} bytes')
+        if done is not None and not callable(done):
+            raise TypeError('done must be callable or None')
+        self._post(('write', port, addr, size, value, done))
+
+
 class Peripheral:
     """
     The base class of a Python peripheral; see the module docstring.
-    A subclass sets ``REGIONS`` (at most `MAX_REGIONS`) and overrides
+    A subclass sets ``REGIONS`` (at most `MAX_REGIONS`), optionally
+    ``IRQ_OUTPUTS`` (at most `MAX_IRQ_OUTPUTS`) and ``LINK_PORTS`` (at
+    most `MAX_LINK_PORTS` `LinkPort` descriptors), and overrides
     ``reset`` and the accessors it implements: the default ``read`` and
-    ``write`` raise `PeripheralDecodeError`; the default ``realize`` and
-    ``unrealize`` do nothing.
+    ``write`` raise `PeripheralDecodeError`; the default ``realize``,
+    ``unrealize`` and ``link_event`` do nothing.  ``handle`` is the
+    `PeripheralHandle` once ``Machine.add_peripheral`` bound it.
     """
 
     REGIONS: tuple = ()
+    IRQ_OUTPUTS: int = 0
+    LINK_PORTS: tuple = ()
+    handle: Optional[PeripheralHandle] = None
 
     def realize(self) -> None:
         """Called once when the device is realized; rollback-safe."""
@@ -277,6 +578,15 @@ class Peripheral:
         """Store the size-byte value at offset of region."""
         raise PeripheralDecodeError(f'no write at {offset:#x} of region '
                                     f'{region}')
+
+    def link_event(self, port: str, line: int, level: bool,
+                   vtime_ns: int) -> None:
+        """
+        A level event on line of the receiving irq/gpio link port port
+        (its name in LINK_PORTS), stamped with the sender's virtual time
+        (0: unclocked).  A callback: BQL and GIL held, no QEMU call, the
+        IRQ levels it sets are committed when it returns.
+        """
 
 
 def _regions(obj: Any) -> tuple:
@@ -304,3 +614,54 @@ def _regions(obj: Any) -> tuple:
     if len(set(names)) != len(names):
         raise ValueError(f'{type(obj).__name__}: duplicate region names')
     return regions
+
+
+def _irq_outputs(obj: Any) -> int:
+    """obj's checked IRQ_OUTPUTS: TypeError, ValueError."""
+    n = obj.IRQ_OUTPUTS
+    _check_int(f'{type(obj).__name__}.IRQ_OUTPUTS', n)
+    if not 0 <= n <= MAX_IRQ_OUTPUTS:
+        raise ValueError(f'{type(obj).__name__}: {n} IRQ outputs; at most '
+                         f'{MAX_IRQ_OUTPUTS}')
+    return n
+
+
+def _link_ports(obj: Any, regions: tuple) -> tuple:
+    """
+    obj's checked LINK_PORTS against its checked regions, before QEMU is
+    called: a tuple of (LinkPort, region index or None).  TypeError for
+    a bad LINK_PORTS, ValueError for more than MAX_LINK_PORTS ports,
+    duplicate names or a region that REGIONS does not have.
+    """
+    who = type(obj).__name__
+    ports = obj.LINK_PORTS
+    if not isinstance(ports, (tuple, list)):
+        raise TypeError('LINK_PORTS must be a tuple of LinkPort')
+    ports = tuple(ports)
+    for p in ports:
+        if not isinstance(p, LinkPort):
+            raise TypeError('LINK_PORTS must be a tuple of LinkPort')
+    if len(ports) > MAX_LINK_PORTS:
+        raise ValueError(f'{who}: {len(ports)} link ports; at most '
+                         f'{MAX_LINK_PORTS}')
+    names = [p.name for p in ports]
+    if len(set(names)) != len(names):
+        raise ValueError(f'{who}: duplicate link port names')
+    out = []
+    for p in ports:
+        index = None
+        if p.region is not None:
+            if isinstance(p.region, str):
+                found = [i for i, r in enumerate(regions)
+                         if r.name == p.region]
+                if not found:
+                    raise ValueError(f'{who}: link port {p.name}: no region '
+                                     f'{p.region!r}')
+                index = found[0]
+            else:
+                if not 0 <= p.region < len(regions):
+                    raise ValueError(f'{who}: link port {p.name}: no region '
+                                     f'{p.region}')
+                index = p.region
+        out.append((p, index))
+    return tuple(out)

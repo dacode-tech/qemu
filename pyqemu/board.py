@@ -116,7 +116,11 @@ container=region)`` maps any sysbus MMIO region into a container
 `Region` instead of the system memory, and ``dev.mmio[n].unmap()``
 removes a mapping the wrapper made.  Inside a peripheral callback, every
 call of this module that would reach QEMU raises RuntimeError first
-(U29).
+(U29).  A peripheral's ``IRQ_OUTPUTS`` are the device's ``irq_out``
+(U217, D44), wired like any sysbus device's
+(``dev.irq_out[0].connect(...)``); its ``LINK_PORTS`` are served on the
+link of a spawned child (`Machine.spawn` with ``link=``): see
+pyqemu.peripheral.
 
 Register blocks (U257), inside ``build``: `Machine.add_register_block`
 hosts the register block of an ``svd_stub`` device (a `pyqemu.ir`
@@ -143,7 +147,10 @@ import weakref
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .peripheral import (
+    MAX_IRQ_OUTPUTS,
+    MAX_LINK_PORTS,
     MAX_REGIONS,
+    PORT_QUEUE_MAX,
     MEMTX_ACCESS_ERROR,
     MEMTX_DECODE_ERROR,
     MEMTX_ERROR,
@@ -151,13 +158,17 @@ from .peripheral import (
     AccessSize,
     Attrs,
     Endian,
+    LinkPort,
     MMIORegion,
     Peripheral,
     PeripheralAccessDenied,
     PeripheralAccessError,
     PeripheralBusError,
     PeripheralDecodeError,
+    PeripheralHandle,
     ResetType,
+    _irq_outputs,
+    _link_ports,
     _regions,
 )
 from .process import (
@@ -178,12 +189,14 @@ from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
            'RTCPolicy', 'SpawnedMachine', 'SyncPolicy',
-           # Python peripherals (U27), from pyqemu.peripheral
-           'MAX_REGIONS', 'MEMTX_ACCESS_ERROR', 'MEMTX_DECODE_ERROR',
+           # Python peripherals (U27, U217), from pyqemu.peripheral
+           'MAX_IRQ_OUTPUTS', 'MAX_LINK_PORTS', 'MAX_REGIONS',
+           'PORT_QUEUE_MAX',
+           'MEMTX_ACCESS_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ERROR', 'MEMTX_OK', 'AccessSize', 'Attrs', 'Endian',
-           'MMIORegion', 'Peripheral', 'PeripheralAccessDenied',
+           'LinkPort', 'MMIORegion', 'Peripheral', 'PeripheralAccessDenied',
            'PeripheralAccessError', 'PeripheralBusError',
-           'PeripheralDecodeError', 'ResetType')
+           'PeripheralDecodeError', 'PeripheralHandle', 'ResetType')
 
 _TARGET = re.compile(r'[a-z0-9_]+$')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
@@ -1192,7 +1205,11 @@ class Device(_Wrapper):
 
     @property
     def irq_out(self) -> _Ports:
-        """The sysbus IRQ outputs; TypeError for a non-sysbus device."""
+        """
+        The sysbus IRQ outputs; TypeError for a non-sysbus device.  A
+        Python peripheral's are its ``IRQ_OUTPUTS`` once it is realized
+        (U217).
+        """
         ext = self._machine._ext
         handle = self.handle
         ext.sysbus_irq_count(handle)
@@ -1362,6 +1379,10 @@ class Device(_Wrapper):
         self._peripheral = None
         self._binding = None
         self._reg_hooks = None
+        # U217: the machine's link-port record of this device goes too
+        linked = self._machine._linked
+        if any(e[1] is self for e in linked):
+            self._machine._linked = [e for e in linked if e[1] is not self]
 
     def __repr__(self) -> str:
         if self.closed:
@@ -1470,6 +1491,9 @@ class Machine:
         self._thread = threading.get_ident()
         self._rtc: Optional[RTCPolicy] = None
         self._vclock: Any = None
+        # U217: (name, Device, peripheral, handle, ((LinkPort, region),
+        # ...)) of each add_peripheral() with link ports, for _ChildLink
+        self._linked: List[Any] = []
 
     @property
     def _ext(self) -> Any:
@@ -1494,8 +1518,9 @@ class Machine:
         ext = self._ext_module
         if ext is not None and ext._in_peripheral_callback():
             raise RuntimeError('a Python peripheral callback (realize, '
-                               'reset, read, write, unrealize) must not '
-                               'call QEMU or the pyqemu.board wrappers')
+                               'reset, read, write, unrealize, link_event, '
+                               'a link done) must not call QEMU or the '
+                               'pyqemu.board wrappers')
 
     @_ext.setter
     def _ext(self, ext: Any) -> None:
@@ -1936,14 +1961,24 @@ class Machine:
         subclass) in a new pyqemu-peripheral sysbus device: bind it,
         attach the device as /machine/<name> (see `attach`), and return
         the `Device`, whose ``mmio[n]`` are the peripheral's REGIONS in
-        order and whose ``peripheral`` is the instance.  base= maps
+        order, whose ``irq_out[n]`` are its IRQ_OUTPUTS (U217) and whose
+        ``peripheral`` is the instance; the instance's ``handle`` is a
+        new `PeripheralHandle` until the device releases the binding
+        (its unrealize in `Device.destroy`, `close`, a failed
+        add_peripheral), when it is None again.  One instance has at
+        most one live binding: ValueError while its handle is set.
+        A peripheral with LINK_PORTS needs name=: its ports are
+        ``<name>.<port>`` on the link of a spawned child.  base= maps
         region 0 at base (with priority=, in container=) as
         ``dev.mmio[0].map(base, priority, container)``; otherwise map
         the regions through ``dev.mmio``.
 
         Checked before QEMU is called: TypeError for a non-Peripheral or
-        bad REGIONS, ValueError for a class without its own reset(),
-        more than MAX_REGIONS (32) regions, duplicate region names, a
+        bad REGIONS, IRQ_OUTPUTS or LINK_PORTS, ValueError for a class
+        without its own reset(), more than MAX_REGIONS (32) regions,
+        duplicate region names, more than MAX_IRQ_OUTPUTS outputs, bad
+        link ports (`LinkPort`, a region REGIONS does not have, more than
+        MAX_LINK_PORTS, duplicate names), link ports without name=, a
         bad name, or base= without a region; the mapping's own checks
         (range, overlap, a container that is an alias or a device's
         region) and the name's (taken already) run before the device is
@@ -1968,9 +2003,19 @@ class Machine:
         self._check_thread('add_peripheral()')
         self._check_hook('add_peripheral()')
         regions = _regions(peripheral)
+        if isinstance(peripheral.handle, PeripheralHandle):
+            raise ValueError(f'this {type(peripheral).__name__} instance is '
+                             f'bound to a device already (one live binding '
+                             f'per instance; destroy that device first)')
+        nirqs = _irq_outputs(peripheral)
+        ports = _link_ports(peripheral, regions)
         if name is not None and (not isinstance(name, str) or
                                  not _NAME.match(name)):
             raise ValueError(f'invalid device name {name!r}')
+        if ports and name is None:
+            raise ValueError(f'{type(peripheral).__name__} has link ports: '
+                             f'add_peripheral() needs name=, which names '
+                             f'them on the link')
         if name is not None and name in self.props:
             raise ValueError(f'the machine has a property {name!r} already')
         if base is None:
@@ -1985,15 +2030,27 @@ class Machine:
         specs = [(r.name, r.size, r.endian.value, r.valid.min, r.valid.max,
                   r.valid.unaligned, r.impl.min, r.impl.max,
                   r.impl.unaligned) for r in regions]
+        handle = PeripheralHandle(name, nirqs, tuple(p for p, _ in ports))
+
+        def released() -> None:
+            # the device dropped the binding: the instance is free again
+            handle._service = None  # pylint: disable=protected-access
+            if peripheral.handle is handle:
+                peripheral.handle = None
+
         dev = Device('pyqemu-peripheral')
         try:
+            # pylint: disable=protected-access
             dev._binding = self._ext._peripheral_bind(
                 dev.handle, peripheral, specs, PeripheralAccessError, Attrs,
-                reset_type=ResetType)
+                reset_type=ResetType, irqs=nirqs, irq_levels=handle._levels,
+                unstamped=handle._unstamped, stamp=handle._stamp,
+                on_release=released)
         except BaseException:
             dev.close()
             raise
         dev._peripheral = peripheral
+        peripheral.handle = handle
         try:
             self.attach(dev, name=name)
             if base is not None:
@@ -2001,6 +2058,10 @@ class Machine:
         except BaseException as exc:
             self._discard_peripheral(dev, exc)
             raise
+        if ports:
+            # a destroyed peripheral's ports are gone
+            self._linked = [e for e in self._linked if not e[1].closed]
+            self._linked.append((name, dev, peripheral, handle, ports))
         return dev
 
     def _discard_peripheral(self, dev: Device, exc: BaseException) -> None:
@@ -2016,6 +2077,7 @@ class Machine:
         (U237).
         """
         failures: List[str] = []
+        peripheral = dev._peripheral
 
         def attempt(what: str, fn: Callable[[], None]) -> None:
             try:
@@ -2037,6 +2099,12 @@ class Machine:
                 attempt('unbind',
                         lambda: self._ext._peripheral_unbind(dev.handle))
                 attempt('close', dev.close)
+        # normally cleared by the release already; also when the unbind
+        # failed (the finalize releases later).  The handle is this
+        # attempt's: a second live binding is refused before any device.
+        if peripheral is not None and \
+                isinstance(peripheral.handle, PeripheralHandle):
+            peripheral.handle = None
         dev._peripheral = None
         dev._binding = None
         for failure in failures:
@@ -2386,6 +2454,7 @@ class Machine:
             if wrapper is not None:
                 wrapper.close()
         self._wrappers = []
+        self._linked = []
         handle, self._handle = self._handle, None
         if handle is not None and not handle.released:
             self._ext.object_unref(handle)
@@ -3012,6 +3081,279 @@ def _close_qmp(qmp: Any) -> None:
 _CHILD_PHASES = ('setup', 'build')
 
 
+class _PortService:
+    """
+    The G3 link port service of a pyqemu child (U217, D44;
+    interconnect-protocol.md, U217 record): the link ports of the
+    machine's Python peripherals (``LINK_PORTS``), as
+    ``pyqemu.link.Port`` objects for the child's `PeerLink`, and the
+    service thread that sends what the peripherals queue on their
+    `PeripheralHandle`.
+
+    - A received mmio request (a port that serves: ``in``/``inout``) and
+      a received irq/gpio level event run on the link's reader thread,
+      which holds neither lock: the extension's hand-off
+      (``_peripheral_link_dispatch``/``_peripheral_link_call``) releases
+      the GIL, takes the BQL, re-checks that the device is still
+      realized and bound, and dispatches to the region (the
+      peripheral's ``read``/``write``) or calls ``link_event`` as a
+      callback; the IRQ levels a callback set are committed before the
+      BQL is released.  A retired device answers ``ERR_CLOSED``
+      (``ClosedError``), a failed access ``ERR_BUS_ERROR``
+      (``BusError``); an event for a retired device is dropped.
+    - What a peripheral queues from a callback (level events, mmio
+      requests) is sent by the service thread (``link-<id>-svc``), never
+      from the callback: a callback holds the BQL and must not wait for
+      I/O.  A level event carries the virtual time at which the
+      extension stamped it (the end of the callback that recorded it, or
+      the ``set_level`` call outside callbacks).  A request's completion
+      (``done``) is handed back as a callback the same way.  At most
+      ``PORT_QUEUE_MAX`` operations are queued; past that ``post``
+      refuses and the handle counts the operation dropped (a guest that
+      rings faster than the link drains loses operations, never
+      memory).
+    - `stop` (the machine's thread, BQL held) refuses new work and
+      detaches the handles; the caller then closes the link and joins
+      the thread with the BQL released (``_without_bql``), because a
+      link thread may be waiting for the BQL in a hand-off.  All of it
+      ends before `Machine.close`.
+    """
+
+    def __init__(self, machine: Machine, peer_id: str):
+        # pylint: disable=import-outside-toplevel
+        import queue
+        from .link import Port
+        self._ext = machine._ext  # the machine's thread: no callback
+        # unbounded underneath: post() bounds it at PORT_QUEUE_MAX under
+        # _lock, so the stop mark always fits
+        self._queue: Any = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._pending = 0
+        self._closed = False
+        self.peer: Any = None
+        self.clock: Callable[[], int] = lambda: 0
+        # every counter is written under _lock: the reader thread's
+        # ('served', 'events', 'closed') and the queue's ('overflow',
+        # 'sent', 'failed', 'dropped')
+        self.stats: Dict[str, int] = {'served': 0, 'events': 0,
+                                      'closed': 0, 'overflow': 0,
+                                      'sent': 0, 'failed': 0, 'dropped': 0}
+        # id(handle) -> (Device, peripheral, handle)
+        self._owners: Dict[int, Any] = {}
+        self.ports: List[Any] = []
+        for name, dev, periph, handle, ports in machine._linked:
+            if dev.closed or periph.handle is not handle:
+                continue        # destroyed, or bound again since
+            self._owners[id(handle)] = (dev, periph, handle)
+            for port, region in ports:
+                kw: Dict[str, Any] = {}
+                if port.serves and port.kind == 'mmio':
+                    kw['read'] = self._reader(dev, region)
+                    kw['write'] = self._writer(dev, region)
+                elif port.serves:
+                    kw['event'] = self._eventer(dev, periph, port.name)
+                self.ports.append(Port(f'{name}.{port.name}', port.kind,
+                                       port.direction, port.width, **kw))
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name=f'link-{peer_id}-svc')
+        self._started = False
+
+    # -- the reader thread -------------------------------------------------
+
+    def _check_open(self) -> None:
+        # pylint: disable=import-outside-toplevel
+        from .link import ClosedError
+        if self._closed:
+            raise ClosedError('the machine is stopping')
+
+    def _mmio(self, dev: Device, region: int, addr: int, size: int,
+              is_write: bool, value: int) -> int:
+        # pylint: disable=import-outside-toplevel
+        from .link import BusError, ClosedError
+        self._check_open()
+        if dev.closed:
+            raise ClosedError('the peripheral was destroyed')
+        status, result, data = self._ext._peripheral_link_dispatch(
+            dev.handle, region, addr, size, is_write, value)
+        if status != 'ok':
+            self._bump('closed')
+            raise ClosedError('the peripheral was retired')
+        self._bump('served')
+        if result:
+            raise BusError(f'MemTxResult {result:#x} at {addr:#x}/{size}')
+        return data
+
+    def _reader(self, dev: Device, region: int) -> Callable[..., int]:
+        return lambda addr, size: self._mmio(dev, region, addr, size,
+                                             False, 0)
+
+    def _writer(self, dev: Device, region: int) -> Callable[..., None]:
+        def write(addr: int, size: int, value: int) -> None:
+            self._mmio(dev, region, addr, size, True, value)
+        return write
+
+    def _call(self, dev: Device, fn: Callable[..., None],
+              args: tuple) -> bool:
+        """Run fn(*args) as a callback of dev's peripheral; False if
+        it could not (the service stopped, the device retired)."""
+        binding = None if dev.closed else dev._binding
+        if self._closed or binding is None:
+            self._bump('closed')
+            return False
+        status = self._ext._peripheral_link_call(dev.handle, binding, fn,
+                                                 args)
+        if status == 'closed':
+            self._bump('closed')
+            return False
+        return True
+
+    def _eventer(self, dev: Device, periph: Peripheral,
+                 port: str) -> Callable[..., None]:
+        def event(line: int, level: bool, vtime_ns: int) -> None:
+            self._bump('events')
+            self._call(dev, periph.link_event,
+                       (port, line, bool(level), vtime_ns))
+        return event
+
+    # -- the service thread ------------------------------------------------
+
+    def in_callback(self) -> bool:
+        """Whether a peripheral callback runs on this thread (the
+        extension's thread-local mark; no QEMU call)."""
+        return bool(self._ext._in_peripheral_callback())
+
+    def post(self, handle: PeripheralHandle, item: tuple) -> bool:
+        """
+        Queue item of handle (any thread; never blocks): False, and
+        nothing queued, once the service stopped or with PORT_QUEUE_MAX
+        operations queued already (the caller counts it dropped).  The
+        item is queued under _lock, as stop() queues its stop mark, so
+        every accepted item comes before the mark and the thread gives
+        it exactly one terminal count.
+        """
+        with self._lock:
+            if self._closed or self._pending >= PORT_QUEUE_MAX:
+                self.stats['overflow' if not self._closed
+                           else 'closed'] += 1
+                return False
+            self._pending += 1
+            # SimpleQueue.put() never blocks
+            self._queue.put((handle, item))
+        return True
+
+    def _bump(self, key: str) -> None:
+        with self._lock:
+            self.stats[key] += 1
+
+    def _count(self, handle: PeripheralHandle, key: str) -> None:
+        handle._count(key)  # pylint: disable=protected-access
+        with self._lock:
+            self.stats[key] = self.stats.get(key, 0) + 1
+
+    def _run(self) -> None:
+        # pylint: disable=import-outside-toplevel
+        from .link import LinkError
+        while True:
+            handle, item = self._queue.get()
+            if handle is None:
+                return
+            with self._lock:
+                self._pending -= 1
+            owner = self._owners.get(id(handle))
+            if self._closed or owner is None or owner[2] is not handle:
+                self._count(handle, 'dropped')
+                continue
+            dev = owner[0]
+            op, port, *rest = item
+            qname = f'{handle.name}.{port}'
+            # exactly one terminal count per operation, written once
+            counted = False
+            try:
+                if op == 'level':
+                    line, level, vtime = rest
+                    self.peer.set_level(qname, line, level, vtime_ns=vtime)
+                    counted = True
+                    self._count(handle, 'sent')
+                    continue
+                addr, size, value, done = rest
+                result: Any = None
+                error: Any = None
+                try:
+                    if op == 'read':
+                        result = self.peer.mmio_read(qname, addr, size)
+                    else:
+                        self.peer.mmio_write(qname, addr, size, value)
+                    counted = True
+                    self._count(handle, 'sent')
+                except LinkError as exc:
+                    error = exc
+                    counted = True
+                    self._count(handle, 'failed')
+                if done is not None:
+                    self._call(dev, done, (result, error))
+            except Exception as exc:  # pylint: disable=broad-except
+                if not counted:
+                    self._count(handle, 'failed')
+                if not isinstance(exc, LinkError) or counted:
+                    print(f'pyqemu: link port service: {op} on {qname} '
+                          f'failed: {type(exc).__name__}: {exc}',
+                          file=sys.stderr, flush=True)
+
+    def start(self, peer: Any) -> None:
+        """
+        After the handshake: attach the handles, then start the thread
+        (what a callback queues in between waits for it).  If the thread
+        cannot start, the handles are detached again and the error is
+        raised.
+        """
+        self.peer = peer
+        self.clock = peer.clock
+        if not self._owners:
+            return
+        for _, _, handle in self._owners.values():
+            handle._service = self  # pylint: disable=protected-access
+        try:
+            self._thread.start()
+        except BaseException:
+            self.stop()
+            raise
+        with self._lock:
+            self._started = True
+            if self._closed:
+                # stop() ran before the thread was marked started
+                self._queue.put((None, None))
+
+    def stop(self) -> None:
+        """
+        Refuse new work and detach the handles (idempotent): what is
+        queued already is counted dropped by the thread, which ends at
+        the stop mark queued after it.
+        """
+        with self._lock:
+            was_closed, self._closed = self._closed, True
+            # under _lock: after every item post() accepted
+            if self._started and not was_closed:
+                self._queue.put((None, None))
+        for _, _, handle in self._owners.values():
+            if handle._service is self:  # pylint: disable=W0212
+                handle._service = None  # pylint: disable=W0212
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        if self._started:
+            self._thread.join(timeout)
+
+    def release(self) -> None:
+        """After join: drop the references to the devices and the
+        peripherals (the ports' handlers keep theirs until the session
+        object goes)."""
+        if not self.alive:
+            self._owners = {}
+
+    @property
+    def alive(self) -> bool:
+        return self._thread.is_alive()
+
+
 class _ChildLink:
     """
     The link session of a pyqemu child (U47; virtual-clock-hook.md
@@ -3027,9 +3369,10 @@ class _ChildLink:
     the run already returned.  Without lockstep a DOWN only detaches
     (advisory).  Without lockstep the session's ``clock`` is the
     machine's virtual clock (U46): frames and the advisory CLOCK
-    heartbeats carry it.  ``ports`` are link ports whose handlers run on the
-    link thread; they must not call QEMU (the G3 port service of
-    Python peripherals is E6 work).
+    heartbeats carry it.  ``ports`` are extra link ports whose handlers
+    run on the link thread and must not call QEMU; the link ports of the
+    machine's Python peripherals (``LINK_PORTS``, U217) are added by the
+    `_PortService`, which serves them under the BQL.
     """
 
     def __init__(self, machine: Machine, transport: Any, peer_id: str,
@@ -3044,6 +3387,14 @@ class _ChildLink:
         self._finished = False
         self.stop_reason: Optional[str] = None
         self.vclock = machine._attach_vclock() if lockstep else None
+        try:
+            self.service = _PortService(machine, peer_id)
+        except BaseException:
+            transport.close()
+            machine._release_vclock()
+            self.vclock = None
+            raise
+        ports = list(ports) + self.service.ports
         extra: Dict[str, Any] = {}
         if self.vclock is None:
             # advisory (U46): frames and CLOCK heartbeats carry this
@@ -3104,6 +3455,12 @@ class _ChildLink:
             self.stop_reason = reason
             self.finish()
             raise LinkDown(f'lockstep: link DOWN before the run: {reason}')
+        try:
+            self.service.start(self.peer)
+        except BaseException:
+            # nothing stays attached: handles, session, hook
+            self.finish()
+            raise
 
     def _on_down(self, reason: str) -> None:
         if self.vclock is None:
@@ -3125,8 +3482,16 @@ class _ChildLink:
     def finish(self) -> None:
         """
         After the run, on the machine's thread (BQL): detach the hook,
-        which wakes and ends the time thread, end the session (BYE) and
-        join its threads, then release the hook.  Idempotent.
+        which wakes and ends the time thread, stop the port service, end
+        the session (BYE) and join its threads and the service's, then
+        release the hook.  Idempotent.  The session ends and the threads
+        are joined with the BQL released (U217): a reader or service
+        thread may be waiting for it in a port hand-off, and re-checks
+        the device under it.  Exception-safe: if a step raises (the
+        BQL cannot be released, say), the session is still closed (with
+        the BQL held: a thread blocked in a hand-off is then given up
+        after the close's join timeout), the hook released, and the
+        error raised after.
         """
         # pylint: disable=import-outside-toplevel
         from .link import LinkDown
@@ -3134,17 +3499,34 @@ class _ChildLink:
             if self._finished:
                 return
             self._finished = True
-        if self.vclock is not None:
-            self.vclock.detach()
-        if not self.peer.is_down:
+
+        def end() -> None:
+            if not self.peer.is_down:
+                try:
+                    self.peer.bye('machine stopped')
+                except LinkDown:
+                    pass
+            self.peer.close('machine stopped')
+            self.service.join(5)
+        try:
+            if self.vclock is not None:
+                self.vclock.detach()
+            self.service.stop()
+            # pylint: disable-next=protected-access
+            self.machine._ext._without_bql(end)
+        finally:
             try:
-                self.peer.bye('machine stopped')
-            except LinkDown:
-                pass
-        self.peer.close('machine stopped')
-        if self.vclock is not None:
-            self.vclock = None
-            self.machine._release_vclock()
+                self.service.stop()
+                if not self.peer.is_down or self.service.alive:
+                    self.peer.close('machine stopped')
+                if self.service.alive:
+                    print('pyqemu: link port service thread did not stop',
+                          file=sys.stderr, flush=True)
+                self.service.release()
+            finally:
+                if self.vclock is not None:
+                    self.vclock = None
+                    self.machine._release_vclock()
 
 
 def _child_main(argv: List[str]) -> int:
@@ -3216,7 +3598,9 @@ def _child_main(argv: List[str]) -> int:
     try:
         status = machine.run()
     finally:
-        if child_link is not None:
-            child_link.finish()
-        machine.close()
+        try:
+            if child_link is not None:
+                child_link.finish()
+        finally:
+            machine.close()
     return status

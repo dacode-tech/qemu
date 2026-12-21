@@ -53,8 +53,15 @@ Advisory time (U46): a `PeerLink` without a vclock sends a CLOCK with
 each heartbeat PING; a `Coordinator(sync=SyncPolicy("performance"))`
 records them and reports each peer's measured pace (`time_status`).
 
+The QEMU port endpoint (G3, U217, D44) is not in this package: a
+spawned pyqemu child (``pyqemu.board.Machine.spawn`` with ``link=``)
+exports the ``LINK_PORTS`` of its Python peripherals as ``<device
+name>.<port name>`` and serves them under QEMU's BQL
+(``pyqemu.peripheral``).  `PeerLink.set_level` takes an explicit
+``vtime_ns`` for an event queued earlier.
+
 Not here: the pipe/stdio transport; the fault-injection transport and
-the conformance suite (U40); a QEMU port endpoint (G3, E6).
+the conformance suite (U40).
 """
 
 from .coordinator import Coordinator, Session

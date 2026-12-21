@@ -1,6 +1,7 @@
 /*
- * The pyqemu-peripheral device type: the MemoryRegion bridge (U27) and
- * the qdev lifecycle (U28) of a Python peripheral
+ * The pyqemu-peripheral device type: the MemoryRegion bridge (U27), the
+ * qdev lifecycle (U28) and the IRQ outputs (U217, D44) of a Python
+ * peripheral
  *
  * Fork-only, private to the Python extensions: the type lives in the
  * shared core libpyqemu-core.so next to pyqemu-board.c.  This file has
@@ -103,6 +104,9 @@ typedef struct PyqemuRegionSpec {
     bool impl_unaligned;
 } PyqemuRegionSpec;
 
+/* The most IRQ outputs of one peripheral (a pyqemu limit, not QEMU's). */
+#define PYQEMU_PERIPHERAL_MAX_IRQS 64
+
 /* pyqemu_peripheral_flags() bits */
 #define PYQEMU_PERIPHERAL_BOUND     (1 << 0)
 #define PYQEMU_PERIPHERAL_REGIONS   (1 << 1)
@@ -110,14 +114,34 @@ typedef struct PyqemuRegionSpec {
 #define PYQEMU_PERIPHERAL_RELEASED  (1 << 3)
 
 /*
- * Bind @ops/@opaque and the @n region specs to the unrealized
- * pyqemu-peripheral @dev, once, with the BQL held.  On success the
- * device owns the binding until ops->release(opaque); on failure
- * nothing is kept and @errp is set.  At most QDEV_MAX_MMIO regions.
+ * Bind @ops/@opaque, the @n region specs and @nirqs IRQ outputs to the
+ * unrealized pyqemu-peripheral @dev, once, with the BQL held.  On
+ * success the device owns the binding until ops->release(opaque); on
+ * failure nothing is kept and @errp is set.  At most QDEV_MAX_MMIO
+ * regions and PYQEMU_PERIPHERAL_MAX_IRQS outputs; realize registers the
+ * outputs with sysbus_init_irq() (sysbus IRQ 0..@nirqs - 1), all at
+ * level 0.
  */
 bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
                             void *opaque, const PyqemuRegionSpec *specs,
-                            unsigned n, Error **errp);
+                            unsigned n, unsigned nirqs, Error **errp);
+
+/*
+ * Commit @level on IRQ output @n of the pyqemu-peripheral @dev, with
+ * the BQL held: qemu_set_irq() if it differs from the committed level
+ * (U217, D44).  Called by the wrapper after a Python callback returned,
+ * never by Python itself; the caller must not hold the GIL (a connected
+ * input may run another Python callback).  False, with nothing done, for
+ * another device, a device whose outputs are not registered (not
+ * realized) or an output it does not have.
+ */
+bool pyqemu_peripheral_set_irq(DeviceState *dev, unsigned n, bool level);
+
+/*
+ * The committed level (0 or 1) of IRQ output @n of @dev, or -1 (another
+ * device, outputs not registered, no such output).  BQL held.
+ */
+int pyqemu_peripheral_irq_level(DeviceState *dev, unsigned n);
 
 /*
  * Release the binding of the pyqemu-peripheral @dev that is not realized
@@ -146,7 +170,9 @@ unsigned pyqemu_peripheral_close_all(void);
 int pyqemu_peripheral_flags(DeviceState *dev);
 
 /*
- * For tests: dispatch one access of @size bytes (1, 2, 4 or 8) at
+ * For tests, and for the link port service of a Python peripheral (an
+ * mmio link port served on the link thread under the BQL, U217):
+ * dispatch one access of @size bytes (1, 2, 4 or 8) at
  * @addr to region @n of the realized pyqemu-peripheral @dev through
  * memory_region_dispatch_read/write() with unspecified attributes,
  * bypassing the flat view, so that an offset outside the region

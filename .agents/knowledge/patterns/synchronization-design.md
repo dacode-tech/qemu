@@ -1439,8 +1439,12 @@ with Machine.spawn('arm', 'boards:a', link=coord, peer_id='a') as a, \
   first, `time_status` keeps showing that observed session, detached
   (`attached` False, `down_reason`), with its `pacing`/`icount`/
   `rtc_s`, until a new session of the peer id replaces it.
-- U38/E6: CLOCKs from foreign peers; event lateness on Python
-  peripheral ports (no spawned port service yet, E6/U217).
+- U38/E6: CLOCKs from foreign peers.  Python peripheral ports exist
+  since U217 (D44; interconnect-protocol.md, U217 record): a spawned
+  child serves its peripherals' `LINK_PORTS`, and their received events
+  are counted for lateness by the child's `PeerLink` like any other
+  port's; applying an event at its `vtime_ns` is `qemu:U301`, Python
+  GPIO inputs `qemu:U300`, line-level resync `qemu:U302`.
 
 ### 14.6 Verification and numbers (2026-12-18, review round 2026-12-19)
 

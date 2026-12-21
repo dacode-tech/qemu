@@ -9,10 +9,12 @@
 #   machine with Machine._local, connects the link through
 #   pyqemu.board._ChildLink with ports whose handlers only touch Python
 #   state (a GPIO line into and out of a Python peripheral, an MMIO
-#   target), runs, and prints one JSON line.  The port service of a
-#   Python peripheral on the main loop (G3) is E6/U217 work; these
-#   handlers do not call QEMU.  The test-only hook calls (_test_inject,
-#   _test_hold_park) are used here only, never by pyqemu itself.
+#   target), runs, and prints one JSON line.  These handlers do not
+#   call QEMU, and the GPIO sender sends from its callback; the G3 port
+#   service of Python peripherals (U217, D44: LINK_PORTS served under
+#   the BQL by the link thread, sends queued) is not used here.  The
+#   test-only hook calls (_test_inject, _test_hold_park) are used here
+#   only, never by pyqemu itself.
 #
 # It imports pyqemu.board (pure Python) and never an extension itself.
 # The A32 encodings were checked with llvm-mc -triple=armv7a.

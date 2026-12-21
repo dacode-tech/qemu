@@ -5,8 +5,8 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 41 dossiers are signed as of 2026-12-20; the
-signed record follows.
+Open decisions: none. All 41 dossiers are signed as of 2026-12-20, and
+D44 on 2026-12-21; the signed record follows.
 
 ---
 
@@ -692,6 +692,54 @@ an unrealized, unparented `Device` for a `qom` node; generic
 before realize/attach).
 On sign-off: U24 (commit `baec23c3db`) implements it; the design note
 sections are updated.
+
+## D44 — U217 G3 link port: Peripheral API, interrupt model, port-service execution, test shape
+Store: qemu:D44
+Signed: 2026-12-21, user (after the heavy-explorer report qemu:U299)
+Resolution: (1) Interrupt model: amend U230 option B (superseded). A
+`Peripheral` declares IRQ outputs; `pyqemu-peripheral` calls
+`sysbus_init_irq`; Python callbacks only set pure-Python line levels,
+and the Cython trampoline commits the changed levels with
+`qemu_set_irq` under the BQL after each callback returns, so Python
+itself never calls QEMU (the no-QEMU-calls rule of the callbacks stays).
+`include/hw/core/irq.h` is not in `scripts/pxdgen-headers.txt`, so the
+commit is a wrapper-side helper (C in the shared core plus the Cython
+wrapper; the D11 raw-pxd/hand-written-wrapper split). Link `irq`/`gpio`
+ports stay level events (line, level, sender `vtime_ns`; GPIO_LEVEL and
+IRQ differ only by port kind and capability; a coordinator links the
+same kind and width source to sink); the D6 wire (`link.proto`) is
+unchanged; G1 stays deferred under D21 (its `qdev_intercept_gpio_out`
+basis is qtest-only). (2) Link ports are declared on the `Peripheral`
+(`LINK_PORTS` descriptors like `REGIONS`, validated in Python before
+QEMU), with a bound handle on the instance for setting line levels and
+emitting events and initiator operations. (3) The QEMU-side port
+service runs on the link reader thread with a BQL hand-off: release the
+GIL, take the BQL, run the peripheral region dispatch (or callback)
+under BQL plus GIL (BQL then GIL), release. (4) The U217 test uses two
+spawned QEMU children connected through one coordinator.
+Risks recorded: the link thread must re-check realized/released under
+the BQL and stop before `Machine.close`; the link thread is not
+RCU-registered (matters for a future mem port); the commit's GIL
+release around `qemu_set_irq` needs the in-callback guard to allow
+C->Python re-entry; per-edge Python cost; a stuck-high line on reset or
+an unattached sink. Follow-ups opened under this decision: Python
+peripheral GPIO inputs, link-event vtime application, line-level
+resync on DOWN/RESET/attach.
+On sign-off: U217 implements it (IRQ outputs and the deferred commit,
+`LinkPort`/`LINK_PORTS`, the `PeripheralHandle`, the link thread plus
+BQL hand-off, the two-child register/interrupt test) and records the
+public spelling in the U217 record of
+`.agents/knowledge/patterns/interconnect-protocol.md`; it updates
+`.agents/knowledge/patterns/python-peripheral-api.md` (U230/D44),
+`virtual-clock-hook.md` 13.3 and corrects the stale notes the decision
+lists.
+Implementation notes (U217 review round, within the resolution, no
+amendment): the commit runs after every callback except realize (the
+outputs are not connected yet then); a link event set inside a callback
+is stamped with the virtual time the wrapper reads under the BQL after
+the callback, so Python reads no QEMU clock; the queue of a child's port
+service is bounded (`PORT_QUEUE_MAX`, overflow dropped and counted);
+one live binding per `Peripheral` instance.
 
 Format for a signed decision:
 

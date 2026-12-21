@@ -1,6 +1,7 @@
 /*
- * The pyqemu-peripheral device type: the MemoryRegion bridge (U27) and
- * the qdev lifecycle (U28) of a Python peripheral
+ * The pyqemu-peripheral device type: the MemoryRegion bridge (U27), the
+ * qdev lifecycle (U28) and the IRQ outputs (U217, D44) of a Python
+ * peripheral
  *
  * One generic sysbus device type, registered once with the shared core;
  * the Python class identity lives in the binding of each instance, not
@@ -29,7 +30,9 @@
  *   the device is never realized again) and the binding is released by
  *   pyqemu_peripheral_unbind() or at finalize.
  * - reset: resettable hold chained after the parent's; calls ops->reset
- *   only while realize_ok (no Python IRQ path in v0, U230 resolved option B).
+ *   only while realize_ok.  The hold phase may drive the IRQ outputs
+ *   (docs/devel/reset.rst): the wrapper commits the levels the Python
+ *   reset set when the callback returns.
  * - unrealize (also after a failure later in device_set_realized()):
  *   stop dispatching, unmap the regions, ops->unrealize if realize had
  *   succeeded, release the binding once.
@@ -39,6 +42,13 @@
  * - finalize: frees the region array and releases a binding still held;
  *   it may run on the RCU thread (U228), so ops->release copes with that
  *   and never waits for the GIL there (U240).
+ * IRQ outputs (U217, D44, amending U230 option B): bind gives their
+ * count; realize registers them with sysbus_init_irq() after the MMIO
+ * regions, so they are Device.irq_out[0..n-1].  Python never calls QEMU:
+ * a callback sets pure-Python levels, and the Cython trampoline commits
+ * the changed ones with pyqemu_peripheral_set_irq() under the BQL once
+ * the callback returned.  The committed level of each line is kept
+ * here, so only a change reaches qemu_set_irq().
  * The vmsd is unmigratable, so savevm and migration fail instead of
  * silently skipping the Python state (U227); the type is not
  * hotpluggable (U232b).
@@ -50,6 +60,7 @@
 #include "qapi/error.h"
 #include "qemu/main-loop.h"
 #include "qom/object.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev.h"
 #include "hw/core/resettable.h"
 #include "hw/core/sysbus.h"
@@ -97,6 +108,12 @@ struct PyqemuPeripheral {
     bool realize_ok;
     /* ops->release() ran */
     bool released;
+    /* the IRQ outputs (sysbus "sysbus-irq[n]") and their committed levels */
+    qemu_irq *irqs;
+    bool *irq_level;
+    unsigned nirqs;
+    /* sysbus_init_irq() ran for every output (realize) */
+    bool irqs_init;
 };
 
 static bool pp_size_ok(unsigned min, unsigned max)
@@ -228,7 +245,7 @@ static bool pp_spec_ok(const PyqemuRegionSpec *s, unsigned i, Error **errp)
 
 bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
                             void *opaque, const PyqemuRegionSpec *specs,
-                            unsigned n, Error **errp)
+                            unsigned n, unsigned nirqs, Error **errp)
 {
     PyqemuPeripheral *p;
     unsigned i;
@@ -251,6 +268,10 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
     }
     if (n > QDEV_MAX_MMIO || (n && !specs)) {
         error_setg(errp, "at most %d MMIO regions", QDEV_MAX_MMIO);
+        return false;
+    }
+    if (nirqs > PYQEMU_PERIPHERAL_MAX_IRQS) {
+        error_setg(errp, "at most %d IRQ outputs", PYQEMU_PERIPHERAL_MAX_IRQS);
         return false;
     }
     for (i = 0; i < n; i++) {
@@ -279,6 +300,9 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
         r->ops.impl.unaligned = s->impl_unaligned;
     }
     p->nregions = n;
+    p->irqs = g_new0(qemu_irq, nirqs);
+    p->irq_level = g_new0(bool, nirqs);
+    p->nirqs = nirqs;
     p->ops = ops;
     p->cb_opaque = opaque;
     p->bound = true;
@@ -479,6 +503,11 @@ static void pp_realize(DeviceState *dev, Error **errp)
         sysbus_init_mmio(sbd, &r->mr);
     }
     p->regions_init = true;
+    /* the outputs come after the regions, once (regions_init guards) */
+    for (i = 0; i < p->nirqs; i++) {
+        sysbus_init_irq(sbd, &p->irqs[i]);
+    }
+    p->irqs_init = true;
     /*
      * No unrealize follows a failure here (hw/core/qdev.c): realize_ok
      * stays false, so nothing reaches the peripheral, and the regions
@@ -567,6 +596,41 @@ bool pyqemu_peripheral_reset(DeviceState *dev, int type, Error **errp)
     return true;
 }
 
+bool pyqemu_peripheral_set_irq(DeviceState *dev, unsigned n, bool level)
+{
+    PyqemuPeripheral *p;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(dev), TYPE_PYQEMU_PERIPHERAL)) {
+        return false;
+    }
+    p = PYQEMU_PERIPHERAL(dev);
+    if (!p->irqs_init || n >= p->nirqs) {
+        return false;
+    }
+    if (p->irq_level[n] != level) {
+        p->irq_level[n] = level;
+        /* only calls the handler of the connected input, if any */
+        qemu_set_irq(p->irqs[n], level);
+    }
+    return true;
+}
+
+int pyqemu_peripheral_irq_level(DeviceState *dev, unsigned n)
+{
+    PyqemuPeripheral *p;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(dev), TYPE_PYQEMU_PERIPHERAL)) {
+        return -1;
+    }
+    p = PYQEMU_PERIPHERAL(dev);
+    if (!p->irqs_init || n >= p->nirqs) {
+        return -1;
+    }
+    return p->irq_level[n];
+}
+
 bool pyqemu_peripheral_savevm_blocked(Error **errp)
 {
     assert(bql_locked());
@@ -593,6 +657,13 @@ static void pp_finalize(Object *obj)
     g_free(p->regions);
     p->regions = NULL;
     p->nregions = 0;
+    /* the "sysbus-irq[n]" link properties were deleted before this */
+    g_free(p->irqs);
+    g_free(p->irq_level);
+    p->irqs = NULL;
+    p->irq_level = NULL;
+    p->nirqs = 0;
+    p->irqs_init = false;
 }
 
 /*

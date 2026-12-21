@@ -11,8 +11,10 @@ coordinator relay and the section 10 rules for deadlines, seq and
 framing faults. U38 adds the Unix-socket and TCP/mutual-TLS
 transports, tokens, heartbeat, reconnect as a new session and relay
 backpressure. U47 adds the time mechanism (U47 record; D34-D36 signed
-2026-12-18). Not implemented: the pipe/stdio transport (see the U37,
-U38 and U47 records and "Open choices" below).
+2026-12-18). U217 adds the QEMU endpoint: the G3 link ports of a
+Python peripheral in a spawned child (U217 record; D44 signed
+2026-12-21). Not implemented: the pipe/stdio transport (see the U37,
+U38, U47 and U217 records and "Open choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -268,7 +270,7 @@ here.
   port requests at the instant it stands at. The coordinator grants the
   next quantum when every claimed peer is WAITING. Precedent: esp-emu
   `TimeClaim`/`TimeGrant`/`TimeWaiting` (O
-  `$E/proto/esp_cosim.proto:482-535`), where a consumer holds the clock;
+  `$E/proto/esp_cosim.proto:509-535`), where a consumer holds the clock;
   here only the coordinator may hold it.
 - WELCOME's `quantum_ns` is the value U45's policy supplies; this note
   only reserves the field.
@@ -300,18 +302,22 @@ here.
 
 ## 8. QEMU-side endpoint and the 1Q track
 
-- **G3 first (D21, `.agents/decisions.md:331-339`).** The first QEMU
-  endpoint is an in-process Python peripheral (E6, U26-U30) inside a
-  pyqemu child that speaks the link over an fd the coordinator passes
-  (a socketpair, as for QMP). E6 has no implementation yet, so no QEMU
-  endpoint exists today.
+- **G3 first (D21).** The first QEMU endpoint is an in-process Python
+  peripheral (E6, U26-U30) inside a pyqemu child that speaks the link
+  over an fd the coordinator passes (a socketpair, as for QMP). E6 is
+  implemented (python-peripheral-api.md section 10) and U217 lands the
+  endpoint: a peripheral's `LINK_PORTS` are the child's link ports
+  (U217 record below).
 - **U37 proves the protocol without QEMU:** two Python stub peers over
   socketpair and in-process loopback, through the coordinator. It does
   not pull G1 forward.
 - **G1** (a C gpio/link device tapping lines with
   `qdev_intercept_gpio_out`, `pyqemu-adoption-plan.md:315`) stays
-  deferred until cross-process GPIO/analog is needed. When it lands it
-  uses a chardev as its transport binding.
+  deferred until cross-process GPIO/analog of C devices is needed
+  (D44). Its basis is unproven outside qtest: the intercept
+  (`hw/core/gpio.c:161`) has qtest as its only in-tree caller
+  (`system/qtest.c:360`). When it lands it uses a chardev as its
+  transport binding.
 - **Stock `qemu-system-*` children (1Q track,
   `pyqemu-adoption-plan.md:357`)** expose only stock backends. The QEMU
   adapter can map a serial chardev byte stream to a `uart` port. (I) A
@@ -320,9 +326,14 @@ here.
 - **QMP and qtest relays are not the protocol.** qtest's GPIO intercept
   serves one device per process (`pyqemu-adoption-plan.md:187`) and is
   a test mechanism (G2).
-- Python callbacks run on QEMU's main loop (D4). (I) A link MMIO read
-  issued from a Python peripheral blocks the vCPU for one relayed round
-  trip; the G3 I/O integration with the main loop is decided in E6/U37.
+- Python callbacks run with the BQL held on the thread that entered QEMU
+  (D4 as resolved in python-peripheral-api.md section 10). The G3 port
+  service (D44) runs on the link threads, not the main loop: a received
+  request or event is handed to QEMU by taking the BQL on the link
+  reader thread (GIL released while it waits, then BQL, then GIL); what
+  a peripheral initiates is queued in its callback and sent by a link
+  service thread, so no vCPU waits for a relayed round trip (the
+  initiator completion comes back as a callback).
 
 ## 9. Control vs data: the U101 boundary
 
@@ -411,6 +422,7 @@ fixed here; the U38 record states the rule and the defaults (1000 ms,
 | Node | Consequence |
 |---|---|
 | U37 | lands the `.proto`, the `Link` API, the loopback/socketpair transports and the coordinator relay; proves them with two stub peers. A real QEMU endpoint needs G3/E6 |
+| U217 | the G3 endpoint (D44): Python peripheral IRQ outputs and `LINK_PORTS`, the link-thread BQL hand-off, a register access and an interrupt between two spawned children (U217 record) |
 | U38 | TCP/TLS transport, deadlines, heartbeat, reconnect-as-new-session; Python stdlib only, no new dependency under P1 |
 | U39 | the first foreign adapter is a wire-spec implementer. Behavioural references: Renode ExternalControl (`$R/src/Renode/Network/ExternalControl/ICommand.cs:17-32`) and CoSimulationPlugin (`$R/src/Plugins/CoSimulationPlugin/Connection/Protocols/ActionType.cs:11-46`), esp-emu co-simulation (`$E/proto/esp_cosim.proto`); licences MIT and Apache-2.0, D9 applies. Verilator needs a small C shim speaking the wire contract |
 | U40 | fault-injection transport and the wire conformance suite (section 12) |
@@ -839,11 +851,174 @@ the U47 public spelling as recorded there.
   says "reserved ... 0"; the schema is normative, so the comment is left
   for a schema review), framing, relay, TLS and heartbeat.
 
+## U217 implementation record
+
+U217 (2026-12-21, branch `qemu/u217`, staged) lands the G3 QEMU
+endpoint under D44 (signed by the user 2026-12-21; `.agents/decisions.md`
+D44). No wire or schema change (`link.proto` untouched), no new
+dependency, no QEMU core change: the code is the fork-only
+`pyqemu-peripheral` shim, the Cython wrapper and `pyqemu`.
+
+**Public spelling (recorded for review; D44 approved the shapes, this
+names them):**
+
+- `pyqemu.peripheral` (re-exported by `pyqemu.board`):
+  `LinkPort(name, kind, direction, width=0, region=None)` (frozen;
+  `kind` `mmio`/`irq`/`gpio`, `direction` `in`/`out`/`inout`, `width`
+  the lines of an irq/gpio port and 0 for mmio, `region` an index or
+  name into `REGIONS` for an mmio port that serves; `.serves`,
+  `.sends`), `Peripheral.IRQ_OUTPUTS` (int, default 0),
+  `Peripheral.LINK_PORTS` (tuple of `LinkPort`), `Peripheral.handle`
+  (None until bound and again once the device released the binding),
+  `Peripheral.link_event(port, line, level, vtime_ns)` (default:
+  nothing), `PeripheralHandle` with `set_irq(n, level)`, `irq(n)`,
+  `set_level(port, line, level)`, `mmio_read(port, addr, size, done)`,
+  `mmio_write(port, addr, size, value, done=None)`, `irq_outputs`,
+  `link_ports`, `linked`, `stats` (`queued`, `sent`, `dropped`,
+  `failed`), `MAX_IRQ_OUTPUTS` (64), `MAX_LINK_PORTS` (64) and
+  `PORT_QUEUE_MAX` (1024), all pyqemu limits.
+- One live binding per `Peripheral` instance: `add_peripheral` raises
+  `ValueError` before QEMU while the instance's `handle` is set; the
+  handle is cleared when the device releases the binding (unrealize in
+  `Device.destroy`, `Machine.close`, a failed add), so a destroyed
+  instance can be added again.
+- On the link a port is `<device name>.<port name>`;
+  `Machine.add_peripheral` needs `name=` for a peripheral with link
+  ports. `Device.irq_out[n]` of a Python peripheral are its IRQ outputs.
+- `pyqemu.link.PeerLink.set_level(port, line, level, vtime_ns=None)`:
+  an explicit stamp for a queued event (the default stays the clock).
+- Private extension entries: `_peripheral_bind(..., irqs=0,
+  irq_levels=None, unstamped=None, stamp=None, on_release=None)`,
+  `_peripheral_irq_level(dev, n)`,
+  `_peripheral_link_dispatch(dev, n, addr, size, is_write, value=0)`,
+  `_peripheral_link_call(dev, binding, fn, args)`,
+  `_without_bql(fn)`; C: `pyqemu_peripheral_bind(..., nirqs, errp)`,
+  `pyqemu_peripheral_set_irq()`, `pyqemu_peripheral_irq_level()`.
+
+**Interrupt model (D44 1).** `pyqemu_peripheral_bind()` takes the
+output count; realize calls `sysbus_init_irq()` for each after the MMIO
+regions (`pyqemu/qemu/pyqemu-peripheral.c:505-510`). A callback sets
+pure-Python levels in a list the handle shares with the binding; every
+trampoline but realize (read, write, reset, unrealize, link callback)
+calls `_PeripheralBinding._commit()` after the body
+(`pyqemu/qemu/_qemu.pyx:2730-2770`), which calls
+`pyqemu_peripheral_set_irq()` (`pyqemu/qemu/pyqemu-peripheral.c:599`)
+for each changed line with the GIL released (a connected input may run
+another Python callback) and the BQL held; the shim keeps the committed
+level and calls `qemu_set_irq()` only on a change. The reset hold phase
+commits what `reset()` set (docs/devel/reset.rst allows driving outputs
+there). There is no commit after realize (review round): `build` has
+not connected the outputs yet, so what `realize()` set is committed
+after the next callback, normally the machine-ready reset. The
+callbacks' no-QEMU rule and the U29 guard are unchanged, also for the
+handle: `set_level` inside a callback only records the event (it asks
+the extension's thread-local callback mark, not QEMU), and `_commit()`
+reads `QEMU_CLOCK_VIRTUAL` itself, under the BQL, and passes it to the
+handle's `_stamp()`, which queues the recorded events with that time
+(the end of the callback). Outside a callback `set_level` stamps with
+the link clock (`_virtual_clock_now`/`_VClock.now`, any thread).
+
+**Port service (D44 3).** `pyqemu.board._PortService`
+(`pyqemu/board.py:3084`) builds the `Port`s of the peripherals recorded
+by `add_peripheral` and is created by `_ChildLink`, whose docstring no
+longer calls this "E6 work". A served mmio request and a received
+irq/gpio event run on the link reader thread:
+`_peripheral_link_dispatch` / `_peripheral_link_call`
+(`pyqemu/qemu/_qemu.pyx:3224-3307`) refuse a caller that holds the
+BQL or is in a callback, release the GIL, take the BQL (hand-declared
+`nogil` `bql_lock`, `:529`), re-check under it that the device is
+still realized and bound (`PYQEMU_PERIPHERAL_READY`) and QEMU not
+cleaned up, then dispatch to the region (`pyqemu_peripheral_dispatch`,
+the path of a guest access: `valid` checks, the shim's bounds check,
+the read/write trampolines) or call `link_event` as a callback, and
+release. A retired device answers `ClosedError` (`ERR_CLOSED`), a
+failed access `BusError` (`ERR_BUS_ERROR`); an event for it is
+dropped. What a peripheral initiates is queued (no I/O in the
+callback) and sent by the child's service thread `link-<peer id>-svc`;
+a request's `done(value, error)` comes back through
+`_peripheral_link_call`. The queue is bounded (review round):
+`post()` refuses past `PORT_QUEUE_MAX` operations or once the service
+stopped, and the handle counts the operation `dropped`; a guest that
+rings faster than the link drains loses operations, not memory. Every
+queued operation ends in exactly one of `sent`, `failed`, `dropped`:
+`post()` queues under the service lock, as `stop()` queues its stop
+mark, so no accepted operation is stranded after the mark, and the
+thread writes one terminal count per operation even if the `done`
+hand-off raises afterwards (logged, not recounted). All service and
+handle counters are written under leaf locks. `_PortService.start()`
+attaches the handles before it starts the thread (an early callback's
+operations wait in the queue); if the thread cannot start, the handles
+are detached and `_ChildLink.start()` runs `finish()` before
+re-raising. `_ChildLink.finish()`
+(`pyqemu/board.py:3482`) stops the service (handles detached, new work
+refused), then ends the session and joins the reader and service
+threads inside `_without_bql()`, because a link thread may be waiting
+for the BQL in a hand-off; it is exception-safe (session closed, hook
+released, then the error raised) and `_child_main` closes the machine
+in its own `finally`. All of it runs before `Machine.close()`, which
+also drops the machine's link-port records (`Machine._linked`, also
+pruned by `Device.close`), so a peripheral is not kept alive after
+its device is destroyed or the machine closed. The
+link threads are not RCU-registered: no served path reaches
+`address_space_*` (an mmio port dispatches to the region; no mem port).
+
+**Test (D44 4).** `tests/pyqemu/test_link_port.py`, meson
+`pyqemu-link-port-<target>` (same prerequisites and skip as
+`pyqemu-lockstep`): two `Machine.spawn` children
+(`tests/pyqemu/link_build.py`: `initiator`, `target`, A32 programs
+assembled with llvm-mc and linked with ld.lld) each host a `Bridge`
+peripheral; one `Coordinator` in the test process links A `br.irq`
+with B `br.irq` and A `br.bus` (mmio out) with B `br.regs` (B's
+region). A's guest writes and reads back B's register through the
+link (served by B's region dispatch under B's BQL), reads outside B's
+region (a bus error back to A's guest), then rings the doorbell: the
+link IRQ event raises B's IRQ output into B's CPU IRQ input, B's ISR
+acks over MMIO, which lowers the line and answers with a level back;
+A withdraws, B withdraws. Results are read over QMP (`xp` of RAM and
+of the peripherals' registers); both children exit 0 without sanitizer
+reports. A second case (`link_build:writer`) closes the coordinator
+while A's guest writes B's register in a loop: writes arrive while the
+link is up, fail (RERR) after the DOWN, and the machine keeps running
+and quits cleanly. `test_queue_stamps_and_lifetime` (one local
+machine) checks that `set_level` in a callback reads no clock and gets
+the trampoline's virtual-time stamp, the queue bound and its drop
+counts (also a post racing the stop), the realize level committed
+only after the machine-ready reset, the one-live-binding rule (a
+refused second add leaves the first binding working) and, with
+weakrefs, that no peripheral outlives destroy or close. Pure-Python
+cases check `LinkPort` and the handle; `test_link.py`
+`test_level_vtime` the `vtime_ns` checks of `PeerLink.set_level`. Local
+machine cases in `tests/pyqemu/test_peripheral.py`:
+`test_irq_output_commit` (commit on the main thread, in the reset hold,
+on the vCPU with the guest's ISR; the guard inside the callback),
+`test_irq_output_and_link_port_checks` (checks before QEMU, destroy and
+rebind), `test_link_hand_off` (the hand-off from a thread without
+locks on a live and a retired device, a raising link callback,
+`_without_bql()` joining a thread that waits for the BQL).
+
+**Not done (D44 follow-ups and limits):** Python peripheral GPIO
+inputs (`qemu:U300`); applying a received event's `vtime_ns` (it is
+passed to `link_event` and counted for lateness only; `qemu:U301`);
+re-sending line levels on DOWN, RESET or attach (`qemu:U302`; a line
+raised before the sink attached, or left high at a DOWN, stays as it
+was); `mem` and stream ports; the U47 hand
+peers still send from a callback; the machine IR lowering
+(`pyqemu/construct.py`, U24) still refuses `irq_out` on a `python`
+node as U230 option B did (`pyqemu/construct.py:850,1086`): opening it
+is an IR schema change left for a follow-up. Per-edge cost: each link
+event or served access takes the BQL and gives up and retakes the GIL
+on the link thread, a Python thread with its own thread state (not
+measured). The ports are bound at the handshake: a
+peripheral added later has none.
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user
   2026-12-18); the conformance suite and fault-injection transport
-  (U40); a QEMU port endpoint on the main loop (G3/E6, `qemu:U217`).
+  (U40); `mem` and stream ports of a Python peripheral, its GPIO
+  inputs, the application of a received event's `vtime_ns` and the
+  line-level resync on DOWN/RESET/attach (D44 follow-ups; the U217
+  record).
   The advisory CLOCK sender of performance mode is implemented by U46
   (`PeerLink._ping`: one CLOCK per heartbeat PING from every peer
   without a vclock; synchronization-design.md section 14).
@@ -860,8 +1035,9 @@ the U47 public spelling as recorded there.
 - The `route.direct` token design is not drafted.
 - U45 policy values (quantum, pacing, RTC, skew) were resolved there
   (section 11) and implemented by U47/U48 (sections 12-13).
-- Endpoint availability: no E6 Python peripheral exists, so no QEMU
-  peer can speak the link yet. The qemu-old prototype
+- Endpoint availability: since U217 a spawned pyqemu child exports the
+  `LINK_PORTS` of its Python peripherals (mmio, irq, gpio). Before
+  U217 no QEMU peer had ports. The qemu-old prototype
   (`qemu-old/python/pyqemu`) has no link or IPC code: `grep -n -i -E
   "socket|protobuf|link_|chardev"` over its `qemu.pyx`, `test.py`,
   `test.pyx`, `setup.py` and `meson.build` finds only a `chardev`

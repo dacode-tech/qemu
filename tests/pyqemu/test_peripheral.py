@@ -12,8 +12,13 @@
 # sections 3, 4, 6 and 10); the error/GIL boundary (U29): wrapper calls
 # refused inside a callback, a re-entrant and an off-BQL access refused
 # without Python (U239), vm_stop() with a vCPU in a callback (U224);
-# and the runnable example (U30), peripheral_example.py: its registers,
-# reset, destroy/teardown, second instance and error injection/clamping.
+# the runnable example (U30), peripheral_example.py: its registers,
+# reset, destroy/teardown, second instance and error injection/clamping;
+# and the IRQ outputs and link port hand-off (U217, D44): the deferred
+# commit of IRQ levels after a callback (main thread, reset hold, vCPU
+# with the guest's ISR), the IRQ_OUTPUTS/LINK_PORTS checks, and the BQL
+# hand-off of the link port service from a thread without the BQL (a
+# live and a retired device, a raising callback, _without_bql()).
 #
 # Machine.local() initializes QEMU in its process, once, so every
 # machine scenario runs in a fresh child process that builds one
@@ -1656,6 +1661,262 @@ def test_example_script():
         'temp': ['realize', 'unrealize'],
         'replacement': ['realize', 'reset COLD', 'reset COLD',
                         'unrealize']}
+
+
+# --- IRQ outputs and the link port hand-off (U217, D44) --------------------
+
+@machine
+def test_irq_output_commit():
+    # D44 (amending U230 option B): IRQ_OUTPUTS are sysbus IRQs of the
+    # device; a callback sets pure-Python levels that the trampoline
+    # commits under the BQL when it returns.  Before realize nothing is
+    # committed; a write callback on the main thread commits; the reset
+    # hold lowers the line (commit after reset); the guest's own write
+    # raises the CPU's IRQ on the vCPU thread, its ISR acks over MMIO.
+    # Inside the callback the wrappers stay refused, the handle works.
+    out = run_child(CALLBACK_GUARD + r'''
+import link_build as lb
+probe = {}
+
+
+def on_write(p, offset, value):
+    if offset == 0 and not probe:
+        probe['memory'] = err(lambda: m.memory.read(0, 4))
+        probe['handle'] = p.handle.irq(0)
+
+
+ir = lb.IrqRegs(probe=on_write)
+probe_dev = []
+
+
+def build(m):
+    cpu = m.add_cpu(lb.CPU_TYPE, **{'psci-conduit': lb.PSCI_CONDUIT_HVC})
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, lb.IRQ_SELF)
+    out['handle_before'] = ir.handle is None
+    d = m.add_peripheral(ir, name='irq0', base=lb.BASE)
+    probe_dev.append(d)
+    out['irq_out'] = len(d.irq_out)
+    out['level_built'] = m._ext._peripheral_irq_level(d.handle, 0)
+    d.irq_out[0].connect(cpu._gpio_in(0))
+    # set outside a callback: committed after the next one
+    ir.handle.set_irq(1, True)
+    out['level1_set'] = m._ext._peripheral_irq_level(d.handle, 1)
+    out['bad_index'] = m._ext._peripheral_irq_level(d.handle, 2)
+
+
+m = Machine.local(target, build)
+dev = probe_dev[0]
+ext = m._ext
+# the machine-ready reset (hold phase) committed both lines low
+out['after_ready'] = [ext._peripheral_irq_level(dev.handle, 0),
+                      ext._peripheral_irq_level(dev.handle, 1)]
+out['raise'] = write(m, lb.BASE + 4, bytes([1, 0, 0, 0]))
+out['level1_raised'] = ext._peripheral_irq_level(dev.handle, 1)
+m.reset()
+out['after_reset'] = ext._peripheral_irq_level(dev.handle, 1)
+out['hand_off_bql'] = err(ext._peripheral_link_call, dev.handle,
+                          dev._binding, print, ())
+out['status'] = m.run()
+out['isr'] = m.memory.read(lb.RESULT, 4).hex()
+out['acks'] = ir.acks
+out['level0'] = ext._peripheral_irq_level(dev.handle, 0)
+out['probe'] = probe
+out['resets'] = ir.resets
+out['errors'] = dev._binding.errors
+m.close()
+print(json.dumps(out))
+''', timeout=120)
+    assert out['handle_before'] is True
+    assert out['irq_out'] == 2
+    assert out['level_built'] is False
+    assert out['level1_set'] is False and out['bad_index'] is None
+    assert out['after_ready'] == [False, False]
+    assert out['raise'] == 'ok' and out['level1_raised'] is True
+    assert out['after_reset'] is False
+    assert out['hand_off_bql'][0] == 'RuntimeError'
+    assert out['status'] == 0
+    assert out['isr'] == '01000000' and out['acks'] == 1
+    assert out['level0'] is False
+    assert out['probe'] == {'memory': ['RuntimeError', True],
+                            'handle': False}
+    assert out['resets'] == ['COLD', 'COLD']
+    assert out['errors'] == 0
+
+
+@machine
+def test_irq_output_and_link_port_checks():
+    # every check before QEMU: IRQ_OUTPUTS and LINK_PORTS, link ports
+    # without a name; destroy of a peripheral with IRQ outputs and a
+    # second binding of the same instance on the same name, which gets
+    # a new handle
+    out = run_child(r'''
+class Many(pb.Regs):
+    IRQ_OUTPUTS = MAX_IRQ_OUTPUTS + 1
+
+
+class Floaty(pb.Regs):
+    IRQ_OUTPUTS = 1.5
+
+
+class BadRegion(pb.Regs):
+    LINK_PORTS = (LinkPort('r', 'mmio', 'in', region='nope'),)
+
+
+class Ported(pb.Regs):
+    IRQ_OUTPUTS = 3
+    LINK_PORTS = (LinkPort('r', 'mmio', 'in', region='regs'),
+                  LinkPort('l', 'gpio', 'out', 2))
+
+
+def build(m):
+    m.add_cpu(pb.CPU_TYPE)
+    before = peripherals(m)
+    out['many'] = outcome(m.add_peripheral, Many(), name='x')
+    out['floaty'] = outcome(m.add_peripheral, Floaty(), name='x')
+    out['region'] = outcome(m.add_peripheral, BadRegion(), name='x')
+    out['noname'] = outcome(m.add_peripheral, Ported())
+    out['unchanged'] = peripherals(m) == before
+    p = Ported()
+    d = m.add_peripheral(p, name='ported', base=pb.BASE)
+    first = p.handle
+    out['ported'] = [len(d.irq_out), [x.name for x in first.link_ports],
+                     first.linked, first.name]
+    d.destroy()
+    d2 = m.add_peripheral(p, name='ported', base=pb.BASE)
+    out['linked'] = [e[0] for e in m._linked]
+    out['rebound'] = [p.handle is not first, len(d2.irq_out),
+                      m._ext._peripheral_irq_level(d2.handle, 2)]
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    assert out['many'] == 'ValueError'
+    assert out['floaty'] == 'TypeError'
+    assert out['region'] == 'ValueError'
+    assert out['noname'] == 'ValueError'
+    assert out['unchanged'] is True
+    assert out['ported'] == [3, ['r', 'l'], False, 'ported']
+    assert out['linked'] == ['ported']
+    assert out['rebound'] == [True, 3, False]
+
+
+@machine
+def test_link_hand_off():
+    # D44: the hand-off of the link port service, called from a thread
+    # that holds neither lock while the machine runs: an mmio dispatch
+    # into the live region (and a failing one), a link callback whose
+    # IRQ level is committed under the BQL (the guest's ISR runs and
+    # acks), a raising callback, and a retired device (destroyed in the
+    # hook, an extra reference held): "closed", without Python.  With
+    # the BQL held (the machine's thread) both are refused, and
+    # _without_bql() lets this thread join a thread that waits for the
+    # BQL in a hand-off.
+    out = run_child(r'''
+import os
+import signal
+import threading
+import time
+import link_build as lb
+ir = lb.IrqRegs()
+gone = lb.IrqRegs()
+state = {}
+
+
+def build(m):
+    cpu = m.add_cpu(lb.CPU_TYPE)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, lb.TARGET)
+    d = m.add_peripheral(ir, name='irq0', base=lb.BASE)
+    state['dev'] = d
+    d.irq_out[0].connect(cpu._gpio_in(0))
+    g = m.add_peripheral(gone, name='gone', base=lb.BASE + 0x1000)
+    state['extra'] = m._ext.object_ref(g.handle)
+    state['gone_binding'] = g._binding
+    g.destroy()
+
+
+m = Machine.local(target, build)
+ext = m._ext
+dev = state['dev']
+binding = dev._binding
+out['bql_refused'] = outcome(ext._peripheral_link_dispatch, dev.handle, 0,
+                             0x10, 4, False)
+
+
+def boom():
+    raise ValueError('injected')
+
+
+def work():
+    try:
+        out['read'] = list(ext._peripheral_link_dispatch(dev.handle, 0, 0xc,
+                                                         4, False))
+        out['bad'] = list(ext._peripheral_link_dispatch(dev.handle, 0, 0x14,
+                                                        4, False))
+        out['call'] = ext._peripheral_link_call(
+            dev.handle, binding, ir.handle.set_irq, (0, True))
+        deadline = time.monotonic() + 60
+        while ir.acks < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        out['raised'] = ext._peripheral_link_call(dev.handle, binding,
+                                                  boom, ())
+        out['gone'] = [
+            list(ext._peripheral_link_dispatch(state['extra'], 0, 0xc, 4,
+                                               False)),
+            ext._peripheral_link_call(state['extra'], state['gone_binding'],
+                                      boom, ())]
+        out['without'] = outcome(ext._without_bql, lambda: None)
+    except BaseException as e:
+        out['thread_error'] = repr(e)
+    finally:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+# started with the BQL held: its first hand-off waits for the main loop
+t = threading.Thread(target=work)
+t.start()
+out['status'] = m.run()
+t.join(30)
+out['joined'] = not t.is_alive()
+out['isr'] = m.memory.read(lb.RESULT, 4).hex()
+out['acks'] = ir.acks
+out['level'] = ext._peripheral_irq_level(dev.handle, 0)
+out['errors'] = [binding.errors, binding.last_error]
+
+
+def waiter():
+    out['late'] = ext._peripheral_link_dispatch(dev.handle, 0, 0xc, 4,
+                                                False)[:2]
+
+
+t2 = threading.Thread(target=waiter)
+t2.start()
+time.sleep(0.2)
+out['waiting'] = t2.is_alive()
+ext._without_bql(lambda: t2.join(30))
+out['late_joined'] = not t2.is_alive()
+ext.object_unref(state['extra'])
+m.close()
+print(json.dumps(out))
+''', timeout=120)
+    assert 'thread_error' not in out, out['thread_error']
+    assert out['bql_refused'] == 'RuntimeError'
+    assert out['read'] == ['ok', 0, 0]                  # ACKS before
+    assert out['bad'][:2] == ['ok', pp.MEMTX_DECODE_ERROR]
+    assert out['call'] == 'ok'
+    assert out['raised'] == 'raised'
+    assert out['gone'] == [['closed', 0, 0], 'closed']
+    assert out['without'] == 'RuntimeError'
+    assert out['status'] == 0 and out['joined'] is True
+    assert out['isr'] == '01000000' and out['acks'] == 1
+    assert out['level'] is False
+    assert out['errors'][0] == 1 and 'injected' in out['errors'][1]
+    assert out['waiting'] is True and out['late_joined'] is True
+    assert out['late'] == ['ok', 0]
+    assert 'link callback() raised ValueError: injected' in out['_stderr']
 
 
 # --- Without pytest (the meson suite) --------------------------------------

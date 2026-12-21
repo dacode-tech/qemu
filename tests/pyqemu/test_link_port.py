@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The G3 link port of a Python peripheral (U217, D44): a register access
+# and an interrupt between two spawned pyqemu-board children over the
+# real link endpoint (interconnect-protocol.md, U217 record).
+#
+# - LinkPort and the LINK_PORTS/IRQ_OUTPUTS checks of pyqemu.peripheral
+#   and Machine.add_peripheral's pre-QEMU checks, without QEMU;
+# - two children (Machine.spawn, link=, peer_id=), each hosting a
+#   link_build.Bridge peripheral, one pyqemu.link.Coordinator in this
+#   process linking A's "br.irq" with B's "br.irq" and A's "br.bus"
+#   (an mmio initiator) with B's "br.regs" (B's register region):
+#   A's guest makes a remote MMIO write and read of B's register
+#   (served on B's link thread under the BQL by B's region dispatch), a
+#   remote read outside B's region (a bus error back to A's guest),
+#   then rings the doorbell: a link IRQ level event raises B's IRQ
+#   output into B's CPU, B's guest ISR acks B's peripheral over MMIO,
+#   which lowers the line and answers with a level back to A; A drops
+#   its request and waits for B to withdraw the answer.  Both guests'
+#   results are read over QMP (RAM and the peripherals' registers);
+#   both children exit 0 without sanitizer reports, and the
+#   coordinator relayed the traffic.
+# - link DOWN under a running child (the coordinator closes while A's
+#   guest writes B's register in a loop): A's later writes complete as
+#   errors, the machine keeps running and quits cleanly;
+# - one local machine (fresh child): set_level() inside a callback reads
+#   no clock (the trampoline stamps the event), the bounded service
+#   queue (PORT_QUEUE_MAX) and its drop counts, a level set in realize()
+#   committed only after the machine-ready reset, one live binding per
+#   instance, the handle cleared and no reference kept after destroy
+#   and close.
+#
+# No hand-built peer, no test-only hook: both endpoints are the ones
+# Machine.spawn builds.  Run it with the build tree's pyvenv (protobuf
+# installed, e.g. "meson compile pyvenv_pyqemu_group", and the schema
+# generated: "meson compile pyqemu-link-schema"); on an ASan/UBSan
+# build preload the runtime as tests/pyqemu/meson.build does (the
+# children inherit it):
+#
+#   LD_PRELOAD=$(cc -print-file-name=libasan.so) \
+#   ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+#   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+#       <build>/pyvenv/bin/python3 tests/pyqemu/test_link_port.py \
+#       --pkgdir <build>/pyqemu --gendir <build> [--module qemu._qemu_arm]
+#
+# or with pytest and PYQEMU_PKGDIR / PYQEMU_LINK_GENDIR set.  Without
+# the protobuf runtime or a generated schema the machine scenarios skip
+# (exit 77 without pytest); without PYQEMU_PKGDIR or with a non-Arm
+# module they skip too.
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+try:
+    import pytest
+except ImportError:  # the meson run
+    pytest = None
+
+PKGDIR = os.environ.get('PYQEMU_PKGDIR')
+GENDIR = os.environ.get('PYQEMU_LINK_GENDIR')
+MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRCROOT = os.path.dirname(os.path.dirname(TESTS))
+for _path in (SRCROOT, os.path.join(SRCROOT, 'python'), TESTS):
+    if _path not in sys.path:
+        sys.path.append(_path)
+
+# pylint: disable=wrong-import-position
+import link_build as lb  # noqa: E402  (pure Python)
+from pyqemu import peripheral as pp  # noqa: E402
+
+SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
+                     'runtime error:')
+TIMEOUT = 120
+
+link = None     # pyqemu.link, once the runtime is known
+
+
+def _target():
+    return MODULE.split('_qemu_', 1)[-1]
+
+
+def _machine_reason():
+    global link  # pylint: disable=global-statement
+    try:
+        import google.protobuf  # noqa: F401  pylint: disable=unused-import
+    except ImportError as exc:
+        return f'no protobuf runtime: {exc}'
+    if not GENDIR:
+        return 'PYQEMU_LINK_GENDIR (or --gendir) is not set'
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.link as link_mod
+    try:
+        link_mod.load_schema(GENDIR)
+    except link_mod.SchemaUnavailable as exc:
+        return f'no schema: {exc}'
+    link = link_mod
+    if not PKGDIR:
+        return 'PYQEMU_PKGDIR (the <build>/pyqemu directory) is not set'
+    if _target() not in ('arm', 'aarch64'):
+        return 'the scenarios use an Arm CPU'
+    return None
+
+
+def machine(fn):
+    fn.machine = True
+    if pytest is not None:
+        reason = _machine_reason()
+        fn = pytest.mark.skipif(reason is not None, reason=str(reason))(fn)
+    return fn
+
+
+def raises(exc, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc:
+        return True
+    return False
+
+
+# --- The declarations, without QEMU ----------------------------------------
+
+def test_link_port_descriptors():
+    lp = pp.LinkPort('irq', 'irq', 'inout', 2)
+    assert (lp.serves, lp.sends) == (True, True)
+    assert pp.LinkPort('bus', 'mmio', 'out').sends
+    assert not pp.LinkPort('bus', 'mmio', 'out').serves
+    assert pp.LinkPort('r', 'mmio', 'in', region=0).region == 0
+    assert pp.LinkPort('r', 'mmio', 'inout', region='regs').serves
+    for args, kwargs, exc in (
+            (('', 'irq', 'in', 1), {}, ValueError),
+            (('a/b', 'irq', 'in', 1), {}, ValueError),
+            (('a', 'uart', 'in', 1), {}, ValueError),
+            (('a', 'mem', 'in'), {'region': 0}, ValueError),
+            (('a', 'irq', 'both', 1), {}, ValueError),
+            (('a', 'irq', 'in', 0), {}, ValueError),
+            (('a', 'irq', 'in', 1 << 32), {}, ValueError),
+            (('a', 'irq', 'in', True), {}, TypeError),
+            (('a', 'irq', 'in', 1), {'region': 0}, ValueError),
+            (('a', 'mmio', 'in', 4), {'region': 0}, ValueError),
+            (('a', 'mmio', 'in'), {}, ValueError),
+            (('a', 'mmio', 'out'), {'region': 0}, ValueError),
+            (('a', 'mmio', 'in'), {'region': 1.0}, TypeError),
+            (('a', 'mmio', 'in'), {'region': True}, TypeError)):
+        assert raises(exc, pp.LinkPort, *args, **kwargs), (args, kwargs)
+    assert isinstance(pp.LinkPort('a', 'gpio', 'out', 3), pp.LinkPort)
+
+    class Two(pp.Peripheral):
+        REGIONS = (pp.MMIORegion('a', 0x10), pp.MMIORegion('b', 0x10))
+
+        def reset(self, kind):
+            pass
+
+    def ports(*decl, irqs=0):
+        obj = Two()
+        obj.LINK_PORTS = decl
+        obj.IRQ_OUTPUTS = irqs
+        regions = pp._regions(obj)  # pylint: disable=protected-access
+        pp._irq_outputs(obj)  # pylint: disable=protected-access
+        return pp._link_ports(obj, regions)  # pylint: disable=W0212
+
+    assert ports(pp.LinkPort('x', 'mmio', 'in', region='b'),
+                 pp.LinkPort('y', 'mmio', 'in', region=0),
+                 pp.LinkPort('z', 'irq', 'out', 1))[:2] == (
+        (pp.LinkPort('x', 'mmio', 'in', region='b'), 1),
+        (pp.LinkPort('y', 'mmio', 'in', region=0), 0))
+    assert raises(ValueError, ports, pp.LinkPort('x', 'mmio', 'in',
+                                                 region='c'))
+    assert raises(ValueError, ports, pp.LinkPort('x', 'mmio', 'in',
+                                                 region=2))
+    assert raises(ValueError, ports, pp.LinkPort('x', 'irq', 'in', 1),
+                  pp.LinkPort('x', 'gpio', 'in', 1))
+    assert raises(TypeError, ports, ('x', 'irq', 'in', 1))
+    assert raises(ValueError, ports, *[pp.LinkPort(f'p{i}', 'irq', 'in', 1)
+                                       for i in range(pp.MAX_LINK_PORTS + 1)])
+    assert raises(ValueError, ports, irqs=pp.MAX_IRQ_OUTPUTS + 1)
+    assert raises(ValueError, ports, irqs=-1)
+    assert raises(TypeError, ports, irqs=1.0)
+    assert len(ports(irqs=pp.MAX_IRQ_OUTPUTS)) == 0
+    obj = Two()
+    obj.LINK_PORTS = 'x'
+    assert raises(TypeError, pp._link_ports, obj, ())  # pylint: disable=W0212
+
+
+def test_handle_without_link():
+    # the handle alone, as Machine.add_peripheral makes it: levels are
+    # pure Python, link operations are checked, then dropped and
+    # counted without a link service
+    h = pp.PeripheralHandle('br', 2, lb.Bridge.LINK_PORTS)
+    assert (h.irq_outputs, h.linked, h.irq(1)) == (2, False, False)
+    h.set_irq(1, 5)
+    assert h.irq(1) is True
+    assert h._levels == [False, True]  # pylint: disable=W0212
+    assert raises(ValueError, h.set_irq, 2, 1)
+    assert raises(TypeError, h.set_irq, True, 1)
+    h.set_level('irq', 0, True)
+    h.mmio_write('bus', 0x20, 4, 0xffffffff)
+    h.mmio_read('bus', 0x20, 2, lambda v, e: None)
+    assert h.stats == {'queued': 0, 'sent': 0, 'dropped': 3, 'failed': 0}
+    assert raises(KeyError, h.set_level, 'nope', 0, True)
+    assert raises(ValueError, h.set_level, 'irq', 1, True)
+    assert raises(ValueError, h.set_level, 'regs', 0, True)  # not a line
+    assert raises(ValueError, h.mmio_read, 'regs', 0, 4, print)  # serves
+    assert raises(ValueError, h.mmio_read, 'bus', 0, 3, print)
+    assert raises(ValueError, h.mmio_read, 'bus', -1, 4, print)
+    assert raises(ValueError, h.mmio_read, 'bus', 1 << 64, 4, print)
+    assert raises(TypeError, h.mmio_read, 'bus', 0, 4, None)
+    assert raises(ValueError, h.mmio_write, 'bus', 0, 1, 0x100)
+    assert raises(TypeError, h.mmio_write, 'bus', 0, 4, 1, done=3)
+    assert raises(TypeError, h.set_level, 1, 0, True)
+    assert h.stats['dropped'] == 3
+
+
+# --- Two spawned children over the real endpoint ----------------------------
+
+def board():
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.board
+    return pyqemu.board
+
+
+def spawn(coord, peer_id, build, **opts):
+    return board().Machine.spawn(_target(), f'link_build:{build}',
+                                 link=coord, peer_id=peer_id,
+                                 pythonpath=[PKGDIR, TESTS],
+                                 launch_timeout=TIMEOUT,
+                                 shutdown_timeout=TIMEOUT, **opts)
+
+
+def xp(p, addr):
+    """One 32-bit word at the guest physical addr, read over QMP (HMP
+    xp: RAM, or a peripheral register through its read callback)."""
+    out = p.qmp('human-monitor-command',
+                **{'command-line': f'xp /1wx {addr:#x}'})
+    return int(re.search(r':\s*(0x[0-9a-f]+)', out).group(1), 16)
+
+
+def wait_for(pred, timeout=TIMEOUT, what='condition'):
+    end = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > end:
+            raise AssertionError(f'timeout waiting for {what}')
+        time.sleep(0.02)
+
+
+def check_exit(p, code=0):
+    assert p.exitcode == code, (p.exitcode, p.output)
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+
+
+def no_extension():
+    assert not [n for n in sys.modules if n.startswith('qemu._qemu_')]
+
+
+def link_threads():
+    return [t for t in threading.enumerate()
+            if t.name.startswith('link-') and t.is_alive()]
+
+
+@machine
+def test_register_access_and_interrupt():
+    # U217's verify: a two-instance test exchanges a register access and
+    # an interrupt through the real link endpoint
+    coord = link.Coordinator()
+    coord.connect('a', 'br.irq', 'b', 'br.irq')
+    coord.connect('a', 'br.bus', 'b', 'br.regs')
+    a = b = None
+    try:
+        # B first: its ports are bound when A's guest starts using them
+        b = spawn(coord, 'b', 'target')
+        sb = coord.wait_peer('b', 10)
+        a = spawn(coord, 'a', 'initiator')
+        sa = coord.wait_peer('a', 10)
+        base = lb.BASE
+        wait_for(lambda: xp(a, lb.RESULT) == lb.MAGIC, what="A's result")
+        # the register access: A's remote write reached B's SCRATCH[0]
+        # through B's region dispatch, A's remote read returned it, a
+        # read outside B's region was a bus error
+        # B's accesses with unspecified attributes, read first: the two
+        # link accesses (the failed read never reached the peripheral)
+        # and this monitor read itself (B's guest's are specified)
+        assert xp(b, base + 0x44) == 3
+        assert xp(a, lb.RESULT + 4) == 0x12345678
+        assert xp(a, lb.RESULT + 8) == 1
+        assert xp(b, base + 0x20) == 0x12345678
+        # the interrupt: B's ISR ran once and acked once, B's IRQ
+        # output is low again, B saw the request and its withdrawal,
+        # A saw "done" and its withdrawal; every event carried a
+        # virtual time
+        wait_for(lambda: xp(b, lb.RESULT) == 1, what="B's ISR")
+        assert xp(b, base + 0x0c) == 1                  # ACKS
+        assert xp(b, base + 0x4c) == 0                  # IRQ output
+        assert xp(b, base + 0x40) == 2                  # EVENTS
+        assert xp(a, base + 0x40) == 2
+        assert xp(a, base + 0x04) & 1 == 0              # done withdrawn
+        assert xp(a, base + 0x1c) == 1                  # RERR
+        assert xp(a, base + 0x48) == 1 and xp(b, base + 0x48) == 1
+        # the coordinator relayed both kinds
+        assert sa.stats['rx'] > 0 and sb.stats['rx'] > 0
+        assert a.qmp('query-status')['status'] == 'running'
+        assert b.qmp('query-status')['status'] == 'running'
+        a.close()
+        b.close()
+        check_exit(a)
+        check_exit(b)
+        # no port service failure, and the service thread was joined
+        assert 'link port service' not in a.output + b.output
+        no_extension()
+    finally:
+        for p in (a, b):
+            if p is not None:
+                p.kill()
+        coord.close()
+    assert not link_threads(), link_threads()
+
+
+@machine
+def test_link_down_then_quit():
+    # link DOWN under a running child: A's guest writes B's register in
+    # a loop through the link; once the writes arrive, the coordinator
+    # closes, so A's next remote writes fail (done(None, LinkDown): RERR
+    # grows), the machine keeps running (advisory) and quits cleanly
+    # (the port service stopped and joined with the BQL released)
+    coord = link.Coordinator()
+    coord.connect('a', 'br.bus', 'b', 'br.regs')
+    a = b = None
+    try:
+        b = spawn(coord, 'b', 'target')
+        coord.wait_peer('b', 10)
+        a = spawn(coord, 'a', 'writer')
+        coord.wait_peer('a', 10)
+        base = lb.BASE
+        wait_for(lambda: xp(b, base + 0x20) >= 3, what='remote writes')
+        assert xp(a, base + 0x1c) == 0          # no failure while up
+        coord.close()
+        wait_for(lambda: xp(a, base + 0x1c) >= 1, what='failed writes')
+        sent = xp(b, base + 0x20)
+        time.sleep(0.2)
+        assert xp(b, base + 0x20) == sent       # nothing arrives any more
+        assert a.qmp('query-status')['status'] == 'running'
+        a.close()
+        b.close()
+        check_exit(a)
+        check_exit(b)
+        assert 'link port service' not in a.output + b.output
+    finally:
+        for p in (a, b):
+            if p is not None:
+                p.kill()
+        coord.close()
+
+
+# --- The service queue, the event stamps and the binding lifetime ----------
+
+def run_child(body, timeout=180):
+    """One local machine in a fresh child (Machine.local initializes QEMU
+    once per process); its last stdout line is JSON."""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join(
+        [PKGDIR, SRCROOT, os.path.join(SRCROOT, 'python'), TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', body, _target(), GENDIR],
+                          env=env, cwd=PKGDIR, check=False,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=timeout)
+    assert proc.returncode == 0, (
+        f'child exited with {proc.returncode}:\n{proc.stderr}')
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    out['_stderr'] = proc.stderr
+    return out
+
+
+@machine
+def test_queue_stamps_and_lifetime():
+    # Review round of U217:
+    # - set_level() inside a callback reads no clock: the trampoline
+    #   stamps the event with the virtual time when the callback returns
+    #   (a service clock called inside a callback is recorded); outside
+    #   a callback the service clock stamps it;
+    # - the service queue holds PORT_QUEUE_MAX operations, the rest are
+    #   dropped and counted; after stop() posts are dropped too, and the
+    #   queued ones end dropped (one terminal count each);
+    # - a level set in realize() is not committed before build connects
+    #   the output; it is committed after the machine-ready reset;
+    # - one live binding per instance: a second add_peripheral() is
+    #   refused before QEMU and the first binding keeps working; the
+    #   handle is cleared when the binding is released (destroy, close)
+    #   and the machine keeps no reference (weakrefs dead).
+    out = run_child(r'''
+import gc, json, sys, weakref
+import link_build as lb
+import pyqemu.link as pl
+from pyqemu.board import *
+from pyqemu.board import _PortService
+pl.load_schema(sys.argv[2])
+target = sys.argv[1]
+out = {}
+clock_calls = []
+
+
+class Early(lb.IrqRegs):
+    def realize(self):
+        self.handle.set_irq(1, True)
+
+    def reset(self, kind):
+        self.resets.append(kind.name)       # leaves the lines alone
+
+
+br = lb.Bridge('initiator')
+gone = lb.Bridge('initiator')
+early = Early()
+refs = {'gone': weakref.ref(gone)}
+devs = {}
+
+
+def build(m):
+    cpu = m.add_cpu(lb.CPU_TYPE)
+    m.add_ram('sram', 0, 0x1_0000)
+    d = devs['br'] = m.add_peripheral(br, name='br', base=lb.BASE)
+    out['double'] = []
+    for kw in ({'name': 'br2', 'base': lb.BASE + 0x1000},
+               {'name': 'br'}):            # the second would also fail
+        try:
+            m.add_peripheral(br, **kw)
+            out['double'].append('ok')
+        except ValueError as e:
+            out['double'].append('bound to a device already' in str(e))
+    out['still'] = br.handle is not None and d.realized
+    g = m.add_peripheral(gone, name='gone', base=lb.BASE + 0x2000)
+    g.destroy()
+    out['gone_handle'] = gone.handle
+    out['linked_after_destroy'] = [e[0] for e in m._linked]
+    e = devs['early'] = m.add_peripheral(early, name='early',
+                                         base=lb.BASE + 0x3000)
+    out['early_built'] = m._ext._peripheral_irq_level(e.handle, 1)
+    e.irq_out[1].connect(cpu._gpio_in(1))
+    out['rebind'] = m.add_peripheral(gone, name='gone2',
+                                     base=lb.BASE + 0x4000).path
+
+
+m = Machine.local(target, build)
+ext = m._ext
+dev, early_dev = devs.pop('br'), devs.pop('early')
+out['early_ready'] = ext._peripheral_irq_level(early_dev.handle, 1)
+svc = _PortService(m, 'x')
+
+
+def clock():
+    clock_calls.append(ext._in_peripheral_callback())
+    return 1234
+
+
+svc.clock = clock
+br.handle._service = svc                    # attached, thread not started
+now = ext._virtual_clock_now()
+# the double add left the first binding alone: a level set on br's
+# handle is committed on dev by dev's next callback (this write)
+br.handle.set_irq(0, True)
+m.memory.write(lb.BASE, (1).to_bytes(4, 'little'))
+out['first_irq'] = ext._peripheral_irq_level(dev.handle, 0)
+q = [svc._queue.get_nowait() for _ in range(svc._pending)]
+svc._pending = 0
+out['in_cb'] = [[it[0], it[2], it[3], it[4] == now] for _, it in q]
+br.handle.set_level('irq', 0, False)        # outside a callback
+q = [svc._queue.get_nowait() for _ in range(svc._pending)]
+svc._pending = 0
+out['out_cb'] = [it[4] for _, it in q]
+out['clock_calls'] = list(clock_calls)
+# the queue bound
+for i in range(PORT_QUEUE_MAX + 5):
+    br.handle.mmio_write('bus', 0x20, 4, i)
+out['bound'] = [svc._pending, svc.stats['overflow'],
+                dict(br.handle.stats)]
+svc.stop()
+br.handle._service = svc                    # a post racing the stop
+br.handle.set_level('irq', 0, True)
+out['after_stop'] = dict(br.handle.stats)
+svc._started = True                         # drain as the thread would
+svc._queue.put((None, None))
+svc._run()
+out['drained'] = dict(br.handle.stats)
+out['drained_left'] = [svc._pending, svc._queue.empty()]
+# post() racing stop(): a poster thread against a stop in the middle;
+# every accepted post is before the stop mark (both under _lock), so
+# the drain gives each one exactly one terminal count
+import threading
+svc2 = _PortService(m, 'y')
+svc2.clock = lambda: 1
+svc2._started = True                        # the thread is _run() below
+br.handle._service = svc2
+before = dict(br.handle.stats)
+N = 3000
+go = threading.Event()
+
+
+def poster():
+    go.set()
+    for i in range(N):
+        br.handle.mmio_write('bus', 0x20, 4, i & 0xff)
+
+
+t = threading.Thread(target=poster)
+t.start()
+go.wait()
+svc2.stop()
+t.join()
+svc2._run()                                 # ends at the stop mark
+delta = {k: br.handle.stats[k] - before[k] for k in before}
+out['race'] = [delta, svc2._pending, svc2._queue.empty(), N]
+# one terminal count even if the completion hand-off raises after the
+# operation was counted sent
+class Peer:
+    def mmio_write(self, *args):
+        pass
+
+
+def broken_call(*args):
+    raise RuntimeError('injected hand-off failure')
+
+
+svc3 = _PortService(m, 'z')
+svc3.peer = Peer()
+svc3._call = broken_call
+svc3._started = True
+br.handle._service = svc3
+before = dict(br.handle.stats)
+br.handle.mmio_write('bus', 0x20, 4, 1, done=lambda v, e: None)
+svc3._queue.put((None, None))
+svc3._run()
+out['once'] = {k: br.handle.stats[k] - before[k] for k in before}
+br.handle._service = None
+for x in (svc, svc2, svc3):
+    x.release()
+del svc, svc2, svc3, x, t, q, dev, early_dev
+m.close()
+gc.collect()
+out['br_handle'] = br.handle
+out['early_handle'] = early.handle
+refs['br'] = weakref.ref(br)
+refs['early'] = weakref.ref(early)
+del br, early, gone
+gc.collect()
+out['alive'] = [k for k, r in refs.items() if r() is not None]
+print(json.dumps(out))
+''')
+    assert out['double'] == [True, True]
+    assert out['still'] is True and out['first_irq'] is True
+    assert out['gone_handle'] is None
+    assert out['linked_after_destroy'] == ['br']
+    assert out['early_built'] is False         # not committed in realize
+    assert out['early_ready'] is True          # committed after the reset
+    assert out['rebind'] == '/machine/gone2'
+    # inside the write callback: no clock read, the virtual time stamp
+    assert out['in_cb'] == [['level', 0, True, True]]
+    assert out['out_cb'] == [1234]
+    assert out['clock_calls'] == [False]
+    pending, overflow, stats = out['bound']
+    assert pending == pp.PORT_QUEUE_MAX and overflow == 5
+    assert stats['queued'] == pp.PORT_QUEUE_MAX + 2
+    assert stats['dropped'] == 5
+    assert out['after_stop']['dropped'] == 6
+    # every queued operation ends in exactly one terminal count
+    # (the 2 events taken off the queue by hand above have none; the 6
+    # dropped at once were never queued)
+    d = out['drained']
+    assert d['sent'] == d['failed'] == 0
+    assert d['dropped'] - 6 == d['queued'] - 2 == pp.PORT_QUEUE_MAX
+    assert out['drained_left'] == [0, True]
+    delta, pending, empty, n = out['race']
+    assert (pending, empty) == (0, True)
+    assert delta['sent'] == delta['failed'] == 0
+    # accepted ones dropped by the drain, refused ones dropped at once
+    assert delta['dropped'] == n and delta['queued'] <= n
+    assert out['once'] == {'queued': 1, 'sent': 1, 'dropped': 0,
+                           'failed': 0}
+    assert 'injected hand-off failure' in out['_stderr']
+    assert out['br_handle'] is None and out['early_handle'] is None
+    assert out['alive'] == [], out['alive']
+
+
+# --- Without pytest (the meson suite) --------------------------------------
+
+def main():
+    global PKGDIR, GENDIR, MODULE  # pylint: disable=global-statement
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pkgdir', default=PKGDIR)
+    parser.add_argument('--gendir', default=GENDIR)
+    parser.add_argument('--module', default=MODULE)
+    parser.add_argument('-k', dest='only', default=None)
+    args = parser.parse_args()
+    PKGDIR, GENDIR, MODULE = args.pkgdir, args.gendir, args.module
+    reason = _machine_reason()
+    tests = [(name, fn) for name, fn in sorted(globals().items())
+             if name.startswith('test_') and callable(fn) and
+             (args.only is None or args.only in name)]
+    failed = skipped = 0
+    for name, fn in tests:
+        if getattr(fn, 'machine', False) and reason:
+            skipped += 1
+            print(f'SKIP {name}: {reason}')
+            continue
+        t0 = time.monotonic()
+        try:
+            fn()
+            print(f'PASS {name} ({time.monotonic() - t0:.1f} s)')
+        except Exception:  # pylint: disable=broad-except
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+        sys.stdout.flush()
+    if failed:
+        return 1
+    return 77 if skipped else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

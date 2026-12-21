@@ -129,7 +129,16 @@ below, which catch every Python exception and return a C value, enter
 Python with the BQL held only, and mark the thread for the callback's
 duration (_in_peripheral_callback(), which pyqemu.board checks before
 every call: U29).  _peripheral_dispatch(), _peripheral_reset() and
-_peripheral_dispatch_without_bql() are test-only helpers.
+_peripheral_dispatch_without_bql() are test-only helpers.  U217 (D44):
+a peripheral may have IRQ outputs, whose pure-Python levels the
+trampolines commit with qemu_set_irq() under the BQL after each
+callback (_peripheral_irq_level() reads the committed level); its link
+ports are served by _peripheral_link_dispatch() and
+_peripheral_link_call(), the second amendment of the rules above: they
+run on a link thread that holds neither lock and take the BQL
+themselves, with the GIL released while they wait for it; and
+_without_bql() runs a function on the machine's thread with the BQL
+released, so that thread can join the link threads.
 The generic SVD-backed register block (U257): _regblock_configure()
 gives an unrealized pyqemu-regblock device (pyqemu-regblock.c) its
 construction-time descriptor (pyqemu.regblock); guest accesses then run
@@ -295,19 +304,25 @@ cdef extern from "pyqemu-peripheral.h":
         PYQEMU_PERIPHERAL_REGIONS
         PYQEMU_PERIPHERAL_READY
         PYQEMU_PERIPHERAL_RELEASED
+    enum:
+        PYQEMU_PERIPHERAL_MAX_IRQS
     c_bool pyqemu_peripheral_bind(qdev.DeviceState *dev,
                                   const PyqemuPeripheralOps *ops,
                                   void *opaque,
                                   const PyqemuRegionSpec *specs, unsigned n,
-                                  Error **errp)
+                                  unsigned nirqs, Error **errp)
+    # U217 (D44): the deferred IRQ commit; no GIL while it runs
+    c_bool pyqemu_peripheral_set_irq(qdev.DeviceState *dev, unsigned n,
+                                     c_bool level) nogil
+    int pyqemu_peripheral_irq_level(qdev.DeviceState *dev, unsigned n)
     c_bool pyqemu_peripheral_unbind(qdev.DeviceState *dev, Error **errp)
     unsigned pyqemu_peripheral_close_all()
-    int pyqemu_peripheral_flags(qdev.DeviceState *dev)
+    int pyqemu_peripheral_flags(qdev.DeviceState *dev) nogil
     c_bool pyqemu_peripheral_dispatch(qdev.DeviceState *dev, unsigned n,
                                       uint64_t addr, unsigned size,
                                       c_bool is_write, uint64_t *data,
                                       uint32_t *result, c_bool without_bql,
-                                      Error **errp)
+                                      Error **errp) nogil
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
     c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
@@ -451,7 +466,8 @@ cdef extern from "Python.h":
 # if there is one.
 #
 # pyqemu_pp_depth is the number of Python peripheral callbacks
-# (realize, reset, read, write, unrealize) running on this thread: the
+# (realize, reset, read, write, unrealize, and U217's link_event and
+# link done callbacks) running on this thread: the
 # wrapper-level in_callback flag of python-peripheral-api.md section 5,
 # read by pyqemu.board before every call it makes (U29).  Thread-local,
 # so a callback on a vCPU thread never marks another thread, and per
@@ -503,6 +519,16 @@ cdef extern from "hw/core/sysbus.h":
 
 cdef extern from "glib.h":
     char *g_strdup(const char *s)
+
+# The BQL calls of the link port service (U217, D44), declared again by
+# hand with nogil: the generated qemu/main_loop declarations are not
+# "nogil" (pxdgen does not emit it), and a thread that waits for the BQL
+# must not hold the GIL (lock order BQL, then GIL).  bql_lock() is a
+# macro of bql_lock_impl().
+cdef extern from "qemu/main-loop.h":
+    void pyqemu_bql_lock "bql_lock" () nogil
+    void pyqemu_bql_unlock "bql_unlock" () nogil
+    c_bool pyqemu_bql_locked "bql_locked" () nogil
 
 # Hand-declared: qemu/rcu.h is not in the generated trees.
 cdef extern from "qemu/rcu.h":
@@ -2593,6 +2619,13 @@ cdef class _PeripheralBinding:
     are also written to stderr.  .released is set when the device
     dropped its reference (unrealize, unbind, close, finalize); the
     peripheral is then no longer called or held.
+
+    IRQ outputs (U217, D44): .nirqs lines whose levels the peripheral
+    sets in the pure-Python list it shares with the binding (its
+    pyqemu.peripheral.PeripheralHandle); after every callback but
+    realize the trampoline commits the lines that changed (_commit()),
+    and stamps the link events the callback recorded with the virtual
+    time it reads itself.
     """
     cdef object _impl
     cdef object _access_error
@@ -2602,6 +2635,17 @@ cdef class _PeripheralBinding:
     cdef readonly int errors
     cdef readonly object last_error
     cdef readonly bint released
+    # the device, borrowed: valid while the device holds this binding
+    # (cleared by the release); only callbacks of that device use it
+    cdef qdev.DeviceState *_dev
+    cdef readonly unsigned nirqs
+    cdef object _levels
+    cdef list _committed
+    # the handle's events recorded inside callbacks, and its stamp(vtime)
+    cdef object _unstamped
+    cdef object _stamp
+    # called once, with the GIL, when the device drops the binding
+    cdef object _on_release
 
     def __init__(self):
         raise TypeError('_PeripheralBinding comes from _peripheral_bind()')
@@ -2683,6 +2727,60 @@ cdef class _PeripheralBinding:
         if errp != NULL:
             pyqemu_board_error(errp, msg)
 
+    cdef void _commit(self) noexcept:
+        """
+        U217 (D44), after a callback returned, with the BQL and the GIL
+        held.  First the link events the callback recorded on the handle
+        (set_level() inside a callback reads no clock): the virtual time
+        is read here, by the wrapper under the BQL, and handed to the
+        handle's stamp(), which queues them.  Then the IRQ output levels
+        that changed since the last commit are committed.  The GIL is
+        released around each pyqemu_peripheral_set_irq() (qemu_set_irq()
+        may reach another device's callback, which takes the GIL
+        itself); the Python list is read before.  A level that the shim
+        refused (outputs not registered yet) is committed again after
+        the next callback.  A failure is a recorded error.
+        """
+        cdef qdev.DeviceState *d = self._dev
+        cdef unsigned i
+        cdef c_bool level
+        cdef c_bool ok
+        cdef int64_t vtime
+        if d == NULL:
+            return
+        try:
+            if self._unstamped:
+                vtime = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                self._stamp(vtime if vtime > 0 else 0)
+        except BaseException as e:
+            self._lifecycle_failed(e, 'event stamp', NULL)
+        if self.nirqs == 0:
+            return
+        try:
+            for i in range(self.nirqs):
+                level = bool(self._levels[i])
+                if level == self._committed[i]:
+                    continue
+                with nogil:
+                    ok = pyqemu_peripheral_set_irq(d, i, level)
+                if ok:
+                    self._committed[i] = level
+        except BaseException as e:
+            self._lifecycle_failed(e, 'irq commit', NULL)
+
+    cdef int _call(self, object fn, object args) noexcept:
+        """
+        A link port callback or the release hook (U217): fn(*args), its
+        exceptions recorded like a reset's; 0 if it returned, 2 if it
+        raised.
+        """
+        try:
+            fn(*args)
+            return 0
+        except BaseException as e:
+            self._lifecycle_failed(e, 'link callback', NULL)
+        return 2
+
     cdef uint32_t _failed(self, object exc, str where) noexcept:
         """
         The MemTxResult of a callback that raised exc: the result of an
@@ -2725,6 +2823,7 @@ cdef uint32_t _pp_read_cb(void *opaque, unsigned region, uint64_t addr,
     res = (<_PeripheralBinding>opaque)._read(region, addr, size, attrs,
                                              data)
     pyqemu_pp_leave()
+    (<_PeripheralBinding>opaque)._commit()
     return res
 
 
@@ -2738,6 +2837,7 @@ cdef uint32_t _pp_write_cb(void *opaque, unsigned region, uint64_t addr,
     res = (<_PeripheralBinding>opaque)._write(region, addr, data, size,
                                               attrs)
     pyqemu_pp_leave()
+    (<_PeripheralBinding>opaque)._commit()
     return res
 
 
@@ -2750,6 +2850,8 @@ cdef c_bool _pp_realize_cb(void *opaque, Error **errp) noexcept with gil:
     pyqemu_pp_enter()
     ok = (<_PeripheralBinding>opaque)._realize(errp)
     pyqemu_pp_leave()
+    # no commit here (U217 review): build has not connected the outputs
+    # yet; what realize() set is committed after the next callback
     return ok
 
 
@@ -2759,6 +2861,8 @@ cdef void _pp_reset_cb(void *opaque, unsigned kind) noexcept with gil:
     pyqemu_pp_enter()
     (<_PeripheralBinding>opaque)._reset(kind)
     pyqemu_pp_leave()
+    # the hold phase may drive outputs (docs/devel/reset.rst)
+    (<_PeripheralBinding>opaque)._commit()
 
 
 cdef void _pp_unrealize_cb(void *opaque) noexcept with gil:
@@ -2768,6 +2872,7 @@ cdef void _pp_unrealize_cb(void *opaque) noexcept with gil:
     pyqemu_pp_enter()
     (<_PeripheralBinding>opaque)._unrealize()
     pyqemu_pp_leave()
+    (<_PeripheralBinding>opaque)._commit()
 
 
 cdef void _pp_release_cb(void *opaque) noexcept nogil:
@@ -2795,9 +2900,17 @@ cdef void _pp_release_cb(void *opaque) noexcept nogil:
 cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
     """The drop itself, with the GIL; 0 (a pending call that succeeded)."""
     cdef _PeripheralBinding b = <_PeripheralBinding>opaque
+    hook = b._on_release
     b.released = True
     b._impl = None
     b._reset_type = None
+    b._dev = NULL
+    b._levels = None
+    b._unstamped = None
+    b._stamp = None
+    b._on_release = None
+    if hook is not None:
+        b._call(hook, ())
     Py_DECREF(b)
     return 0
 
@@ -2816,7 +2929,9 @@ _ENDIANNESS = {1: 'big', 2: 'little'}
 
 
 def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
-                     attrs, reset_type=None):
+                     attrs, reset_type=None, unsigned int irqs=0,
+                     list irq_levels=None, list unstamped=None, stamp=None,
+                     on_release=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -2830,8 +2945,18 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     kind being reset_type(n) for the reset kind n (0 cold, 1 snapshot
     load, 2 wakeup, 3 s390 CPU initial, 4 s390 CPU normal; an unknown
     QEMU reset type is cold) or n itself if reset_type is None, and its
-    unrealize impl.unrealize().  TypeError, ValueError or OverflowError
-    for a bad argument; QEMUError if the shim refuses.
+    unrealize impl.unrealize().  irqs is the number of IRQ outputs
+    (U217, D44; at most PYQEMU_PERIPHERAL_MAX_IRQS), registered by the
+    realize as sysbus IRQs 0..irqs-1; irq_levels, a list of irqs
+    levels, is the pure-Python state the peripheral changes (never
+    replaced, only its items set), committed after each callback but
+    realize.  unstamped is the handle's list of link events recorded
+    inside callbacks: when it is not empty after a callback, stamp(vtime)
+    is called with the virtual time read under the BQL.  on_release()
+    runs once when the device drops the binding (the handle clears the
+    instance's handle there).
+    TypeError, ValueError or OverflowError for a bad argument; QEMUError
+    if the shim refuses.
     """
     _check_machine('_peripheral_bind()')
     cdef qdev.DeviceState *d = _get_device(dev)
@@ -2854,6 +2979,18 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         raise TypeError('attrs must be callable')
     if reset_type is not None and not callable(reset_type):
         raise TypeError('reset_type must be callable or None')
+    if irqs > PYQEMU_PERIPHERAL_MAX_IRQS:
+        raise ValueError(f'{irqs} IRQ outputs; at most '
+                         f'{PYQEMU_PERIPHERAL_MAX_IRQS}')
+    if irq_levels is None:
+        irq_levels = [False] * irqs
+    if len(irq_levels) != irqs:
+        raise ValueError('irq_levels must have one level per IRQ output')
+    if (unstamped is None) != (stamp is None) or \
+            (stamp is not None and not callable(stamp)):
+        raise TypeError('unstamped and a callable stamp go together')
+    if on_release is not None and not callable(on_release):
+        raise TypeError('on_release must be callable or None')
     # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
     checked = []
     for spec in specs:
@@ -2896,10 +3033,18 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding._reset_type = reset_type
         binding._name = type(impl).__name__
         binding.last_error = None
+        binding._dev = d
+        binding.nirqs = irqs
+        binding._levels = irq_levels
+        binding._committed = [False] * irqs
+        binding._unstamped = unstamped
+        binding._stamp = stamp
+        binding._on_release = on_release
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)
         if not pyqemu_peripheral_bind(d, &_pp_ops, <void *>binding, cspecs,
-                                      n, &err):
+                                      n, irqs, &err):
+            binding._dev = NULL
             Py_DECREF(binding)
             _raise_error(err)
         return binding
@@ -3027,6 +3172,162 @@ def _peripheral_dispatch_without_bql(ObjectHandle dev not None,
     if not ok:
         _raise_error(err)
     return result, data
+
+
+def _peripheral_irq_level(ObjectHandle dev not None, unsigned int n):
+    """
+    The committed level of IRQ output n of the pyqemu-peripheral dev
+    (U217): True/False, or None before its realize registered the
+    outputs or for an output it does not have.  Needs the BQL.
+    """
+    _check_bql('_peripheral_irq_level()')
+    cdef int level = pyqemu_peripheral_irq_level(_get_device(dev), n)
+    return None if level < 0 else bool(level)
+
+
+# --- The link port service of Python peripherals (U217, D44) -------------
+#
+# A link port of a Python peripheral is served on the link's reader (or
+# service) thread, which holds neither lock when it calls in here: the
+# call releases the GIL, takes the BQL (a thread that waits for the BQL
+# never holds the GIL), re-checks the device under the BQL, then runs
+# the region dispatch or the Python callback, whose trampoline takes the
+# GIL under the BQL (lock order BQL, then GIL), and gives both back.
+# The caller holds dev's handle, which keeps the device allocated while
+# it waits; a device that was retired meanwhile (unrealized, unbound,
+# or closed by pyqemu_peripheral_close_all()) is not dispatched to:
+# status "closed".  The thread is not registered with RCU: these paths
+# reach no address_space_* call (an mmio port dispatches to the region
+# itself, a mem port is not served).  The machine's thread must not hold
+# the BQL while it waits for such a thread (it uses _without_bql()).
+
+_LINK_STATUS = ('ok', 'closed', 'raised')
+
+
+cdef qdev.DeviceState *_hand_off_device(ObjectHandle dev,
+                                        str what) except NULL:
+    _check_alive()
+    if pyqemu_pp_in_callback():
+        raise RuntimeError(f'{what} inside a Python peripheral callback')
+    if pyqemu_bql_locked():
+        raise RuntimeError(f'{what} takes the BQL itself; it runs on a '
+                           f'thread that does not hold it (the link)')
+    if not qdev.phase_check(qdev.PHASE_MACHINE_READY):
+        raise RuntimeError(f'{what} needs a ready machine')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    if pyqemu_peripheral_flags(d) < 0:
+        raise TypeError(f'{object_get_typename(dev)} is not a '
+                        f'pyqemu-peripheral')
+    return d
+
+
+def _peripheral_link_dispatch(ObjectHandle dev not None, unsigned int n,
+                              uint64_t addr, unsigned int size,
+                              bint is_write, uint64_t value=0):
+    """
+    The BQL hand-off of an mmio link port (U217): from a thread without
+    the BQL (and not in a callback), one access of size bytes (1, 2, 4
+    or 8) at offset addr of region n of the pyqemu-peripheral dev,
+    dispatched to the region under the BQL as _peripheral_dispatch()
+    does.  (status, MemTxResult, value): status "ok", or "closed" (with
+    0, 0) for a device that is not realized and bound any more, or once
+    QEMU was cleaned up.  QEMUError for a region it does not have.
+    """
+    cdef qdev.DeviceState *d = _hand_off_device(
+        dev, '_peripheral_link_dispatch()')
+    cdef uint64_t data = value
+    cdef uint32_t result = MEMTX_OK
+    cdef Error *err = NULL
+    cdef int st = 0
+    if size not in (1, 2, 4, 8):
+        raise ValueError(f'access size {size} is not 1, 2, 4 or 8')
+    with nogil:
+        pyqemu_bql_lock()
+        if _cleaned_up or not (pyqemu_peripheral_flags(d) &
+                               PYQEMU_PERIPHERAL_READY):
+            st = 1
+        elif not pyqemu_peripheral_dispatch(d, n, addr, size, is_write,
+                                            &data, &result, False, &err):
+            st = 3
+        pyqemu_bql_unlock()
+    if st == 3:
+        _raise_error(err)
+    if st == 1:
+        return 'closed', 0, 0
+    return 'ok', result, data
+
+
+cdef int _pp_link_call_body(void *bp, void *fnp,
+                            void *argsp) noexcept with gil:
+    """
+    The callback side of _peripheral_link_call(), with the BQL held: run
+    fn(*args) as a peripheral callback (the thread is marked, the
+    exception barrier holds) and commit the IRQ levels it set.
+    """
+    cdef _PeripheralBinding b = <_PeripheralBinding>bp
+    cdef int r
+    if not main_loop.bql_locked() or b.released or b._impl is None:
+        return 1
+    pyqemu_pp_enter()
+    r = b._call(<object>fnp, <object>argsp)
+    pyqemu_pp_leave()
+    b._commit()
+    return r
+
+
+def _peripheral_link_call(ObjectHandle dev not None,
+                          _PeripheralBinding binding not None, fn,
+                          tuple args):
+    """
+    The BQL hand-off of a link line event or an initiator completion
+    (U217): from a thread without the BQL, run fn(*args) under the BQL
+    and the GIL as a callback of the Python peripheral bound to dev by
+    binding (the same rules as its read/write: no QEMU call, the wrapper
+    guard), then commit the IRQ output levels it set.  "ok", "closed"
+    (the device is no longer realized and bound, QEMU was cleaned up:
+    fn is not called) or "raised" (fn raised; recorded on the binding
+    and written to stderr).
+    """
+    cdef qdev.DeviceState *d = _hand_off_device(
+        dev, '_peripheral_link_call()')
+    cdef void *bp = <void *>binding
+    cdef void *fnp = <void *>fn
+    cdef void *argsp = <void *>args
+    cdef int r = 1
+    if binding._dev != d and not binding.released:
+        raise ValueError('binding is not the binding of dev')
+    if not callable(fn):
+        raise TypeError('fn must be callable')
+    with nogil:
+        pyqemu_bql_lock()
+        if not _cleaned_up and (pyqemu_peripheral_flags(d) &
+                                PYQEMU_PERIPHERAL_READY):
+            r = _pp_link_call_body(bp, fnp, argsp)
+        pyqemu_bql_unlock()
+    return _LINK_STATUS[r]
+
+
+def _without_bql(fn):
+    """
+    Run fn() on the machine's thread with the BQL released, and take it
+    back after (U217): _ChildLink.finish() joins the link threads there,
+    which may wait for the BQL in a port hand-off.  Needs the BQL, a VM
+    that is not running and no callback on this thread; the BQL is
+    retaken with the GIL released (lock order BQL, then GIL).  fn's
+    result, or its exception.
+    """
+    _check_bql('_without_bql()')
+    if pyqemu_pp_in_callback():
+        raise RuntimeError('_without_bql() inside a Python peripheral '
+                           'callback')
+    if runstate.runstate_is_running():
+        raise RuntimeError('_without_bql() needs a stopped VM')
+    pyqemu_bql_unlock()
+    try:
+        return fn()
+    finally:
+        with nogil:
+            pyqemu_bql_lock()
 
 
 def _regblock_configure(ObjectHandle dev not None, name, uint64_t size,
@@ -3441,9 +3742,12 @@ def _regblock_close_all():
 def _in_peripheral_callback():
     """
     Whether a Python peripheral callback (realize, reset, read, write,
-    unrealize) runs on this thread: pyqemu.board then refuses every
-    wrapper call with RuntimeError before it reaches C (U29).  Needs
-    neither the BQL nor a machine.
+    unrealize, or a link_event/done callback of U217) runs on this
+    thread: pyqemu.board then refuses every wrapper call with
+    RuntimeError before it reaches C (U29), and a PeripheralHandle
+    records a link event for the trampoline to stamp instead of reading
+    the clock (U217).  A thread-local read of this extension, not a
+    QEMU call: needs neither the BQL nor a machine.
     """
     return pyqemu_pp_in_callback() != 0
 

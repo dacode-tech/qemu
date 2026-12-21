@@ -312,7 +312,7 @@ sim.run(mode="performance")                                 # sync modes: E10/D5
 
 | Option | Description | Pros | Cons |
 |---|---|---|---|
-| G1 | New fork device "gpio-link": named in/out lines ↔ chardev messages with virtual timestamps; taps existing boards with `qdev_intercept_gpio_out` | — | new C device (upstream-sensitive) |
+| G1 | New fork device "gpio-link": named in/out lines ↔ chardev messages with virtual timestamps; taps existing boards with `qdev_intercept_gpio_out` | — | new C device (upstream-sensitive); the intercept (`hw/core/gpio.c:161`) has qtest as its only in-tree caller (`system/qtest.c:360`), so its use outside qtest is unproven (U217/D44: G1 stays deferred) |
 | G2 | qtest protocol | exists | one device per process (`qtest.c:415-420`); test semantics |
 | G3 | In-process Python peripheral (E6) speaking the D6 link | uses E6 | depends on E6 and the GIL path |
 | G4 | Per-device QOM properties via QMP `qom-set` | exists, for analog/sensors | not general |
@@ -393,7 +393,7 @@ an O citation is given.
 | R10 | Clock and reset semantics vary per QEMU model; many MCU models ignore clocks | M | M | alias mappers declare clock support; warn | U24 |
 | R11 | Upstreamability: a DTS-driven construction or hook machine may never be accepted upstream (unverified) | M | M | keep it in the fork/package; upstream only generic pieces (e.g. a GPIO bridge) through human-written series | maintainer feedback |
 | R12 | Cross-process GPIO/analog latency and non-determinism; host-time arrival (O `esp_cosim.proto:500-508`) | H | M | virtual timestamps on links now; lockstep in E10 | 1Q measurements |
-| R13 | Existing machines expose few ports; tapping GPIO after realize depends on the device | M | M | G1 via `qdev_intercept_gpio_out` (O `qtest.c:354-361`); verify per board | 1Q/E8 tests |
+| R13 | Existing machines expose few ports; tapping GPIO after realize depends on the device | M | M | G1 via `qdev_intercept_gpio_out` (O `qtest.c:354-361`; qtest is its only in-tree caller, D44: deferred); G3 Python peripheral IRQ outputs and link ports (U217) for Python-modelled devices; verify per board | 1Q/E8 tests |
 | R14 | Renode-breadth scope creep (Monitor-like language, analyzers, robot) | M | M | explicit non-goals | — |
 | R15 | SVD quality and dialect (`dim`, `derivedFrom`, clusters; vendor bugs) | H | M | E5 fixtures (U25); typed errors | U22 |
 | R16 | E2/E3 slip blocks L3 | M | H | 1P/1Q run without bindings | E2 progress |
