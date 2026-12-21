@@ -259,7 +259,8 @@ acceptance criterion.
   `cdef extern from`, defined or forwarded, which Cython spells
   `struct X` in C; a tag with a same-name typedef stays `ctypedef
   struct X:`, spelled `X`. A C++ struct names its own type and keeps
-  `ctypedef`. Cython 3.3.2 accepts the two forms of one tag from two
+  `ctypedef`, unless it is a `cppclass` (`qemu:D32`, below). Cython
+  3.3.2 accepts the two forms of one tag from two
   modules for the same pointer, so a1 holds when a typedef is visible
   in one translation unit and not in another. **Met** (`qemu:U92`,
   fork `a433a72`; U7 `s28_bare_struct`; production
@@ -319,6 +320,55 @@ acceptance criterion.
   fork `39032f6`; fork tests `test_template_param`,
   `test_template_member_typedef`, `test_template_param.py`, and the
   plain `test_basic_cplusplus_output`; C output unchanged).
+- C++ records follow `qemu:D32` option A. A C++ `struct` with a child
+  C does not have (a member typedef, record or enum, a method, a
+  constructor, a static member or an access specifier) is a
+  `cppclass`. Fields, anonymous records, attributes and a tag that an
+  elaborated field type declares in the enclosing namespace (`struct X
+  *p;`) keep it a struct. A C struct is never a `cppclass` (the test
+  is on the record's language), and a union keeps `cdef union`.
+  **Met** (`qemu:U176`, fork `a355ba9` on `3417a70` (branch
+  `u176-b3-cppclass`); fork tests `test_cxxrecord`, the plain
+  `test_basic_cplusplus`, the updated `test_nested_record`,
+  `test_utils_loops`, `test_direct_fn`, `test_classify`; no U7 golden
+  changed, all U7 fixtures are C).
+- A field or variable of an rvalue reference type (`T&& tt`, `extern
+  int &&rvar`) has no Cython declaration syntax. It is commented out
+  under `# pxdgen: unsupported: field tt has the rvalue reference type
+  T &&, which Cython cannot declare`. It is not mapped to an lvalue
+  reference, which would change its type. A parameter `T&&` is left
+  as it was (Cython accepts it with a warning). **Met** (`qemu:U176`).
+- A C++ namespace module declares only its own namespace. A
+  declaration of another named namespace of the main header is
+  cimported from that namespace's module, under the name the
+  declaration naming it uses: `from Foo.cplusplus cimport D as Foo_D`,
+  `from Bar.cplusplus cimport BarInt as Bar_BarInt`, `from
+  Foo.cplusplus cimport B as Foo_B` for `Foo_B.Dataset`. The module
+  path is the namespace's directories plus the header's module path,
+  where the generator writes that pxd. Before, the collector forwarded
+  `BarInt` and `B` into `Bar::Baz`, C++ names that do not exist, and
+  the `Foo_`/`Bar_` names were never declared. A declaration of a
+  named namespace outside the main header (`std::basic_string` under
+  `std::string`, the `std::vector<int>` specialization under a member
+  typedef, `std::size_t`) is no longer forwarded into the namespace
+  either; `libcpp`/`libc` imports and Cython's builtin `size_t` cover
+  the fixture shapes. A global-namespace declaration named from a
+  named namespace keeps its previous rule. **Met** (`qemu:U176`;
+  `test_cxxrecord`, `test_basic_cplusplus`, `test_classify`
+  `f1_cxx_typedef`/`skip2_main`: an `N::T` named from the global
+  namespace becomes a `CIMPORT` (`Import namespace`), not a live
+  `Forward_Decl 2.2` forward; `classify_finish` still labels it 2.2
+  before the collector converts it). Residual follow-ups: a declaration
+  of another named namespace outside the main header is still not
+  imported (`qemu:U286`); an out-of-line nested definition (`struct
+  Outer::Inner { ... };`) is not nested and its user stays live
+  (`qemu:U287`); an inline-namespace cross-namespace cimport uses the
+  folded module path (`qemu:U288`).
+- A pointer template argument keeps its `*`, so `std::vector<const
+  char*>` is `std_vector[const char*]`, not `std_vector[const char]`
+  (the U67 fidelity residual). A reference argument still loses its
+  `&`. **Met** (`qemu:U176`; the `B.foobar` call in the
+  `test_basic_cplusplus` g++ stub).
 
 ### 4. Bitfields and anonymous members
 
@@ -385,19 +435,35 @@ acceptance criterion.
   `62a2ed6`; U7 `s27_nested_record_def`, `q_arm_cpu`; before, the
   definition was a `ctypedef` nested in the outer struct body, the
   field `ArchCPU.ARMISARegisters`, and Cython failed with `Expected an
-  identifier, found 'ctypedef'`). Currently a C++ member type (`S::X`)
-  keeps its record scope: nested in a `cppclass` it is declared there
-  and named `S.X`; nested in a struct or union, which Cython cannot nest
-  into, its definition and every declaration naming it are commented out
-  under a `# pxdgen: unsupported: C++ member type` note. **Documented
-  limitation** (fork test `test_nested_record`). Signed 2026-12-20 as
-  `qemu:D32` option A (not yet implemented): a C++ struct with non-C
-  children becomes a `cppclass` (fix the `is_cppclass()` FIXME), nested
-  member types become Cython-valid, at the cost of a broad C++ output
-  change. Work order `qemu:U176` (B3) implements the cppclass model in
-  the pxdgen fork, updates this contract's sections 3 and 4 and the
-  B1/B3 fixtures/goldens, and reruns the fork suite, U7 and
-  `ninja pxdgen`; heavy roster and heavy review.
+  identifier, found 'ctypedef'`).
+- A C++ member type (`S::X`) keeps its record scope (`qemu:D32` option
+  A, signed 2026-12-20). A struct with a member type is a `cppclass`
+  (section 3), so the member type is declared in it and named `S.X`.
+  In a `cppclass` body, a member struct is declared `cppclass X`, a
+  member union `union X` and a member enum `enum X` with each
+  enumerator's C++ name as its cname (`K_A "Foo::WithMember::K_A"`,
+  `...::E::K_A` for a scoped enum). Cython spells these with the C++
+  name. It gives a nested `ctypedef struct`/`ctypedef union` and a
+  nested enumerator mangled C names of their own
+  (`__pyx_t_10WithMember_Node`), and it rejects `cdef enum`/`cdef
+  union` there. A member type of a class template specialization keeps
+  its template arguments (`A<int>::Inner` is `A[int].Inner`, not
+  `A.Inner`). Except for an out-of-line definition (`struct
+  Outer::Inner { ... };`, `qemu:U287`), a member type is never
+  forwarded at namespace scope (the old `cppclass Inner`/`ctypedef
+  struct Inner` forward named a C++ type that does not exist). Nested
+  in a union, which Cython cannot nest
+  into, a member type's definition and every declaration naming it are
+  still commented out under a `# pxdgen: unsupported: C++ member type`
+  note. **Met** (`qemu:U176`; fork tests `test_cxxrecord`, which
+  compiles a stub with g++, `test_nested_record` and the plain
+  `test_basic_cplusplus`; the `test_direct_fn` C++ fixture's `Outer` is
+  now a union, so it still covers the marker). Residuals, outside U176:
+  an enum member of a class template takes the cname without the
+  template arguments; `typedef union { ... } E;`/`typedef enum { ...
+  } D;` in C++ is still spelled `union Foo::E`/`enum Foo::D`, which g++
+  rejects (`qemu:U174`), so the `test_basic_cplusplus` stub does not
+  name `D`, `E` or `Bar::A.foo_d_enum`.
 
 ### 5. Functions and variadics
 
