@@ -89,9 +89,11 @@ and the dangling references a delete or a rename left are caught here:
   the lowering's), a ``bus_address`` that the device's bus can lower
   (below), a ``clock_out`` mapping names to names (``qemu:D42``: local
   output name to QOM output clock name); the ports each implementation
-  has: a ``python`` node has no clock or IRQ port and no ``irq_out``
-  (`UnsupportedHookError`, U230 option B), ``svd_stub`` and ``unimp``
-  have no clock or IRQ port, a CPU no MMIO; a ``unimp`` node one MMIO
+  has: a ``python`` node has no clock port and no ``irq_in``, its
+  ``irq_out`` (``qemu:D45``) names sysbus IRQ outputs by an int line in
+  ``0 .. MAX_IRQ_OUTPUTS - 1`` (a named or ``NAME[N]`` line is
+  `SchemaError`), ``svd_stub`` and ``unimp`` have no clock or IRQ port,
+  a CPU no MMIO; a ``unimp`` node one MMIO
   mapping of region 0 with a size, an ``svd_stub`` node at most one.
 - bus addresses (``qemu:D43``, `SchemaError`): ``bus_address`` is an
   int (not a bool) in ``0 .. 0xffff_ffff`` and needs a ``bus`` that is
@@ -109,7 +111,9 @@ and the dangling references a delete or a rename left are caught here:
   reset values and field ranges, `RegisterConflictError` for
   overlapping registers or fields.
 - IRQ links: devices that have the line kind (an IRQ source is a QOM
-  device; a target is a QOM device or a CPU); a numbered line must be a
+  device or, with kind ``irq`` only, a Python peripheral (``qemu:D45``;
+  a ``gpio`` source on one is `SchemaError`); a target is a QOM device
+  or a CPU); a numbered line must be a
   line the device declares in ``irq_out`` (source) or ``irq_in``
   (target), or below a controller's ``num_lines``: an undeclared line
   is out of range, `SchemaError` (the IR knows no other range).  A named
@@ -118,6 +122,10 @@ and the dangling references a delete or a rename left are caught here:
   `UnknownReferenceError`; one link per output line (`SchemaError`).
   A declared ``irq_out`` that no link uses is an ``IRQ-UNCONNECTED``
   warning.
+- Python peripheral classes (`prepare` with ``check_classes``, and
+  again when ``build`` lowers the node): ``REGIONS`` against ``mmio``,
+  and every declared ``irq_out`` line below the class's ``IRQ_OUTPUTS``
+  (``qemu:D45``), `SchemaError`.
 - firmware: an existing file, ``elf`` (ELF magic, and an ``EI_CLASS``
   and ``e_machine`` the target runs, per ``_ELF_TARGETS``; a target
   that table does not list accepts no ELF image, fail-closed; no
@@ -169,16 +177,18 @@ In this order, inside ``build(m)``:
    provided bus is ``provider.bus(local_name)``), ``clock_out`` resolved
    with
    ``dev.clock_out(name)``; ``python`` as an instance of
-   ``python.class_ref`` with ``python.init`` through
+   ``python.class_ref`` (its declared ``irq_out`` lines checked against
+   the class's ``IRQ_OUTPUTS`` first) with ``python.init`` through
    ``m.add_peripheral``; ``svd_stub`` through ``m.add_register_block``
    with the plan's descriptor; ``unimp`` as an ``unimplemented-device``
    through the error-returning ``Device``/``attach`` wrapper (never
    ``create_unimplemented_device``'s ``error_fatal``); then the MMIO
    mappings, a declared ``size`` checked against the region;
 6. aliases (of memory nodes, or of a device's MMIO region 0);
-7. IRQ links: an ``irq`` source line is a sysbus IRQ output, a ``gpio``
-   one a qdev GPIO output (unnamed, or ``NAME[N]``); the target is the
-   device's (or CPU's) input GPIO line;
+7. IRQ links: an ``irq`` source line is a sysbus IRQ output
+   (``Device.irq_out[n]``, a Python peripheral's ``IRQ_OUTPUTS`` too), a
+   ``gpio`` one a qdev GPIO output (unnamed, or ``NAME[N]``); the target
+   is the device's (or CPU's) input GPIO line;
 8. firmware: an ``elf`` image through QEMU's ``loader`` device (loaded
    into its ROM blobs, reloaded at every reset; with ``cpu`` the PC is
    set to the entry at every reset); a ``raw`` image written once with
@@ -257,7 +267,7 @@ from .overrides import (
     HookBinding, MergeReport, _element_ids, apply_overrides,
     import_callable, validate_hooks,
 )
-from .peripheral import MMIORegion, Peripheral
+from .peripheral import MAX_IRQ_OUTPUTS, MMIORegion, Peripheral
 from .regblock import RegBlockDescriptor, descriptor
 
 __all__ = ('ConstructionPlan', 'Construction', 'ConstructContext',
@@ -845,11 +855,7 @@ class _Validator:
             _need(not d.clock_in and not d.clock_out and not d.irq_in,
                   SchemaError, f'impl {d.impl!r} has no clock or IRQ input '
                   'port', at)
-            if d.impl == 'python':
-                _need(not d.irq_out, UnsupportedHookError,
-                      'a Python peripheral has no irq_out in v0 (U230 '
-                      'option B)', at)
-            else:
+            if d.impl != 'python':
                 _need(not d.irq_out, SchemaError,
                       f'impl {d.impl!r} has no IRQ output', at)
         if d.impl == 'python':
@@ -914,6 +920,13 @@ class _Validator:
                       ((_is_int(x.line) and x.line >= 0) or _sid(x.line)),
                       SchemaError, f'{what}: a {typ.__name__} with a name '
                       'and a line >= 0 or a name', at)
+                if d.impl == 'python':
+                    # qemu:D45: a sysbus IRQ output index, no GPIO list
+                    _need(_is_int(x.line) and x.line < MAX_IRQ_OUTPUTS,
+                          SchemaError, f'{what} {x.name!r}: a Python '
+                          'peripheral\'s line is its sysbus IRQ output '
+                          f'index, an int below {MAX_IRQ_OUTPUTS}, not '
+                          f'{x.line!r}', at)
                 if x.name in names:
                     raise DuplicateNameError(f'{at}: {what} {x.name!r} '
                                              'declared twice', at=at)
@@ -1082,12 +1095,12 @@ def _irq_line(dev: DeviceNode, ref: IRQRef, what: str, ctrls: Any,
     qdev GPIO line of the unnamed or a named list.
     """
     if what == 'source':
-        _need(dev.impl != 'python', UnsupportedHookError,
-              'a Python peripheral has no IRQ output in v0 (U230 option B)',
-              at)
-        _need(dev.impl == 'qom' and dev.role != 'cpu', SchemaError,
-              f'{dev.id!r} (impl {dev.impl!r}, role {dev.role!r}) has no '
-              'wired output', at)
+        _need(dev.impl in ('qom', 'python') and dev.role != 'cpu',
+              SchemaError, f'{dev.id!r} (impl {dev.impl!r}, role '
+              f'{dev.role!r}) has no wired output', at)
+        _need(dev.impl != 'python' or ref.kind == 'irq', SchemaError,
+              f'{dev.id!r} is a Python peripheral: its outputs are sysbus '
+              f'IRQs (kind "irq"), not {ref.kind!r} lines (qemu:D45)', at)
         decl = dev.irq_out
     else:
         _need(dev.impl == 'qom', SchemaError,
@@ -1375,7 +1388,29 @@ def _peripheral_sizes(machine: MachineIR) -> dict:
                   f'mmio region {x.region} size {x.size!r} is not the '
                   f'class region\'s {size:#x}', at)
             sizes[(d.id, x.region)] = size
+        _check_irq_outputs(cls, d, at)
     return sizes
+
+
+def _check_irq_outputs(cls: type, d: DeviceNode, at: str) -> None:
+    """
+    `SchemaError` unless every ``irq_out`` line the Python node ``d``
+    declares is below its class's ``IRQ_OUTPUTS`` (``qemu:D45``).
+    ``IRQ_OUTPUTS`` must be a class attribute: the IR declares the
+    outputs before the instance exists, so this reads the class, while
+    `pyqemu.peripheral` reads the instance at ``add_peripheral``; an
+    instance that sets its own value is not what was checked here.
+    """
+    if not d.irq_out:
+        return
+    n = getattr(cls, 'IRQ_OUTPUTS', 0)
+    _need(_is_int(n) and 0 <= n <= MAX_IRQ_OUTPUTS, SchemaError,
+          f'{d.python.class_ref}.IRQ_OUTPUTS {n!r} is not an int in '
+          f'[0, {MAX_IRQ_OUTPUTS}]', at)
+    for o in d.irq_out:
+        _need(o.line < n, SchemaError,
+              f'irq_out {o.name!r} line {o.line}: {d.python.class_ref} has '
+              f'{n} IRQ outputs (IRQ_OUTPUTS)', at)
 
 
 def _descriptor(machine: MachineIR, d: DeviceNode) -> RegBlockDescriptor:
@@ -1719,6 +1754,7 @@ class Construction:
             self._map(node, dev)
         elif node.impl == 'python':
             cls = _import_class(node.python.class_ref, at)
+            _check_irq_outputs(cls, node, at)
             init = {k: v for k, v in node.python.init.items()}
             dev = m.add_peripheral(cls(**init), name=node.id)
             self.devices[node.id] = dev

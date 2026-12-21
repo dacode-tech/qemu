@@ -741,6 +741,32 @@ the callback, so Python reads no QEMU clock; the queue of a child's port
 service is bounded (`PORT_QUEUE_MAX`, overflow dropped and counted);
 one live binding per `Peripheral` instance.
 
+## D45 — U303 python IR irq_out: DeviceNode.irq_out on Python nodes (A1)
+Store: qemu:D45
+Signed: 2026-12-21, user
+Resolution: User approved A1 on 2026-12-21: Python IR nodes may declare
+irq_out (kind irq, sysbus index lines 0..IRQ_OUTPUTS-1, local label
+names); declare only wired outputs and cross-check line < class
+IRQ_OUTPUTS at construction via the existing class-import pattern;
+remove UnsupportedHookError refusals at pyqemu/construct.py:849-851 and
+1086-1087; lowering reuses dev.irq_out[sn].connect(line); existing
+override key irq_out (pyqemu/overrides.py:377-379) reused; no irq_in
+until U300; update tests/pyqemu/test_construct.py and
+machine-definition-schema.md; D6 wire unchanged.
+On sign-off: U303 implements it in `pyqemu/construct.py` (a `python`
+node's `irq_out` line is an int below `MAX_IRQ_OUTPUTS`, a named or
+`NAME[N]` line and a `gpio`-kind source on it are `SchemaError`; the
+declared lines are checked against the class's `IRQ_OUTPUTS` by
+`prepare` with `check_classes` and again when `build` lowers the node,
+`SchemaError`; the link lowers through `Device.irq_out[n].connect`;
+`svd_stub`/`unimp` irq_out and Python `irq_in`/clock ports stay
+refused), extends `tests/pyqemu/test_construct.py` (rules, overrides,
+and an IR-built machine whose Python peripheral drives the controller
+line) with the `IrqCounter` fixture in `tests/pyqemu/construct_build.py`,
+and corrects the U230-B statements of
+`.agents/knowledge/patterns/machine-definition-schema.md` and the U217
+record of `.agents/knowledge/patterns/interconnect-protocol.md`.
+
 Format for a signed decision:
 
 ```

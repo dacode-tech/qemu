@@ -395,11 +395,29 @@ def test_device_rules():
     validate_machine(add(m, 'buses', BusNode('i2c', 'i2c-bus',
                                              provider='uart0',
                                              local_name='i2c')))
-    # a Python peripheral: no irq_out (U230 B), no clocks
-    raises(UnsupportedHookError, validate_machine,
-           with_dev(m, 'counter0', irq_out=(IRQOutput('irq', 0),)))
+    # a Python peripheral (qemu:D45): irq_out by its sysbus IRQ index,
+    # an int line; a declared output no link uses is a warning; no
+    # clocks, no irq_in
+    (d,) = validate_machine(with_dev(m, 'counter0', irq_out=(
+        IRQOutput('irq', 0),)))
+    assert (d.code, d.at) == ('IRQ-UNCONNECTED', 'devices.counter0')
+    for line in ('irq[0]', 'irq', construct.MAX_IRQ_OUTPUTS, -1, True):
+        raises(SchemaError, validate_machine,
+               with_dev(m, 'counter0', irq_out=(IRQOutput('irq', line),)))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'counter0', irq_out=(IRQOutput('irq', 'irq[0]'),)),
+           contains='sysbus IRQ output index')
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'counter0', irq_in=(IRQInput('irq', 0),)))
     raises(SchemaError, validate_machine,
            with_dev(m, 'counter0', clock_in={'c': ClockRef(clock='sysclk')}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'counter0', clock_out={'c': 'C'}))
+    # svd_stub and unimp still have no IRQ output
+    for dev_id in ('wdt', 'misc'):
+        raises(SchemaError, validate_machine,
+               with_dev(m, dev_id, irq_out=(IRQOutput('irq', 0),)),
+               contains='has no IRQ output')
     # mmio.container references (U285)
     raises(UnknownReferenceError, validate_machine,
            with_dev(m, 'misc', mmio=(MMIOMapping(0, 0, 0x10,
@@ -565,9 +583,31 @@ def test_irq_rules():
            link(0, source=IRQRef('timer0', -1)))
     raises(SchemaError, validate_machine,
            link(0, source=IRQRef('timer0', 0, kind='wire')))
-    # kinds of device
-    raises(UnsupportedHookError, validate_machine,
-           link(0, source=IRQRef('counter0', 0)))
+    # kinds of device; a Python source (qemu:D45) is a declared sysbus
+    # IRQ output, by number or by its local name, kind "irq" only
+    raises(SchemaError, validate_machine,
+           link(0, source=IRQRef('counter0', 0)), contains='out of range')
+    mp = with_dev(m, 'counter0', irq_out=(IRQOutput('done', 1),))
+    for src in (IRQRef('counter0', 'done'), IRQRef('counter0', 1)):
+        (d,) = validate_machine(mod(mp, 'irq_links', 1, source=src))
+        assert (d.code, d.at) == ('IRQ-UNCONNECTED', 'devices.uart0'), d
+    raises(SchemaError, validate_machine, mod(mp, 'irq_links', 1, source=(
+        IRQRef('counter0', 'done', kind='gpio'))), contains='qemu:D45')
+    raises(SchemaError, validate_machine, mod(mp, 'irq_links', 1, source=(
+        IRQRef('counter0', 1, kind='gpio'))), contains='qemu:D45')
+    raises(UnknownReferenceError, validate_machine,
+           mod(mp, 'irq_links', 1, source=IRQRef('counter0', 'nope')))
+    raises(SchemaError, validate_machine,
+           mod(mp, 'irq_links', 1, source=IRQRef('counter0', 2)),
+           contains='out of range')
+    # one input per output line, by name or number
+    raises(SchemaError, validate_machine, add(
+        mod(mp, 'irq_links', 1, source=IRQRef('counter0', 'done')),
+        'irq_links', IRQLink('again', IRQRef('counter0', 1),
+                             IRQRef('intc', 0))), contains='splitter')
+    # a Python peripheral has no input line yet (U300)
+    raises(SchemaError, validate_machine,
+           mod(mp, 'irq_links', 2, target=IRQRef('counter0', 0)))
     raises(SchemaError, validate_machine, link(0, source=IRQRef('wdt', 0)))
     raises(SchemaError, validate_machine, link(0, target=IRQRef('misc', 0)))
     raises(SchemaError, validate_machine, link(0, source=IRQRef('cpu0', 0)))
@@ -704,6 +744,35 @@ def test_overrides_split():
     assert dict(plan.machine.devices[dev_index(plan.machine,
                                                'ssys')].clock_out) == {
         'sys': 'SYSCLK', 'core': 'SYSCLK'}
+    # qemu:D45: irq_out of a Python node through the device merge key;
+    # a second merge replaces the entry of the same name
+    c0 = base.devices[dev_index(base, 'counter0')]
+    pbase = with_dev(base, 'counter0', python=PythonImpl(
+        'construct_build:IrqCounter', {'start': 0}), hooks=c0.hooks[:1])
+
+    def pov(*o):
+        return dataclasses.replace(pbase, overrides=pbase.overrides + o)
+
+    def irq(*outs):
+        return Override('counter0', 'merge', {'irq_out': outs}, 'r', prov)
+    plan = prepare(pov(irq(IRQOutput('done', 0)), irq(IRQOutput('done', 1)),
+                       Override('irq_links.pirq', 'add', IRQLink(
+                           'pirq', IRQRef('counter0', 'done'),
+                           IRQRef('spare', 0)), 'r', prov),
+                       Override('spare', 'merge', {'irq_in': (
+                           IRQInput('in', 0),)}, 'r', prov)))
+    node = plan.machine.devices[dev_index(plan.machine, 'counter0')]
+    assert node.irq_out == (IRQOutput('done', 1),), node.irq_out
+    assert not any(d.code == 'IRQ-UNCONNECTED' and d.at == 'devices.counter0'
+                   for d in plan.diagnostics)
+    # a bad OC8 value is OverrideError; a well-typed value the python
+    # node cannot have, or a line the class lacks, leaves an invalid IR
+    raises(OverrideError, prepare, pov(Override(
+        'counter0', 'merge', {'irq_out': (1,)}, 'r', prov)))
+    raises(SchemaError, prepare, pov(irq(IRQOutput('done', 'x[0]'))),
+           contains='sysbus IRQ output index')
+    raises(SchemaError, prepare, pov(irq(IRQOutput('done', 2))),
+           contains='IRQ_OUTPUTS')
 
 
 def test_hook_rules():
@@ -751,6 +820,22 @@ def test_hook_rules():
         m, 'counter0', python=PythonImpl('construct_build:Nope'), hooks=()))
     raises(SchemaError, prepare, with_dev(
         m, 'counter0', python=PythonImpl('construct_build:Hook'), hooks=()))
+    # qemu:D45: declared irq_out lines below the class's IRQ_OUTPUTS
+    # (Counter has none, IrqCounter two)
+    raises(SchemaError, prepare, with_dev(m, 'counter0', irq_out=(
+        IRQOutput('done', 0),)), contains='IRQ_OUTPUTS')
+    # (without the runtime hook bound to Counter.read)
+    c0 = m.devices[dev_index(m, 'counter0')]
+    irqc = with_dev(m, 'counter0', python=PythonImpl(
+        'construct_build:IrqCounter', {'start': 0}), hooks=c0.hooks[:1])
+    plan = prepare(with_dev(irqc, 'counter0', irq_out=(
+        IRQOutput('spare', 0), IRQOutput('done', 1))))
+    assert ('IRQ-UNCONNECTED', 'devices.counter0') in [
+        (d.code, d.at) for d in plan.diagnostics]
+    late = with_dev(irqc, 'counter0', irq_out=(IRQOutput('done', 2),))
+    raises(SchemaError, prepare, late, contains='has 2 IRQ outputs')
+    # without check_classes the build checks it (test_python_irq_machine)
+    prepare(late, check_classes=False)
 
 
 def test_aliases():
@@ -1111,6 +1196,85 @@ def test_bus_address_machine():
 
 
 test_bus_address_machine.machine = True
+
+PYTHON_IRQ = r'''
+import dataclasses, io, json, sys
+import construct_build as cb
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.ir import IRQLink, IRQOutput, IRQRef, PythonImpl
+target, tmpdir, case = sys.argv[1], sys.argv[2], sys.argv[3]
+m = cb.machine_ir(tmpdir)
+# counter0 is an IrqCounter whose output 1 replaces uart0 on intc's
+# 'uart' line; output 0 is declared and left unlinked
+devs = tuple(dataclasses.replace(
+    d, python=PythonImpl('construct_build:IrqCounter', d.python.init),
+    hooks=d.hooks[:1], irq_out=(IRQOutput('spare', 0),
+             IRQOutput('done', 2 if case == 'late' else 1)))
+    if d.id == 'counter0' else d for d in m.devices)
+links = tuple(x for x in m.irq_links if x.id != 'uart_irq') + (
+    IRQLink('counter_irq', IRQRef('counter0', 'done'),
+            IRQRef('intc', 'uart')),)
+m = dataclasses.replace(m, devices=devs, irq_links=links)
+if case == 'late':
+    # the classes are not checked by prepare: build checks them
+    b = IRBuilder(m, warn=None, check_classes=False)
+    try:
+        Machine.local(target, b, **b.local_options())
+        out = ['built']
+    except Exception as e:
+        out = [type(e).__name__, type(e.__cause__).__name__,
+               str(e.__cause__)]
+    print(json.dumps(out))
+    sys.exit(0)
+warn = io.StringIO()
+b = IRBuilder(m, warn=warn)
+mach = Machine.local(target, b, **b.local_options())
+c = b.result
+ext = mach._ext
+dev = c.devices['counter0']
+out = {
+    'diags': sorted([d.code, d.at] for d in c.diagnostics
+                    if d.code == 'IRQ-UNCONNECTED'),
+    'irq_out': len(dev.irq_out),
+    'wired': ext.object_property_get_str(dev.handle, 'sysbus-irq[1]'),
+    'intc': ext._gpio_in_refs(c.devices['intc'].handle),
+}
+levels = [ext._peripheral_irq_level(dev.handle, 1)]
+mach.memory.write(cb.COUNTER + 4, b'\x01\x00\x00\x00')
+levels.append(ext._peripheral_irq_level(dev.handle, 1))
+mach.memory.write(cb.COUNTER + 4, b'\x00\x00\x00\x00')
+levels.append(ext._peripheral_irq_level(dev.handle, 1))
+out['levels'] = levels
+out['errors'] = dev._binding.errors
+mach.close()
+print(json.dumps(out))
+'''
+
+
+def test_python_irq_machine():
+    """qemu:D45: a Python node's irq_out lowered to Device.irq_out[n]."""
+    out, stderr = run_child(script=PYTHON_IRQ, args=('ok',))
+    assert out['diags'] == [['IRQ-UNCONNECTED', 'devices.counter0'],
+                            ['IRQ-UNCONNECTED', 'devices.uart0']], out
+    assert out['irq_out'] == 2, out
+    # the peripheral's sysbus IRQ 1 drives the controller's 'uart' line
+    assert out['wired'] == '/machine/intc/unnamed-gpio-in[1]', out
+    assert out['intc'] == {'(unnamed)[0]': 1, '(unnamed)[1]': 1}, out
+    # the guest-visible write raises and lowers the wired output (the
+    # peripheral's committed level; the extension has no reader for a
+    # GPIO input's level, so intc's input level is not read: the wire
+    # is proven by 'wired' and 'intc' above)
+    assert out['levels'] == [False, True, False], out
+    assert out['errors'] == 0, out
+    assert 'Traceback' not in stderr, stderr
+    # a declared line at or above IRQ_OUTPUTS: SchemaError at build
+    out, _ = run_child(script=PYTHON_IRQ, args=('late',))
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert 'has 2 IRQ outputs' in out[2], out
+
+
+test_python_irq_machine.machine = True
 
 
 def main():

@@ -105,6 +105,21 @@ class Counter(Peripheral):
         pass
 
 
+class IrqCounter(Counter):
+    """
+    A Counter with two sysbus IRQ outputs (qemu:D45): a write of v at
+    offset 4 sets output 1 to bit 0 of v (committed when it returns).
+    """
+
+    IRQ_OUTPUTS = 2
+
+    def write(self, region, offset, value, size, attrs):
+        if offset == 4:
+            self.handle.set_irq(1, bool(value & 1))
+        else:
+            super().write(region, offset, value, size, attrs)
+
+
 # construction hooks
 
 # (qemu:D43: one construct(ctx) call each, before the target is built)

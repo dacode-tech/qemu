@@ -141,7 +141,7 @@ class OverrideError(IRError):
 
 
 class UnsupportedHookError(IRError):
-    """A runtime hook on an unsupported target, Python ``irq_out`` in v0."""
+    """An unsupported hook target or mode, or a shape v0 does not lower."""
 
 
 class ImportMismatchError(IRError):

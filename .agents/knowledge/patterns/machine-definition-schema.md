@@ -280,7 +280,7 @@ class DeviceNode:
 | `DeviceNode.bus_address` | no | non-MMIO bus address (signed `qemu:D43`, implemented by `qemu:U24`): an int (not bool) in `0..0xffffffff`, needs a non-`sysbus` `bus`, and only `qom` nodes sit on a non-sysbus bus. The bus kind picks the QOM property: `i2c`/`i2c-bus` -> `address` (`I2CSlave`, uint8), `ssi`/`SSI`/`spi` -> `cs` (`SSIPeripheral`, uint8, the chip select). The value must fit uint8; an unsupported bus kind or a sysbus is `SchemaError`, as is a `props` entry for the same property. Set through `Device.props` before attach/realize (type/range checked before QEMU); a taken chip select fails at realize as `ConstructionError` |
 | `mmio.region` | yes | non-negative int; must be < device MMIO count after realize; `size` matches the actual region |
 | `registers.peripheral` | yes | equals the owning `DeviceNode.id`; duplicate register names after expansion are `SchemaError` |
-| `clock_in`, `irq_out/irq_in` | no | every reference resolves; `impl=="python"` has no `irq_out` in v0 (U230 option B, `python-peripheral-api.md:10-12,448-456`) |
+| `clock_in`, `irq_out/irq_in` | no | every reference resolves; an `impl=="python"` node (signed `qemu:D45`, U303) has no `clock_in`/`clock_out`/`irq_in` (inputs wait for `qemu:U300`) and declares the `irq_out` it wires (declare only those; a declared output no link uses is accepted with an `IRQ-UNCONNECTED` warning): `IRQOutput(name, line)` with `line` an int sysbus IRQ index (`Device.irq_out[line]`, below `MAX_IRQ_OUTPUTS` and below the class's `IRQ_OUTPUTS`, checked by `prepare` and again at `build`), `name` a local label for links and overrides; a named/`NAME[N]` line or a `gpio`-kind link source on it is `SchemaError`; `svd_stub`/`unimp` have no `irq_out` |
 | `DeviceNode.clock_out` | no | mapping from the device's local output name (key) to its QOM output clock name (value, the name passed to `Device.clock_out()`/`qdev_get_clock_out`; `high-level-api.md:283,308`; `include/hw/core/qdev-clock.h:59-66`). Lowering validates/resolves it at construction with `dev.clock_out(value)` (U24). A `ClockRef.output` names the local output, resolved through this map and defaulting to the same string when no map entry exists (parallels `IRQOutput(name, line)`; signed `qemu:D42`, U284(2)) |
 | `enabled` | no (true) | false nodes are skipped; an override cannot silently re-enable without an explicit override |
 
@@ -387,8 +387,11 @@ controller's `num_lines`; `kind=="gpio"` is used for auxiliary GPIO
 lines (for example EXTI/SYSCFG in STM32F405); a missing link is an error
 when the device model requires it, otherwise a warning. Wiring maps to
 `IRQOut.connect(device.gpio_in(...))` (`pyqemu/board.py:686-701,857-875`).
-Python peripherals have no `irq_out` in v0 (U230 option B,
-`python-peripheral-api.md:10-12,448-456`).
+A Python peripheral's declared `irq_out` (signed `qemu:D45`, U303,
+superseding the IR side of U230 option B) is a `kind=="irq"` source:
+the line is its sysbus IRQ index, below the class's `IRQ_OUTPUTS`
+(D44/U217), and the link lowers to `Device.irq_out[n].connect(...)`
+exactly as a QOM sysbus source; it has no input line until `qemu:U300`.
 
 `PortDecl` is the only D6 interface in the IR: a named, typed endpoint
 with no transport, timing or wire-protocol data. D6 owns the port
@@ -928,7 +931,7 @@ silent defaults:
 | malformed DTS input, `cpp`/`dtc` failure or invalid FDT | `DtsCompileError` |
 | unresolved `derived_from`, cycle, missing `dim_increment` | `NormalizeError` |
 | missing or mismatched input hash/licence metadata | `ProvenanceError` |
-| runtime hook on an `unimp`/unsupported target, Python `irq_out` in v0 | `UnsupportedHookError` |
+| runtime hook on an `unimp`/unsupported target or mode | `UnsupportedHookError` (a Python `irq_out` is valid since `qemu:D45`) |
 | missing resolved reset/reset_mask or illegal field/action combination | `RegisterSchemaError` (an access/action with no Register API mask is a per-register `REG-UNMODELLED` diagnostic instead, `qemu:D40` B, section 2.5) |
 
 Error-class rule (signed `qemu:D42`, U284(1); implemented by
@@ -1293,9 +1296,10 @@ the C block continues to warn on access through the OC2 sink).
   exception; they use the same BQL/GIL/no-exception boundary and must
   leave the no-hook C fast path unchanged. The implementation includes
   a callback-cost measurement.
-- Python peripherals expose no `irq_out` in v0 (user option B, U230,
-  `python-peripheral-api.md:10-12,448-456`); the schema rejects such a
-  link in v0. They are not migratable in v0
+- Python peripherals expose sysbus IRQ outputs (`IRQ_OUTPUTS`, D44,
+  U217); the schema accepts their declared `irq_out` as `kind=="irq"`
+  link sources (signed `qemu:D45`, U303; U230 option B superseded).
+  They are not migratable in v0
   (`pyqemu/peripheral.py:54-56`).
 
 ### 4.6 Interface points with D5/D6 and D1
@@ -1879,9 +1883,9 @@ Behaviour and validation:
   `7` after realize; a write stores `0x2A` and a read returns `0x2A`;
   `reset(COLD)` restores `0`; an access at offset `0x04` raises
   `PeripheralDecodeError`, converted to `MEMTX_DECODE_ERROR`
-  (`pyqemu/peripheral.py:104-108`). `irq_out` on `counter0` is rejected
-  in v0 (`UnsupportedHookError`; U230 option B,
-  `python-peripheral-api.md:10-12,448-456`).
+  (`pyqemu/peripheral.py:104-108`). `counter0` declares no `irq_out`:
+  its class has no `IRQ_OUTPUTS`, so a declared line is `SchemaError`
+  (`qemu:D45`; a class with `IRQ_OUTPUTS` may declare and wire them).
 - **SVD-backed stub**: after reset `wdt.CTRL` reads `0x0000`; a write to
   `LOCK` is stored (OC1-A) and migrated by the generated VMState table
   (OC7-A); a write to `STATUS` is masked by `Access.RO`. An access at offset `0x40` (not in
@@ -1894,8 +1898,9 @@ Behaviour and validation:
   device at `0x4000_3000` at priority `0`, the higher-priority region
   hides the overlay there (`docs/devel/memory.rst:200-219`).
 - **Rejected shapes** (typed errors): a runtime hook on an `unimp` node
-  is `UnsupportedHookError`; a Python peripheral with an `irq_out` link
-  is `UnsupportedHookError`; a missing `resetMask`/`reset` is
+  is `UnsupportedHookError`; a Python peripheral's `irq_out` line at or
+  above its class's `IRQ_OUTPUTS`, or a `gpio`-kind link from it, is
+  `SchemaError` (`qemu:D45`); a missing `resetMask`/`reset` is
   `RegisterSchemaError` under the strict policy (OC5); duplicate
   register names or overlapping ranges are `RegisterConflictError`; an
   alias with no matching `compatible` is `AliasLookupError` unless OC9
@@ -2946,7 +2951,9 @@ and `qemu:U285` validation pass, following signed `qemu:D42` and
   widths, offsets, resets and ranges; `RegisterConflictError` for
   overlapping registers/fields; `NormalizeError` for leftover
   `dim`/`derived_from`; `UnsupportedHookError` for hook mode/target
-  rules and Python `irq_out`; `IRQ-UNCONNECTED` is a warning. An alias
+  rules (Python `irq_out` is valid since `qemu:D45`: a non-int line, a
+  `gpio` source or a line beyond the class's `IRQ_OUTPUTS` is
+  `SchemaError`); `IRQ-UNCONNECTED` is a warning. An alias
   of a device's MMIO region 0 is checked against the target's resolved
   region size (the mapping's size, else the descriptor/peripheral
   region size; unknown at `prepare` time is `SchemaError`).
@@ -3316,8 +3323,9 @@ Residuals:
   hook. Keep synchronization fields out of the machine IR (D5).
 - Python peripheral callbacks must not call QEMU/wrappers; they are
   serialized by BQL+GIL, and no exception may cross C
-  (`pyqemu/peripheral.py:23-56,83-113`). They have no `irq_out` in v0
-  (U230 option B). The shim's `reset(kind)` is required; `realize()` is
+  (`pyqemu/peripheral.py:23-56,83-113`). Their IRQ outputs are the
+  class's `IRQ_OUTPUTS` (D44), declared in the IR as `irq_out`
+  (`qemu:D45`). The shim's `reset(kind)` is required; `realize()` is
   rollback-safe; `unrealize()` runs once after a successful realize.
 - Machine properties are limited to `WRITABLE_PROPS` (D27;
   `pyqemu/board.py:206-218`); firmware/file paths must not be passed

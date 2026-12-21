@@ -1002,11 +1002,12 @@ passed to `link_event` and counted for lateness only; `qemu:U301`);
 re-sending line levels on DOWN, RESET or attach (`qemu:U302`; a line
 raised before the sink attached, or left high at a DOWN, stays as it
 was); `mem` and stream ports; the U47 hand
-peers still send from a callback; the machine IR lowering
-(`pyqemu/construct.py`, U24) still refuses `irq_out` on a `python`
-node as U230 option B did (`pyqemu/construct.py:850,1086`): opening it
-is an IR schema change left for a follow-up. Per-edge cost: each link
-event or served access takes the BQL and gives up and retakes the GIL
+peers still send from a callback. The machine IR lowering
+(`pyqemu/construct.py`, U24) refused `irq_out` on a `python` node as
+U230 option B did when U217 landed; `qemu:D45` (U303) opened it: a
+declared `irq_out` line (an int below the class's `IRQ_OUTPUTS`) lowers
+to `Device.irq_out[n].connect`, the D6 wire unchanged. Per-edge cost:
+each link event or served access takes the BQL and gives up and retakes the GIL
 on the link thread, a Python thread with its own thread state (not
 measured). The ports are bound at the handshake: a
 peripheral added later has none.
