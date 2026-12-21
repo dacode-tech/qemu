@@ -369,7 +369,7 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 | spawned child fails before `build` is called | `pyqemu.LaunchError` (`MachineError`) |
 | spawned child fails once `build` was called | `pyqemu.board.ConstructionError(MachineError)`: `.error_type`, `.cause`, `.exitcode`, `.output` |
 | spawn timeout, malformed or missing report, QMP connect while the child remains alive through the grace | `pyqemu.LaunchError` |
-| spawned child exits on its own after the ready report, before the QMP connect | `pyqemu.MachineExited` (`MachineError`): `.exitcode`, `.output` |
+| spawned child exits on its own after the ready report, before the QMP connect or while a QMP command sees the link break as it exits | `pyqemu.MachineExited` (`MachineError`): `.exitcode`, `.output` |
 
 The subclasses keep the pre-U19 catches working: `except KeyError` and
 `except QEMUError` both catch `UnknownPropertyError`, and every new
@@ -638,8 +638,10 @@ missing report, or a timeout, is `LaunchError` with the child killed and
 reaped. A QMP connect failure after the ready report is `LaunchError`
 while the child remains alive through the one-second grace, but a child
 that exited on its own (a guest that shut down immediately) is reaped
-and is `MachineExited`. The default datadir is resolved in the child,
-next to the extension it imports.
+and is `MachineExited`; the same grace and typed exit apply when a QMP
+command's link breaks while the child is in `qemu_cleanup()`, while a
+QMP failure on a child that stays alive is `MachineError`. The default
+datadir is resolved in the child, next to the extension it imports.
 
 **U19, errors and lifetime.** The classes of section 4 are defined in
 `_qemu.pyx` next to `QEMUError`; `pyqemu.board` raises

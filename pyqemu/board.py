@@ -62,9 +62,9 @@ coordinator import the extension (D23).  `Machine.spawn` raises
 child that fails before (the extension or the build module cannot be
 imported, no firmware directory, an option QEMU refuses) is a
 ``pyqemu.LaunchError``.  A child that exits on its own after its ready
-report, before the coordinator's QMP connect (a guest that shuts the
-machine down immediately), is reaped and reported as
-``pyqemu.MachineExited``.
+report, whether before the coordinator's QMP connect or while a later
+QMP command is running as it shuts down (a guest that shuts the machine
+down immediately), is reaped and reported as ``pyqemu.MachineExited``.
 
 Machine properties are read freely; only the `WRITABLE_PROPS`
 allowlist is written, through ``props=`` before the hook (D27).
@@ -191,11 +191,11 @@ _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
 _LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount')
 _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
                              'shutdown_timeout', 'sync', 'link', 'peer_id')
-# Seconds to let a child that failed the QMP connect finish exiting
-# before it is classified as an exit rather than a launch failure.  A
-# child that sent its ready report and then shut down is running
-# qemu_cleanup(), not a full boot; this is the same one-second grace
-# MachineProcess uses for a broken QMP link.  It stays short so a
+# Seconds to let a child that failed the QMP connect or a QMP command
+# finish exiting before it is classified as an exit rather than a QMP
+# failure.  A child that sent its ready report and then shut down is
+# running qemu_cleanup(), not a full boot; this is the same one-second
+# grace MachineProcess uses for a broken QMP link.  It stays short so a
 # genuinely unresponsive child is reported quickly.
 _EXIT_GRACE = 1.0
 # object_property_add_str() says "string", the qdev string property "str"
@@ -2454,9 +2454,11 @@ class Machine:
         or the build module cannot be imported, no datadir, an option
         QEMU refuses) raises ``pyqemu.LaunchError``.  A child that
         exits on its own after its ready report, before the QMP
-        connection is up, is reaped and raises ``pyqemu.MachineExited``
-        (a QMP connect failure while the child remains alive through the
-        grace stays a ``LaunchError``).
+        connection is up or while a QMP command sees the link break as
+        it exits, is reaped and raises ``pyqemu.MachineExited`` (a QMP
+        connect failure while the child remains alive through the grace
+        stays a ``LaunchError``; a QMP command failure while it stays
+        alive is a ``pyqemu.MachineError``).
         """
         return SpawnedMachine(target, build, opts)
 
@@ -2895,17 +2897,32 @@ class SpawnedMachine:
         return self._peer_id
 
     def qmp(self, command: str, **arguments: Any) -> Any:
-        """Run one QMP command; its return value, or CommandError."""
+        """
+        Run one QMP command and return its return value; CommandError
+        for an error response, MachineExited (after reaping) if the
+        child exited, and MachineError if the link failed while the
+        child stays alive.
+        """
         qmp = self.endpoint
         try:
             response = qmp.cmd_obj({'execute': command,
                                     'arguments': arguments})
         except Exception as exc:
-            if self._proc is not None and self._proc.poll() is not None:
-                self.close()
-                raise MachineExited(f'the machine child exited with '
-                                    f'{self._exitcode}', self._exitcode,
-                                    self._output) from exc
+            if self._proc is not None:
+                # The link breaking while the child runs qemu_cleanup()
+                # is a typed exit, not a QMP failure: wait the exit
+                # grace before deciding, like _connect.
+                if self._proc.poll() is None:
+                    try:
+                        self._proc.wait(timeout=_EXIT_GRACE)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if self._proc.poll() is not None:
+                    self.close()
+                    raise MachineExited(f'the machine child exited with '
+                                        f'{self._exitcode}',
+                                        self._exitcode,
+                                        self._output) from exc
             raise MachineError(f'QMP {command} failed: {exc}') from exc
         if 'error' in response:
             raise CommandError(command, response['error'])
