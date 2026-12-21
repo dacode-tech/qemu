@@ -815,6 +815,7 @@ def test_spawn_exited_before_qmp():
     sm._exitcode = None            # pylint: disable=protected-access
     sm._launch_timeout = 5.0       # pylint: disable=protected-access
     sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
+    sm._session = None             # pylint: disable=protected-access
     sock, peer = socket.socketpair()
     peer.close()
     try:
@@ -857,6 +858,7 @@ def test_spawn_qmp_connect_alive(monkeypatch):
     sm._exitcode = None            # pylint: disable=protected-access
     sm._launch_timeout = 5.0       # pylint: disable=protected-access
     sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
+    sm._session = None             # pylint: disable=protected-access
     monkeypatch.setattr(b, '_EXIT_GRACE', 0.05)
     sock, peer = socket.socketpair()
     peer.close()
