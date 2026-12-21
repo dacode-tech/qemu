@@ -239,6 +239,83 @@ print(json.dumps(out))
     }
 
 
+def test_hook_methods_refuse_foreign_thread():
+    # U136: every hook-only construction method, called from a thread
+    # other than the one that built the machine (and holds the BQL),
+    # raises RuntimeError before it reaches QEMU instead of entering
+    # the extension without the BQL.  The arguments are valid, and the
+    # foreign calls come before the CPU and the names exist, so only
+    # the thread rule can refuse them; the main thread then makes the
+    # same components, so a refused call changed nothing.
+    out = run_child(r'''
+import threading
+from pyqemu.board import Device
+import peripheral_example as pe
+import regblock_build as rb
+
+
+def build(m):
+    hook = {}
+    backing = m.add_ram('backing', 0x1000_0000, 0x1000)
+    src = m.clock('src', 1_000_000)
+    dev = Device('or-irq', **{'num-lines': 2})
+    calls = {
+        'add_cpu': lambda: m.add_cpu(hb.CPU_TYPE),
+        'add_ram': lambda: m.add_ram('sram', 0, 0x10_0000),
+        'add_rom': lambda: m.add_rom('rom', 0x2000_0000, 0x1000),
+        'add_container': lambda: m.add_container('box', 0x3000_0000,
+                                                 0x1000),
+        'add_alias': lambda: m.add_alias('alias', 0x5000_0000, backing),
+        'clock': lambda: m.clock('sysclk', 25_000_000),
+        '_derived_clock': lambda: m._derived_clock('half', src, 2, 1),
+        'attach': lambda: m.attach(dev, name='intc'),
+        'add_peripheral': lambda: m.add_peripheral(
+            pe.Counter(), name='counter0', base=0x4000_0000),
+        'add_register_block': lambda: m.add_register_block(
+            rb.COST_NODE, name='cost', base=rb.COST_BASE),
+    }
+    foreign = {}
+
+    def worker():
+        for name, call in calls.items():
+            try:
+                call()
+            except RuntimeError as e:
+                foreign[name] = ['RuntimeError',
+                                 'thread that built the machine' in str(e)]
+            except BaseException as e:
+                foreign[name] = [type(e).__name__, str(e)]
+            else:
+                foreign[name] = ['ok', '']
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    hook['foreign'] = foreign
+    # the main thread, which holds the BQL, makes the same components
+    for call in calls.values():
+        call()
+    hook['main'] = 'ok'
+    out['hook'] = hook
+
+
+m = Machine.local(target, build)
+out['cpus'] = len(m.cpus)
+m.close()
+print(json.dumps(out))
+''')
+    methods = ('add_cpu', 'add_ram', 'add_rom', 'add_container',
+               'add_alias', 'clock', '_derived_clock', 'attach',
+               'add_peripheral', 'add_register_block')
+    assert out == {
+        'hook': {
+            'foreign': {name: ['RuntimeError', True] for name in methods},
+            'main': 'ok',
+        },
+        'cpus': 1,
+    }
+
+
 def test_add_cpu_twice():
     # U133: the pyqemu-board machine has one CPU (max_cpus = 1).  A
     # second add_cpu() is a typed error in the hook, not a

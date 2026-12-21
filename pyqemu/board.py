@@ -1617,6 +1617,7 @@ class Machine:
         put it on QEMU's global CPU list, which holds no reference, so
         its reference is leaked for the life of the process.
         """
+        self._check_thread('add_cpu()')
         self._check_hook('add_cpu()')
         ext = self._ext
         cls = ext.object_class_by_name(typename)
@@ -1667,6 +1668,7 @@ class Machine:
         long as the machine (`Region.unmap` takes it out of the memory
         map; it is never removed).
         """
+        self._check_thread('add_ram()')
         self._check_hook('add_ram()')
         if not isinstance(name, str) or not _NAME.match(name):
             raise ValueError(f'invalid RAM name {name!r}')
@@ -1693,6 +1695,7 @@ class Machine:
         (`Region.unmap` takes it out of the memory map; it is never
         removed).
         """
+        self._check_thread('add_rom()')
         self._check_hook('add_rom()')
         _check_range(base, size)
         if base % _REGION_ALIGN or size % _REGION_ALIGN:
@@ -1724,6 +1727,7 @@ class Machine:
         as long as the machine (U256), or until `Region.remove` once it
         is empty (U270).
         """
+        self._check_thread('add_container()')
         self._check_hook('add_container()')
         return self._add_region('container', name, base, size, priority,
                                 container)
@@ -1752,6 +1756,7 @@ class Machine:
         None; ValueError for a window outside target.  The region
         lives as long as the machine, or until `Region.remove` (U270).
         """
+        self._check_thread('add_alias()')
         self._check_hook('add_alias()')
         if not isinstance(target, Region):
             raise TypeError('target must be a Region')
@@ -1803,6 +1808,7 @@ class Machine:
         (clock_new()); devices' input clocks connect to it.  ValueError
         for a bad or taken name or an out-of-range hz.
         """
+        self._check_thread('clock()')
         self._check_hook('clock()')
         if not isinstance(name, str) or not _NAME.match(name):
             raise ValueError(f'invalid clock name {name!r}')
@@ -1828,6 +1834,7 @@ class Machine:
         divider or a multiplier or divider beyond 32 bits.  Private
         until a public derived-clock surface is decided.
         """
+        self._check_thread('_derived_clock()')
         self._check_hook('_derived_clock()')
         if not isinstance(name, str) or not _NAME.match(name):
             raise ValueError(f'invalid clock name {name!r}')
@@ -1868,6 +1875,7 @@ class Machine:
         The bus's reference on dev is dropped by QEMU itself, through
         call_rcu(), once the RCU thread can take the BQL (U127).
         """
+        self._check_thread('attach()')
         self._check_hook('attach()')
         if not isinstance(dev, Device):
             raise TypeError('dev must be a Device')
@@ -1957,6 +1965,7 @@ class Machine:
         cleanup failure after an add_peripheral() error is written to
         stderr and noted on that error, which is raised unchanged.
         """
+        self._check_thread('add_peripheral()')
         self._check_hook('add_peripheral()')
         regions = _regions(peripheral)
         if name is not None and (not isinstance(name, str) or
@@ -2095,6 +2104,7 @@ class Machine:
         is removed again before the error is raised; a failed realize is
         a construction failure (D26).
         """
+        self._check_thread('add_register_block()')
         self._check_hook('add_register_block()')
         if isinstance(block, RegBlockDescriptor):
             if size is not None or origin is not None:
