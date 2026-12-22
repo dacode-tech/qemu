@@ -366,6 +366,19 @@ enum FeatureEnum1
     member drei
         feature deprecated
     feature feature1
+enum FeatureEnum2
+    member eins
+    member zwei
+        if TEST_IF_FEATURE_MEMBER
+        feature deprecated
+    member drei
+        if {'not': 'TEST_IF_FEATURE_MEMBER'}
+        feature unstable
+enum FeatureEnum3
+    member eins
+    member zwei
+        if TEST_IF_FEATURE_MEMBER
+        feature deprecated
 object q_obj_FeatureUnion1-base
     member tag: FeatureEnum1 optional=False
 object FeatureUnion1

@@ -59,21 +59,39 @@ const QEnumLookup %(c_name)s_lookup = {
 
         features = gen_features(memb.features)
         if features != '0':
+            # a conditional member's index exists only under its ifcond
+            feats += memb.ifcond.gen_if()
             feats += mcgen('''
         [%(index)s] = %(features)s,
 ''',
                            index=index, features=features)
+            feats += memb.ifcond.gen_endif()
 
-    if feats:
-        ret += mcgen('''
+    ret += mcgen('''
     },
+''')
+    if feats:
+        # when every featured member is conditional, so is the table:
+        # no empty initializer once all of them are compiled out
+        conds = [memb.ifcond for memb in members
+                 if gen_features(memb.features) != '0']
+        if all(cond.is_present() for cond in conds):
+            table_if = QAPISchemaIfCond(
+                {'any': [cond.ifcond for cond in conds]})
+        else:
+            table_if = QAPISchemaIfCond()
+        ret += table_if.gen_if()
+        ret += mcgen('''
     .features = (const uint64_t[%(max_index)s]) {
 ''',
                      max_index=max_index)
         ret += feats
+        ret += mcgen('''
+    },
+''')
+        ret += table_if.gen_endif()
 
     ret += mcgen('''
-    },
     .size = %(max_index)s
 };
 ''',
