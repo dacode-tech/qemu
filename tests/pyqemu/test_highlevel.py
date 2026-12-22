@@ -23,12 +23,14 @@
 #       <build>/pyvenv/bin/python3 -m pytest tests/pyqemu/test_highlevel.py
 # Without PYQEMU_PKGDIR the suite skips.
 
+import collections
 import glob
 import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -785,6 +787,53 @@ def test_spawn_report_eof():
         os.close(r)
 
 
+def fake_spawned(b, proc, qmp=None):
+    """
+    A SpawnedMachine around a fake child process, without a launch.
+    With qmp (a stand-in for the async QMP client: ``name``, coroutine
+    ``execute`` and ``disconnect``) it runs on a real private QMP loop
+    thread, the path SpawnedMachine.qmp() and close() take (U312).
+    """
+    # pylint: disable=protected-access
+    sm = object.__new__(b.SpawnedMachine)
+    sm._proc = proc
+    sm._qmp = qmp
+    sm._qmp_loop = None if qmp is None else b._LoopThread('u312-fake')
+    sm._events = collections.deque(maxlen=b._SPAWN_MAX_EVENTS)
+    sm._events_dropped = 0
+    sm._event_lock = threading.Lock()
+    sm._stderr = None
+    sm._output = None
+    sm._exitcode = None
+    sm._launch_timeout = 5.0
+    sm._shutdown_timeout = 5.0
+    sm._session = None
+    return sm
+
+
+class FakeQMP:
+    """The async QMP client's surface that SpawnedMachine uses."""
+
+    name = 'u312-fake'
+
+    def __init__(self, execute):
+        self._execute = execute
+        self.commands = []
+        self.closed = False
+
+    async def execute(self, cmd, arguments=None):
+        self.commands.append((cmd, arguments))
+        return self._execute(cmd, arguments)
+
+    async def disconnect(self):
+        self.closed = True
+
+
+def qmp_threads():
+    return [t.name for t in threading.enumerate()
+            if t.name.startswith('pyqemu-qmp-')]
+
+
 def test_spawn_exited_before_qmp():
     # U121: a child that shuts down between its ready report and the
     # coordinator's QMP connect is MachineExited, not LaunchError.  A
@@ -807,15 +856,7 @@ def test_spawn_exited_before_qmp():
             self.killed = True
 
     proc = Exited()
-    sm = object.__new__(b.SpawnedMachine)
-    sm._proc = proc                # pylint: disable=protected-access
-    sm._qmp = None                 # pylint: disable=protected-access
-    sm._stderr = None              # pylint: disable=protected-access
-    sm._output = None              # pylint: disable=protected-access
-    sm._exitcode = None            # pylint: disable=protected-access
-    sm._launch_timeout = 5.0       # pylint: disable=protected-access
-    sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
-    sm._session = None             # pylint: disable=protected-access
+    sm = fake_spawned(b, proc)
     sock, peer = socket.socketpair()
     peer.close()
     try:
@@ -826,6 +867,7 @@ def test_spawn_exited_before_qmp():
     assert info.value.exitcode == 0
     assert sm.exitcode == 0
     assert not proc.killed
+    assert qmp_threads() == []
 
 
 def test_spawn_qmp_connect_alive(monkeypatch):
@@ -850,15 +892,7 @@ def test_spawn_qmp_connect_alive(monkeypatch):
             self.killed = True
 
     proc = Alive()
-    sm = object.__new__(b.SpawnedMachine)
-    sm._proc = proc                # pylint: disable=protected-access
-    sm._qmp = None                 # pylint: disable=protected-access
-    sm._stderr = None              # pylint: disable=protected-access
-    sm._output = None              # pylint: disable=protected-access
-    sm._exitcode = None            # pylint: disable=protected-access
-    sm._launch_timeout = 5.0       # pylint: disable=protected-access
-    sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
-    sm._session = None             # pylint: disable=protected-access
+    sm = fake_spawned(b, proc)
     monkeypatch.setattr(b, '_EXIT_GRACE', 0.05)
     sock, peer = socket.socketpair()
     peer.close()
@@ -869,6 +903,112 @@ def test_spawn_qmp_connect_alive(monkeypatch):
         sock.close()
     assert info.value.exitcode == -9
     assert proc.killed
+    assert qmp_threads() == []
+
+
+def test_spawn_qmp_connect_timeout():
+    # U312: a child that never sends the QMP greeting is killed after
+    # launch_timeout and the spawn is a LaunchError, not MachineExited.
+    b = board()
+
+    class Silent:
+        pid = 4246
+        returncode = -9
+        killed = False
+
+        def poll(self):
+            return self.returncode if self.killed else None
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired('child', timeout)
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+
+    proc = Silent()
+    sm = fake_spawned(b, proc)
+    sm._launch_timeout = 0.2       # pylint: disable=protected-access
+    sock, peer = socket.socketpair()
+    try:
+        start = time.monotonic()
+        with pytest.raises(b.LaunchError) as info:
+            sm._connect(sock)  # pylint: disable=protected-access
+        elapsed = time.monotonic() - start
+    finally:
+        sock.close()
+        peer.close()
+    assert type(info.value) is b.LaunchError
+    assert 'no QMP greeting within 0.2 s' in str(info.value)
+    assert info.value.exitcode == -9
+    assert proc.killed
+    assert elapsed < 3
+    assert qmp_threads() == []
+
+
+def test_spawn_qmp_close_and_events():
+    # U312: qmp() returns the command's return value through the async
+    # client, an error response is CommandError, close() sends quit,
+    # reaps the child and closes the link; QMP events are drained into a
+    # bounded private backlog (no public API until U313).
+    b = board()
+
+    class Quits:
+        pid = 4247
+        returncode = 0
+        exited = False
+        killed = False
+
+        def poll(self):
+            return self.returncode if self.exited else None
+
+        def wait(self, timeout=None):
+            assert self.exited
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+
+    proc = Quits()
+
+    def answer(cmd, arguments):
+        if cmd == 'quit':
+            proc.exited = True
+            return {}
+        if cmd == 'no-such-command':
+            reply = {'error': {'class': 'CommandNotFound', 'desc': 'nope'}}
+            raise b.ExecuteError(None, {'execute': cmd}, reply)
+        return {'cmd': cmd, 'arguments': arguments}
+
+    qmp = FakeQMP(answer)
+    sm = fake_spawned(b, proc, qmp)
+    assert sm.endpoint is qmp
+    assert sm.qmp('query-status') == {'cmd': 'query-status',
+                                      'arguments': None}
+    assert sm.qmp('qom-get', path='/machine', property='x') == {
+        'cmd': 'qom-get', 'arguments': {'path': '/machine', 'property': 'x'}}
+    with pytest.raises(b.CommandError) as info:
+        sm.qmp('no-such-command')
+    assert (info.value.error_class, info.value.desc) == (
+        'CommandNotFound', 'nope')
+
+    # the sink keeps a bounded backlog and counts what it drops
+    for i in range(b._SPAWN_MAX_EVENTS + 3):  # pylint: disable=W0212
+        sm._on_event({'event': 'E', 'data': {'i': i}})  # pylint: disable=W0212
+    events = sm._events            # pylint: disable=protected-access
+    assert len(events) == b._SPAWN_MAX_EVENTS  # pylint: disable=W0212
+    assert events[0]['data']['i'] == 3
+    assert sm._events_dropped == 3  # pylint: disable=protected-access
+
+    assert sm.close() == 0
+    assert qmp.commands[-1] == ('quit', None)
+    assert qmp.closed
+    assert not proc.killed
+    assert qmp_threads() == []
+    with pytest.raises(b.MachineError):
+        _ = sm.endpoint
+    assert sm.close() == 0
 
 
 def test_spawn_qmp_disconnect_while_exiting(monkeypatch):
@@ -896,27 +1036,13 @@ def test_spawn_qmp_disconnect_while_exiting(monkeypatch):
         def kill(self):
             self.killed = True
 
-    class BrokenQMP:
-        closed = False
-
-        def cmd_obj(self, command):
-            assert command['execute'] == 'query-status'
-            raise OSError('socket closed')
-
-        def close(self):
-            self.closed = True
+    def broken(cmd, _arguments):
+        assert cmd == 'query-status'
+        raise OSError('socket closed')
 
     proc = Exiting()
-    qmp = BrokenQMP()
-    sm = object.__new__(b.SpawnedMachine)
-    sm._proc = proc                # pylint: disable=protected-access
-    sm._qmp = qmp                  # pylint: disable=protected-access
-    sm._stderr = None              # pylint: disable=protected-access
-    sm._output = None              # pylint: disable=protected-access
-    sm._exitcode = None            # pylint: disable=protected-access
-    sm._launch_timeout = 5.0       # pylint: disable=protected-access
-    sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
-    sm._session = None             # pylint: disable=protected-access
+    qmp = FakeQMP(broken)
+    sm = fake_spawned(b, proc, qmp)
     monkeypatch.setattr(b, '_EXIT_GRACE', 0.05)
     with pytest.raises(b.MachineExited) as info:
         sm.qmp('query-status')
@@ -926,6 +1052,8 @@ def test_spawn_qmp_disconnect_while_exiting(monkeypatch):
     assert sm.exitcode == 0
     assert not proc.killed
     assert qmp.closed
+    assert sm._qmp_loop is None    # pylint: disable=protected-access
+    assert qmp_threads() == []
     assert sm.close() == 0
 
 
@@ -949,32 +1077,22 @@ def test_spawn_qmp_failure_alive(monkeypatch):
         def kill(self):
             self.killed = True
 
-    class BrokenQMP:
-        closed = False
-
-        def cmd_obj(self, command):
-            raise OSError('socket closed')
-
-        def close(self):
-            self.closed = True
+    def broken(_cmd, _arguments):
+        raise OSError('socket closed')
 
     proc = Alive()
-    qmp = BrokenQMP()
-    sm = object.__new__(b.SpawnedMachine)
-    sm._proc = proc                # pylint: disable=protected-access
-    sm._qmp = qmp                  # pylint: disable=protected-access
-    sm._stderr = None              # pylint: disable=protected-access
-    sm._output = None              # pylint: disable=protected-access
-    sm._exitcode = None            # pylint: disable=protected-access
-    sm._launch_timeout = 5.0       # pylint: disable=protected-access
-    sm._shutdown_timeout = 5.0     # pylint: disable=protected-access
-    sm._session = None             # pylint: disable=protected-access
+    qmp = FakeQMP(broken)
+    sm = fake_spawned(b, proc, qmp)
     monkeypatch.setattr(b, '_EXIT_GRACE', 0.05)
     with pytest.raises(b.MachineError) as info:
         sm.qmp('query-status')
     assert type(info.value) is b.MachineError
+    assert isinstance(info.value.__cause__, OSError)
     assert not proc.killed
     assert not qmp.closed
+    sm._close_qmp()                # pylint: disable=protected-access
+    assert qmp.closed
+    assert qmp_threads() == []
 
 
 def test_spawn_exit_before_report():

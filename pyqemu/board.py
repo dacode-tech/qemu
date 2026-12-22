@@ -129,6 +129,7 @@ a construction-time descriptor (`pyqemu.regblock`); its guest accesses
 run QEMU's Register API in C, without Python.
 """
 
+import collections
 import datetime
 import importlib
 import importlib.util
@@ -144,7 +145,10 @@ import tempfile
 import threading
 import time
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import (Any, Callable, Deque, Dict, List, Mapping, Optional,
+                    Sequence)
+
+from qemu.qmp import ExecuteError
 
 from .peripheral import (
     MAX_GPIO_INPUTS,
@@ -181,6 +185,13 @@ from .process import (
     MachineError,
     MachineExited,
     loaded_extensions,
+    # the async QMP client path shared with MachineProcess (U101, U312)
+    _close_qmp_link,
+    _LoopThread,
+    _qmp_connect,
+    _qmp_execute,
+    _QMPClient,
+    _Timeout,
 )
 from .regblock import RegBlockDescriptor
 from .regblock import RegisterHooks as _RegisterHooks
@@ -214,6 +225,11 @@ _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
 # grace MachineProcess uses for a broken QMP link.  It stays short so a
 # genuinely unresponsive child is reported quickly.
 _EXIT_GRACE = 1.0
+# How many QMP events a spawned machine keeps; when full the oldest is
+# dropped and counted (MachineProcess's default max_events).  Nothing
+# public reads them yet (U313 settles that API); the bound keeps the
+# QMP stream drained without an unbounded backlog.
+_SPAWN_MAX_EVENTS = 1024
 # object_property_add_str() says "string", the qdev string property "str"
 _STR_TYPES = ('str', 'string')
 _INT_TYPES = ('int', 'int8', 'int16', 'int32', 'int64')
@@ -2575,7 +2591,10 @@ class SpawnedMachine:
     quit.  Use as a context manager or call `close`.  Like
     `pyqemu.MachineProcess`, it is started on the main thread of a
     process that has not imported an extension, and the child exits
-    with its parent where QEMU supports it.
+    with its parent where QEMU supports it.  Its QMP client is the one
+    of `pyqemu.MachineProcess` (async, on a private loop thread joined
+    when the child is reaped); QMP events are drained into a bounded
+    private backlog.
     """
 
     # pylint: disable=too-many-instance-attributes
@@ -2612,7 +2631,12 @@ class SpawnedMachine:
         self._shift: Optional[int] = None
         if self._sync is not None and self._sync.lockstep:
             self._launch_lockstep(link, local)
-        self._qmp: Any = None
+        self._qmp: Optional[_QMPClient] = None
+        self._qmp_loop: Optional[_LoopThread] = None
+        self._events: Deque[Dict[str, Any]] = collections.deque(
+            maxlen=_SPAWN_MAX_EVENTS)
+        self._events_dropped = 0
+        self._event_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None  # type: ignore
         self._stderr: Any = None
         self._output: Optional[str] = None
@@ -2870,50 +2894,70 @@ class SpawnedMachine:
         return report
 
     def _connect(self, sock: socket.socket) -> None:
-        # pylint: disable=import-outside-toplevel
-        from qemu.qmp.legacy import QEMUMonitorProtocol
-        qmp = QEMUMonitorProtocol(sock)
+        """
+        Connect the async QMP client (on a private loop thread, like
+        MachineProcess) within launch_timeout.  A child that exits on
+        its own meanwhile is MachineExited; a timeout, or a failure while
+        the child stays alive through the exit grace, kills it and is a
+        LaunchError.  Nothing is left behind on failure.
+        """
         proc = self._proc
         assert proc is not None
-        # connect() has no timeout of its own
-        killed = threading.Event()
-
-        def on_timeout() -> None:
-            killed.set()
-            proc.kill()
-
-        watchdog = threading.Timer(self._launch_timeout, on_timeout)
-        watchdog.daemon = True
-        watchdog.start()
+        loop: Optional[_LoopThread] = None
+        client: Optional[_QMPClient] = None
         try:
-            qmp.connect()
-            qmp.settimeout(self._launch_timeout)
+            loop = _LoopThread(f'spawn-{proc.pid}')
+            client = loop.call(self._new_client(f'spawn-{proc.pid}'))
+            loop.call(_qmp_connect(client, sock, self._launch_timeout))
         except BaseException as exc:
-            _close_qmp(qmp)
-            watchdog.cancel()
-            watchdog.join()
-            # The child reported ready already, so a connect failure
-            # while it exits on its own (a guest that shut the machine
-            # down) is a typed exit, not a launch failure.  The grace
-            # covers a child still in qemu_cleanup(); a connect failure
-            # while the child remains alive through the grace, or one
-            # the watchdog ended, stays a LaunchError.
+            if not isinstance(exc, _Timeout) and isinstance(exc, Exception):
+                # The child reported ready already, so a connect failure
+                # while it exits on its own (a guest that shut the
+                # machine down) is a typed exit, not a launch failure.
+                # The grace covers a child still in qemu_cleanup().
+                try:
+                    proc.wait(timeout=_EXIT_GRACE)
+                except subprocess.TimeoutExpired:
+                    pass
+            exited = proc.poll() is not None
             try:
-                if not killed.is_set() and self._reap(_EXIT_GRACE):
-                    raise MachineExited(
-                        f'the machine child exited with {self._exitcode} '
-                        f'before the QMP connect', self._exitcode,
-                        self._output) from exc
+                self.kill()  # reaps; kills only a child still alive
             finally:
-                # _reap() has already killed or reaped the child on the
-                # normal paths; this only covers an interrupt during it.
-                self.kill()
-            raise LaunchError(f'QMP connect failed: {exc}', self._exitcode,
+                if loop is not None:
+                    _close_qmp_link(client, loop)
+                sock.close()  # no-op if the client took it over
+            if not isinstance(exc, Exception):
+                raise
+            if exited and not isinstance(exc, _Timeout):
+                raise MachineExited(
+                    f'the machine child exited with {self._exitcode} '
+                    f'before the QMP connect', self._exitcode,
+                    self._output) from exc
+            if isinstance(exc, _Timeout):
+                reason = f'no QMP greeting within {self._launch_timeout} s'
+            else:
+                reason = f'{type(exc).__name__}: {exc}'
+            raise LaunchError(f'QMP connect failed: {reason}', self._exitcode,
                               'pyqemu.board child', self._output) from exc
-        finally:
-            watchdog.cancel()
-            watchdog.join()
-        self._qmp = qmp
+        self._qmp, self._qmp_loop = client, loop
+
+    async def _new_client(self, name: str) -> _QMPClient:
+        # Built on the machine's loop, like MachineProcess._new_client
+        return _QMPClient(name, self._on_event)
+
+    def _on_event(self, msg: Mapping[str, Any]) -> None:
+        # On the QMP loop thread, for every event: keep a bounded backlog
+        with self._event_lock:
+            if len(self._events) == self._events.maxlen:
+                self._events_dropped += 1
+            self._events.append(dict(msg))
+
+    def _close_qmp(self) -> None:
+        """Close the QMP client and its loop thread.  Idempotent."""
+        client, loop = self._qmp, self._qmp_loop
+        self._qmp = self._qmp_loop = None
+        if loop is not None:
+            _close_qmp_link(client, loop)
 
     # Control
 
@@ -2923,7 +2967,14 @@ class SpawnedMachine:
 
     @property
     def endpoint(self) -> Any:
-        """The control link: the QMP connection (D6 adds the link)."""
+        """
+        The control link: the QMP connection (D6 adds the link beside
+        it): pyqemu's private subclass of ``qemu.qmp.QMPClient``, which
+        hands events to a bounded backlog instead of the default
+        listener's history.  It runs on this machine's private event
+        loop thread, so it is not awaitable from another loop; send
+        commands with `qmp`.
+        """
         if self._qmp is None:
             raise MachineError('the machine is not running')
         return self._qmp
@@ -2982,13 +3033,17 @@ class SpawnedMachine:
         """
         Run one QMP command and return its return value; CommandError
         for an error response, MachineExited (after reaping) if the
-        child exited, and MachineError if the link failed while the
-        child stays alive.
+        child exited, and MachineError if the link failed or timed out
+        (launch_timeout) while the child stays alive.
         """
-        qmp = self.endpoint
+        client, loop = self._qmp, self._qmp_loop
+        if client is None or loop is None:
+            raise MachineError('the machine is not running')
         try:
-            response = qmp.cmd_obj({'execute': command,
-                                    'arguments': arguments})
+            return loop.call(_qmp_execute(client, command, arguments or None,
+                                          self._launch_timeout))
+        except ExecuteError as exc:
+            raise CommandError(command, dict(exc.received['error'])) from exc
         except Exception as exc:
             if self._proc is not None:
                 # The link breaking while the child runs qemu_cleanup()
@@ -3005,10 +3060,11 @@ class SpawnedMachine:
                                         f'{self._exitcode}',
                                         self._exitcode,
                                         self._output) from exc
-            raise MachineError(f'QMP {command} failed: {exc}') from exc
-        if 'error' in response:
-            raise CommandError(command, response['error'])
-        return response['return']
+            if isinstance(exc, _Timeout):
+                raise MachineError(f'no QMP response to {command} within '
+                                   f'{self._launch_timeout} s') from exc
+            raise MachineError(f'QMP {command} failed: {type(exc).__name__}: '
+                               f'{exc}') from exc
 
     def close(self) -> Optional[int]:
         """
@@ -3017,16 +3073,17 @@ class SpawnedMachine:
         is killed and MachineError is raised.
         """
         if self._proc is None:
+            self._close_qmp()
             return self._exitcode
-        qmp, self._qmp = self._qmp, None
-        if qmp is not None:
+        client, loop = self._qmp, self._qmp_loop
+        if client is not None and loop is not None:
             try:
                 if self._proc.poll() is None:
-                    qmp.cmd_obj({'execute': 'quit'})
+                    loop.call(_qmp_execute(client, 'quit', None,
+                                           self._launch_timeout))
             except Exception:  # pylint: disable=broad-except
                 pass  # the child is exiting; the wait below decides
-            finally:
-                _close_qmp(qmp)
+        # _reap closes the QMP link once the child is gone
         if not self._reap(self._shutdown_timeout):
             raise MachineError('the machine child did not exit; killed')
         return self._exitcode
@@ -3053,9 +3110,7 @@ class SpawnedMachine:
             clean = False
         self._proc = None
         self._exitcode = proc.returncode
-        if self._qmp is not None:
-            _close_qmp(self._qmp)
-            self._qmp = None
+        self._close_qmp()
         if self._stderr is not None:
             self._stderr.seek(0)
             self._output = self._stderr.read().decode(errors='replace')
@@ -3077,14 +3132,6 @@ class SpawnedMachine:
 
     def __repr__(self) -> str:
         return f'<SpawnedMachine pid={self.pid} exit={self._exitcode}>'
-
-
-def _close_qmp(qmp: Any) -> None:
-    """Close a QMP connection whose peer may be gone already."""
-    try:
-        qmp.close()
-    except Exception:  # pylint: disable=broad-except
-        pass
 
 
 # The phases of a child's error report: "setup" before build is called

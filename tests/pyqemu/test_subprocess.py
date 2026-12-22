@@ -11,7 +11,9 @@
 # being stopped, a coordinator that dies without stopping its machine,
 # a worker-thread start and a coordinator that has loaded the extension.
 # The U101 cases cover QMP event delivery, use from inside a running
-# asyncio loop and commands from several threads.  Every case checks
+# asyncio loop and commands from several threads.  The U312 cases drive
+# pyqemu.board.SpawnedMachine's QMP side (the same async client) against
+# a stock QEMU instead of a pyqemu child.  Every case checks
 # that no process, no QMP loop thread and no temporary directory is left
 # behind.
 #
@@ -26,10 +28,12 @@
 
 import argparse
 import asyncio
+import collections
 import itertools
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -53,6 +57,7 @@ try:
     from pyqemu import process
     from pyqemu.process import (EXIT_WITH_PARENT, _LoopClosed, _LoopThread,
                                 _QMPClient)
+    from pyqemu import board
     IMPORT_ERROR = None
 except ImportError as exc:  # qemu.qmp is not installed
     IMPORT_ERROR = exc
@@ -601,6 +606,168 @@ class MachineProcessTest(unittest.TestCase):
         thread.join()
         self.assertEqual(outcome, {'exit': 0})
         self.assertFalse(alive(m.pid))
+
+
+class SpawnedQMPTest(unittest.TestCase):
+    """
+    U312: SpawnedMachine's QMP side (connect, qmp, close, kill and the
+    exit races) on the async client, against a stock QEMU child that a
+    SpawnedMachine adopts after its launch, so no extension is needed.
+    """
+    # pylint: disable=missing-function-docstring,protected-access
+
+    def setUp(self):
+        reason = skip_reason()
+        if reason:
+            self.skipTest(reason)
+        self.machines = []
+
+    def tearDown(self):
+        for sm in self.machines:
+            sm.kill()
+        self.assertEqual(children(), [], 'processes left behind')
+        self.assertEqual([t.name for t in threading.enumerate()
+                          if t.name.startswith('pyqemu-qmp-')], [],
+                         'QMP loop threads left behind')
+        self.assertNotIn('qemu.qmp.legacy', sys.modules)
+        self.assertEqual([m for m in sys.modules
+                          if m.startswith('qemu._qemu_')], [])
+
+    def launch(self, args=(), max_events=None, launch_timeout=10.0):
+        """QEMU on a QMP socketpair and an unconnected SpawnedMachine."""
+        if max_events is None:
+            max_events = board._SPAWN_MAX_EVENTS
+        sock, child = socket.socketpair()
+        # pylint: disable-next=consider-using-with
+        output = tempfile.TemporaryFile(mode='w+b')
+        command = [BINARY, '-display', 'none', '-chardev',
+                   f'socket,id=mon,fd={child.fileno()}',
+                   '-mon', 'chardev=mon,mode=control'] + MACHINE + list(args)
+        try:
+            # pylint: disable-next=consider-using-with
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=output,
+                                    pass_fds=(child.fileno(),))
+        finally:
+            child.close()
+        sm = object.__new__(board.SpawnedMachine)
+        sm._proc = proc
+        sm._qmp = sm._qmp_loop = None
+        sm._events = collections.deque(maxlen=max_events)
+        sm._events_dropped = 0
+        sm._event_lock = threading.Lock()
+        sm._stderr = output
+        sm._output = sm._exitcode = sm._session = None
+        sm._launch_timeout = launch_timeout
+        sm._shutdown_timeout = 10.0
+        self.machines.append(sm)
+        return sm, sock
+
+    def spawned(self, args=(), **kwargs):
+        sm, sock = self.launch(args, **kwargs)
+        sm._connect(sock)
+        return sm
+
+    def test_commands_events_close(self):
+        sm = self.spawned(['-name', 'u312-spawn'], max_events=4)
+        self.assertIsInstance(sm.endpoint, _QMPClient)
+        self.assertEqual(sm.qmp('query-name'), {'name': 'u312-spawn'})
+        self.assertEqual(sm.qmp('query-status')['status'], 'running')
+        with self.assertRaises(CommandError) as cm:
+            sm.qmp('no-such-command')
+        self.assertEqual(cm.exception.error_class, 'CommandNotFound')
+        with self.assertRaises(CommandError):
+            sm.rtc_time(prop='no-such-property')
+        # An event precedes the reply of the command that caused it, so
+        # it is drained into the bounded backlog by the time qmp()
+        # returns; nothing piles up in the library's default listener.
+        for _ in range(3):
+            sm.qmp('stop')
+            sm.qmp('cont')
+        names = [e['event'] for e in sm._events]
+        log(f'spawned events: {names}, dropped={sm._events_dropped}')
+        self.assertEqual(names, ['STOP', 'RESUME', 'STOP', 'RESUME'])
+        self.assertEqual(sm._events_dropped, 2)
+        self.assertEqual(sm.endpoint.events.history, ())
+        self.assertTrue(sm.endpoint.events.empty())
+        pid = sm.pid
+        self.assertEqual(sm.close(), 0)
+        self.assertFalse(alive(pid))
+        self.assertIsNone(sm._qmp_loop)
+        with self.assertRaises(MachineError):
+            _ = sm.endpoint
+        self.assertEqual(sm.close(), 0)
+
+    def test_exited_before_connect(self):
+        # The child dies between its launch and the QMP connect: a typed
+        # exit, reaped, not a LaunchError.
+        sm, sock = self.launch()
+        os.kill(sm.pid, signal.SIGKILL)
+        os.waitid(os.P_PID, sm.pid, os.WEXITED | os.WNOWAIT)
+        with self.assertRaises(MachineExited) as cm:
+            sm._connect(sock)
+        self.assertNotIsInstance(cm.exception, LaunchError)
+        self.assertEqual(cm.exception.exitcode, -signal.SIGKILL)
+        self.assertIsNone(sm.pid)
+
+    def test_connect_timeout(self):
+        # A server=on,wait=on chardev blocks QEMU before its greeting.
+        path = os.path.join(TMPDIR, 'u312-blk.sock')
+        sm, sock = self.launch(['-chardev', f'socket,id=blk,path={path},'
+                                'server=on,wait=on'], launch_timeout=1)
+        try:
+            with self.assertRaises(LaunchError) as cm:
+                sm._connect(sock)
+        finally:
+            if os.path.exists(path):  # the killed QEMU leaves it
+                os.unlink(path)
+        log(f'spawned connect timeout: {cm.exception}')
+        self.assertIn('no QMP greeting within 1', str(cm.exception))
+        self.assertEqual(cm.exception.exitcode, -signal.SIGKILL)
+        self.assertIsNone(sm.pid)
+
+    def test_killed_while_running(self):
+        sm = self.spawned()
+        pid = sm.pid
+        os.kill(pid, signal.SIGKILL)
+        with self.assertRaises(MachineExited) as cm:
+            sm.qmp('query-status')
+        self.assertEqual(cm.exception.exitcode, -signal.SIGKILL)
+        self.assertFalse(alive(pid))
+        self.assertEqual(sm.exitcode, -signal.SIGKILL)
+        with self.assertRaises(MachineError):
+            sm.qmp('query-status')
+
+    def test_guest_quit_race(self):
+        # The child quits on its own (HMP quit): the next command or
+        # close() sees an exit, not a failure.
+        sm = self.spawned()
+        try:
+            sm.qmp('human-monitor-command', **{'command-line': 'quit'})
+        except MachineExited as exc:
+            self.assertEqual(exc.exitcode, 0)
+            return
+        self.assertEqual(sm.close(), 0)
+
+    def test_alive_failure(self):
+        # No answer while the child stays alive: MachineError, the child
+        # is left running for the caller; kill() reaps it.
+        sm = self.spawned(launch_timeout=1)
+        pid = sm.pid
+        os.kill(pid, signal.SIGSTOP)
+        deadline = time.monotonic() + 5
+        while proc_stat(pid)[0] != 'T' and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with self.assertRaises(MachineError) as cm:
+            sm.qmp('query-status')
+        log(f'spawned alive failure: {cm.exception}')
+        self.assertNotIsInstance(cm.exception, MachineExited)
+        self.assertIn('no QMP response to query-status within 1',
+                      str(cm.exception))
+        self.assertTrue(alive(pid))
+        self.assertEqual(sm.kill(), -signal.SIGKILL)
+        self.assertFalse(alive(pid))
+        self.assertIsNone(sm._qmp_loop)
 
 
 def main():

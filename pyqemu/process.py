@@ -276,6 +276,50 @@ class _LoopThread:
         self.loop.close()
 
 
+async def _qmp_connect(client: _QMPClient, sock: socket.socket,
+                       timeout: Optional[float]) -> None:
+    """Accept the QMP greeting on sock within timeout, else `_Timeout`."""
+    try:
+        await asyncio.wait_for(client.connect(sock), timeout)
+    except asyncio.TimeoutError as exc:
+        raise _Timeout() from exc
+
+
+async def _qmp_execute(client: _QMPClient, cmd: str,
+                       arguments: Optional[Mapping[str, Any]],
+                       timeout: Optional[float]) -> Any:
+    """Run one command; its ``return`` value, or `_Timeout`."""
+    try:
+        return await asyncio.wait_for(client.execute(cmd, arguments), timeout)
+    except asyncio.TimeoutError as exc:
+        raise _Timeout() from exc
+
+
+async def _qmp_disconnect(client: _QMPClient) -> None:
+    # The peer has exited, so this returns promptly; disconnect()
+    # re-raises how the stream ended (e.g. EOFError, or
+    # ConnectionResetError after a crash), which is not an error.
+    try:
+        await asyncio.wait_for(client.disconnect(), _TEARDOWN_TIMEOUT)
+    except Exception:  # pylint: disable=broad-except
+        LOG.debug('%s: QMP link closed uncleanly after exit', client.name,
+                  exc_info=True)
+
+
+def _close_qmp_link(client: Optional[_QMPClient], loop: _LoopThread) -> None:
+    """
+    Close a QMP client and its loop thread, once the peer process is
+    reaped (or being killed).  Bounded and never raises; shared by
+    `MachineProcess` and ``pyqemu.board.SpawnedMachine``.
+    """
+    if client is not None:
+        try:
+            loop.call(_qmp_disconnect(client))
+        except Exception:  # pylint: disable=broad-except
+            LOG.debug('%s: QMP disconnect', client.name, exc_info=True)
+    loop.close()
+
+
 class MachineProcess:
     """
     One QEMU machine in its own process, controlled over QMP.
@@ -471,10 +515,7 @@ class MachineProcess:
 
     async def _connect(self, client: _QMPClient,
                        sock: socket.socket) -> None:
-        try:
-            await asyncio.wait_for(client.connect(sock), self._launch_timeout)
-        except asyncio.TimeoutError as exc:
-            raise _Timeout() from exc
+        await _qmp_connect(client, sock, self._launch_timeout)
 
     def _fail_launch(self, exc: BaseException,
                      proc: 'subprocess.Popen[bytes]',
@@ -617,22 +658,7 @@ class MachineProcess:
     def _teardown_link(self, client: Optional[_QMPClient],
                        loop: _LoopThread) -> None:
         """Close the QMP client and its loop; the process is reaped."""
-        if client is not None:
-            try:
-                loop.call(self._disconnect(client))
-            except Exception:  # pylint: disable=broad-except
-                LOG.debug('%s: QMP disconnect', self.name, exc_info=True)
-        loop.close()
-
-    async def _disconnect(self, client: _QMPClient) -> None:
-        # The peer has exited, so this returns promptly; disconnect()
-        # re-raises how the stream ended (e.g. EOFError, or
-        # ConnectionResetError after a crash), which is not an error.
-        try:
-            await asyncio.wait_for(client.disconnect(), _TEARDOWN_TIMEOUT)
-        except Exception:  # pylint: disable=broad-except
-            LOG.debug('%s: QMP link closed uncleanly after exit', self.name,
-                      exc_info=True)
+        _close_qmp_link(client, loop)
 
     def _read_log(self) -> Optional[str]:
         if self._log_path is None:
@@ -684,11 +710,8 @@ class MachineProcess:
 
     async def _execute(self, client: _QMPClient, cmd: str,
                        arguments: Optional[Dict[str, Any]]) -> Any:
-        try:
-            return await asyncio.wait_for(client.execute(cmd, arguments),
-                                          self._command_timeout)
-        except asyncio.TimeoutError as exc:
-            raise _Timeout() from exc
+        return await _qmp_execute(client, cmd, arguments,
+                                  self._command_timeout)
 
     def hmp(self, command_line: str) -> str:
         """Run one HMP command through QMP and return its output."""

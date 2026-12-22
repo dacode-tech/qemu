@@ -470,11 +470,14 @@ child that runs P0-P7 with the extension, receives `build` as an
 importable `module:function` plus JSON arguments (no pickled closures),
 exposes QMP on a socketpair like `MachineProcess`, and reports a
 construction failure before exiting. `.endpoint` exists from v0 (QMP
-now, D6 link later). `Machine.local` is the single-machine/test path;
-it inherits D23's conditions: QEMU installs signal handlers
-(`vl.c:2720`) and an `atexit` (`runstate.c:1116`), `exec_dir` is the
-Python binary (`binding-boundary.md:125-130`), and the process cannot
-fork afterwards.
+now, D6 link later); since U312 it is pyqemu's private async
+`_QMPClient` (a `qemu.qmp.QMPClient` subclass) on the machine's private
+loop thread, shared with `MachineProcess` (interconnect-protocol.md
+section 9), not a legacy sync connection. `Machine.local` is the
+single-machine/test path; it inherits D23's conditions: QEMU installs
+signal handlers (`vl.c:2720`) and an `atexit` (`runstate.c:1116`),
+`exec_dir` is the Python binary (`binding-boundary.md:125-130`), and
+the process cannot fork afterwards.
 
 **R8:** `qemu_init` still `exit()`s on bad options; mitigation is a
 fixed, Python-validated argv and the subprocess default. **R7:** one

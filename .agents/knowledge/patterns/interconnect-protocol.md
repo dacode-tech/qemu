@@ -372,17 +372,34 @@ here.
     local, not settled by a decision;
   - tests: `tests/pyqemu/test_subprocess.py` (`test_qmp_events`,
     `test_inside_asyncio_loop`, `test_commands_from_threads`).
-  `SpawnedMachine` still uses `qemu.qmp.legacy.QEMUMonitorProtocol`
-  (O `pyqemu/board.py:2874`); moving it is a separate follow-up.
+  U312 moved `SpawnedMachine` onto the same client: `_connect`, `qmp`,
+  `close`/`kill`/`_reap` use `_LoopThread`, `_QMPClient` and the shared
+  module helpers `_qmp_connect`, `_qmp_execute`, `_close_qmp_link`
+  (O `pyqemu/process.py:279-320`; in `pyqemu/board.py`
+  `SpawnedMachine._connect`, `_close_qmp`, `qmp`, `close`, `kill` and
+  `_reap`), which `MachineProcess` now calls too. Its public
+  contract is unchanged (connect within `launch_timeout`, commands
+  bounded by `launch_timeout` as the legacy socket timeout was,
+  `MachineExited` after the exit grace, `LaunchError` on timeout or an
+  alive child, `CommandError`). Its events go into a private bounded
+  deque (`_SPAWN_MAX_EVENTS=1024`, drops counted) that nothing public
+  reads: the public event API of `SpawnedMachine` is still U313's open
+  choice. `.endpoint` is now that client: pyqemu's private `_QMPClient`
+  (a `qemu.qmp.QMPClient` subclass without the default listener's
+  history), bound to the machine's private loop (not the legacy sync
+  object with `cmd_obj`).
+  Tests: `test_subprocess.py` `SpawnedQMPTest` (stock QEMU adopted by a
+  `SpawnedMachine`, no extension) and the fakes in `test_highlevel.py`.
+  No `qemu.qmp.legacy` import remains in `pyqemu/`.
 - The D6 link carries inter-instance data, ports, IRQ/GPIO and time. It
   does not replace QMP lifecycle control; its RESET is a notice, not a
   command.
 - Foreign emulators are controlled through their Python adapter/API,
   not QMP.
 - Consequence: a spawned machine's `.endpoint` today is the QMP
-  connection with the note "D6 adds the link" (O
-  `pyqemu/board.py:2290-2292`); the link endpoint is added beside QMP,
-  not in its place.
+  connection (the async `_QMPClient` since U312) with the note "D6
+  adds the link" (O `SpawnedMachine.endpoint` in `pyqemu/board.py`);
+  the link endpoint is added beside QMP, not in its place.
 
 ## 10. Failure semantics
 
