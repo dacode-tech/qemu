@@ -650,13 +650,25 @@ class PeerLink(Endpoint):
         self.send(self._req(name, p, vtime_ns, line=line,
                             level=bool(level)))
 
-    def stream_send(self, port: str, data: bytes) -> None:
+    def stream_send(self, port: str, data: bytes,
+                    vtime_ns: Optional[int] = None) -> None:
         """
         Send STREAM_DATA.  A UART byte stream is split into events of at
         most `wire.MAX_STREAM_CHUNK` bytes; a CAN or Ethernet frame is
         one event and must fit that cap (`ValueError` otherwise).
+
+        ``vtime_ns`` (D48) stamps the events: None (the default) stamps
+        each with this side's clock read when it is sent; an explicit
+        value, a uint64 (`ValueError` otherwise, as `set_level`), is a
+        time to forward, such as the originator's stamp of a frame a
+        switch peer relays (P1, switch.py).  Every event of a split UART
+        stream carries that same stamp: the bytes were made at one time.
         """
         p = self._out(port, ('PORT_UART', 'PORT_CAN', 'PORT_ETH'))
+        if vtime_ns is not None and (isinstance(vtime_ns, bool) or
+                                     not isinstance(vtime_ns, int) or
+                                     not 0 <= vtime_ns < 1 << 64):
+            raise ValueError(f'vtime_ns {vtime_ns!r} is not a uint64')
         data = bytes(data)
         if not data:
             raise ValueError('empty stream data')
@@ -664,7 +676,7 @@ class PeerLink(Endpoint):
             raise ValueError(f'{p.kind} frame of {len(data)} bytes over '
                              f'{wire.MAX_STREAM_CHUNK}')
         for off in range(0, len(data), wire.MAX_STREAM_CHUNK):
-            self.send(self._req('MSG_STREAM_DATA', p),
+            self.send(self._req('MSG_STREAM_DATA', p, vtime_ns),
                       data[off:off + wire.MAX_STREAM_CHUNK])
 
     # -- receive ----------------------------------------------------------

@@ -430,6 +430,17 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # The vSwitch as a link peer (P1, U327): switch.SwitchPeer with three
+  # eth ports linked to stub peers by Coordinator.connect; learning,
+  # unicast/flood, the originator's vtime_ns on every copy (D48), V0
+  # pass-through, counters, aging/rate on host time, failed copies and
+  # teardown.  Same prerequisites and skip as pyqemu-link.
+  test('pyqemu-vswitch-peer', python,
+       args: [files('test_vswitch_peer.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 60)
 endif
 
 # The machine IR value types and error taxonomy (U262, U21): pyqemu.ir

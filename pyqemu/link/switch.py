@@ -53,10 +53,28 @@ segments coexist in one process.
 this module (D50, U330); they are reached as `pyqemu.link.switch`, not
 re-exported from `pyqemu.link`.  The coordinator medium `EthSegment`
 is exported from `pyqemu.link`.
+
+`SwitchPeer` (P1, U327) wraps the core as an ordinary link peer: a
+`PeerLink` with N ``eth`` ports, each linked point-to-point by
+`Coordinator.connect`.  It adds no wire semantics; the coordinator and
+the other peers see plain ``eth`` ports and STREAM_DATA.  The spelling
+``SwitchPeer`` is not part of the D50 export list and is not exported
+from `pyqemu.link`.
 """
 
 import collections
-from typing import Dict, List, NamedTuple, Optional, Tuple
+import functools
+import logging
+import threading
+import time
+from typing import (Any, Callable, Dict, Iterable, List, NamedTuple,
+                    Optional, Tuple, Union)
+
+from .errors import LinkDown, LinkError
+from .peer import PeerLink, Port
+from .transport import Transport
+
+LOG = logging.getLogger(__name__)
 
 ETH_HEADER = 14         # destination, source, EtherType/TPID
 DEFAULT_MAX_ENTRIES = 4096
@@ -302,3 +320,297 @@ class ForwardingCore:
         return Verdict('flood', tuple(
             p for p in sorted(self._ports)
             if p != port and self._ports[p].up and self._ports[p].sink))
+
+
+# --- P1: the switch as a link peer -------------------------------------------
+
+_DIRECTIONS = ('in', 'out', 'inout')
+
+
+class SwitchPeer:
+    """
+    A learning switch that is an ordinary link peer (P1; D47, U327): a
+    `PeerLink` whose ``eth`` ports are the switch ports, over one
+    `ForwardingCore` (the rules of the module docstring, the same as the
+    coordinator medium's, P2).  Each switch port is linked to one other
+    peer's ``eth`` port with `Coordinator.connect`, like any port.
+
+    Forwarding: a frame received on a port is learnt from and forwarded
+    on receipt, on the link's reader thread, by `PeerLink.stream_send`
+    with the frame's own ``vtime_ns`` (D48): a copy carries the
+    originator's stamp, not this switch's clock.  The bytes go out
+    unchanged (V0: an 802.1Q tag passes through).  A copy that cannot be
+    sent (the session is DOWN) is dropped and counted (``dropped`` or
+    ``dropped_flood`` of its port); so is, silently, a known unicast to
+    a MAC learnt on an ``in`` port (no copy can leave there; the
+    coordinator medium counts a target that is no sink the same way).
+    No exception leaves the handler: an unexpected one is logged and
+    counted in ``counters['errors']``, and the copies already decided
+    for that frame stay counted.
+
+    **Advisory only.**  The switch has no virtual-clock hook, never
+    offers ``time.lockstep`` and is no lockstep participant.  It sits
+    outside the barrier: each frame takes a second relay leg
+    (A -> coordinator -> switch -> coordinator -> B) that the barrier
+    does not wait for, so in a clock-synchronized run a copy can arrive
+    after the receiver's next GRANT and count late by more than a quantum
+    (pyqemu-vswitch.md section 2.5).  Lockstep ordering is not claimed;
+    how P1 behaves in lockstep is D47 open item 2 (open).  Use the
+    coordinator medium (`Coordinator.add_segment`, P2) for
+    clock-synchronized runs.
+
+    Clock: MAC aging and the rate bound run on host time
+    (``host_clock``, default `time.monotonic_ns`), as D47 asks for
+    performance mode and as the coordinator medium without a policy
+    does.  The frames' ``vtime_ns`` is never used as the aging clock:
+    stamps of peers with different bases are not comparable, and one
+    far-future stamp would stop aging (the core's time is monotone).
+
+    Ports are up once the session is WELCOMEd and bound by the
+    coordinator (a port the composition does not link stays down).  The
+    switch cannot see the link partner of a port go DOWN, reconnect or
+    reset (the coordinator does not relay that); its entries then age
+    out, or the owner calls `flush_port`.  When this switch's session
+    goes DOWN every port goes down and the table is flushed; a new
+    session is a new `SwitchPeer` (empty table).
+
+    State is per instance (no module-level mutable state).  ``_lock``
+    serialises the core between the reader thread, the DOWN hook and
+    `status`/`mac_table`/`flush_port` callers; it is never held across a
+    send.
+
+    :param transport: the switch's end of a transport.
+    :param peer_id: the switch's name in the coordinator's composition.
+    :param ports: the switch ports: names (``inout``) or
+        ``(name, direction)``; ``in`` ports only receive, ``out`` ports
+        are only egresses.
+    :param host_clock: the aging and rate clock in ns.
+    :param on_down: called as ``on_down(reason)`` after the switch went
+        down with its session.
+    :param link_options: passed to `PeerLink` (``kind``, ``auth``,
+        ``caps``, ``pb``, ``clock``, heartbeat and deadline options);
+        ``vclock`` and ``before_waiting`` are refused (`TypeError`) and
+        so is ``caps`` with ``time.lockstep`` (`ValueError`): advisory
+        only.  ``clock`` stamps only the switch's own frames (PING,
+        CLOCK, BYE); a forwarded copy keeps its originator's stamp.
+        Caveat: the session's advisory lateness counters (the CLOCK
+        ``events_late``/``max_lateness_ns`` it reports) compare each
+        received frame's originator stamp with this clock, which is
+        meaningful only when the originators and the switch share one
+        timeline; with the default clock (0) no frame counts late.
+    The core options (``max_entries``, ``aging_ns``, ``max_frame``,
+    ``rate_frames``, ``rate_window_ns``) are `ForwardingCore`'s.
+    """
+
+    # pylint: disable=too-many-instance-attributes
+
+    def __init__(self, transport: Transport, peer_id: str,
+                 ports: Iterable[Union[str, Tuple[str, str]]], *,
+                 max_entries: int = DEFAULT_MAX_ENTRIES,
+                 aging_ns: int = DEFAULT_AGING_NS,
+                 max_frame: int = DEFAULT_MAX_FRAME,
+                 rate_frames: Optional[int] = DEFAULT_RATE_FRAMES,
+                 rate_window_ns: int = DEFAULT_RATE_WINDOW_NS,
+                 host_clock: Optional[Callable[[], int]] = None,
+                 on_down: Optional[Callable[[str], None]] = None,
+                 **link_options: Any):
+        # pylint: disable=too-many-arguments
+        for key in ('vclock', 'before_waiting'):
+            if key in link_options:
+                raise TypeError(f'a switch peer takes no {key} link option '
+                                f'(advisory only; D47 open item 2)')
+        caps = link_options.get('caps')
+        if caps is not None and 'time.lockstep' in caps:
+            raise ValueError('a switch peer does not offer time.lockstep '
+                             '(advisory only; D47 open item 2)')
+        if host_clock is not None and not callable(host_clock):
+            raise TypeError('host_clock must be callable')
+        if on_down is not None and not callable(on_down):
+            raise TypeError('on_down must be callable')
+        self._core = ForwardingCore(
+            max_entries=max_entries, aging_ns=aging_ns, max_frame=max_frame,
+            rate_frames=rate_frames, rate_window_ns=rate_window_ns)
+        self._host_clock = host_clock or time.monotonic_ns
+        self._on_down = on_down
+        self._names: List[str] = []
+        self._dirs: List[str] = []
+        decls = []
+        for spec in ports:
+            name, direction = (spec, 'inout') if isinstance(spec, str) \
+                else tuple(spec)
+            if direction not in _DIRECTIONS:
+                raise ValueError(f'port {name!r}: direction {direction!r}')
+            if name in self._names:
+                raise ValueError(f'duplicate port {name!r}')
+            index = len(self._names)
+            self._names.append(name)
+            self._dirs.append(direction)
+            self._core.add_port(index)
+            decls.append(Port(name, 'eth', direction,
+                              event=functools.partial(self._frame, index)))
+        if not decls:
+            raise ValueError('a switch peer needs at least one port')
+        self._lock = threading.Lock()
+        self._up = False        # ports brought up for this session
+        self._down = False      # the session went DOWN
+        self.counters: Dict[str, int] = {'errors': 0}
+        self.link = PeerLink(transport, peer_id, decls,
+                             on_down=self._session_down, **link_options)
+        self.name = peer_id
+
+    def __repr__(self) -> str:
+        return f'<SwitchPeer {self.name} {len(self._names)} ports>'
+
+    # -- session ----------------------------------------------------------
+
+    def start(self, timeout: float = 5.0) -> 'SwitchPeer':
+        """Run the handshake (`PeerLink.start`) and bring the bound
+        ports up."""
+        self.link.start(timeout)
+        with self._lock:
+            self._bring_up()
+        return self
+
+    def close(self, reason: str = 'closed') -> None:
+        """Take the session DOWN (every port down, the table flushed)."""
+        self.link.close(reason)
+
+    def bye(self, reason: str = '') -> None:
+        """Send BYE and close the session."""
+        self.link.bye(reason)
+
+    @property
+    def is_down(self) -> bool:
+        """True once the switch's session is DOWN."""
+        return self.link.is_down
+
+    def _bring_up(self) -> None:
+        """_lock held: once WELCOMEd (``bound`` is set before the reader
+        serves any event), every bound port up; an egress unless it is an
+        ``in`` port."""
+        if self._up or self._down or not self.link.bound:
+            return
+        self._up = True
+        for index, name in enumerate(self._names):
+            if name in self.link.bound:
+                self._core.set_port(index, True,
+                                    sink=self._dirs[index] != 'in')
+
+    def _session_down(self, reason: str) -> None:
+        """The session's DOWN hook (any thread): every port down."""
+        with self._lock:
+            self._down = True
+            for index in self._core.ports():
+                self._core.set_port(index, False)
+        if self._on_down is not None:
+            self._on_down(reason)
+
+    # -- traffic ----------------------------------------------------------
+
+    def _frame(self, index: int, data: bytes, vtime_ns: int) -> None:
+        """The ``event`` handler of switch port ``index`` (the reader
+        thread): nothing escapes it."""
+        try:
+            self._forward(index, data, vtime_ns)
+        except Exception:  # pylint: disable=broad-except
+            LOG.exception('%s: forwarding a frame of port %s failed',
+                          self.name, self._names[index])
+            with self._lock:
+                self.counters['errors'] += 1
+
+    def _forward(self, index: int, data: bytes, vtime_ns: int) -> None:
+        now = self._host_clock()
+        with self._lock:
+            self._bring_up()
+            verdict = self._core.process(index, data, now)
+        if not verdict.egress:
+            return
+        drop = 'dropped_flood' if verdict.flood else 'dropped'
+        results: List[Tuple[int, str, int]] = []
+        errors = 0
+        try:
+            for port in verdict.egress:
+                if self._dirs[port] == 'in':
+                    # a known unicast to a MAC learnt on an input-only
+                    # port (the core floods to sinks only, but its
+                    # unicast does not check): no copy can go out
+                    # there; a plain drop, as the coordinator medium
+                    # counts a target that is no sink
+                    results.append((port, drop, 1))
+                    continue
+                try:
+                    # D48: the originator's stamp, not this side's clock
+                    self.link.stream_send(self._names[port], data, vtime_ns)
+                except LinkDown:
+                    results.append((port, drop, 1))
+                except (LinkError, ValueError) as exc:
+                    LOG.warning('%s: copy to port %s not sent: %s',
+                                self.name, self._names[port], exc)
+                    results.append((port, drop, 1))
+                    errors += 1
+                else:
+                    results.append((port, 'tx', 1))
+                    results.append((port, 'tx_bytes', len(data)))
+        finally:
+            # also when a later copy raised unexpectedly (`_frame` counts
+            # that one): the copies already decided stay counted
+            with self._lock:
+                self.counters['errors'] += errors
+                for port, key, n in results:
+                    self._core.count(port, key, n)
+
+    # -- control and report -----------------------------------------------
+
+    def _index(self, port: str) -> int:
+        try:
+            return self._names.index(port)
+        except ValueError:
+            raise ValueError(f'no switch port {port!r}') from None
+
+    def flush_port(self, port: str) -> int:
+        """Remove the entries learnt on switch port ``port`` (e.g. its
+        link partner went DOWN or reset); return how many."""
+        index = self._index(port)
+        with self._lock:
+            return self._core.flush_port(index)
+
+    def status(self) -> Dict[str, Any]:
+        """
+        ``name``, ``mode`` (``receipt``: forwarded on receipt),
+        ``clock`` of aging and rate (``host``), ``lockstep`` (always
+        False: advisory only), ``up`` (the session is WELCOMEd and not
+        DOWN; False before `start`), the table size and
+        bounds, the ``counters`` (``errors``, ``learn_full``) and per
+        switch port, by index, ``port``, ``direction``, ``up`` and the
+        counters of `PORT_COUNTERS`.
+        """
+        with self._lock:
+            ports = []
+            for index, name in enumerate(self._names):
+                entry: Dict[str, Any] = {
+                    'index': index, 'port': name,
+                    'direction': self._dirs[index],
+                    'up': self._core.port_up(index)}
+                entry.update(self._core.port_counters(index))
+                ports.append(entry)
+            return {
+                'name': self.name,
+                'mode': 'receipt',
+                'clock': 'host',
+                'lockstep': False,
+                'up': self.link.session_id is not None and
+                      not self._down and not self.link.is_down,
+                'entries': len(self._core),
+                'max_entries': self._core.max_entries,
+                'aging_ns': self._core.aging_ns,
+                'counters': dict(self.counters, **self._core.counters),
+                'ports': ports,
+            }
+
+    def mac_table(self) -> List[Dict[str, Any]]:
+        """The learnt MACs, least recently seen first: ``mac``,
+        ``index``, ``port`` and ``last_seen_ns`` (host time)."""
+        with self._lock:
+            return [{'mac': mac, 'index': index, 'port': self._names[index],
+                     'last_seen_ns': seen}
+                    for mac, index, seen in self._core.table()]

@@ -9,10 +9,10 @@ D48, D49, D50 (`qemu:D47`-`qemu:D50`, 2026-12-22, user) · Status:
 evaluated alternatives as context; the chosen options are marked
 **D47**. Stage 1 (P3 core + P2 coordinator medium, V0, D-strict) is
 built by U326 (section 10) and its spelling is exported as public API
-by U330 (D50); P1, the uplink, V1/V2, pcap and the first `eth`
-endpoint (U329) are not. Follow-ups from D48-D50: U330 (export the
-U326 spelling) has landed; U327 (`stream_send` `vtime_ns`) and U329
-(the E3 C `eth` netdev) have not landed yet.
+by U330 (D50); P1 and the D48 `stream_send` `vtime_ns` by U327
+(section 11; P1 advisory only, D47 open item 2 still open). The
+uplink, V1/V2, pcap and the first `eth` endpoint (U329) are not built.
+Follow-up not landed yet: U329 (the E3 C `eth` netdev).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -116,12 +116,13 @@ QEMU-internal in any of them.
   stamp. `stream_send` stamps the sender's own clock today
   (`pyqemu/link/peer.py:667`, via `_req` at `:583-587`). That is a
   public API change: **D48 approves** an optional `vtime_ns`
-  parameter (default `None` = sender's own clock); implementation is
-  U327 (not landed). Until it lands, a P1 switch stamps its own
-  clock (section 9).
+  parameter (default `None` = sender's own clock); U327 adds it and
+  the P1 switch forwards each copy with the originator's stamp
+  (section 11).
 - **I** P1 still sits outside the lockstep barrier (section 2.5), so
   in clock-synchronized mode the lockstep-safe placement is P2. How P1
-  behaves in lockstep is open (section 9).
+  behaves in lockstep is open (section 9); the U327 switch peer is
+  advisory only (section 11).
 
 ### 2.3 Forwarding model (the P3 core)
 
@@ -516,7 +517,10 @@ context:
 2. **P1 in clock-synchronized mode:** the second relay leg sits
    outside the barrier (section 2.5). Whether P1 is refused in
    lockstep, limited to advisory mode, or given a barrier protocol is
-   not decided.
+   not decided. (U327 builds P1 as an advisory peer without a barrier
+   protocol and claims no lockstep ordering; that does not settle this
+   item: the coordinator neither refuses nor warns about P1 in
+   lockstep.)
 3. **V1/V2:** on demand, each with its own approval.
 4. **Uplink adapter shape:** a QEMU tap/bridge child joined by
    `hubport`/`stream`, or a coordinator adapter holding a passed TAP
@@ -527,7 +531,7 @@ context:
 - **Item 1 (P1 originator-timestamp forwarding):** resolved by **D48**:
   an optional `vtime_ns` parameter on `PeerLink.stream_send`
   (`pyqemu/link/peer.py:653-668`; default `None` = sender's own clock).
-  U327 adds it with tests (not landed).
+  U327 adds it with tests (section 11).
 - **Item 5 (public spelling):** resolved by **D50** and exported by
   **U330**: `Coordinator.add_segment`/`segment` and `EthSegment`
   (`attach`/`status`/`mac_table` and options) are exported from
@@ -707,13 +711,125 @@ stability count are in the delivery report.
 (deferred: it needs an output-file option on the segment API and a
 capture format decision); a mirror/monitor port (an input-only port
 gets floods only, not every frame); P1 and `stream_send` `vtime_ns`
-(D48, U327, not landed; P1's lockstep open item remains, section 9);
+(D48, U327, section 11; P1's lockstep open item remains, section 9);
 V1/V2; the uplink; throughput and latency (`skipped`, not measured);
 the first `eth` endpoint (E3, D49; U329, not landed). The public
 spelling (`add_segment`, `segment`, `EthSegment`, its options and
 `status()` keys, the `switch` module names) is exported per D50 by
 U330 (`EthSegment` from `pyqemu.link`; `ForwardingCore`/`Verdict`/
 `PORT_COUNTERS` public in `pyqemu.link.switch`).
+
+## 11. U327 implementation record (P1 and D48)
+
+U327 (2026-12-22, branch `qemu/u327`, staged) adds the D48 parameter
+and the P1 switch peer. No wire or schema change (`link.proto`
+untouched), no coordinator change, no new dependency, no C change, no
+module-level mutable state; `pyqemu/link/__init__.py` untouched
+(nothing new exported).
+
+**D48** (`pyqemu/link/peer.py`, `PeerLink.stream_send(port, data,
+vtime_ns=None)`): None stamps each event with the sender's clock, as
+before; an explicit stamp is validated as `set_level`'s (a bool, a
+non-int, a negative or a value >= 2^64 is `ValueError`, before
+anything is sent) and stamps every event. A UART stream split into
+several events carries the same explicit stamp on each chunk (the
+bytes were made at one time). The CAN/ETH one-frame-per-event cap and
+the empty check are unchanged.
+
+**P1** (`pyqemu/link/switch.py`, `SwitchPeer`; **proposed spelling**,
+not in the D50 export list, not exported from `pyqemu.link`; the user
+confirms or renames it before any export): `SwitchPeer(transport,
+peer_id, ports, *, <ForwardingCore options>, host_clock=None,
+on_down=None, **link_options)` with `.start()`, `.close()`, `.bye()`,
+`.is_down`, `.link` (the `PeerLink`), `.flush_port(name)`,
+`.status()` and `.mac_table()`.
+
+- An ordinary `PeerLink` with N `eth` ports (names = `inout`, or
+  `(name, direction)`; an `in` port is never a flood egress, and a
+  known unicast to it is a plain `dropped`, below); each is linked
+  point-to-point by `Coordinator.connect`. A port is up once the
+  coordinator bound it at WELCOME (brought up before the first frame is
+  served).
+- Forwarding on receipt on the link's reader thread through the P3
+  core (same learning, unicast/flood/filter, V0, invalid, table and
+  rate rules as P2). Each copy is sent with
+  `stream_send(port, frame, vtime_ns=<originator's stamp>)`; the
+  switch's own clock is never on a forwarded frame.
+- **Advisory only.** No vclock (refused with `TypeError`, as
+  `before_waiting`), no `time.lockstep` offered (a `caps` option that
+  contains it is refused with `ValueError`), no barrier protocol;
+  `status()['lockstep']` is always False; `status()['up']` is True
+  only while the session is WELCOMEd and not DOWN. Lockstep ordering is not
+  claimed: the second relay leg is outside the barrier (section 2.5).
+  Use P2 (`EthSegment`) for clock-synchronized runs. D47 open item 2
+  stays open.
+- **Clock (implementer choice, U327):** aging and the rate bound run on
+  host `time.monotonic_ns` (`host_clock=` injects another), as D47 asks
+  for performance mode and as P2 without a policy. Frame stamps are not
+  used as the aging clock (bases differ; one far-future stamp would
+  stop aging). The `clock=` link option stamps only the switch's own
+  frames (PING, CLOCK, BYE); caveat (documented, not refused): the
+  session's advisory lateness counters compare each originator's stamp
+  with that clock, meaningful only on one shared timeline; with the
+  default clock (0) nothing counts late.
+- An `in` port is never a flood egress (the core floods to sinks
+  only), but the core's known unicast does not check `sink`: a frame
+  to a MAC learnt on an `in` port is a plain `dropped` on that port,
+  with no send, warning or error, as P2 counts a target that is no
+  sink (`coordinator.py` `_deliver`). An `out` port is an egress only.
+- Faults: a copy whose send raises `LinkDown` (or another `LinkError`/
+  `ValueError`, also logged and counted in `counters['errors']`) is
+  dropped and counted per port (`dropped`, `dropped_flood`); any other
+  exception is caught in the handler, logged and counted in
+  `counters['errors']`, so nothing reaches `PeerLink`'s handler
+  boundary; the per-port counts of the copies already decided for that
+  frame are still applied. Relay drops at the coordinator (a partner
+  DOWN or over its queue) are the coordinator's counters, not the
+  switch's.
+- Teardown: the switch's session DOWN (close, BYE, a failure) takes
+  every port down and flushes the table, then calls `on_down`. A new
+  session is a new `SwitchPeer`. The switch cannot see a link partner
+  go DOWN, reconnect or reset (not relayed); those entries age out on
+  host time or the owner calls `flush_port`.
+- Locking: `SwitchPeer._lock` serialises the core between the reader
+  thread, the DOWN hook and `status`/`mac_table`/`flush_port`; it is
+  never held across a send.
+
+**Tests:** `tests/pyqemu/test_link.py` `test_stream_vtime` (meson
+`pyqemu-link`, also run by `pyqemu-link-net` over Unix and TLS):
+default stamp, explicit 0, 99, 2^64-1 on eth/can, a split UART stream
+with one stamp per chunk, invalid values (bool, negative, 2^64, float,
+str, bytes) on every stream kind, cap and empty checks with a stamp.
+`tests/pyqemu/test_vswitch_peer.py` (meson `pyqemu-vswitch-peer`, 14
+cases, a switch peer with three ports and stub peers): learning,
+unicast/flood, exact counters and MAC table, originator stamps on
+every copy (never the switch clock), explicit originator stamps,
+V0 pass-through, invalid frames, host aging, rate bound (and two
+switches without shared state), a lost copy counted and an unexpected
+error contained, an error on a later copy (the earlier copy's `tx`
+kept), `flush_port` after a partner DOWN, teardown by `close` and by
+`bye` (ports down, table flushed, `on_down`, stations stay up), status
+of an unstarted switch, constructor errors (vclock, before_waiting,
+non-callable host_clock/on_down, `time.lockstep` in caps), and
+`in`/`out` ports (an out-only egress; 3 frames to a MAC learnt on an
+in-only port: `dropped` 3, no warning, `errors` 0).
+Fail-before: forwarding without `vtime_ns` fails
+`test_learning_unicast_flood`, `test_originator_stamp` and
+`test_failed_copy_and_error`; the first review round's code fails
+`test_directions` (the in-only drop), `test_later_copy_raises`,
+`test_unstarted_status` and `test_constructor` (caps).
+
+Commands (in `build-u327`, configured `--target-list=arm-softmmu
+--disable-docs`, `ninja pyvenv/pyqemu.group pyqemu-link-schema`):
+`./run meson test --no-rebuild --suite pyqemu pyqemu-vswitch
+pyqemu-vswitch-peer pyqemu-link pyqemu-link-net pyqemu-link-bridge
+pyqemu-link-fault`. Results are in the delivery report.
+
+**Not done / follow-ups:** P1 in clock-synchronized mode (D47 open
+item 2: refuse, advisory-only, or a barrier protocol); a partner
+DOWN/RESET signal for P1 (no wire change made); the export of the
+`SwitchPeer` spelling (needs a user decision; U330 covers only the D50
+list).
 
 ## Commands run
 

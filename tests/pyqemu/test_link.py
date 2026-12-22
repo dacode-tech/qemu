@@ -371,6 +371,46 @@ class _LinkBase:
         self.assertFalse(cpu_sess.is_down)
         self.assertEqual(self.cpu.mmio_read('bus', 0x20, 4), 0)
 
+    def test_stream_vtime(self):
+        # D48: an explicit stamp to forward, validated as a uint64; the
+        # default stays this side's clock
+        for bad in (True, False, -1, 1 << 64, 1.0, '5', b'\x05'):
+            for port, data in (('uart', b'x'), ('can0', bytes(10)),
+                               ('eth0', bytes(60))):
+                with self.assertRaises(ValueError):
+                    self.cpu.stream_send(port, data, vtime_ns=bad)
+        self.cpu.stream_send('eth0', b'\x01' * 60, vtime_ns=0)
+        self.cpu.stream_send('eth0', b'\x02' * 60, vtime_ns=(1 << 64) - 1)
+        self.cpu.stream_send('can0', b'\x03' * 10, 99)
+        self.cpu.stream_send('eth0', b'\x04' * 60)              # default
+        self.cpu.stream_send('eth0', b'\x05' * 60, vtime_ns=None)
+        # a split UART stream: every event carries the same stamp
+        data = os.urandom(link.MAX_STREAM_CHUNK + 7)
+        self.cpu.stream_send('uart', data, vtime_ns=555)
+        self.dev.stream_send('uart', b'back', vtime_ns=42)
+        with self.dev_stub.got:
+            self.assertTrue(self.dev_stub.got.wait_for(
+                lambda: len(self.dev_stub.streams['eth']) == 4 and
+                self.dev_stub.streams['can'] and
+                len(self.dev_stub.uart) == 2, WAIT))
+        self.assertEqual(self.dev_stub.streams['eth'],
+                         [(b'\x01' * 60, 0), (b'\x02' * 60, (1 << 64) - 1),
+                          (b'\x04' * 60, 1234), (b'\x05' * 60, 1234)])
+        self.assertEqual(self.dev_stub.streams['can'], [(b'\x03' * 10, 99)])
+        self.assertEqual([t for _, t in self.dev_stub.uart], [555, 555])
+        self.assertEqual(b''.join(d for d, _ in self.dev_stub.uart), data)
+        with self.cpu_stub.got:
+            self.assertTrue(self.cpu_stub.got.wait_for(
+                lambda: self.cpu_stub.uart, WAIT))
+        self.assertEqual(self.cpu_stub.uart, [(b'back', 42)])
+        # the frame cap and the empty check are unchanged with a stamp
+        with self.assertRaises(ValueError):
+            self.cpu.stream_send('eth0', bytes(link.MAX_STREAM_CHUNK + 1),
+                                 vtime_ns=1)
+        with self.assertRaises(ValueError):
+            self.cpu.stream_send('eth0', b'', vtime_ns=1)
+        self.assertFalse(self.cpu.is_down)
+
     def test_relay_send_failure(self):
         # a frame the relay cannot send to dst never takes src DOWN
         dev_sess = self.coord.session('dev')

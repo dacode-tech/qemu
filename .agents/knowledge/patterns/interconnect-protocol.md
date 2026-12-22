@@ -1600,9 +1600,17 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
   public API per D50: U330 exports `EthSegment` from `pyqemu.link` and
   keeps the `switch` names public in `pyqemu.link.switch`. No pcap
   writer yet. The first `eth` endpoint is E3 (a fork C `netdev`
-  backend with `vtime_ns`, D49; task U329, not landed), and D48
-  approves the optional `vtime_ns` on `PeerLink.stream_send` for P1
-  (U327, not landed). See `pyqemu-vswitch.md` section 9.
+  backend with `vtime_ns`, D49; task U329, not landed). See
+  `pyqemu-vswitch.md` section 9.
+- U327: `PeerLink.stream_send(port, data, vtime_ns=None)` (D48; no
+  wire or schema change): None stamps the sender's clock as before; an
+  explicit uint64 is forwarded as given, on every event of a split UART
+  stream. The P1 switch peer is `pyqemu.link.switch.SwitchPeer`
+  (proposed spelling, not in the D50 export list, not exported from
+  `pyqemu.link`; it needs user confirmation before any export). P1 is
+  advisory only (no `time.lockstep`, no vclock); D47 open item 2 (P1
+  in clock-synchronized mode) stays open. See `pyqemu-vswitch.md`
+  section 11.
 - U40: the `pyqemu.link.faults` spelling (`FaultTransport(inner,
   faults, pb=None, private=None)` with `.log`, `.acted`, `.faults`;
   `Fault(action, direction='tx', match=None, skip=0, count=1,
@@ -1657,7 +1665,8 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md) — esp-emu provenance.
 - [`pyqemu-vswitch`](pyqemu-vswitch.md) — U78 L2 switch medium over `eth`
   ports (evaluation; D47-D50 signed; U326 stage 1 built and U330
-  export landed, section 10; U327/U329 not landed).
+  export landed, section 10; U327 P1 switch peer and `stream_send`
+  `vtime_ns` built, section 11; U329 not landed).
 - `pyqemu/process.py`, `tests/pyqemu/test_subprocess.py`,
   `tests/pyqemu/test_isolation.py` — the landed U34/U35 process model.
 - `docs/system/security.rst`, `qapi/char.json`, `chardev/char-socket.c`,
