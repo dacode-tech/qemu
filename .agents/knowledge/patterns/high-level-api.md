@@ -475,7 +475,9 @@ connection behind it is pyqemu's private async `_QMPClient` on the
 machine's private loop thread, shared with `MachineProcess`
 (interconnect-protocol.md section 9). The D6 link runs beside QMP,
 through the caller's `Link` and the child's `.peer_id`; the public
-event API stays U313's choice. `Machine.local` is the
+event API is a listener/async-iterator object covering `MachineProcess`
+and `SpawnedMachine`, settled by qemu:U313 option C (2026-12-22,
+`.agents/decisions.md`), implementation qemu:U317. `Machine.local` is the
 single-machine/test path; it inherits D23's conditions: QEMU installs
 signal handlers (`vl.c:2720`) and an `atexit` (`runstate.c:1116`),
 `exec_dir` is the Python binary (`binding-boundary.md:125-130`), and

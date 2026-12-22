@@ -368,8 +368,10 @@ here.
     vendored `qemu.qmp` 0.0.6 (`python/wheels/qemu_qmp-0.0.6-*.whl`,
     `qemu/qmp/events.py`); `_QMPClient` refuses to construct if it is
     gone, and `test_qmp_events` checks the default listener stays
-    empty. Re-check it whenever the wheel is bumped. This spelling is
-    local, not settled by a decision;
+    empty. Re-check it whenever the wheel is bumped. The public event
+    API is settled by qemu:U313 option C (2026-12-22,
+    `.agents/decisions.md`): a listener/async-iterator object,
+    implemented by qemu:U317;
   - tests: `tests/pyqemu/test_subprocess.py` (`test_qmp_events`,
     `test_inside_asyncio_loop`, `test_commands_from_threads`).
   U312 moved `SpawnedMachine` onto the same client: `_connect`, `qmp`,
@@ -383,8 +385,10 @@ here.
   `MachineExited` after the exit grace, `LaunchError` on timeout or an
   alive child, `CommandError`). Its events go into a private bounded
   deque (`_SPAWN_MAX_EVENTS=1024`, drops counted) that nothing public
-  reads: the public event API of `SpawnedMachine` is still U313's open
-  choice. U312 briefly exposed that client as `.endpoint`; U316
+  reads: the public event API of `SpawnedMachine` is the
+  listener/async-iterator object settled by U313 option C
+  (implementation qemu:U317). U312 briefly exposed that client as
+  `.endpoint`; U316
   retired the property (U316 in `decisions.md`): the client is
   pyqemu's private `_QMPClient` on the machine's private loop, and
   nothing public hands it out.
@@ -399,8 +403,9 @@ here.
 - Consequence: a spawned machine has no `.endpoint` (removed by
   U316). QMP control is `SpawnedMachine.qmp()`; link data goes through
   the caller's `Link`, addressed by the child's `.peer_id`, so the D6
-  link sits beside QMP, not in its place. The public event API is
-  U313's.
+  link sits beside QMP, not in its place. The public event API is the
+  listener/async-iterator object settled by U313 option C
+  (implementation qemu:U317).
 
 ## 10. Failure semantics
 

@@ -813,6 +813,30 @@ On sign-off: U316 removes `SpawnedMachine.endpoint` from
 `high-level-api.md`, `interconnect-protocol.md` section 9/index,
 `synchronization-design.md` and `virtual-clock-hook.md`.
 
+## U313 — Public QMP event API: listener/async-iterator object (option C)
+Store: qemu:U313 (task-level sign-off on the finding; no D-numbered
+decision dossier was opened for this choice)
+Signed: 2026-12-22, user (after the U316 heavy-explorer report)
+Resolution: Option C. The public QMP event API of `MachineProcess` and
+`SpawnedMachine` is a listener/async-iterator object: a dedicated object
+delivers QMP events to a registered listener and/or yields them through
+async iteration. This supersedes keeping the synchronous buffer methods
+as the public event spelling (option A) and adding native async methods
+on the machine (option B). No public QMP client object is reintroduced
+(`SpawnedMachine.endpoint` was retired by U316); the U316 report's
+endpoint options D (public control type) and E (async escape hatch)
+were not chosen. No new external dependency; `_QMPClient` stays
+private; D1 per-machine isolation and the U101/U312 no-unbounded-listener
+invariant stay. The U101 synchronous buffer methods currently landed on
+`MachineProcess` (`max_events`, `events_dropped`, `drain_events`,
+`wait_event`) are subject to qemu:U317, which may keep them as the
+synchronous face of the object or retire them with user agreement.
+Implementation is tracked in qemu:U317.
+On sign-off: U317 implements the listener/async-iterator event object
+for `MachineProcess` and `SpawnedMachine`, with tests and updated notes
+`high-level-api.md` and `interconnect-protocol.md` section 9. U313
+closes on this record.
+
 Format for a signed decision:
 
 ```
