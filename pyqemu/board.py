@@ -2966,20 +2966,6 @@ class SpawnedMachine:
         return None if self._proc is None else self._proc.pid
 
     @property
-    def endpoint(self) -> Any:
-        """
-        The control link: the QMP connection (D6 adds the link beside
-        it): pyqemu's private subclass of ``qemu.qmp.QMPClient``, which
-        hands events to a bounded backlog instead of the default
-        listener's history.  It runs on this machine's private event
-        loop thread, so it is not awaitable from another loop; send
-        commands with `qmp`.
-        """
-        if self._qmp is None:
-            raise MachineError('the machine is not running')
-        return self._qmp
-
-    @property
     def exitcode(self) -> Optional[int]:
         return self._exitcode
 

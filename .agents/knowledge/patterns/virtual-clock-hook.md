@@ -248,8 +248,9 @@ and wakes on the next GRANT.
   `:1711-1720`). Only `_VClock.post_grant()` (U216) releases it too
   (`pyqemu/qemu/_qemu.pyx:77-80`). The spawned child builds its QEMU
   arguments in `_child_main` and runs `Machine.run()`
-  (`pyqemu/board.py:2562-2634`, `:1776-1789`); its `.endpoint` is QMP
-  only (`pyqemu/board.py:2290-2292`).
+  (`pyqemu/board.py:2562-2634`, `:1776-1789`); the parent controls it
+  through `SpawnedMachine.qmp()`, and link data goes through the
+  caller's `Link` by `.peer_id`.
 - **O** A link session reads frames on its own Python thread
   (`pyqemu/link/endpoint.py:131-132`, `:241-283`); port handlers run on
   that thread (`pyqemu/link/peer.py:23-27`). Main-loop integration of

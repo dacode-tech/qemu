@@ -670,7 +670,7 @@ class SpawnedQMPTest(unittest.TestCase):
 
     def test_commands_events_close(self):
         sm = self.spawned(['-name', 'u312-spawn'], max_events=4)
-        self.assertIsInstance(sm.endpoint, _QMPClient)
+        self.assertIsInstance(sm._qmp, _QMPClient)
         self.assertEqual(sm.qmp('query-name'), {'name': 'u312-spawn'})
         self.assertEqual(sm.qmp('query-status')['status'], 'running')
         with self.assertRaises(CommandError) as cm:
@@ -688,14 +688,15 @@ class SpawnedQMPTest(unittest.TestCase):
         log(f'spawned events: {names}, dropped={sm._events_dropped}')
         self.assertEqual(names, ['STOP', 'RESUME', 'STOP', 'RESUME'])
         self.assertEqual(sm._events_dropped, 2)
-        self.assertEqual(sm.endpoint.events.history, ())
-        self.assertTrue(sm.endpoint.events.empty())
+        self.assertEqual(sm._qmp.events.history, ())
+        self.assertTrue(sm._qmp.events.empty())
         pid = sm.pid
         self.assertEqual(sm.close(), 0)
         self.assertFalse(alive(pid))
+        self.assertIsNone(sm._qmp)
         self.assertIsNone(sm._qmp_loop)
         with self.assertRaises(MachineError):
-            _ = sm.endpoint
+            sm.qmp('query-status')
         self.assertEqual(sm.close(), 0)
 
     def test_exited_before_connect(self):

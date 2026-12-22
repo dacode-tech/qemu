@@ -56,7 +56,7 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   multi-machine path). Both return a context manager with `close()`.
   Local: `.handle`, `.props`, `.cpus`, `.memory`, `.ram`, `.sysbus`,
   `.clock()`, `.attach()`, `.reset()`, `.run()`, `.rtc`. Spawned
-  (`SpawnedMachine`): `.qmp()`, `.endpoint`, `.pid`, `.rtc`,
+  (`SpawnedMachine`): `.qmp()`, `.pid`, `.peer_id`, `.rtc`,
   `.rtc_time()`.
 - **Construction:** `build(m)` runs only inside the hook (section 5);
   `Machine.local` validates `opts` in Python before `qemu_init` (R8).
@@ -469,11 +469,13 @@ exercises.
 child that runs P0-P7 with the extension, receives `build` as an
 importable `module:function` plus JSON arguments (no pickled closures),
 exposes QMP on a socketpair like `MachineProcess`, and reports a
-construction failure before exiting. `.endpoint` exists from v0 (QMP
-now, D6 link later); since U312 it is pyqemu's private async
-`_QMPClient` (a `qemu.qmp.QMPClient` subclass) on the machine's private
-loop thread, shared with `MachineProcess` (interconnect-protocol.md
-section 9), not a legacy sync connection. `Machine.local` is the
+construction failure before exiting. QMP control is `.qmp()`; no
+client object is exposed (U316 retired `.endpoint`). Since U312 the
+connection behind it is pyqemu's private async `_QMPClient` on the
+machine's private loop thread, shared with `MachineProcess`
+(interconnect-protocol.md section 9). The D6 link runs beside QMP,
+through the caller's `Link` and the child's `.peer_id`; the public
+event API stays U313's choice. `Machine.local` is the
 single-machine/test path; it inherits D23's conditions: QEMU installs
 signal handlers (`vl.c:2720`) and an `atexit` (`runstate.c:1116`),
 `exec_dir` is the Python binary (`binding-boundary.md:125-130`), and
@@ -504,7 +506,7 @@ with Machine.local("arm", build) as m:             # test path
     m.reset(); print(hex(m.cpus[0].pc))
 
 with Machine.spawn("arm", "boards.mine:build") as p:  # D1 path
-    p.qmp("query-status"); p.endpoint
+    p.qmp("query-status")
 ```
 
 The high level lives in `pyqemu/board.py` (Q5=L-B). Its extension import

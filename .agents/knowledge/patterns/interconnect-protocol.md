@@ -384,10 +384,10 @@ here.
   alive child, `CommandError`). Its events go into a private bounded
   deque (`_SPAWN_MAX_EVENTS=1024`, drops counted) that nothing public
   reads: the public event API of `SpawnedMachine` is still U313's open
-  choice. `.endpoint` is now that client: pyqemu's private `_QMPClient`
-  (a `qemu.qmp.QMPClient` subclass without the default listener's
-  history), bound to the machine's private loop (not the legacy sync
-  object with `cmd_obj`).
+  choice. U312 briefly exposed that client as `.endpoint`; U316
+  retired the property (U316 in `decisions.md`): the client is
+  pyqemu's private `_QMPClient` on the machine's private loop, and
+  nothing public hands it out.
   Tests: `test_subprocess.py` `SpawnedQMPTest` (stock QEMU adopted by a
   `SpawnedMachine`, no extension) and the fakes in `test_highlevel.py`.
   No `qemu.qmp.legacy` import remains in `pyqemu/`.
@@ -396,10 +396,11 @@ here.
   command.
 - Foreign emulators are controlled through their Python adapter/API,
   not QMP.
-- Consequence: a spawned machine's `.endpoint` today is the QMP
-  connection (the async `_QMPClient` since U312) with the note "D6
-  adds the link" (O `SpawnedMachine.endpoint` in `pyqemu/board.py`);
-  the link endpoint is added beside QMP, not in its place.
+- Consequence: a spawned machine has no `.endpoint` (removed by
+  U316). QMP control is `SpawnedMachine.qmp()`; link data goes through
+  the caller's `Link`, addressed by the child's `.peer_id`, so the D6
+  link sits beside QMP, not in its place. The public event API is
+  U313's.
 
 ## 10. Failure semantics
 
@@ -1297,7 +1298,8 @@ retired device is not applied and is timed at receipt.
   interconnect primitives, G1-G4, 1Q track, R12.
 - [`renode-model`](renode-model.md) — ExternalControl, CoSimulationPlugin.
 - [`qemu-global-state`](qemu-global-state.md) — U34 per-child clocks.
-- [`high-level-api`](high-level-api.md) — `Machine.spawn`, `.endpoint`.
+- [`high-level-api`](high-level-api.md) — `Machine.spawn`, `.qmp()`,
+  `.peer_id`.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md) — esp-emu provenance.
 - `pyqemu/process.py`, `tests/pyqemu/test_subprocess.py`,
   `tests/pyqemu/test_isolation.py` — the landed U34/U35 process model.

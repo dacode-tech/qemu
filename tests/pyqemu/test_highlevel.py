@@ -666,7 +666,6 @@ def test_spawn():
         assert [c['cpu-index'] for c in p.qmp('query-cpus-fast')] == [0]
         names = {x['name'] for x in p.qmp('qom-list', path='/machine')}
         assert {'cpu[0]', 'sram[0]'} <= names
-        assert p.endpoint is not None
     assert p.exitcode == 0
     assert not any(r in p.output for r in SANITIZER_REPORTS), p.output
     assert p.close() == 0
@@ -983,7 +982,6 @@ def test_spawn_qmp_close_and_events():
 
     qmp = FakeQMP(answer)
     sm = fake_spawned(b, proc, qmp)
-    assert sm.endpoint is qmp
     assert sm.qmp('query-status') == {'cmd': 'query-status',
                                       'arguments': None}
     assert sm.qmp('qom-get', path='/machine', property='x') == {
@@ -1007,7 +1005,7 @@ def test_spawn_qmp_close_and_events():
     assert not proc.killed
     assert qmp_threads() == []
     with pytest.raises(b.MachineError):
-        _ = sm.endpoint
+        sm.qmp('query-status')
     assert sm.close() == 0
 
 

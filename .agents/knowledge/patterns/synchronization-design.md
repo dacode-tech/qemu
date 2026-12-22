@@ -467,8 +467,9 @@ U47 tree where the code is unchanged; U47's changes are section 13):
   since U47 also the link and the hook).
   `MachineProcess` takes arbitrary QEMU arguments
   (`pyqemu/process.py:313-330`) and exposes QMP `command`
-  (`pyqemu/process.py:654`). `SpawnedMachine.endpoint` is today QMP,
-  with the note that D6 adds the link (`pyqemu/board.py:2290-2292`).
+  (`pyqemu/process.py:654`). `SpawnedMachine` is controlled through
+  `.qmp()`; the D6 link is the caller's `Link`, addressed by
+  `.peer_id` (`.endpoint` was retired by U316).
 - **O** The link coordinator is already per-instance (no module-global
   state, `pyqemu/link/coordinator.py:108-109`), has a clock callable
   (`:1117`) and sends `Welcome.quantum_ns` (`:920-921`).
@@ -1532,7 +1533,7 @@ peer, no CLAIM/GRANT/WAITING.
 - [`qemu-global-state`](qemu-global-state.md) — per-child virtual
   clocks.
 - [`high-level-api`](high-level-api.md) — `Machine.spawn`,
-  `SpawnedMachine.endpoint`, construction/lifecycle.
+  `SpawnedMachine.qmp()`, construction/lifecycle.
 - QEMU docs: `docs/devel/tcg-icount.rst`, `docs/devel/replay.rst`,
   `docs/devel/clocks.rst`, `qemu-options.hx`.
 - QEMU source: `include/qemu/timer.h`, `util/qemu-timer.c`,

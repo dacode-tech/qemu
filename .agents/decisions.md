@@ -795,6 +795,24 @@ lateness against; tests in `tests/pyqemu/test_lockstep.py`,
 section 6 and U301 record, virtual-clock-hook.md 13.3,
 synchronization-design.md 14.3/14.5, python-peripheral-api.md.
 
+## U316 — Retire SpawnedMachine.endpoint (option C)
+Store: qemu:U316 (task-level sign-off on the finding; no D-numbered
+decision dossier was opened for this choice)
+Signed: 2026-12-22, user (after the heavy-explorer report)
+Resolution: Option C. Retire the public `SpawnedMachine.endpoint`
+property: QMP control is `.qmp()`, events stay private until U313
+settles their public spelling, and D6 link data comes from the
+caller's `Link`/`.peer_id`. The old property and its U312 client
+binding remain in git history (`e01fa52e09`, `6b7728aa6c`); a proper
+public control object can be reintroduced later if needed (options
+D/E belong to U313). No new external dependency; `_QMPClient` stays
+private.
+On sign-off: U316 removes `SpawnedMachine.endpoint` from
+`pyqemu/board.py`, updates `tests/pyqemu/test_highlevel.py` and
+`tests/pyqemu/test_subprocess.py`, and corrects
+`high-level-api.md`, `interconnect-protocol.md` section 9/index,
+`synchronization-design.md` and `virtual-clock-hook.md`.
+
 Format for a signed decision:
 
 ```
