@@ -13,8 +13,10 @@ transports, tokens, heartbeat, reconnect as a new session and relay
 backpressure. U47 adds the time mechanism (U47 record; D34-D36 signed
 2026-12-18). U217 adds the QEMU endpoint: the G3 link ports of a
 Python peripheral in a spawned child (U217 record; D44 signed
-2026-12-21). Not implemented: the pipe/stdio transport (see the U37,
-U38, U47 and U217 records and "Open choices" below).
+2026-12-21). U39 adds the first foreign-simulator adapter,
+`pyqemu/link/bridge.py`, in front of a stub simulator (U39 record).
+Not implemented: the pipe/stdio transport (see the U37, U38, U47,
+U217 and U39 records and "Open choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -520,7 +522,7 @@ fixed here; the U38 record states the rule and the defaults (1000 ms,
 | U37 | lands the `.proto`, the `Link` API, the loopback/socketpair transports and the coordinator relay; proves them with two stub peers. A real QEMU endpoint needs G3/E6 |
 | U217 | the G3 endpoint (D44): Python peripheral IRQ outputs and `LINK_PORTS`, the link-thread BQL hand-off, a register access and an interrupt between two spawned children (U217 record) |
 | U38 | TCP/TLS transport, deadlines, heartbeat, reconnect-as-new-session; Python stdlib only, no new dependency under P1 |
-| U39 | the first foreign adapter is a wire-spec implementer. Behavioural references: Renode ExternalControl (`$R/src/Renode/Network/ExternalControl/ICommand.cs:17-32`) and CoSimulationPlugin (`$R/src/Plugins/CoSimulationPlugin/Connection/Protocols/ActionType.cs:11-46`), esp-emu co-simulation (`$E/proto/esp_cosim.proto`); licences MIT and Apache-2.0, D9 applies. Verilator needs a small C shim speaking the wire contract |
+| U39 | (landed for a stub simulator on `PeerLink`, by user decision: U39 record) the first foreign adapter is a wire-spec implementer. Behavioural references: Renode ExternalControl (`$R/src/Renode/Network/ExternalControl/ICommand.cs:17-32`) and CoSimulationPlugin (`$R/src/Plugins/CoSimulationPlugin/Connection/Protocols/ActionType.cs:11-46`), esp-emu co-simulation (`$E/proto/esp_cosim.proto`); licences MIT and Apache-2.0, D9 applies. Verilator needs a small C shim speaking the wire contract |
 | U40 | fault-injection transport and the wire conformance suite (section 12) |
 | U101 | async QMP control client for `MachineProcess` (landed); link endpoint beside QMP (section 9) |
 | U45/U47 | only the time mechanism is fixed (section 6); U47 adds the C virtual-clock hook |
@@ -1300,6 +1302,153 @@ advisory mode the peers' clocks are independent, so lateness also
 includes their offset (synchronization-design.md 14.3). An event for a
 retired device is not applied and is timed at receipt.
 
+## U39 implementation record (first foreign-simulator bridge)
+
+U39 (2026-12-22, branch `qemu/u39`, staged) implements the first
+layer-3 adapter for a foreign simulator, on the stub-simulator path:
+no simavr, Verilator or Icarus is installed on the host and none is
+added. No wire or schema change (`link.proto` untouched), no new
+dependency, no QEMU C change, no machine-model or coordinator change.
+
+**User decision (2026-12-22, after the U39 dual review):** the bridge
+is built on `PeerLink(kind='foreign')`, not as a standalone wire-session
+implementation (the first U39 draft re-implemented handshake, `seq`,
+heartbeat, WELCOME checks, ERROR mapping and BYE/DOWN; the review found
+it duplicated and weaker than `PeerLink`). Basis: section 1 makes the
+`Link` API optional for a foreign emulator that runs in process with
+Python; the user chose it for this in-process Python adapter. A
+simulator outside Python (Verilator with a C shim, say) still
+implements the wire contract itself; that path stays possible later,
+and which real simulator comes first, with what dependency, is still
+open.
+
+**Shape.** `pyqemu.link.bridge.SimBridge` owns one `PeerLink` (`.link`)
+with `kind='foreign'` (HELLO `PEER_FOREIGN`), the capabilities
+`BRIDGE_CAPS` (`port.mmio`, `port.mem`, `port.gpio`, `port.irq`, v1;
+no `port.stream`, no `time.lockstep`) and one `Port` per `SimPort`,
+whose handlers call the `Simulator`. Everything on the session is
+`PeerLink`'s: handshake, WELCOME checks, `seq`, heartbeat with the
+advisory CLOCK, ERROR mapping (a `RemoteError` keeps its code, a code
+outside v1 its number, a `LinkDown` from the simulator is `ERR_CLOSED`,
+anything else `ERR_INTERNAL`), BYE, DOWN, `TlsError` from `start`. The
+bridge adds three rules:
+
+- every simulator call (a served request or event on the reader thread,
+  `drive(fn, *args)` from any other thread) runs under one simulator
+  lock, and the edges it `emit`s are sent with `PeerLink.set_level`
+  (stamped with `now()` at the emit) before that lock is released: edges
+  leave in simulator order whatever thread ran the call, and a served
+  write's edges leave before its response (`PeerLink` sends that after
+  the handler returns);
+- `PeerLink`'s `clock` is the simulator time cached after each call; it
+  never takes the simulator lock, so PINGs, PONGs and CLOCKs are not
+  held back by a long simulator call. A response is stamped with the
+  cached time when the request was served (`PeerLink` builds it before
+  the handler runs); an edge with the time it was emitted;
+- a received line event is applied on receipt; the handler returns the
+  cached time after `line_in`, against which `PeerLink` times it (D46);
+- after each call the bridge re-reads `now()` and then sends the edges.
+  If `now()` raises, the error is logged, the cached time stays as it
+  was, the edges are still sent, and the call's own exception is the
+  one raised.
+
+What the heartbeat test proves: during a 0.6 s `drive()` (four 150 ms
+windows at the coordinator, the bridge and the cpu) the bridge's pinger
+keeps sending PINGs, so the coordinator sees traffic and does not take
+it DOWN; a request relayed meanwhile waits for the simulator lock on
+the bridge's reader thread, where `PeerLink` does not count the time in
+the handler as silence, and is answered after the call. It does not
+prove liveness if the bridge's own threads cannot run (a simulator
+that holds the GIL, a blocked transport): the coordinator's idle check
+then still takes the bridge DOWN, as for any peer.
+
+**Surface (provisional spelling, recorded for review; not re-exported
+from `pyqemu.link`):** `SimPort(name, kind, direction, width=0)` (kind
+`mmio`/`mem` with direction `in` and width 0 only, `gpio`/`irq`
+`in`/`out`/`inout` with an int width 1 .. 2**32-1; `check()` raises
+`ValueError`); `Simulator` with `bind(emit)`, `now()`, `mmio_read`,
+`mmio_write`, `mem_read`, `mem_write`, `line_in` (port name first);
+`SimBridge(transport, peer_id, sim, ports, *, auth=('none', b''),
+pb=None, heartbeat_ms=1000, heartbeat_misses=3)` with `start`,
+`drive`, `notify_reset`, `bye` (an unstarted bridge only closes: no
+BYE before HELLO), `close`, `wait_down`, `link`, `bound`, `caps`,
+`is_down`, `down_reason` and `stats` (edges `emitted`, `unbound`,
+`unsent`); `BRIDGE_CAPS`.
+
+**Stub simulator** (`tests/pyqemu/test_link_bridge.py` `StubSim`):
+32-bit registers (ID, CTRL, STATUS W1C, DOORBELL, GPIO_OUT, GPIO_IN,
+SCRATCH, GPIO_TOGGLE, and registers that raise `RuntimeError`,
+`LinkDown` and a code-77 `RemoteError`), 4 KiB RAM, one IRQ output,
+four GPIO inputs and outputs, `toggle` and `stall` for `drive`; virtual
+time starts at 1000 ns and moves 10 ns per served access (1 ns per
+`toggle`), so every stamp is deterministic.
+
+**Test:** `tests/pyqemu/test_link_bridge.py`, meson `pyqemu-link-bridge`
+(suite `pyqemu`, same prerequisites and 77 skip as `pyqemu-link`), 22
+cases. The tap logs a sent frame before it writes it (the bridge's
+sends are serialized, so the log keeps their order), so a test that
+looks at the log once the other end has answered always finds the
+frame. With the frame logged after the write, as in the first draft of
+the tap, the reviewer saw `test_demo_exchange` fail 6 of 40 runs under
+parallel load (a missing last `tx ERROR`, or `rx WELCOME` before `tx
+HELLO`), and 1 of 40 runs failed here. With the fix, 40 of 40 pass
+(5 rounds, each running 8 copies of
+`test_link_bridge.py --gendir <build>` at once with the build venv's
+Python).
+
+- Demo (`test_demo_exchange`): a real `Coordinator`, the bridge
+  attached over a socketpair through a tap, a `PeerLink` `cpu` driving
+  it — ID/scratch read and write, a 64-byte memory write and read, CTRL
+  then DOORBELL (the IRQ is at the cpu before the write returns), STATUS
+  W1C (IRQ lowered), a GPIO input edge (IRQ raised; the bridge's next
+  CLOCK reports it late, 1 event, 580 ns), GPIO_OUT (two edges), three
+  bus errors and an `ERR_INTERNAL`. The tap parses the bridge's frames
+  with its own framing code; the test compares the exact recorded
+  exchange (40 frames without the heartbeat; printed to stderr, so the
+  meson test log holds it) and checks `seq` 1..n in each direction.
+- `test_concurrent_edge_order`: 300 `drive(toggle)` edges on line 0
+  from a thread while the cpu makes 100 served GPIO_TOGGLE writes on
+  line 1. The edges on the wire equal the simulator's emission list
+  (order and stamps), the cpu receives the same list, each line
+  alternates from high and ends at the register's level, and the k-th
+  line-1 edge lies between the k-th write request and its response.
+- `LongSimulatorCall.test_long_drive` (above).
+- Others: heartbeat PING/CLOCK seen by the coordinator; `drive`
+  emitting after `advance` and refusing bad lines; BYE from the bridge
+  (coordinator `on_down`, the cpu's next request `ERR_CLOSED`);
+  coordinator close (bridge DOWN `bye received`, a later edge counted
+  `unsent`); RESET notice (coordinator `on_reset`); error mapping
+  through the coordinator (`ERR_CLOSED`, `ERR_77`); a duplicate peer id
+  (REFUSE `ERR_BUSY`); against a raw coordinator `ERR_UNKNOWN_PORT`,
+  `ERR_MALFORMED`, `ERR_UNSUPPORTED`, dropped events, duplicate `seq`,
+  PING in order, `seq` gap, framing fault (no ERROR), REFUSE, WELCOME
+  version, capability and binding checks, heartbeat DOWN, `bye()` on an
+  unstarted bridge (no frame at all); `SimPort` checks; the import check
+  (relative imports `peer` and `errors` only, nothing of the
+  coordinator); the bridge and stub in a child process over a passed
+  socketpair fd; `test_now_fails_after_call` (a `now()` that raises
+  after a call neither replaces the call's exception nor keeps its edge
+  back, and the cached time stays).
+
+Fail-before (each in a /tmp copy of the tree, 3 of 3 runs):
+
+- `_clock` reading the simulator under its lock (the first draft's
+  behaviour): `test_long_drive` fails, the coordinator takes the bridge
+  DOWN during the stall (the cpu gets `ERR_CLOSED: peer sim went
+  down`);
+- the edges sent after the simulator lock is released (the first
+  draft's shape): `test_concurrent_edge_order` fails, the wire edge
+  list differs from the simulator's emission order.
+
+**Not done:** a real simulator backend (simavr, Verilator via a C
+shim, Icarus/VPI) — none installed, and any of them is a new
+dependency for the user to approve; the bridge as an initiator
+(mmio/mem requests from the simulator, e.g. a DMA master); stream
+ports; `time.lockstep` (a lockstep simulator needs a grant-driven
+stepping contract, or `PeerLink(vclock=...)`); a pipe or stdio
+transport for a filter-process simulator (deferred, U38); the U40
+conformance suite.
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user
@@ -1311,6 +1460,15 @@ retired device is not applied and is timed at receipt.
   The advisory CLOCK sender of performance mode is implemented by U46
   (`PeerLink._ping`: one CLOCK per heartbeat PING from every peer
   without a vclock; synchronization-design.md section 14).
+- U39: the `pyqemu.link.bridge` spelling (`SimBridge`, `SimPort`,
+  `Simulator`, `drive`, `BRIDGE_CAPS`) is provisional and not exported
+  from `pyqemu.link`; it needs a user review before it is public. The
+  bridge is on `PeerLink` by user decision; a standalone wire-contract
+  implementation (a C shim) remains the path for a simulator outside
+  Python. Which real simulator comes first (simavr, Verilator with a C
+  shim, Icarus) and whether its toolchain becomes a dependency is open;
+  so is the stepping contract for a lockstep simulator and the bridge
+  as an initiator.
 - No per-address limit on pre-authentication TCP connections (bound:
   16 handshakes per listener, each at most `handshake_timeout`).
 - U38 is tested on Linux only (Python 3.14.4, OpenSSL 3.5.5, TLS 1.3

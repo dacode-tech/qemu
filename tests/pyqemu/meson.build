@@ -392,6 +392,18 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 120)
+  # The first foreign-simulator bridge (U39): pyqemu.link.bridge in
+  # front of a deterministic stub simulator, a PEER_FOREIGN peer of the
+  # coordinator, driven by a Python peer; the frames on the bridge's
+  # transport are recorded and checked, then error, refusal, heartbeat
+  # and teardown paths, and the bridge in a child process.  No QEMU and
+  # no external simulator; same prerequisites and skip as pyqemu-link.
+  test('pyqemu-link-bridge', python,
+       args: [files('test_link_bridge.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 60)
 endif
 
 # The machine IR value types and error taxonomy (U262, U21): pyqemu.ir

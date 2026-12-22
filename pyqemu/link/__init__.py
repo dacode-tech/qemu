@@ -67,6 +67,11 @@ counts the event late (``events_late``, ``max_lateness_ns``) when its
 ignored and the event is timed at receipt, against the session clock.
 Events are applied on receipt: a future stamp is early, not late.
 
+A foreign simulator (U39) attaches through ``pyqemu.link.bridge``:
+`SimBridge` maps a ``Simulator``'s ports onto the link over a
+`PeerLink` with ``kind='foreign'`` (a layer-3 adapter).  Its spelling
+is provisional and it is not re-exported here.
+
 Not here: the pipe/stdio transport; the fault-injection transport and
 the conformance suite (U40).
 """
