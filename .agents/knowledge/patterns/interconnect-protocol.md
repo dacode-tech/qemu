@@ -260,8 +260,12 @@ here.
   sends CLOCK heartbeats with cumulative `events_late`,
   `max_lateness_ns` and `events_dropped`. An event whose `vtime_ns` is
   already in the receiver's past is applied at the receiver's current
-  time and counted late. Precedent: esp-emu's advisory `ClockSync` and
-  `events_fired_late` (O `$E/proto/esp_cosim.proto:205-243`).
+  time and counted late. (D46, U301: every received event is applied on
+  receipt, in both modes. One stamped in the receiver's future is
+  applied early and is not counted; lateness is measured at the
+  application instant, and a pyqemu child passes that instant to the
+  peripheral. See the U301 record.) Precedent: esp-emu's advisory
+  `ClockSync` and `events_fired_late` (O `$E/proto/esp_cosim.proto:205-243`).
 - **Lockstep mode** (capability `time.lockstep`): the coordinator is the
   single time master. It sends CLAIM; from then the peer advances
   virtual time only by GRANT{advance_ns}. Grants are amounts, not
@@ -871,8 +875,9 @@ names them):**
   `Peripheral.LINK_PORTS` (tuple of `LinkPort`), `Peripheral.handle`
   (None until bound and again once the device released the binding),
   `Peripheral.link_event(port, line, level, vtime_ns)` (default:
-  nothing), `PeripheralHandle` with `set_irq(n, level)`, `irq(n)`,
-  `set_level(port, line, level)`, `mmio_read(port, addr, size, done)`,
+  nothing; since U301/D46 `link_event(port, line, level, vtime_ns,
+  applied_ns)`, see the U301 record), `PeripheralHandle` with
+  `set_irq(n, level)`, `irq(n)`, `set_level(port, line, level)`, `mmio_read(port, addr, size, done)`,
   `mmio_write(port, addr, size, value, done=None)`, `irq_outputs`,
   `link_ports`, `linked`, `stats` (`queued`, `sent`, `dropped`,
   `failed`), `MAX_IRQ_OUTPUTS` (64), `MAX_LINK_PORTS` (64) and
@@ -911,7 +916,7 @@ regions (`pyqemu/qemu/pyqemu-peripheral.c:557-562`). A callback sets
 pure-Python levels in a list the handle shares with the binding; every
 trampoline but realize (read, write, reset, unrealize, link callback)
 calls `_PeripheralBinding._commit()` after the body
-(`pyqemu/qemu/_qemu.pyx:2762-2819`), which calls
+(`pyqemu/qemu/_qemu.pyx:2764-2821`), which calls
 `pyqemu_peripheral_set_irq()` (`pyqemu/qemu/pyqemu-peripheral.c:655`)
 for each changed line with the GIL released (a connected input may run
 another Python callback) and the BQL held; the shim keeps the committed
@@ -934,9 +939,10 @@ by `add_peripheral` and is created by `_ChildLink`, whose docstring no
 longer calls this "E6 work". A served mmio request and a received
 irq/gpio event run on the link reader thread:
 `_peripheral_link_dispatch` / `_peripheral_link_call`
-(`pyqemu/qemu/_qemu.pyx:3321-3404`) refuse a caller that holds the
+(`pyqemu/qemu/_qemu.pyx:3323-3428`; since U301 an event goes through
+`_peripheral_link_event`, `:3431-3445`) refuse a caller that holds the
 BQL or is in a callback, release the GIL, take the BQL (hand-declared
-`nogil` `bql_lock`, `:537`), re-check under it that the device is
+`nogil` `bql_lock`, `:539`), re-check under it that the device is
 still realized and bound (`PYQEMU_PERIPHERAL_READY`) and QEMU not
 cleaned up, then dispatch to the region (`pyqemu_peripheral_dispatch`,
 the path of a guest access: `valid` checks, the shim's bounds check,
@@ -960,7 +966,7 @@ attaches the handles before it starts the thread (an early callback's
 operations wait in the queue); if the thread cannot start, the handles
 are detached and `_ChildLink.start()` runs `finish()` before
 re-raising. `_ChildLink.finish()`
-(`pyqemu/board.py:3564`) stops the service (handles detached, new work
+(`pyqemu/board.py:3582`) stops the service (handles detached, new work
 refused), then ends the session and joins the reader and service
 threads inside `_without_bql()`, because a link thread may be waiting
 for the BQL in a hand-off; it is exception-safe (session closed, hook
@@ -1007,9 +1013,10 @@ locks on a live and a retired device, a raising link callback,
 `_without_bql()` joining a thread that waits for the BQL).
 
 **Not done (D44 follow-ups and limits):** Python peripheral GPIO
-inputs were added by `qemu:U300` (record below); applying a received
-event's `vtime_ns` (it is passed to `link_event` and counted for
-lateness only; `qemu:U301`);
+inputs were added by `qemu:U300` (record below); the application time
+of a received event was settled by `qemu:D46` and added by `qemu:U301`
+(record below: applied on receipt, lateness at the application instant
+under the BQL, `applied_ns` passed to `link_event`);
 re-sending line levels on DOWN, RESET or attach (`qemu:U302`; a line
 raised before the sink attached, or left high at a DOWN, stays as it
 was); `mem` and stream ports. The machine IR lowering
@@ -1050,9 +1057,9 @@ non-decreasing stamps) and `tests/pyqemu/test_peripheral.py`
 vCPU edges, re-entry, guard, teardown). Not done: named input lists,
 machine-IR `irq_in` on `python` nodes (D45 deferred it until U300; not
 part of U300's verify: follow-up `qemu:U310`), a bound on the
-recursion of an inverting GPIO input self-loop (`qemu:U309`), U301,
-U302. Review round: the IRQ commit is re-entrant (a GPIO edge driven
-by a commit can run a callback that changes the line being committed);
+recursion of an inverting GPIO input self-loop (`qemu:U309`), U302.
+(U301 landed later; record below.) Review round: the IRQ commit is
+re-entrant (a GPIO edge driven by a commit can run a callback that changes the line being committed);
 `_PeripheralBinding._commit()` records the level it hands to the shim
 before the call, so a nested commit is never overwritten
 (`test_gpio_input_nested_commit`: self-wired and A->B->A loops).
@@ -1078,13 +1085,137 @@ the service thread takes it, before it is written, because its
 response comes through the reader thread) and request completions; the
 CLAIM's first WAITING (sent by the reader thread without a flush).
 
+## U301 record (link-event application time, D46)
+
+U301 (2026-12-22, branch `qemu/u301`, staged) implements `qemu:D46`
+(signed by the user 2026-12-22; `.agents/decisions.md` D46). No wire or
+schema change, no new dependency, no QEMU core change: the extension,
+`pyqemu.board._PortService`, `pyqemu.link.peer` and `pyqemu.peripheral`.
+
+**Rule.** A received irq/gpio event is applied on receipt, in lockstep
+and in advisory mode: the link reader thread hands it to the
+peripheral under the BQL at once (U217). Its lateness is `applied_ns -
+vtime_ns`, where `applied_ns` is the receiver's virtual time at the
+application instant. A positive value is late: it is counted in
+`events_late`, and the cumulative maximum is kept in
+`max_lateness_ns`. Zero or negative (a future stamp, applied early) is
+not counted, and nothing reports early events or how early they were.
+In advisory mode a stamp of 0 (an unclocked sender) is still counted as
+an event but never timed (U46). Holding an event back until its stamp
+(D46 options B/C) was not taken.
+
+**Public spelling (D46 approved the change):**
+
+- `Peripheral.link_event(port, line, level, vtime_ns, applied_ns)`:
+  `applied_ns` is this machine's `QEMU_CLOCK_VIRTUAL`, read by the
+  extension under the BQL just before the callback. The callback still
+  makes no QEMU call; the U26 rules are unchanged. A four-argument
+  override gets a `TypeError`, which is recorded as a raised link
+  callback; such an event (status `raised`), like one for a retired
+  device (`closed`), has no application time and is timed at receipt
+  (`_PortService._eventer` returns a time only for status `ok`).
+- `pyqemu.link.Port(event=...)`: an event handler may return the
+  virtual time (int ns) at which it applied the event, and `PeerLink`
+  times the event against it. If the handler returns anything else,
+  the event is timed against the session clock read at receipt (the
+  hook's `now()` for a lockstep peer), as before. This keeps
+  non-pyqemu peers working. Documented on `Port` and in the
+  `pyqemu.link` package docstring.
+- Private: `_peripheral_link_event(dev, binding, fn, args)` returns
+  `(status, applied_ns)`. It is the U217 hand-off: refused under the
+  BQL or inside a callback, with the device re-checked under the BQL.
+  It reads the clock under the BQL and calls `fn(*args, applied_ns)`;
+  `applied_ns` is None when status is `closed` and fn was not called.
+  `_peripheral_link_call()` remains the hand-off for completions. The
+  internal methods are now `_TimeAdapter.event(vtime_ns, applied_ns)`
+  and `PeerLink._advisory_event(vtime_ns, applied_ns)`.
+
+**Lateness at application time.** Before U301, `PeerLink._serve`
+counted an event on the reader thread before the hand-off, using
+`vclock.now()` or the session clock. While the receiver was running,
+that was only a lower bound: the clock moves while the reader waits
+for the BQL, and under icount the vCPU runs without the BQL. Now
+`_serve` calls the handler first and counts with the time the pyqemu
+port service returns (`_PortService._eventer`), which is the
+`applied_ns` the peripheral saw. The CLOCK that reports the counters
+is sent as before: ahead of the next WAITING in lockstep, and with each
+heartbeat PING in advisory mode.
+
+**Q8 (a) for received events.** The reader thread finishes serving a
+frame before it reads the next one. An event that reaches a WAITING
+peer before its GRANT is therefore applied, with its IRQ commit done,
+before the grant is posted. It is applied at `wait_vtime`, and a device
+timer armed there fires on the next resume, after every port request
+and event served at that instant (virtual-clock-hook.md section 8 Q8,
+13.3). U250 makes a level event leave before the WAITING of the
+quantum it was stamped in. Together, an event stamped in quantum k is
+applied before the receiver's GRANT k+1, so it is at most one quantum
+plus one instruction late.
+
+**Tests (real spawned source and sink, no stub peer, no probe):**
+
+- `tests/pyqemu/test_lockstep.py` `test_u301_late_events_reported`.
+  Setup: quantum 10 ms. `lockstep_build:late_src` (GPIO guest,
+  `LimitedSrc`, 200 toggles in the first 1.6 ms) sends to `hold_sink`.
+  That is a busy counting loop; its link threads read a virtual clock
+  that moves only when an icount slice ends, so it lags while b runs.
+  b's `HoldSink` records each stamp and `applied_ns`. On the first
+  event it queues an MMIO read on an unlinked `hold` port, whose
+  failure completion holds b's BQL for 0.3 s on the service thread
+  (test-only). The event the reader receives meanwhile is applied only
+  after b's vCPU reached its boundary, much later than the lagging
+  receipt clock. Checks:
+  - the stamps are exact;
+  - the applied times are in order, inside b's first quantum (or at its
+    boundary, up to 8 ns over), within one quantum of each stamp;
+  - the late count and maximum computed from the records equal b's
+    reported `events_late`/`max_lateness_ns`;
+  - the last events were applied at the boundary, so at least one is
+    late.
+  Measured: 200 of 200 late, max 9,983,616 ns. Fail-before, in a
+  `/tmp` copy with the pre-U301 `pyqemu/link/peer.py` (counting at
+  receipt): 3 of 3 runs fail. b reports `max_lateness_ns` 9,975,424
+  (or 9,959,040) against 9,983,616 (9,967,232) from the application
+  times. With the pre-U301 `board.py`/`peripheral.py` as well (the
+  four-argument call), both U301 lockstep tests fail: the five-argument
+  fixtures raise and record nothing.
+- `test_u301_event_while_waiting` (T3 with an event instead of an MMIO
+  read). Both peers are WAITING at q. An HMP `xp` of `poke_src`'s POKE
+  register makes a's `PokeSrc` toggle its line, stamped at a's
+  `wait_vtime`. Checks:
+  - b's `EventTimer` gets `applied_ns == wait_vtime(b)` for both edges
+    and raises its IRQ output into the nRF51 RNG's `tep_start`;
+  - while b is WAITING, VALRDY stays clear, no ISR runs, and the
+    registers and WAITING count do not change;
+  - after the next GRANT the ISR interrupts b's loop at the WAITING PC
+    and r0, and reads CNTVCT at `wait_vtime + 16`;
+  - both peers stand at the same instant, so the events are on time
+    (`applied_ns` equals the stamp) and b reports no late event.
+- `tests/pyqemu/test_link_port.py` `test_event_applied_time_advisory`
+  (performance mode, the U300 children, 200 ms heartbeat): b's `Sink`
+  records `applied_ns` (non-zero and non-decreasing), and its heartbeat
+  CLOCK reports exactly the late count and maximum lateness those times
+  give. Fail-before: with the pre-U301 `pyqemu/link/peer.py`, which
+  counts at receipt, 3 of 3 runs time out waiting for the CLOCK to
+  match. The host-paced clock advances during the BQL hand-off.
+- `tests/pyqemu/test_peripheral.py` `test_link_hand_off`: the hand-off
+  appends the time and returns it; a raising callback gives `('raised',
+  <time>)` and is recorded; a retired device gives `('closed', None)`.
+
+**Limits.** Early events do not show in the link counters; only the
+peripheral sees them, as a negative `applied_ns - vtime_ns`. In
+advisory mode the peers' clocks are independent, so lateness also
+includes their offset (synchronization-design.md 14.3). An event for a
+retired device is not applied and is timed at receipt.
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user
   2026-12-18); the conformance suite and fault-injection transport
-  (U40); `mem` and stream ports of a Python peripheral, the
-  application of a received event's `vtime_ns` and the line-level
-  resync on DOWN/RESET/attach (D44 follow-ups; the U217 record).
+  (U40); `mem` and stream ports of a Python peripheral and the
+  line-level resync on DOWN/RESET/attach (D44 follow-ups; the U217
+  record). Holding an early event until its stamp was not taken (D46;
+  U301 record).
   The advisory CLOCK sender of performance mode is implemented by U46
   (`PeerLink._ping`: one CLOCK per heartbeat PING from every peer
   without a vclock; synchronization-design.md section 14).

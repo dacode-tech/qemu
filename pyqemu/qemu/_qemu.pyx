@@ -133,8 +133,10 @@ _peripheral_dispatch_without_bql() are test-only helpers.  U217 (D44):
 a peripheral may have IRQ outputs, whose pure-Python levels the
 trampolines commit with qemu_set_irq() under the BQL after each
 callback (_peripheral_irq_level() reads the committed level); its link
-ports are served by _peripheral_link_dispatch() and
-_peripheral_link_call(), the second amendment of the rules above: they
+ports are served by _peripheral_link_dispatch(),
+_peripheral_link_call() and _peripheral_link_event() (U301: it reads the
+virtual time at which an event is applied under the BQL and passes it
+to the callback), the second amendment of the rules above: they
 run on a link thread that holds neither lock and take the BQL
 themselves, with the GIL released while they wait for it; and
 _without_bql() runs a function on the machine's thread with the BQL
@@ -3354,39 +3356,44 @@ def _peripheral_link_dispatch(ObjectHandle dev not None, unsigned int n,
     return 'ok', result, data
 
 
-cdef int _pp_link_call_body(void *bp, void *fnp,
-                            void *argsp) noexcept with gil:
+cdef int _pp_link_call_body(void *bp, void *fnp, void *argsp,
+                            int64_t *applied) noexcept with gil:
     """
-    The callback side of _peripheral_link_call(), with the BQL held: run
-    fn(*args) as a peripheral callback (the thread is marked, the
-    exception barrier holds) and commit the IRQ levels it set.
+    The callback side of _peripheral_link_call() and
+    _peripheral_link_event(), with the BQL held: run fn(*args) as a
+    peripheral callback (the thread is marked, the exception barrier
+    holds) and commit the IRQ levels it set.  With applied (U301, D46),
+    QEMU_CLOCK_VIRTUAL is read here first, by the wrapper under the BQL,
+    stored in applied[0] and passed to fn as its last argument: the
+    virtual time at which the event is applied.
     """
     cdef _PeripheralBinding b = <_PeripheralBinding>bp
     cdef int r
+    cdef int64_t now
+    cdef object args = <object>argsp
     if not main_loop.bql_locked() or b.released or b._impl is None:
         return 1
+    if applied != NULL:
+        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+        applied[0] = now if now > 0 else 0
+        try:
+            args = args + (applied[0],)
+        except BaseException as e:
+            b._lifecycle_failed(e, 'link callback', NULL)
+            return 2
     pyqemu_pp_enter()
-    r = b._call(<object>fnp, <object>argsp)
+    r = b._call(<object>fnp, args)
     pyqemu_pp_leave()
     b._commit()
     return r
 
 
-def _peripheral_link_call(ObjectHandle dev not None,
-                          _PeripheralBinding binding not None, fn,
-                          tuple args):
-    """
-    The BQL hand-off of a link line event or an initiator completion
-    (U217): from a thread without the BQL, run fn(*args) under the BQL
-    and the GIL as a callback of the Python peripheral bound to dev by
-    binding (the same rules as its read/write: no QEMU call, the wrapper
-    guard), then commit the IRQ output levels it set.  "ok", "closed"
-    (the device is no longer realized and bound, QEMU was cleaned up:
-    fn is not called) or "raised" (fn raised; recorded on the binding
-    and written to stderr).
-    """
-    cdef qdev.DeviceState *d = _hand_off_device(
-        dev, '_peripheral_link_call()')
+cdef int _link_hand_off(ObjectHandle dev, _PeripheralBinding binding, fn,
+                        tuple args, str what,
+                        int64_t *applied) except -1:
+    """The hand-off of _peripheral_link_call()/_event(): the index into
+    _LINK_STATUS."""
+    cdef qdev.DeviceState *d = _hand_off_device(dev, what)
     cdef void *bp = <void *>binding
     cdef void *fnp = <void *>fn
     cdef void *argsp = <void *>args
@@ -3399,9 +3406,43 @@ def _peripheral_link_call(ObjectHandle dev not None,
         pyqemu_bql_lock()
         if not _cleaned_up and (pyqemu_peripheral_flags(d) &
                                 PYQEMU_PERIPHERAL_READY):
-            r = _pp_link_call_body(bp, fnp, argsp)
+            r = _pp_link_call_body(bp, fnp, argsp, applied)
         pyqemu_bql_unlock()
-    return _LINK_STATUS[r]
+    return r
+
+
+def _peripheral_link_call(ObjectHandle dev not None,
+                          _PeripheralBinding binding not None, fn,
+                          tuple args):
+    """
+    The BQL hand-off of an initiator completion (U217): from a thread
+    without the BQL, run fn(*args) under the BQL and the GIL as a
+    callback of the Python peripheral bound to dev by binding (the same
+    rules as its read/write: no QEMU call, the wrapper guard), then
+    commit the IRQ output levels it set.  "ok", "closed" (the device is
+    no longer realized and bound, QEMU was cleaned up: fn is not called)
+    or "raised" (fn raised; recorded on the binding and written to
+    stderr).
+    """
+    return _LINK_STATUS[_link_hand_off(dev, binding, fn, args,
+                                       '_peripheral_link_call()', NULL)]
+
+
+def _peripheral_link_event(ObjectHandle dev not None,
+                           _PeripheralBinding binding not None, fn,
+                           tuple args):
+    """
+    The BQL hand-off of a received link line event (U217; U301, D46): as
+    _peripheral_link_call(), but under the BQL, before the callback, the
+    wrapper reads QEMU_CLOCK_VIRTUAL, the virtual time at which the
+    event is applied, and calls fn(*args, applied_ns).  (status,
+    applied_ns): applied_ns is None when status is "closed" (fn was not
+    called).
+    """
+    cdef int64_t applied = 0
+    cdef int r = _link_hand_off(dev, binding, fn, args,
+                                '_peripheral_link_event()', &applied)
+    return _LINK_STATUS[r], (None if r == 1 else applied)
 
 
 def _without_bql(fn):

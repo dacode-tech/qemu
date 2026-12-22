@@ -13,8 +13,12 @@
 #   back with the receiver's stamp) and "timer_target" (T3: a link MMIO
 #   read while WAITING raises an IRQ output into a QEMU device that
 #   arms a QEMU_CLOCK_VIRTUAL timer at that instant, whose interrupt the
-#   guest records).  Results are read over QMP (HMP xp of RAM and of the
-#   peripherals' registers).
+#   guest records).  U301 (D46): "late_src"/"hold_sink" (late events
+#   and their application times) and "poke_src"/"event_timer" (Q8 (a)
+#   for a link event received while WAITING: a QMP read of the source's
+#   POKE register sends it; the sink's IRQ output starts the RNG).
+#   Results are read over QMP (HMP xp of RAM and of the peripherals'
+#   registers).
 # - child_main(): a lockstep peer launched by the test itself (not by
 #   Machine.spawn) for the scenarios that need a scripted coordinator or
 #   the test-only hook calls (T6, T7, T8): it builds the machine with
@@ -81,11 +85,15 @@ TIMER = struct.pack(
     0xe5812308, 0xe3a02000, 0xe5812100, 0xe25ef004)
 TIMER_LOOP = 0x3c
 PROGRAMS = {'count': COUNT, 'wfi': WFI, 'gpio': GPIO, 'timer': TIMER}
-# the event records a peripheral keeps (two words each from RECORDS)
+# the event records a peripheral keeps (two words each from RECORDS: the
+# sender's vtime_ns; from APPLIED, U301: link_event's applied_ns)
 MAX_RECORDS = 1024
 RECORDS = 0x1000
-_RECORD_REGION = MMIORegion('regs', RECORDS + 8 * MAX_RECORDS,
+APPLIED = RECORDS + 8 * MAX_RECORDS
+_RECORD_REGION = MMIORegion('regs', RECORDS + 16 * MAX_RECORDS,
                             valid=AccessSize(4, 4), impl=AccessSize(4, 4))
+# U301: a read here makes a PokeSrc toggle its "gpio" line (over QMP)
+POKE = 0x18
 
 
 def _base(m, program):
@@ -115,32 +123,39 @@ class _Records(Peripheral):
     Level events in order, read over QMP: 0x00 COUNT, 0x04 ORDER (1
     while event i carried level i % 2 == 0), 0x08 the handle's "sent",
     0x0c its "dropped", 0x10 its "queued"; from RECORDS two words per
-    event (the low and high half of its vtime_ns).  ``sends`` is
-    counted by the subclass.
+    event (the low and high half of its vtime_ns), from APPLIED (U301)
+    two per event (its applied_ns).  ``sends`` is counted by the
+    subclass.
     """
 
     REGIONS = (_RECORD_REGION,)
 
     def __init__(self):
         self.vtimes = []
+        self.applied = []
         self.order = 1
         self.sends = 0
 
     def reset(self, kind):
         self.vtimes = []
+        self.applied = []
         self.order = 1
         self.sends = 0
 
-    def _record(self, level, vtime_ns):
+    def _record(self, level, vtime_ns, applied_ns):
         if level != (len(self.vtimes) % 2 == 0):
             self.order = 0
         if len(self.vtimes) < MAX_RECORDS:
             self.vtimes.append(vtime_ns)
+            self.applied.append(applied_ns)
 
     def read(self, region, offset, size, attrs):
         if offset >= RECORDS:
+            table = self.vtimes
+            if offset >= APPLIED:
+                table, offset = self.applied, offset - APPLIED + RECORDS
             i, half = divmod(offset - RECORDS, 8)
-            v = self.vtimes[i] if i < len(self.vtimes) else 0
+            v = table[i] if i < len(table) else 0
             return (v >> 32) if half else v & 0xffff_ffff
         stats = self.handle.stats
         return {0x00: len(self.vtimes), 0x04: self.order,
@@ -176,8 +191,8 @@ class GpioSrc(_Records):
             self.sends += 1
             self.handle.set_level('gpio', 0, self.level)
 
-    def link_event(self, port, line, level, vtime_ns):
-        self._record(level, vtime_ns)
+    def link_event(self, port, line, level, vtime_ns, applied_ns):
+        self._record(level, vtime_ns, applied_ns)
 
 
 class GpioSink(_Records):
@@ -191,10 +206,115 @@ class GpioSink(_Records):
     LINK_PORTS = (LinkPort('gpio', 'gpio', 'in', 1),
                   LinkPort('echo', 'gpio', 'out', 1))
 
-    def link_event(self, port, line, level, vtime_ns):
-        self._record(level, vtime_ns)
+    def link_event(self, port, line, level, vtime_ns, applied_ns):
+        self._record(level, vtime_ns, applied_ns)
         self.sends += 1
         self.handle.set_level('echo', 0, level)
+
+
+class LimitedSrc(GpioSrc):
+    """
+    U301's late-event source: as GpioSrc, but only the first LIMIT guest
+    writes toggle the line (the later ones are ignored), so the run
+    ends with quanta that carry no event and the receiver's CLOCK
+    reports every one.  LIMIT events span 1.6 ms of virtual time.
+    """
+
+    LIMIT = 200
+    LINK_PORTS = (LinkPort('gpio', 'gpio', 'out', 1),)
+
+    def write(self, region, offset, value, size, attrs):
+        if offset == 0 and self.sends < self.LIMIT:
+            super().write(region, offset, value, size, attrs)
+
+
+class HoldSink(_Records):
+    """
+    U301's late-event sink: records each event on "gpio" (the sender's
+    stamp and link_event's applied_ns, this side's virtual time at
+    which the event was applied).  On the first event it queues an MMIO
+    read on "hold", an mmio out port the composition leaves unlinked:
+    the request fails at once and its completion, a callback on the
+    child's service thread, holds this machine's BQL for HOLD_S
+    seconds (test-only; a real model must not block in a callback).
+    Meanwhile the guest's busy loop, which needs no BQL, runs to its
+    grant boundary, and the link reader receives the next event and
+    waits for the BQL: the virtual clock it can read at receipt lags
+    (icount updates the shared count only when a vCPU slice ends), the
+    one read under the BQL when the event is applied is the boundary.
+    0x18 HOLDS counts the completed holds.
+    """
+
+    HOLD_S = 0.3
+    LINK_PORTS = (LinkPort('gpio', 'gpio', 'in', 1),
+                  LinkPort('hold', 'mmio', 'out'))
+
+    def __init__(self):
+        super().__init__()
+        self.asked = False
+        self.holds = 0
+
+    def link_event(self, port, line, level, vtime_ns, applied_ns):
+        self._record(level, vtime_ns, applied_ns)
+        if not self.asked:
+            self.asked = True
+            self.handle.mmio_read('hold', 0, 4, self._hold)
+
+    def _hold(self, value, error):
+        time.sleep(self.HOLD_S)
+        self.holds += 1
+
+    def read(self, region, offset, size, attrs):
+        if offset == 0x18:
+            return self.holds
+        return super().read(region, offset, size, attrs)
+
+
+class PokeSrc(_Records):
+    """
+    U301's Q8 (a) source: a read at POKE (HMP xp over QMP, on the main
+    loop, also while WAITING) toggles line 0 of "gpio", stamped when the
+    read callback returns: at the WAITING instant while parked.  0x14
+    counts the toggles.
+    """
+
+    LINK_PORTS = (LinkPort('gpio', 'gpio', 'out', 1),)
+
+    def __init__(self):
+        super().__init__()
+        self.level = False
+
+    def reset(self, kind):
+        super().reset(kind)
+        self.level = False
+
+    def read(self, region, offset, size, attrs):
+        if offset == POKE:
+            self.level = not self.level
+            self.sends += 1
+            self.handle.set_level('gpio', 0, self.level)
+            return int(self.level)
+        return super().read(region, offset, size, attrs)
+
+
+class EventTimer(_Records):
+    """
+    U301's Q8 (a) sink: records each event on "gpio" and drives IRQ
+    output 0 with its level (committed under the BQL when link_event
+    returns); the output is the nRF51 RNG's "tep_start", which arms the
+    RNG's QEMU_CLOCK_VIRTUAL timer at the current virtual time.
+    """
+
+    IRQ_OUTPUTS = 1
+    LINK_PORTS = (LinkPort('gpio', 'gpio', 'in', 1),)
+
+    def reset(self, kind):
+        super().reset(kind)
+        self.handle.set_irq(0, False)
+
+    def link_event(self, port, line, level, vtime_ns, applied_ns):
+        self._record(level, vtime_ns, applied_ns)
+        self.handle.set_irq(0, level)
 
 
 class TimerPort(Peripheral):
@@ -241,6 +361,43 @@ def gpio_sink(m):
     m.add_peripheral(GpioSink(), name='sink', base=PERIPH_BASE)
 
 
+def late_src(m):
+    """U301's peer a: the GPIO guest and a LimitedSrc "src"."""
+    _base(m, 'gpio')
+    m.add_peripheral(LimitedSrc(), name='src', base=PERIPH_BASE)
+
+
+def hold_sink(m):
+    """U301's peer b: the counting loop and a HoldSink "sink"."""
+    _base(m, 'count')
+    m.add_peripheral(HoldSink(), name='sink', base=PERIPH_BASE)
+
+
+def poke_src(m):
+    """U301's Q8 (a) peer a: the counting loop and a PokeSrc "src"."""
+    _base(m, 'count')
+    m.add_peripheral(PokeSrc(), name='src', base=PERIPH_BASE)
+
+
+def _rng(m, cpu):
+    rng = Device('nrf51_soc.rng', period_unfiltered_us=0)
+    m.attach(rng, name='rng')
+    rng.mmio[0].map(RNG_BASE)
+    rng.irq_out[0].connect(cpu._gpio_in(0))  # pylint: disable=W0212
+    return rng
+
+
+def event_timer(m):
+    """
+    U301's Q8 (a) peer b: the TIMER guest and RNG as timer_target, the
+    RNG started by IRQ output 0 of an EventTimer "et", i.e. by a link
+    event instead of a link MMIO read.
+    """
+    rng = _rng(m, _base(m, 'timer'))
+    et = m.add_peripheral(EventTimer(), name='et', base=PERIPH_BASE)
+    et.irq_out[0].connect(rng.gpio_in(0, 'tep_start'))
+
+
 def timer_target(m):
     """
     T3's peer: the TIMER guest; an nRF51 RNG at RNG_BASE with a period
@@ -248,11 +405,7 @@ def timer_target(m):
     the CPU's IRQ input; a TimerPort "tp" at PERIPH_BASE whose IRQ
     output 0 starts the RNG.
     """
-    cpu = _base(m, 'timer')
-    rng = Device('nrf51_soc.rng', period_unfiltered_us=0)
-    m.attach(rng, name='rng')
-    rng.mmio[0].map(RNG_BASE)
-    rng.irq_out[0].connect(cpu._gpio_in(0))  # pylint: disable=W0212
+    rng = _rng(m, _base(m, 'timer'))
     tp = m.add_peripheral(TimerPort(), name='tp', base=PERIPH_BASE)
     tp.irq_out[0].connect(rng.gpio_in(0, 'tep_start'))
 

@@ -234,9 +234,9 @@ class Bridge(Peripheral):
         else:
             raise PeripheralDecodeError(f'no register at {offset:#x}')
 
-    def link_event(self, port, line, level, vtime_ns):
+    def link_event(self, port, line, level, vtime_ns, applied_ns):
         self.events += 1
-        if not vtime_ns:
+        if not vtime_ns or not applied_ns:
             self.vtime_ok = 0
         self.remote = level
         if self.role == 'target':
@@ -382,15 +382,21 @@ class Sink(Peripheral):
     (32-bit): 0x0 EVENTS (R), 0x4 LOG (R: event i as bits 2i (line)
     and 2i+1 (level), the first 16), 0x8 VTIME (R: 1 if every event
     carried a non-zero virtual time, none earlier than the one before),
-    0xc LEVELS (R: the last level of each line, bit n).
+    0xc LEVELS (R: the last level of each line, bit n); U301 (D46), from
+    each event's application time (link_event's applied_ns): 0x10
+    APPLIED (R: 1 if every one is non-zero, none earlier than the one
+    before), 0x14 LATE (R: the events applied after their stamp), 0x18
+    and 0x1c MAXLATE (R: the low and high word of the largest lateness
+    in ns, 0 without a late event).
     """
 
-    REGIONS = (MMIORegion('sink', 0x10, valid=AccessSize(4, 4),
+    REGIONS = (MMIORegion('sink', 0x20, valid=AccessSize(4, 4),
                           impl=AccessSize(4, 4)),)
     LINK_PORTS = (LinkPort('lines', 'gpio', 'in', 2),)
 
     def __init__(self):
         self.events = []
+        self.applied = []
 
     def reset(self, kind):
         pass
@@ -410,10 +416,21 @@ class Sink(Peripheral):
             for line, level, _ in self.events:
                 levels[line] = level
             return sum(int(v) << n for n, v in levels.items())
+        if offset == 0x10:
+            return int(all(self.applied) and
+                       self.applied == sorted(self.applied))
+        late = [a - v for (_, _, v), a in zip(self.events, self.applied)
+                if v and a > v]
+        if offset == 0x14:
+            return len(late)
+        if offset in (0x18, 0x1c):
+            worst = max(late, default=0)
+            return worst >> 32 if offset == 0x1c else worst & 0xffff_ffff
         raise PeripheralDecodeError(f'no register at {offset:#x}')
 
-    def link_event(self, port, line, level, vtime_ns):
+    def link_event(self, port, line, level, vtime_ns, applied_ns):
         self.events.append((line, level, vtime_ns))
+        self.applied.append(applied_ns)
 
 
 def pl061(m):

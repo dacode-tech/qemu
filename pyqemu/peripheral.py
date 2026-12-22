@@ -83,8 +83,14 @@ IRQ outputs and link ports (U217, D44, amending U230 option B):
   link thread takes the BQL and dispatches the access to the region,
   so it reaches ``read``/``write`` exactly as a guest access does.  An
   ``irq`` or ``gpio`` port with direction ``in`` (or ``inout``) calls
-  ``link_event(port, line, level, vtime_ns)`` for each level event it
-  receives, under the BQL, as a callback.  The other directions are
+  ``link_event(port, line, level, vtime_ns, applied_ns)`` for each level
+  event it receives, under the BQL, as a callback: ``vtime_ns`` is the
+  sender's stamp, ``applied_ns`` this machine's virtual time at which
+  the event is applied, read by the extension under the BQL just
+  before the call (U301, D46).  Events are applied on receipt:
+  ``applied_ns - vtime_ns`` is how late (positive) or early (negative)
+  the event is; only late events are counted (the link's
+  ``events_late`` and ``max_lateness_ns``).  The other directions are
   initiated through the handle: ``self.handle.set_level(port, line,
   level)`` queues a level event (inside a callback it is stamped, when
   the callback returns, with the virtual time the extension reads under
@@ -619,12 +625,14 @@ class Peripheral:
                                     f'{region}')
 
     def link_event(self, port: str, line: int, level: bool,
-                   vtime_ns: int) -> None:
+                   vtime_ns: int, applied_ns: int) -> None:
         """
         A level event on line of the receiving irq/gpio link port port
         (its name in LINK_PORTS), stamped with the sender's virtual time
-        (0: unclocked).  A callback: BQL and GIL held, no QEMU call, the
-        IRQ levels it sets are committed when it returns.
+        vtime_ns (0: unclocked), applied now, at this machine's virtual
+        time applied_ns (U301, D46; applied_ns - vtime_ns > 0: late, < 0:
+        early).  A callback: BQL and GIL held, no QEMU call, the IRQ
+        levels it sets are committed when it returns.
         """
 
     def gpio_input(self, line: int, level: bool) -> None:

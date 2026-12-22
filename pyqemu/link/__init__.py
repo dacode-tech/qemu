@@ -60,6 +60,13 @@ name>.<port name>`` and serves them under QEMU's BQL
 (``pyqemu.peripheral``).  `PeerLink.set_level` takes an explicit
 ``vtime_ns`` for an event queued earlier.
 
+Received events (U301, D46): a `Port` ``event`` handler may return the
+virtual time (an int, ns) at which it applied the event; the session
+counts the event late (``events_late``, ``max_lateness_ns``) when its
+``vtime_ns`` is before that time.  Any other return value (None) is
+ignored and the event is timed at receipt, against the session clock.
+Events are applied on receipt: a future stamp is early, not late.
+
 Not here: the pipe/stdio transport; the fault-injection transport and
 the conformance suite (U40).
 """

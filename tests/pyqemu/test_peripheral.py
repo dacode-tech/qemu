@@ -1851,7 +1851,7 @@ out['bql_refused'] = outcome(ext._peripheral_link_dispatch, dev.handle, 0,
                              0x10, 4, False)
 
 
-def boom():
+def boom(*_args):
     raise ValueError('injected')
 
 
@@ -1868,11 +1868,25 @@ def work():
             time.sleep(0.01)
         out['raised'] = ext._peripheral_link_call(dev.handle, binding,
                                                   boom, ())
+        # U301 (D46): the event hand-off appends the application time
+        # it read under the BQL and returns it
+        seen = []
+        out['event'] = list(ext._peripheral_link_event(
+            dev.handle, binding, lambda *a: seen.append(list(a)),
+            ('p', 0)))
+        out['event_args'] = seen
+        # a link_event that raises: recorded like the others; the
+        # extension still reports the time it passed
+        out['event_raised'] = list(ext._peripheral_link_event(
+            dev.handle, binding, boom, ()))
         out['gone'] = [
             list(ext._peripheral_link_dispatch(state['extra'], 0, 0xc, 4,
                                                False)),
             ext._peripheral_link_call(state['extra'], state['gone_binding'],
-                                      boom, ())]
+                                      boom, ()),
+            list(ext._peripheral_link_event(state['extra'],
+                                            state['gone_binding'], boom,
+                                            ()))]
         out['without'] = outcome(ext._without_bql, lambda: None)
     except BaseException as e:
         out['thread_error'] = repr(e)
@@ -1913,12 +1927,19 @@ print(json.dumps(out))
     assert out['bad'][:2] == ['ok', pp.MEMTX_DECODE_ERROR]
     assert out['call'] == 'ok'
     assert out['raised'] == 'raised'
-    assert out['gone'] == [['closed', 0, 0], 'closed']
+    assert out['event'][0] == 'ok' and out['event'][1] > 0, out['event']
+    assert out['event_args'] == [['p', 0, out['event'][1]]]
+    assert out['event_raised'][0] == 'raised'
+    assert out['event_raised'][1] >= out['event'][1]
+    assert out['gone'] == [['closed', 0, 0], 'closed', ['closed', None]]
     assert out['without'] == 'RuntimeError'
     assert out['status'] == 0 and out['joined'] is True
     assert out['isr'] == '01000000' and out['acks'] == 1
     assert out['level'] is False
-    assert out['errors'][0] == 1 and 'injected' in out['errors'][1]
+    # boom() raised twice: through _peripheral_link_call and (U301)
+    # _peripheral_link_event
+    assert out['errors'][0] == 2 and 'injected' in out['errors'][1], \
+        out['errors']
     assert out['waiting'] is True and out['late_joined'] is True
     assert out['late'] == ['ok', 0]
     assert 'link callback() raised ValueError: injected' in out['_stderr']

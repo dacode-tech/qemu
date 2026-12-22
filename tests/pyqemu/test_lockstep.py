@@ -1252,12 +1252,21 @@ def periph(p):
     return dict(zip(keys, xp_words(p, lb.PERIPH_BASE, len(keys))))
 
 
-def records(p, n):
-    """The first n vtime records of a lockstep_build._Records."""
+def records(p, n, table=lb.RECORDS):
+    """The first n vtime records of a lockstep_build._Records (the
+    senders' stamps; with table=lb.APPLIED the application times)."""
     if not n:
         return []
-    w = xp_words(p, lb.PERIPH_BASE + lb.RECORDS, 2 * n)
+    w = xp_words(p, lb.PERIPH_BASE + table, 2 * n)
     return [w[i] | w[i + 1] << 32 for i in range(0, 2 * n, 2)]
+
+
+def lateness(stamps, applied):
+    """(events_late, max_lateness_ns) as D46 counts them: an event is
+    late when it was applied after its stamp; an early one (a future
+    stamp, applied on receipt) is not counted."""
+    late = [a - s for s, a in zip(stamps, applied) if a > s]
+    return len(late), max(late, default=0)
 
 
 @machine
@@ -1297,6 +1306,7 @@ def test_t2_gpio_across():
             wait_for(settled, 30, 'the events and their echoes')
             pa, pb = periph(a), periph(b)
             stamps = records(b, pb['count'])
+            applied = records(b, pb['count'], lb.APPLIED)
             recv = records(a, pa['count'])
             status = coord.time_status()
             coord.close()
@@ -1319,6 +1329,10 @@ def test_t2_gpio_across():
         diffs = [r - s for s, r in zip(stamps, recv)]
         assert max(abs(d) for d in diffs) <= q + UNIT, (min(diffs),
                                                         max(diffs))
+        # U301: each event was applied (link_event's applied_ns) no
+        # later than the echo it sent from that callback was stamped
+        assert all(0 < x <= r for x, r in zip(applied, recv)), \
+            (applied[:4], recv[:4])
         # what b's adapter reported (U250: a's events are sent before
         # the WAITING of the quantum they were stamped in, so none
         # reaches b after its next GRANT)
@@ -1411,6 +1425,155 @@ def test_t3_link_read_while_waiting():
         coord.close()
         if req is not None:
             req.close()
+
+
+@machine
+def test_u301_late_events_reported():
+    # U301 (D46) on two spawned peers: lateness is measured when an event is
+    # applied, under the receiver's BQL, not when the link reader received
+    # it. a's guest toggles a GPIO line LimitedSrc.LIMIT times (one store
+    # every GPIO_PERIOD instructions, from the start of the first 10 ms
+    # quantum). b runs the counting loop (its link threads read a virtual
+    # clock that moves only when an icount slice ends, so it lags while b
+    # runs) and its HoldSink records each event's stamp and link_event's
+    # applied_ns; on the first event it makes its service thread hold b's
+    # BQL for HOLD_S. The event the reader receives during the hold would be
+    # timed at the lagging clock at receipt, but it is applied after b's
+    # vCPU finished the quantum, at its boundary, so its lateness is larger
+    # (the largest of the run, as it has the earliest stamp of the events
+    # applied there). b's reported events_late and max_lateness_ns (its
+    # CLOCK before its next WAITING) must be what the recorded application
+    # times give; with the pre-U301 counting at receipt, max_lateness_ns
+    # comes out smaller (measured: 3 of 3 runs fail). Every check is exact
+    # or bounded by one quantum
+    q = 10_000_000
+    n = lb.LimitedSrc.LIMIT
+    coord, fails = lockstep_coord(q)
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3)
+        coord.declare('b', cpu_hz=HZ_SHIFT3)
+        coord.connect('a', 'src.gpio', 'b', 'sink.gpio')
+        with spawn(coord, 'a', 'late_src') as a, \
+                spawn(coord, 'b', 'hold_sink') as b:
+            # all events are stamped in the first quantum and applied by
+            # b before its second GRANT (U250); the CLOCK before b's
+            # WAITING at 2q carries every one of them
+            st = coord.run_until(2 * q, RUN_TIMEOUT)
+            assert st['failure'] is None
+            base = st['peers']['a']['base_vtime_ns']
+            base_b = st['peers']['b']['base_vtime_ns']
+            wait_for(lambda: periph(b)['count'] == n, 30, "b's events")
+            pa, pb = periph(a), periph(b)
+            holds = xp_words(b, lb.PERIPH_BASE + 0x18, 1)[0]
+            stamps = records(b, n)
+            applied = records(b, n, lb.APPLIED)
+            peer_b = coord.time_status()['peers']['b']
+            coord.close()
+        check_exit(a)
+        check_exit(b)
+        assert not fails, fails
+        assert pa['sends'] == pa['sent'] == n and pa['dropped'] == 0
+        assert pb['count'] == n and pb['order'] == 1 and holds == 1
+        period = lb.GPIO_PERIOD * UNIT
+        assert stamps == [base + period * (i + 1) for i in range(n)], \
+            stamps[:4]
+        assert stamps[-1] < base + q
+        # each event applied in b's first quantum, in order: while b
+        # ran, at the clock as of the end of its last icount slice
+        # (stale), from the hold on at its first boundary
+        boundary = base_b + q
+        assert applied == sorted(applied), applied
+        assert base_b <= applied[0] and applied[-1] < boundary + UNIT, \
+            sorted(set(applied))
+        late, worst = lateness(stamps, applied)
+        diffs = [x - s for s, x in zip(stamps, applied)]
+        assert late == sum(d > 0 for d in diffs)
+        assert worst == max([d for d in diffs if d > 0], default=0)
+        assert max(abs(d) for d in diffs) <= q + UNIT, diffs
+        # what b reported: exactly the application times' counts; the
+        # early ones (applied before their stamp) not counted
+        assert (peer_b['events_late'], peer_b['max_lateness_ns']) == \
+            (late, worst), (peer_b, late, worst)
+        # the hold: the events from then on were applied at the
+        # boundary, after their stamps, so some are late
+        assert applied[-1] >= boundary and late >= 1, sorted(set(applied))
+        NUMBERS['u301_late'] = {'events': n, 'events_late': late,
+                                'max_lateness_ns': worst,
+                                'early': sum(d < 0 for d in diffs),
+                                'min_diff_ns': min(diffs)}
+    finally:
+        coord.close()
+
+
+@machine
+def test_u301_event_while_waiting():
+    # U301, Q8 (a) for a received link event on two spawned peers: with
+    # both WAITING, a QMP read of a's PokeSrc POKE register (a's main
+    # loop, a's clock stopped) toggles a's "gpio" line, stamped at a's
+    # WAITING instant; b's EventTimer receives it while WAITING, so it
+    # is applied at b's wait_vtime (link_event's applied_ns) and raises
+    # its IRQ output into the nRF51 RNG's tep_start, arming the RNG
+    # timer at that instant.  The timer must not fire while b WAITs
+    # (VALRDY clear, no ISR, registers and WAITING count unchanged, a
+    # second event served at the same instant too); it fires on the next
+    # GRANT before any instruction: the ISR interrupts b's loop at the
+    # WAITING PC and r0, and reads CNTVCT two instructions later
+    q = 100_000
+    coord, fails = lockstep_coord(q)
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3)
+        coord.declare('b', cpu_hz=HZ_SHIFT3)
+        coord.connect('a', 'src.gpio', 'b', 'et.gpio')
+        with spawn(coord, 'a', 'poke_src') as a, \
+                spawn(coord, 'b', 'event_timer') as b:
+            st = coord.run_until(q, RUN_TIMEOUT)
+            wait_a = st['peers']['a']['virtual_ns']
+            wait_b = st['peers']['b']['virtual_ns']
+            sess = coord.session('b')
+            waits = sess.stats['waiting']
+            before = regs(b)
+            assert before[0] > 0 and before[1] in (lb.TIMER_LOOP,
+                                                   lb.TIMER_LOOP + 4)
+            assert xp_words(b, lb.RESULT, 1) == [0]
+            for k in (1, 2):
+                # rising edge (starts the RNG), then falling edge
+                assert xp_words(a, lb.PERIPH_BASE + lb.POKE, 1) == [k % 2]
+                wait_for(lambda k=k: periph(b)['count'] == k, 30,
+                         f'event {k} at b')
+            time.sleep(0.3)
+            # still WAITING: the timer armed at wait_b has not fired
+            assert xp_words(b, lb.RNG_BASE + 0x100, 1) == [0]
+            assert xp_words(b, lb.RESULT, 1) == [0]
+            assert regs(b) == before
+            assert sess.stats['waiting'] == waits
+            peers = coord.time_status()['peers']
+            assert peers['b']['virtual_ns'] == wait_b
+            assert peers['a']['virtual_ns'] == wait_a
+            stamps = records(b, 2)
+            applied = records(b, 2, lb.APPLIED)
+            assert stamps == [wait_a, wait_a], (stamps, wait_a)
+            assert applied == [wait_b, wait_b], (applied, wait_b)
+            coord.run_until(2 * q, RUN_TIMEOUT)
+            count, r0, lr, lo, hi = xp_words(b, lb.RESULT, 5)
+            peer_b = coord.time_status()['peers']['b']
+            coord.close()
+        check_exit(a)
+        check_exit(b)
+        assert not fails, fails
+        assert count == 1
+        assert (r0, lr - 4) == before, ((r0, lr), before)
+        cnt_ns = (lo | hi << 32) * 16
+        at = wait_b + 2 * UNIT
+        assert at - 16 < cnt_ns <= at, (cnt_ns, wait_b)
+        # both peers stand at the same instant (one base, one ledger):
+        # the events were applied exactly at their stamps, on time, and
+        # b (which received nothing else) reported no late event
+        assert wait_a == wait_b and stamps == applied
+        assert (peer_b['events_late'], peer_b['max_lateness_ns']) == (0, 0)
+        NUMBERS['u301_wait'] = {'wait_a': wait_a, 'wait_b': wait_b,
+                                'cntvct_minus_wait_ns': cnt_ns - wait_b}
+    finally:
+        coord.close()
 
 
 # --- Hand-built peers -------------------------------------------------------

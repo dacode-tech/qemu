@@ -3106,12 +3106,15 @@ class _PortService:
     - A received mmio request (a port that serves: ``in``/``inout``) and
       a received irq/gpio level event run on the link's reader thread,
       which holds neither lock: the extension's hand-off
-      (``_peripheral_link_dispatch``/``_peripheral_link_call``) releases
+      (``_peripheral_link_dispatch``/``_peripheral_link_event``) releases
       the GIL, takes the BQL, re-checks that the device is still
       realized and bound, and dispatches to the region (the
       peripheral's ``read``/``write``) or calls ``link_event`` as a
-      callback; the IRQ levels a callback set are committed before the
-      BQL is released.  A retired device answers ``ERR_CLOSED``
+      callback with the virtual time read under the BQL at which the
+      event is applied (U301, D46: also the time the session's lateness
+      counters use; an event is applied on receipt, early or late);
+      the IRQ levels a callback set are committed before the BQL is
+      released.  A retired device answers ``ERR_CLOSED``
       (``ClosedError``), a failed access ``ERR_BUS_ERROR``
       (``BusError``); an event for a retired device is dropped.
     - What a peripheral queues from a callback (level events, mmio
@@ -3232,11 +3235,26 @@ class _PortService:
         return True
 
     def _eventer(self, dev: Device, periph: Peripheral,
-                 port: str) -> Callable[..., None]:
-        def event(line: int, level: bool, vtime_ns: int) -> None:
+                 port: str) -> Callable[..., Optional[int]]:
+        def event(line: int, level: bool, vtime_ns: int) -> Optional[int]:
+            # U301 (D46): the extension reads the virtual time at which
+            # the event is applied under the BQL and passes it to
+            # link_event; the PeerLink times the event's lateness
+            # against it.  Only an event link_event handled ("ok") has
+            # an application time: a retired device ("closed") or a
+            # link_event that raised ("raised", e.g. a four-argument
+            # override) returns None, and the event is timed at receipt
             self._bump('events')
-            self._call(dev, periph.link_event,
-                       (port, line, bool(level), vtime_ns))
+            binding = None if dev.closed else dev._binding
+            if self._closed or binding is None:
+                self._bump('closed')
+                return None
+            status, applied = self._ext._peripheral_link_event(
+                dev.handle, binding, periph.link_event,
+                (port, line, bool(level), vtime_ns))
+            if status == 'closed':
+                self._bump('closed')
+            return applied if status == 'ok' else None
         return event
 
     # -- the service thread ------------------------------------------------

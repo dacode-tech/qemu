@@ -1072,7 +1072,8 @@ policy side (SyncPolicy, time master, public spelling, numbers) is
 Helpers in `tests/pyqemu/lockstep_build.py` (A32 programs checked with
 `llvm-mc -triple=armv7a`).  20 scenarios at U47 (19 + the D34 one);
 22 since U250 (`test_t7_second_attach`, `test_stub_events_before_waiting`;
-13.5):
+13.5); 24 since U301 (`test_u301_late_events_reported`,
+`test_u301_event_while_waiting`):
 
 | # | Scenario | Evidence |
 |---|---|---|
@@ -1091,6 +1092,7 @@ Helpers in `tests/pyqemu/lockstep_build.py` (A32 programs checked with
 | — | `test_policy`, `test_stub_lockstep`, `test_stub_failures` (no QEMU) | Q1/Q2 rules; claim gate (D34: no deadline before `run_until()`, a never-attaching peer fails it after the timeout, nothing declared is refused), rounds, partial grant, ledger invariant, late event, DOWN, REFUSE of a declared plain peer, GRANT before CLAIM, a hook failing on its own, a declared peer DOWN before its admission, a vclock without the hook's methods (TypeError) |
 | — | `test_performance_spawn` | a linked performance-mode peer is not claimed, keeps `shift=auto`, survives the coordinator's BYE |
 | verify | `test_two_instance_skew_overhead` | synchronization-design.md 13.5 |
+| U301 | `test_u301_late_events_reported`, `test_u301_event_while_waiting` (two spawned peers, D46) | b's reported `events_late`/`max_lateness_ns` equal those given by link_event's `applied_ns`; a BQL hold on b's busy side makes the application time differ from the lagging receipt clock (200 of 200 late, max 9,983,616 ns; the pre-U301 receipt counting reports a smaller maximum, 3 of 3 runs fail); an event received while WAITING is applied at `wait_vtime` and the RNG timer it arms fires only on the next GRANT (ISR at the WAITING PC, CNTVCT `wait_vtime + 16`) |
 | U250 | `test_stub_events_before_waiting` (no QEMU): the real `_PortService` with stub hooks, a quantum run between the time thread's wake and its snapshot, a 0.3 s send | the event reaches b before its next GRANT (lateness exactly q); without `before_waiting` it is quanta late; a malformed operation and a dead service thread do not stall `flush()` |
 
 Commands (build tree `qemu-wt-u47-build`, ASan+UBSan, protobuf 7.37.0):
@@ -1138,8 +1140,16 @@ Historical, not rerun after D34:
   stamped with the virtual time the wrapper reads under the BQL when
   the callback returns.  The
   U47 hand peers of T2 and T3 were replaced by spawned peers on the
-  U217 service in U250 (13.5).  A received event's `vtime_ns` is still
-  only counted for lateness, not applied (`qemu:U301`).
+  U217 service in U250 (13.5).  A received event is applied on receipt
+  (U301, `qemu:D46`).  Its lateness is measured at the application
+  instant, from the virtual time read under the BQL, which is also
+  passed to `link_event` as `applied_ns`.  A future-stamped event is
+  applied early and not counted; it is not held until its stamp.  An
+  event received while WAITING is applied at `wait_vtime` before the
+  next GRANT is posted (the reader thread serves frames in order), so a
+  timer it arms fires on the next resume (Q8 (a));
+  `test_u301_event_while_waiting` checks this on two spawned peers
+  (interconnect-protocol.md, U301 record).
 - The adapter reports a refused grant itself (BYE) instead of waiting
   for the hook's FAILED state: a grant refused before the main loop
   runs never reaches `apply_bh` when the stop comes first (T8).

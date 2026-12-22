@@ -396,7 +396,7 @@ class MMIORegion:
 | map | after realize, in `add_peripheral` or `Device.mmio[n].map` | held / held | not mapped before realization; overlap validated first |
 | MMIO | memory core dispatch | BQL held by core for `read`/`write`; GIL taken at boundary | `read`/`write`; `accepts` is also reachable off-BQL (`system/physmem.c:3681-3712`), deferred or guarded (section 10, Q4/U225) |
 | reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state; the IRQ levels it sets are committed after it (U217/D44) |
-| link port | link reader/service thread (U217/D44) | taken by the hand-off / taken under the BQL | an mmio request dispatches to the region (read/write above); an irq/gpio event calls `link_event()`; a `done` completion; all as callbacks with IRQ commit |
+| link port | link reader/service thread (U217/D44) | taken by the hand-off / taken under the BQL | an mmio request dispatches to the region (read/write above); an irq/gpio event calls `link_event()` (with `applied_ns`, U301/D46); a `done` completion; all as callbacks with IRQ commit |
 | unrealize | shim `DeviceClass.unrealize` or `device_unparent` | held / held | unmap/disable regions, `Peripheral.unrealize()`, release the Python ref exactly once |
 | finalize | QOM finalization (may run on the RCU thread) | held / no GIL (`util/rcu.c:309`) | free shim arrays/regions; Python ref release is `with gil` and a no-op after cleanup/interpreter finalization (U228) |
 
@@ -1430,7 +1430,7 @@ two-child test are in interconnect-protocol.md (U217 record).
   shares; `handle.set_irq(n, level)` changes only that list.
 - **Deferred commit.** Every trampoline but realize calls
   `_PeripheralBinding._commit()` after the Python body
-  (`pyqemu/qemu/_qemu.pyx:2762-2819`): for each line whose level
+  (`pyqemu/qemu/_qemu.pyx:2764-2821`): for each line whose level
   differs from the last committed one it calls
   `pyqemu_peripheral_set_irq()` with the GIL released and the BQL held;
   the shim keeps the committed level and calls `qemu_set_irq()` only on
@@ -1461,9 +1461,21 @@ two-child test are in interconnect-protocol.md (U217 record).
   if the model does not change it.
 - **Link callbacks.** `link_event()` and the `done` completions run as
   callbacks under the BQL hand-off of the link thread
-  (`_peripheral_link_call`): same guard, same exception barrier (a raise
-  is counted, written to stderr as `<Class>.link callback() raised`),
-  then the commit.
+  (`_peripheral_link_event` / `_peripheral_link_call`): same guard,
+  same exception barrier (a raise is counted, written to stderr as
+  `<Class>.link callback() raised`), then the commit.
+- **`link_event` application time (U301, `qemu:D46`).** The signature
+  is `link_event(port, line, level, vtime_ns, applied_ns)`. `vtime_ns`
+  is the sender's stamp (0: unclocked). `applied_ns` is this machine's
+  `QEMU_CLOCK_VIRTUAL`, which the extension reads under the BQL just
+  before the call; the callback itself still calls no QEMU. Events are
+  applied on receipt, so `applied_ns - vtime_ns` is how late (positive)
+  or early (negative, a future stamp) the event is. The link counts
+  only late events (`events_late`, `max_lateness_ns`), measured against
+  the same `applied_ns`. A four-argument override no longer matches:
+  the call raises `TypeError`, which is recorded as a raised link
+  callback, and such an event is timed at receipt (it has no
+  application time). Details: interconnect-protocol.md, U301 record.
 - **Not changed:** the callback rules (no QEMU, no wrapper, no
   blocking); `accepts` (U225); unrealize/close still release the binding
   exactly once (a commit after `unrealize()` still reaches the shim, a

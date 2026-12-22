@@ -21,7 +21,11 @@ eth
 ======  ==========================  ===================================
 
 A handler runs on the link's reader thread and must not issue a request
-on the same link.  A request handler answers ERROR by raising a
+on the same link.  An ``event`` handler may return the virtual time (an
+int, ns) at which it applied the event (U301, D46: a pyqemu child's
+port service returns the time read under the BQL); the session times
+the event's lateness against it, else against its clock read when the
+event was received.  A request handler answers ERROR by raising a
 `RemoteError` subclass (e.g. `BusError`); any other exception is caught
 at that boundary and answered with ``ERR_INTERNAL``, so no Python
 exception leaves the link thread.
@@ -37,7 +41,13 @@ virtual time at attach on a fresh start), maps each GRANT to
 ``post_grant`` and announces each new park as WAITING from its own
 thread (``link-<id>-time``), which blocks on the hook's wake fd.  It
 counts the lateness of received port events against its virtual time
-and reports it in a CLOCK before the next WAITING.  A GRANT before
+and reports it in a CLOCK before the next WAITING.  An event is
+applied on receipt (D46): one stamped in this side's past is late by
+the difference, one stamped in its future is applied early and is not
+counted.  The reader thread serves each frame before it reads the
+next, so an event received before a GRANT is applied before the grant
+is posted: at a WAITING instant it is applied at ``wait_vtime``, and a
+timer it arms there fires on the next resume (Q8 (a)).  A GRANT before
 CLAIM, a GRANT of 0, a refused grant or a failed hook ends the session
 (BYE with the reason): lockstep failures are fatal to the run.  With
 ``before_waiting=`` (U250) the time thread calls it once it has seen a
@@ -104,7 +114,16 @@ _SOURCE = ('DIR_OUT', 'DIR_INOUT')
 
 @dataclasses.dataclass
 class Port:
-    """One port a peer exports; see the module table for handlers."""
+    """
+    One port a peer exports; see the module table for handlers.
+
+    ``event`` (a sink's irq/gpio/stream handler) may return the virtual
+    time, an int in ns, at which it applied the event (U301, D46): the
+    session times the event's lateness against it (late when the
+    event's ``vtime_ns`` is before it; an earlier time, a future stamp,
+    is not counted).  Any other return value, None included, is ignored
+    and the event is timed against the session clock read at receipt.
+    """
     name: str
     kind: str
     direction: str
@@ -234,10 +253,12 @@ class _TimeAdapter:
             self.grants_received += 1
             self.grant_ledger_ns += advance_ns
 
-    def event(self, vtime_ns: int) -> None:
-        """A received port event stamped ``vtime_ns``: count lateness
-        against this side's virtual time (a lower bound while running)."""
-        lateness = self.vc.now() - vtime_ns
+    def event(self, vtime_ns: int, applied_ns: int) -> None:
+        """A received port event stamped ``vtime_ns`` and applied at this
+        side's virtual time ``applied_ns`` (U301, D46): late if the stamp
+        is in the past of that instant; applied early (a future stamp)
+        is not counted."""
+        lateness = applied_ns - vtime_ns
         with self._lock:
             self.events += 1
             if lateness > 0:
@@ -747,12 +768,13 @@ class PeerLink(Endpoint):
 
     # -- advisory time (no vclock) ----------------------------------------
 
-    def _advisory_event(self, vtime_ns: int) -> None:
-        """A received port event: applied now (the handler runs next, at
-        this side's time); late if its stamp is in this side's past.  A
-        stamp of 0 is an unclocked sender's (a plain PeerLink's default
-        clock): counted, never timed."""
-        lateness = self.clock() - vtime_ns if vtime_ns > 0 else 0
+    def _advisory_event(self, vtime_ns: int, applied_ns: int) -> None:
+        """A received port event, applied at this side's time
+        ``applied_ns``: late if its stamp is in the past of that instant
+        (a future stamp is applied early, not counted; D46).  A stamp of
+        0 is an unclocked sender's (a plain PeerLink's default clock):
+        counted, never timed."""
+        lateness = applied_ns - vtime_ns if vtime_ns > 0 else 0
         with self._adv_lock:
             events, late, worst = self._adv
             if lateness > 0:
@@ -809,11 +831,15 @@ class PeerLink(Endpoint):
             self._fail(env, 'ERR_UNSUPPORTED',
                        f'{name} on {port.direction} {port.kind} port')
             return
-        if name in _EVENT_TYPES:
-            if self._time is not None:
-                self._time.event(env.vtime_ns)
-            else:
-                self._advisory_event(env.vtime_ns)
+        event = name in _EVENT_TYPES
+        # an event is timed when it was applied (U301, D46): at the time
+        # its handler returns, else at its receipt (this clock read)
+        received = 0
+        if event:
+            received = self._time.vc.now() if self._time is not None \
+                else self.clock()
+        fault: Optional[Tuple[str, str]] = None
+        answer: Any = None
         # Every exception of the handler stops here and becomes an
         # answer; only this session's own send can take it DOWN.  A
         # LinkDown from the handler is another session's (a nested
@@ -821,21 +847,31 @@ class PeerLink(Endpoint):
         try:
             answer = self._call(name, port, env, payload)
         except RemoteError as exc:
-            self._fail(env, exc.code, exc.detail)
-            return
+            fault = (exc.code, exc.detail)
         except LinkDown as exc:
-            self._fail(env, 'ERR_CLOSED', f'handler: {exc}')
-            return
+            fault = ('ERR_CLOSED', f'handler: {exc}')
         except Exception as exc:  # pylint: disable=broad-except
             LOG.exception('%s: handler of port %s failed', self.name,
                           port.name)
-            self._fail(env, 'ERR_INTERNAL', f'{type(exc).__name__}: {exc}')
-            return
-        if answer is not None:
+            fault = ('ERR_INTERNAL', f'{type(exc).__name__}: {exc}')
+        if event:
+            applied = received
+            if isinstance(answer, int) and not isinstance(answer, bool) \
+               and 0 <= answer < 1 << 64:
+                applied = answer
+            answer = None
+            if self._time is not None:
+                self._time.event(env.vtime_ns, applied)
+            else:
+                self._advisory_event(env.vtime_ns, applied)
+        if fault is not None:
+            self._fail(env, *fault)
+        elif answer is not None:
             self.send(*answer)
 
-    def _call(self, name: str, port: Port, env: Any,
-              payload: bytes) -> Optional[Tuple[Any, bytes]]:
+    def _call(self, name: str, port: Port, env: Any, payload: bytes) -> Any:
+        """A request's answer (response, payload), or an event handler's
+        result (its application time, or None)."""
         # pylint: disable=too-many-branches
         pb = self.pb
         if name in ('MSG_GPIO_LEVEL', 'MSG_IRQ'):
@@ -844,11 +880,11 @@ class PeerLink(Endpoint):
                 self.stats['bad_line'] += 1
                 return None
             if port.event is not None:
-                port.event(ev.line, ev.level, env.vtime_ns)
+                return port.event(ev.line, ev.level, env.vtime_ns)
             return None
         if name == 'MSG_STREAM_DATA':
             if port.event is not None:
-                port.event(payload, env.vtime_ns)
+                return port.event(payload, env.vtime_ns)
             return None
         handler = port.read if name in ('MSG_MMIO_READ_REQ',
                                         'MSG_MEM_READ_REQ') else port.write

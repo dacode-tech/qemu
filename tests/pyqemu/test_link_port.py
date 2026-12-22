@@ -368,6 +368,56 @@ def test_c_gpio_output_to_link():
 
 
 @machine
+def test_event_applied_time_advisory():
+    # U301 (D46) in performance (advisory) mode, both peers spawned: the
+    # U300 path (A's guest -> PL061 -> Tap -> "lines") reaches B's Sink,
+    # whose link_event gets applied_ns, B's virtual time read under its
+    # BQL when the event was applied (non-zero, non-decreasing).  B's
+    # advisory CLOCK heartbeat reports events_late and max_lateness_ns
+    # exactly as those application times give them (an event applied
+    # after its stamp is late; one applied before it, early, is not
+    # counted).  The two children's virtual clocks are independent, so
+    # the test does not assert whether the events are late; it asserts
+    # only that the reports match the application times.
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.sync import SyncPolicy
+    coord = link.Coordinator(sync=SyncPolicy('performance'),
+                             heartbeat_ms=200)
+    coord.connect('a', 'tap.lines', 'b', 'sink.lines')
+    a = b = None
+    try:
+        b = spawn(coord, 'b', 'gpio_sink')
+        coord.wait_peer('b', 10)
+        a = spawn(coord, 'a', 'gpio_source')
+        coord.wait_peer('a', 10)
+        wait_for(lambda: xp(a, lb.RESULT) == lb.MAGIC, what="A's guest")
+        wait_for(lambda: xp(b, lb.BASE) >= 4, what="B's events")
+        assert xp(b, lb.BASE) == 4
+        assert xp(b, lb.BASE + 8) == 1                  # the stamps
+        assert xp(b, lb.BASE + 0x10) == 1               # applied_ns
+        late = xp(b, lb.BASE + 0x14)
+        worst = xp(b, lb.BASE + 0x18) | xp(b, lb.BASE + 0x1c) << 32
+
+        def reported():
+            peer = coord.time_status()['peers'].get('b') or {}
+            return (peer.get('events_late'),
+                    peer.get('max_lateness_ns')) == (late, worst)
+        # a heartbeat CLOCK after the fourth event (200 ms interval)
+        wait_for(reported, 30, "B's CLOCK")
+        a.close()
+        b.close()
+        check_exit(a)
+        check_exit(b)
+        assert 'raised' not in a.output + b.output
+    finally:
+        for p in (a, b):
+            if p is not None:
+                p.kill()
+        coord.close()
+    assert not link_threads(), link_threads()
+
+
+@machine
 def test_link_down_then_quit():
     # link DOWN under a running child: A's guest writes B's register in
     # a loop through the link; once the writes arrive, the coordinator

@@ -767,6 +767,34 @@ and corrects the U230-B statements of
 `.agents/knowledge/patterns/machine-definition-schema.md` and the U217
 record of `.agents/knowledge/patterns/interconnect-protocol.md`.
 
+## D46 — U301 link-event application time: apply on receipt, pass the application time
+Store: qemu:D46
+Signed: 2026-12-22, user
+Resolution: Option D. Option A semantics: received events are applied
+on receipt. A past stamp still applies now and is counted late. A
+future-stamped event is applied on receipt and is not counted late; the
+notes document this early-application limit. The lateness measurement
+moves under the BQL, to application time: `events_late` and
+`max_lateness_ns` reflect the virtual clock read under the BQL when the
+event is applied, not the reader thread's read before the hand-off
+(a lower bound in lockstep). Plus option D: the receiver's application
+time is passed to `link_event(port, line, level, vtime_ns, ...)` so a
+peripheral can see how early or late the event was (an approved public
+API change). Tests: real spawned source and sink only (no test-process
+`PeerLink` stub source, no hand-built peers, no `_VClock._test_inject`
+probe); bounds where host timing races. No D6 wire/`link.proto` change,
+no new dependency, no QEMU core change, no new mutable global, U26
+callback rules kept.
+On sign-off: U301 adds `Peripheral.link_event(port, line, level,
+vtime_ns, applied_ns)` (every implementation updated), the extension's
+`_peripheral_link_event()` (reads `QEMU_CLOCK_VIRTUAL` under the BQL
+before the callback, passes and returns it), `pyqemu.link.Port.event`
+handlers may return the application time, which `PeerLink` times the
+lateness against; tests in `tests/pyqemu/test_lockstep.py`,
+`test_link_port.py`, `test_peripheral.py`; notes: interconnect-protocol.md
+section 6 and U301 record, virtual-clock-hook.md 13.3,
+synchronization-design.md 14.3/14.5, python-peripheral-api.md.
+
 Format for a signed decision:
 
 ```

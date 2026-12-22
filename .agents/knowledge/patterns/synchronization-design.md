@@ -1327,7 +1327,10 @@ with Machine.spawn('arm', 'boards:a', link=coord, peer_id='a') as a, \
   past is applied now and counted late, its lateness kept as a
   cumulative maximum; an event stamped 0, from an unclocked sender such
   as a plain `PeerLink` with the default clock, is counted but not
-  timed) and sends `CLOCK{events_late, max_lateness_ns,
+  timed; since U301/D46 the time is the application instant, which a
+  pyqemu child reads under the BQL and also passes to `link_event`; a
+  future-stamped event is applied on receipt, early, and not counted)
+  and sends `CLOCK{events_late, max_lateness_ns,
   events_dropped}` stamped with its clock in the same transport write
   as each heartbeat PING, so it shares the PING's interval
   (`heartbeat_ms`, the coordinator's for spawned peers) and skip rule;
@@ -1442,8 +1445,9 @@ with Machine.spawn('arm', 'boards:a', link=coord, peer_id='a') as a, \
 - U38/E6: CLOCKs from foreign peers.  Python peripheral ports exist
   since U217 (D44; interconnect-protocol.md, U217 record): a spawned
   child serves its peripherals' `LINK_PORTS`, and their received events
-  are counted for lateness by the child's `PeerLink` like any other
-  port's; applying an event at its `vtime_ns` is `qemu:U301`, Python
+  are counted for lateness by the child's `PeerLink` at the instant
+  they are applied (U301, D46: applied on receipt, early ones not
+  counted, `applied_ns` passed to `link_event`), Python
   GPIO inputs `qemu:U300`, line-level resync `qemu:U302`.
 
 ### 14.6 Verification and numbers (2026-12-18, review round 2026-12-19)
