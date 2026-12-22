@@ -2,17 +2,19 @@
 
 Store: `qemu:U78` (finding) · Epics: E8 (interconnect), touches E9
 (Wi-Fi/BT, D7) and E10 (synchronization, D5) · Decisions read: D1,
-D5, D6 (R2 amendment), D7, D9, D21, D46 · Decisions signed: D47,
-D48, D49, D50 (`qemu:D47`-`qemu:D50`, 2026-12-22, user) · Status:
+D5, D6 (R2 amendment), D7, D9, D21, D33 (amended by D52), D46 ·
+Decisions signed: D47-D50 (`qemu:D47`-`qemu:D50`, 2026-12-22, user),
+D51-D56 (`qemu:D51`-`qemu:D56`, 2026-12-23, user) · Status:
 **evaluation note and the signed decisions; build now in E8**
-(section 9; `.agents/decisions.md` D47-D50). Sections 2-7 keep the
+(section 9; `.agents/decisions.md` D47-D56). Sections 2-7 keep the
 evaluated alternatives as context; the chosen options are marked
 **D47**. Stage 1 (P3 core + P2 coordinator medium, V0, D-strict) is
-built by U326 (section 10) and its spelling is exported as public API
-by U330 (D50); P1 and the D48 `stream_send` `vtime_ns` by U327
-(section 11; P1 advisory only, D47 open item 2 still open). The
-uplink, V1/V2, pcap and the first `eth` endpoint (U329) are not built.
-Follow-up not landed yet: U329 (the E3 C `eth` netdev).
+built by U326 (landed, `c8dd84f1c8`; section 10) and its spelling is
+exported as public API by U330 (D50; landed, `18912e00a8`); P1 and the
+D48 `stream_send` `vtime_ns` by U327 (landed, `1c13c3bdf7`; section
+11; P1 advisory only, D47 open item 2 still open). The uplink, V1/V2,
+pcap and the first `eth` endpoint (U329) are not built. The E3
+endpoint decisions are D51-D56 (section 12); U329 is not landed.
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -48,7 +50,7 @@ relative to D6/E8?
   bridge (section 2.6).
 - **O** D7 already separates them: the user-space vSwitch (U78) and the
   USB hub (U77) "are separate evaluations; they are not part of the
-  first D7 implementation" (`.agents/decisions.md:220-222`).
+  first D7 implementation" (`.agents/decisions.md:221-223`).
 - **O** The adoption plan already lists "media (switch, UART hub,
   CAN)" as E8 work (`.agents/knowledge/patterns/pyqemu-adoption-plan.md:363`)
   and Wi-Fi/BT as separate L4 media in E9 (`:364`). L4 components
@@ -183,7 +185,7 @@ no switch (section 3).
   GRANT k+1, so it is at most one quantum plus one instruction late
   (`interconnect-protocol.md:1248-1250`). That guarantee depends on the
   coordinator reading the event before the source's WAITING. D46: an
-  event is applied on receipt (`.agents/decisions.md:770-776`).
+  event is applied on receipt (`.agents/decisions.md:775-781`).
 - **I** P2 keeps that guarantee. The forwarded copies are queued to the
   target sessions on the source session's reader thread, before that
   reader processes the source's WAITING. Any GRANT to a target goes
@@ -283,10 +285,12 @@ Evaluated adapters (context):
 
 ### 2.8 Security boundary (framing only, no classification)
 
-- **O** pyqemu runs TCG, the non-virtualization use case; its bugs are
-  not QEMU security bugs (`docs/system/security.rst:64-76`;
-  `interconnect-protocol.md:474-477`). Nothing here is classified as a
-  vulnerability.
+- **O** pyqemu runs TCG on a stock build, the non-virtualization use
+  case; its bugs are not QEMU security bugs
+  (`docs/system/security.rst:64-76`;
+  `interconnect-protocol.md:507-512`). A build with E3
+  (`CONFIG_PYQEMU_LINK`, D56) is not TCG-only; frame the security
+  boundary accordingly. Nothing here is classified as a vulnerability.
 - **O** The architecture still asks that network traffic be protected
   from other guests "unless explicitly shared with them by the user"
   (`docs/system/security.rst:223-227`). It also asks for least
@@ -450,7 +454,11 @@ Evaluated adapters (context):
   None exists today (section 2.1). **D49 chooses E3** (below) for it:
   a fork C `netdev` backend speaking the D6 wire contract with
   `vtime_ns` (new C; the G1-style binding), built by U329 (not
-  landed), within D21 and D44.
+  landed), within D21 and D44. **D51-D56 settle E3's surface**
+  (section 12): the unstable QAPI arm `x-pyqemu-link`, a build-time
+  generated C codec with no C protobuf runtime, `QEMU_CLOCK_VIRTUAL`
+  stamps, a chardev transport, an advisory-only lockstep role and the
+  default-off `CONFIG_PYQEMU_LINK` build gate.
 - **I** D21/G3 candidates for that endpoint:
   - (E1) a stock-child adapter between `-netdev stream,addr.type=fd`
     and an `eth` port: no C change, advisory only (no timestamps);
@@ -458,7 +466,8 @@ Evaluated adapters (context):
     stream ports for G3 peripherals, a D44 follow-up;
   - (E3) a fork C netdev backend speaking the wire contract with
     `vtime_ns`: new C, the deferred G1-style binding. **Chosen by
-    D49**.
+    D49**; its QAPI, codec, clock, transport, lockstep and security
+    choices are D51-D56 (section 12).
 
 ## 7. What the vSwitch adds over QEMU + host bridges (summary)
 
@@ -541,11 +550,19 @@ context:
   (`interconnect-protocol.md:1551-1563`).
 - **Item 6 (first endpoint choice):** resolved by **D49**: E3, a fork
   C `netdev` backend speaking the D6 wire contract with `vtime_ns`.
-  U329 builds it (not landed; section 6).
+  **D51-D56** settle its QAPI surface, codec, clock, transport,
+  lockstep role and build gate (section 12). U329 builds it (not
+  landed; section 6).
+
+The E3 design choices that were still open after D49 are settled by
+D51-D56 (section 12); they are not open items. Item 2 (P1 in
+clock-synchronized mode), V1/V2 and the uplink adapter remain open
+above.
 
 The work order is the D47 "On sign-off" entry in
 `.agents/decisions.md`, plus D48 (U327), D49 (U329) and D50 (U330)
-below it. Store nodes for the build are the main session's to open.
+below it, and E3's D51-D56 (U329). Store nodes for the build are the
+main session's to open.
 
 ## 10. U326 implementation record (D47 stage 1)
 
@@ -713,7 +730,8 @@ capture format decision); a mirror/monitor port (an input-only port
 gets floods only, not every frame); P1 and `stream_send` `vtime_ns`
 (D48, U327, section 11; P1's lockstep open item remains, section 9);
 V1/V2; the uplink; throughput and latency (`skipped`, not measured);
-the first `eth` endpoint (E3, D49; U329, not landed). The public
+the first `eth` endpoint (E3, D49, D51-D56; U329, not landed; section
+12). The public
 spelling (`add_segment`, `segment`, `EthSegment`, its options and
 `status()` keys, the `switch` module names) is exported per D50 by
 U330 (`EthSegment` from `pyqemu.link`; `ForwardingCore`/`Verdict`/
@@ -831,6 +849,52 @@ DOWN/RESET signal for P1 (no wire change made); the export of the
 `SwitchPeer` spelling (needs a user decision; U330 covers only the D50
 list).
 
+## 12. E3 endpoint decisions (D51-D56, signed 2026-12-23, user)
+
+Store: `qemu:D51`-`qemu:D56`; the signed entries are in
+`.agents/decisions.md` D51-D56. These settle the E3 choices that were
+open after D49. **U329 is not landed**; the code has not been written.
+
+- **D51 — QAPI netdev surface:** public QAPI `Netdev` union arm
+  `x-pyqemu-link` (unstable feature; `--enable-pyqemu-link` /
+  `CONFIG_PYQEMU_LINK` default off), options `id`, `chardev`,
+  `peer-id`, `port` (default `eth`), `auth=none|tls|token`,
+  `token-secret`, `heartbeat-ms`. Works in stock and pyqemu children;
+  the fork's first QAPI change.
+- **D52 — D6 wire codec:** build-time generator from `link.proto`
+  (protoc descriptor set or an in-tree generator) produces the C
+  codec; no protobuf runtime in the C build; build-time tooling only
+  when `CONFIG_PYQEMU_LINK` is enabled. Amends D33's Python-only
+  scope to permit build-time generation, not a C runtime.
+- **D53 — `vtime_ns` source:** `QEMU_CLOCK_VIRTUAL` always. E3 stamps
+  it on TX under the BQL and applies frames on RX at
+  `qemu_send_packet`, with advisory CLOCK heartbeats and lateness
+  counters. No lockstep claim; D47 non-participant rules still apply.
+- **D54 — transport:** a `chardev=` id, reusing existing fd/unix/tcp
+  chardevs plus `tls-creds`/`tls-authz`; no new transport or TLS code
+  in the netdev.
+- **D55 — lockstep role:** advisory-only. Own peer id, no
+  `time.lockstep` offered; the coordinator admits it but never claims
+  it; in clock-synchronized mode its frames use the master timeline
+  and its `vtime_ns` does not affect ordering. P2 `EthSegment`
+  remains the lockstep placement; D47 open item 2 stays open.
+- **D56 — security gate:** default-off fork build gate
+  `--enable-pyqemu-link` / `CONFIG_PYQEMU_LINK`; only compiled into
+  `qemu-system` when explicitly enabled. A build with E3 is not
+  TCG-only; frame the security boundary accordingly. No vulnerability
+  is classified here.
+
+**U329 analysis notes (recorded with D55):**
+
+- D47's non-participant stamp rule makes E3's `vtime_ns` ineffective
+  in lockstep; D55 resolves that by keeping E3 advisory-only rather
+  than giving it a lockstep role.
+- E3 duplicates the D6 session machinery in C.
+- The `SwitchPeer` spelling remains proposed and unexported; its
+  export is follow-up `qemu:U333`.
+- U326 (stage 1, `c8dd84f1c8`), U327 (P1 and D48, `1c13c3bdf7`) and
+  U330 (D50 export, `18912e00a8`) are landed; U329 is not.
+
 ## Commands run
 
 All in `/media/2TB/mouse/qemu/qemu-wt-u78` unless noted.
@@ -866,5 +930,6 @@ All in `/media/2TB/mouse/qemu/qemu-wt-u78` unless noted.
   interconnect primitives.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md): host bridge and trust
   boundary.
-- `.agents/decisions.md`: D1, D5, D6, D7, D9, D21, D46, D47-D50.
+- `.agents/decisions.md`: D1, D5, D6, D7, D9, D21, D33 (amended by
+  D52), D46, D47-D56.
 - `docs/system/security.rst`, `docs/system/devices/net.rst`, `net/`.

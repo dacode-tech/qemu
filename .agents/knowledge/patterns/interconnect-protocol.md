@@ -2,7 +2,8 @@
 
 Store: `qemu:U36` · Epic: E8 · Decisions: D6 (R2 amendment, signed
 2026-12-17), D1 (subprocess isolation), D5 (sync semantics), D9
-(reference trees), D21 (G3 first), D33 (protobuf runtime) · Input:
+(reference trees), D21 (G3 first), D33 (protobuf runtime; amended by
+D52), D47-D56 · Input:
 `qemu:U213` (read-only variant comparison, user-reviewed) · Status:
 design signed. U37 implements the first slice in `pyqemu/link/` with
 the normative schema `pyqemu/link/link.proto`: framing, schema,
@@ -69,7 +70,7 @@ Transports are pluggable and carry frames only:
 | Unix socket | local peers not started by the coordinator |
 | TCP + TLS | remote peers (U38) |
 | pipe/stdio | a foreign peer started as a filter process |
-| QEMU chardev | one binding: a QEMU-side C endpoint (G1, deferred) reads frames through a chardev backend; the chardev is the transport, not the protocol |
+| QEMU chardev | one binding: a QEMU-side C endpoint reads frames through a chardev backend; the chardev is the transport, not the protocol. E3 (D54, U329 not landed) is such an endpoint; G1 is still deferred |
 
 No transport requires HTTP/2. gRPC is deliberately deferred to
 `qemu:U215` (section 13).
@@ -333,6 +334,32 @@ here.
   (`hw/core/gpio.c:161`) has qtest as its only in-tree caller
   (`system/qtest.c:360`). When it lands it uses a chardev as its
   transport binding.
+- **E3, the first fork `eth` endpoint (D49, D51-D56; task U329, not
+  landed).** A fork C `netdev` backend speaking the D6 wire contract
+  with `vtime_ns`, exposed as the unstable public QAPI `Netdev` union
+  arm `x-pyqemu-link` (options `id`, `chardev`, `peer-id`, `port`
+  default `eth`, `auth=none|tls|token`, `token-secret`,
+  `heartbeat-ms`); it works in stock and pyqemu children and is the
+  fork's first QAPI change (D51). Its C codec is generated at build
+  time from `link.proto` (protoc descriptor set or an in-tree
+  generator) with no protobuf runtime in the C build; build-time
+  tooling is needed only when `CONFIG_PYQEMU_LINK` is enabled
+  (D52, amending D33's Python-only scope). It stamps
+  `QEMU_CLOCK_VIRTUAL` on TX under the BQL and applies frames on RX at
+  `qemu_send_packet`, with advisory CLOCK heartbeats and lateness
+  counters; no lockstep claim, and D47's non-participant rules still
+  apply (D53). It takes a `chardev=` id and reuses existing fd/unix/tcp
+  chardevs plus `tls-creds`/`tls-authz`, adding no new transport or
+  TLS code in the netdev (D54). It is advisory-only: own peer id, no
+  `time.lockstep` offered; the coordinator admits it but never claims
+  it; in clock-synchronized mode its frames use the master timeline
+  and its `vtime_ns` does not affect ordering; P2 `EthSegment` remains
+  the lockstep placement (D55; D47 open item 2 stays open). It is
+  behind the default-off fork build gate `--enable-pyqemu-link` /
+  `CONFIG_PYQEMU_LINK` and is only compiled into `qemu-system` when
+  explicitly enabled; a build with E3 is not TCG-only, so the security
+  boundary must be framed accordingly (D56; no vulnerability is
+  classified here). U329 is not landed.
 - **Stock `qemu-system-*` children (1Q track,
   `pyqemu-adoption-plan.md:357`)** expose only stock backends. The QEMU
   adapter can map a serial chardev byte stream to a `uart` port. (I) A
@@ -477,10 +504,12 @@ fixed here; the U38 record states the rule and the defaults (1000 ms,
 
 ## 11. Security
 
-- pyqemu runs TCG only. TCG is the non-virtualization use case and
-  outside QEMU's security boundary (O `docs/system/security.rst:64-76`).
-  A link flaw is therefore not a QEMU security bug, but it is still a
-  host-exposure risk.
+- pyqemu runs TCG only on a stock build. TCG is the non-virtualization
+  use case and outside QEMU's security boundary (O
+  `docs/system/security.rst:64-76`). A link flaw is therefore not a
+  QEMU security bug, but it is still a host-exposure risk. A build
+  with E3 (`CONFIG_PYQEMU_LINK`, D56) is not TCG-only; frame the
+  security boundary accordingly. No vulnerability is classified here.
 - A link endpoint can drive memory, IRQs and time of a machine, so treat
   it as privileged as the monitor console (O
   `docs/system/security.rst:297-318`: equivalent to the QEMU user's
@@ -622,7 +651,8 @@ declared ports with unique non-zero ids. Auth
 scheme `none` is accepted only on private transports (socketpair,
 loopback); `token` compares a coordinator secret.
 
-**Protobuf setup (D33 work order):**
+**Protobuf setup (D33 work order; its Python-only scope is amended by
+D52 for the E3 build-time C codec):**
 
 - Runtime: the `[pyqemu]` group of `pythondeps.toml`, `protobuf`
   accepted `>=5.29.0`, installed `7.37.0`. It is opt-in: `meson
@@ -1600,17 +1630,26 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
   public API per D50: U330 exports `EthSegment` from `pyqemu.link` and
   keeps the `switch` names public in `pyqemu.link.switch`. No pcap
   writer yet. The first `eth` endpoint is E3 (a fork C `netdev`
-  backend with `vtime_ns`, D49; task U329, not landed). See
-  `pyqemu-vswitch.md` section 9.
+  backend with `vtime_ns`, D49; its surface, codec, clock, transport,
+  lockstep role and build gate are D51-D56; task U329, not landed).
+  See section 8 and `pyqemu-vswitch.md` sections 9 and 12.
 - U327: `PeerLink.stream_send(port, data, vtime_ns=None)` (D48; no
   wire or schema change): None stamps the sender's clock as before; an
   explicit uint64 is forwarded as given, on every event of a split UART
   stream. The P1 switch peer is `pyqemu.link.switch.SwitchPeer`
   (proposed spelling, not in the D50 export list, not exported from
-  `pyqemu.link`; it needs user confirmation before any export). P1 is
-  advisory only (no `time.lockstep`, no vclock); D47 open item 2 (P1
-  in clock-synchronized mode) stays open. See `pyqemu-vswitch.md`
-  section 11.
+  `pyqemu.link`; follow-up `qemu:U333` confirms or renames it before
+  any export). P1 is advisory only (no `time.lockstep`, no vclock);
+  D47 open item 2 (P1 in clock-synchronized mode) stays open, and D55
+  keeps E3 advisory-only too. See `pyqemu-vswitch.md` section 11.
+- U329: the E3 C `eth` endpoint is decided by D49 and D51-D56
+  (section 8): the unstable public QAPI arm `x-pyqemu-link`, a
+  build-time generated C codec with no protobuf runtime in the C
+  build (D52 amends D33), `QEMU_CLOCK_VIRTUAL` stamps, a chardev
+  transport reusing existing chardev TLS/authorization, an
+  advisory-only lockstep role, and the default-off
+  `--enable-pyqemu-link`/`CONFIG_PYQEMU_LINK` build gate (a build with
+  E3 is not TCG-only). Not landed; see `pyqemu-vswitch.md` section 12.
 - U40: the `pyqemu.link.faults` spelling (`FaultTransport(inner,
   faults, pb=None, private=None)` with `.log`, `.acted`, `.faults`;
   `Fault(action, direction='tx', match=None, skip=0, count=1,
@@ -1655,7 +1694,8 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
 
 ## References
 
-- `.agents/decisions.md` — D1, D5, D6, D9, D21.
+- `.agents/decisions.md` — D1, D5, D6, D9, D21, D33 (amended by D52),
+  D48-D56.
 - [`pyqemu-adoption-plan`](pyqemu-adoption-plan.md) — L4 composition,
   interconnect primitives, G1-G4, 1Q track, R12.
 - [`renode-model`](renode-model.md) — ExternalControl, CoSimulationPlugin.
@@ -1664,9 +1704,10 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
   `.peer_id`.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md) — esp-emu provenance.
 - [`pyqemu-vswitch`](pyqemu-vswitch.md) — U78 L2 switch medium over `eth`
-  ports (evaluation; D47-D50 signed; U326 stage 1 built and U330
+  ports (evaluation; D47-D56 signed; U326 stage 1 built and U330
   export landed, section 10; U327 P1 switch peer and `stream_send`
-  `vtime_ns` built, section 11; U329 not landed).
+  `vtime_ns` built, section 11; E3 decisions D51-D56, section 12;
+  U329 not landed).
 - `pyqemu/process.py`, `tests/pyqemu/test_subprocess.py`,
   `tests/pyqemu/test_isolation.py` — the landed U34/U35 process model.
 - `docs/system/security.rst`, `qapi/char.json`, `chardev/char-socket.c`,

@@ -6,7 +6,8 @@ sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
 Open decisions: none. All 41 dossiers are signed as of 2026-12-20, D44 on
-2026-12-21, D46, D47, D48-D50 on 2026-12-22; the signed record follows.
+2026-12-21, D46, D47, D48-D50 on 2026-12-22, D51-D56 on 2026-12-23; the
+signed record follows.
 
 ---
 
@@ -577,6 +578,10 @@ modules are build outputs and are never hand-edited. The dependency is
 scoped to the pyqemu Python environment, not the QEMU C build.
 On sign-off: U37 records the dependency and its setup, and the note's
 open protobuf-runtime choice is closed by this decision.
+Note (2026-12-23, user): D52 amends the Python-only scope to permit a
+build-time generated C codec from `link.proto` when
+`CONFIG_PYQEMU_LINK` is enabled; no protobuf runtime is added to the C
+build.
 
 ## D37 — U46 performance mode public spelling and observables
 Store: qemu:D37
@@ -928,6 +933,76 @@ D6 wire change.
 On sign-off: U330 exports the spelling from `pyqemu.link`, adds tests,
 and drops the provisional wording in `pyqemu-vswitch.md` section 10
 and `interconnect-protocol.md` "Open choices".
+
+## D51 — E3 QAPI netdev surface: x-pyqemu-link arm
+Store: qemu:D51
+Signed: 2026-12-23, user
+Resolution: Public QAPI Netdev union arm named `x-pyqemu-link`
+(unstable feature; `--enable-pyqemu-link` / `CONFIG_PYQEMU_LINK`
+default off), with options `id`, `chardev`, `peer-id`, `port` (default
+`eth`), `auth=none|tls|token`, `token-secret`, `heartbeat-ms`. Work
+order U329; works in stock and pyqemu children. This is the fork's
+first QAPI change.
+On sign-off: U329 implements the `x-pyqemu-link` QAPI arm and the E3
+netdev behind the default-off build gate (D49, D56), with tests and
+`scripts/checkpatch.pl`.
+
+## D52 — E3 D6 wire codec: build-time generator
+Store: qemu:D52
+Signed: 2026-12-23, user
+Resolution: Use a build-time generator from `link.proto` (protoc
+descriptor set or an in-tree generator) to produce the C codec; no
+protobuf runtime dependency in the C build; build-time tooling required
+only when `CONFIG_PYQEMU_LINK` is enabled. Amends D33's Python-only
+scope to permit build-time generation, not a C runtime.
+On sign-off: U329 implements the build-time generated C codec behind
+`CONFIG_PYQEMU_LINK`, with the D33 clarification recorded in
+`.agents/decisions.md`; no protobuf runtime is added to the C build.
+
+## D53 — E3 vtime_ns source: QEMU_CLOCK_VIRTUAL always
+Store: qemu:D53
+Signed: 2026-12-23, user
+Resolution: E3 stamps `QEMU_CLOCK_VIRTUAL` on TX (under BQL) and
+applies frames on RX at `qemu_send_packet`, with advisory CLOCK
+heartbeats and lateness counters. No lockstep claim; D47
+non-participant rules still apply.
+On sign-off: U329 implements the `QEMU_CLOCK_VIRTUAL` TX stamp under
+the BQL, RX application at `qemu_send_packet`, advisory CLOCK
+heartbeats and lateness counters in E3.
+
+## D54 — E3 transport: chardev id
+Store: qemu:D54
+Signed: 2026-12-23, user
+Resolution: E3 takes a `chardev=` id and reuses existing fd/unix/tcp
+chardevs plus `tls-creds`/`tls-authz` authorization; no new
+transport/TLS code in the netdev.
+On sign-off: U329 wires the E3 netdev to an existing chardev id and
+reuses chardev TLS/authorization; no new transport or TLS code.
+
+## D55 — E3 lockstep role: advisory-only
+Store: qemu:D55
+Signed: 2026-12-23, user
+Resolution: E3 is advisory-only: own peer id, no `time.lockstep`
+offered; coordinator admits it but never claims it; in
+clock-synchronized mode its frames use the master timeline and its
+`vtime_ns` does not affect ordering. P2 `EthSegment` remains the
+lockstep placement.
+On sign-off: U329 implements E3 as an advisory-only peer (own peer
+id, no `time.lockstep` offered) and documents that P2 `EthSegment`
+remains the lockstep placement; D47 open item 2 (P1 in
+clock-synchronized mode) stays open.
+
+## D56 — E3 security gate: default-off fork config
+Store: qemu:D56
+Signed: 2026-12-23, user
+Resolution: E3 is behind a default-off fork build gate
+`--enable-pyqemu-link` / `CONFIG_PYQEMU_LINK`; E3 is only compiled
+into `qemu-system` when explicitly enabled. Notes must state that a
+build with E3 is not TCG-only and frame the security boundary
+accordingly; no vulnerability is classified here.
+On sign-off: U329 adds the default-off Meson option/define and the
+conditional build, and updates the notes to state that a build with E3
+is not TCG-only and to frame the security boundary accordingly.
 
 Format for a signed decision:
 

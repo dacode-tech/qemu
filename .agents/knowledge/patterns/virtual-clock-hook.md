@@ -480,9 +480,19 @@ Options evaluated:
 |---|---|---|
 | (A) C entry points in the shared core, called from the extension | `pyqemu/qemu/pyqemu-vclock.{c,h}` beside `pyqemu-board`, hand-declared in `_qemu.pyx` | lowest latency; no public interface; per-machine object; fork-only. **Recommended** |
 | (B) QMP command and event | e.g. `x-pyqemu-vclock-grant`, `X_PYQEMU_VCLOCK_WAITING` | a QAPI schema change (public interface, even with `x-`); JSON round trip per quantum; mixes time into the control channel, which D6 keeps for lifecycle (`.agents/knowledge/patterns/interconnect-protocol.md:327-335`). Only useful for stock `qemu-system-*` children; deferred (Q4) |
-| (C) chardev link device in C | the deferred G1 C device speaking the link | needs protobuf in the C build; D33 scopes protobuf to Python (`.agents/decisions.md:524-534`). Rejected now |
+| (C) chardev link device in C | the deferred G1 C device speaking the link | needs protobuf in the C build; D33 scoped protobuf to Python. Rejected now; amended by D52 below |
 | (D) qtest protocol | `clock_step` over a qtest chardev | impossible: needs the qtest accelerator, which runs no guest code (2.1) |
 | (E) timer only | Python arms a QEMU timer and nothing else | cannot stop vCPUs or bound warp. Rejected |
+
+Note (2026-12-23, user): the rejection above is the assessment as it
+stood when U216 was designed. D52 amends D33's Python-only scope to
+permit a build-time generated C codec from `link.proto` with no
+protobuf runtime in the C build, behind the default-off
+`--enable-pyqemu-link`/`CONFIG_PYQEMU_LINK` gate (D51-D56). That is
+for E3, the fork C `netdev` `eth` endpoint (D49, D51-D56; U329 not
+landed), not the vclock device; G1 itself remains deferred under
+D21/D44. See `interconnect-protocol.md` section 8 and
+`pyqemu-vswitch.md` section 12.
 
 **P** Recommended C surface (names indicative; `vc` is a borrowed
 pointer kept alive by a Python handle holding a QOM reference):
@@ -1300,7 +1310,7 @@ peer is the spawned child.
 - [`multi-instance-isolation`](multi-instance-isolation.md) — D1
   consequences.
 - `.agents/decisions.md` — D1 (`:128-142`), D4 (`:144-154`), D5
-  (`:156-165`), D6 R2 (`:167-193`), D33 (`:524-534`).
+  (`:156-165`), D6 R2 (`:167-193`), D33 and D52 (D33 amended by D52).
 - QEMU docs: `docs/devel/tcg-icount.rst`, `docs/devel/replay.rst`,
   `docs/devel/multiple-iothreads.rst`, `docs/system/security.rst`,
   `qemu-options.hx` (`-icount`).
