@@ -8,7 +8,7 @@ The pure-Python layer of U23 over the machine IR of `pyqemu.ir`
 only the standard library, `pyqemu.ir` and `pyqemu.peripheral`: no
 extension and no ``pyqemu.board``/``pyqemu.qemu``.  Importing it still
 runs the ``pyqemu`` package ``__init__``, which imports the pure-Python
-``qemu.qmp``/``qemu.machine`` client modules (as for `pyqemu.ir`).
+``qemu.qmp`` client module (as for `pyqemu.ir`).
 Importing it has no side effect; hook callables are imported only when
 a `RegisterDispatcher` is built.  There is no module level mutable state
 (D1, OC11): every result is a frozen `pyqemu.ir` value and every piece

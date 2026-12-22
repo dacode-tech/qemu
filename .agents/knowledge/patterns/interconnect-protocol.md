@@ -60,7 +60,7 @@ Transports are pluggable and carry frames only:
 | Transport | Use |
 |---|---|
 | in-process loopback | direct Python emulators; unit tests |
-| `socketpair` | coordinator-to-child default (as the QMP socketpair, `pyqemu/process.py:18-19`) |
+| `socketpair` | coordinator-to-child default (as the QMP socketpair, `pyqemu/process.py:18-20`) |
 | Unix socket | local peers not started by the coordinator |
 | TCP + TLS | remote peers (U38) |
 | pipe/stdio | a foreign peer started as a filter process |
@@ -342,9 +342,38 @@ here.
 ## 9. Control vs data: the U101 boundary
 
 - QMP remains the control channel for QEMU child machines: launch,
-  stop, `system_reset`, query. U101 replaces the legacy synchronous
-  `QEMUMachine`/`qemu.qmp.legacy` shim (O `pyqemu/process.py:47-55`)
-  with an async QMP client.
+  stop, `system_reset`, query. U101 replaced the legacy synchronous
+  `QEMUMachine`/`qemu.qmp.legacy` shim in `MachineProcess` with the
+  async `qemu.qmp.QMPClient` (the vendored `qemu.qmp` wheel, no new
+  dependency), O `pyqemu/process.py:30-48`:
+  - one private event loop per machine, in a daemon thread started by
+    `start` and joined (bounded) when the process is reaped (`_LoopThread`,
+    `pyqemu/process.py:197`); no state shared between machines;
+  - the public API stays synchronous and callable from any thread and
+    from inside a running asyncio loop (which it blocks for the call;
+    `asyncio.to_thread(machine.command, ...)` does not). Only `start`
+    forks, so the exit-with-parent main-thread rule applies to `start`
+    alone;
+  - QMP events are drained as they arrive into a bounded buffer
+    (`max_events=1024`, oldest dropped, `events_dropped`), read with
+    `drain_events()` (non-blocking) and `wait_event(name, timeout)`,
+    which returns None at once on a machine that is not started or
+    already stopped;
+  - `_LoopThread.close()` is bounded (about twice `_TEARDOWN_TIMEOUT`)
+    and cancels any caller still pending, which then raises
+    `_LoopClosed`;
+  - `_QMPClient` overrides `QMPClient._event_dispatch` because the
+    library's default listener keeps an unbounded queue and history
+    (`pyqemu/process.py:167`). That hook is private to the pinned
+    vendored `qemu.qmp` 0.0.6 (`python/wheels/qemu_qmp-0.0.6-*.whl`,
+    `qemu/qmp/events.py`); `_QMPClient` refuses to construct if it is
+    gone, and `test_qmp_events` checks the default listener stays
+    empty. Re-check it whenever the wheel is bumped. This spelling is
+    local, not settled by a decision;
+  - tests: `tests/pyqemu/test_subprocess.py` (`test_qmp_events`,
+    `test_inside_asyncio_loop`, `test_commands_from_threads`).
+  `SpawnedMachine` still uses `qemu.qmp.legacy.QEMUMonitorProtocol`
+  (O `pyqemu/board.py:2874`); moving it is a separate follow-up.
 - The D6 link carries inter-instance data, ports, IRQ/GPIO and time. It
   does not replace QMP lifecycle control; its RESET is a notice, not a
   command.
@@ -430,7 +459,7 @@ fixed here; the U38 record states the rule and the defaults (1000 ms,
 | U38 | TCP/TLS transport, deadlines, heartbeat, reconnect-as-new-session; Python stdlib only, no new dependency under P1 |
 | U39 | the first foreign adapter is a wire-spec implementer. Behavioural references: Renode ExternalControl (`$R/src/Renode/Network/ExternalControl/ICommand.cs:17-32`) and CoSimulationPlugin (`$R/src/Plugins/CoSimulationPlugin/Connection/Protocols/ActionType.cs:11-46`), esp-emu co-simulation (`$E/proto/esp_cosim.proto`); licences MIT and Apache-2.0, D9 applies. Verilator needs a small C shim speaking the wire contract |
 | U40 | fault-injection transport and the wire conformance suite (section 12) |
-| U101 | async QMP control client; link endpoint beside QMP (section 9) |
+| U101 | async QMP control client for `MachineProcess` (landed); link endpoint beside QMP (section 9) |
 | U45/U47 | only the time mechanism is fixed (section 6); U47 adds the C virtual-clock hook |
 | U215 | optional gRPC binding over the same schema, later, with approval |
 

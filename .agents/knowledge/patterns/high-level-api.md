@@ -28,7 +28,7 @@ example and its recorded output, see
 | Generated `.pxd` (`<build>/pxd/common`, `<build>/pxd/target-<arch>`, glib tree; D30) | E2 | raw declarations | never edited, no policy (D10, D11) |
 | `qemu._qemu_<target>` low level | U12/U13 (landed) | `ObjectHandle`/`ClassHandle`, thin C-named functions, BQL/phase guards, `QEMUError` | one ref per handle, checks before C (`pyqemu/qemu/_qemu.pyx:30-84`) |
 | High level (this note) | U16-U19 | `Machine`, `CPU`, `Memory`, `Bus`, `Device`, `Clock`, the M1 hook | QOM visible plus Pythonic helpers (D8); lifetime and errors owned here (D11) |
-| Coordinator `pyqemu` | U34 (landed) | `MachineProcess`, QMP | never imports the extension (`pyqemu/__init__.py:5-9`, `pyqemu/process.py:291-299`) |
+| Coordinator `pyqemu` | U34 (landed) | `MachineProcess`, QMP | never imports the extension (`pyqemu/__init__.py:5-9`, `pyqemu/process.py:384-392`) |
 
 The high level composes U13; it does not add a second ownership scheme.
 Every QOM pointer a wrapper holds is an `ObjectHandle` (`_qemu.pyx:323-338`),

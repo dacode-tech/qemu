@@ -3,20 +3,21 @@
 One machine per subprocess, controlled over QMP.
 
 A `MachineProcess` is one machine component: one QEMU process with its
-own QMP connection.  QMP is the first control link between the
-coordinator and a machine; the link protocol for machine-to-machine
-traffic is D6/U36 and is not here.
+own QMP connection.  QMP is the control channel of a QEMU child machine
+(launch, stop, reset, queries); the D6 link carries inter-instance data,
+ports, IRQs and time beside it and does not replace it (D6 R2, U101).
 
 Invariants:
 
 - Machine lifetime is process lifetime.  Nothing in the coordinator
   refers to memory inside a machine; all interaction is QMP messages.
-- The child is started with fork+exec (`subprocess.Popen`).  The
-  coordinator must not have loaded ``qemu._qemu_<target>``, because
-  that module installs atfork handlers and threads; `start` refuses to
-  launch if it has.
+- The child is started with fork+exec (`subprocess.Popen`) on the
+  thread that calls `start`.  The coordinator must not have loaded
+  ``qemu._qemu_<target>``, because that module installs atfork handlers
+  and threads; `start` refuses to launch if it has.
 - Each machine has a private QMP socket: a socketpair whose child end
-  is passed to QEMU and closed in the parent after launch.
+  is passed to QEMU (and only to it) and closed in the parent after
+  launch.
 - Each machine has a private temporary directory for its log; it is
   removed when the process is reaped.
 - `start` is bounded: if QEMU does not complete the QMP greeting within
@@ -25,6 +26,26 @@ Invariants:
 - `stop` always reaps the process.  A failed graceful shutdown falls
   back to SIGKILL and is reported as `MachineError` after the kill; a
   process that exits on its own while being stopped is not a failure.
+
+QMP client (U101):
+
+- The client is the asynchronous ``qemu.qmp.QMPClient`` (QEMU's vendored
+  ``qemu.qmp`` package, installed in the build venv by configure).  Each
+  machine runs it on a private event loop in its own daemon thread,
+  started by `start` and joined when the process is reaped.  The join is
+  bounded: a thread that does not stop in time is abandoned with a
+  warning (it is a daemon), and its pending callers are released with
+  an error.  No state is shared between machines.
+- The public methods are synchronous and may be called from any thread,
+  including from inside a running asyncio event loop: they submit to the
+  machine's loop and block the calling thread until the answer.  An
+  asyncio caller that must not block its own loop uses
+  ``await asyncio.to_thread(machine.command, ...)``.
+- QMP events are drained continuously by the machine's loop into a
+  bounded buffer (``max_events``, oldest dropped and counted in
+  `events_dropped`).  `drain_events` takes them all without blocking;
+  `wait_event` blocks for one by name.  The buffer stays readable after
+  the process has exited.
 
 Exit with the coordinator (``exit_with_parent``, the default):
 
@@ -37,44 +58,34 @@ Exit with the coordinator (``exit_with_parent``, the default):
   `start` must run on the main thread; it raises `MachineError` on any
   other thread.  FreeBSD (``PROC_PDEATHSIG_CTL``) and macOS (a kqueue
   thread watching the parent PID) track the process, but the same rule
-  is applied on every platform.
+  is applied on every platform.  Only `start` forks: once started, the
+  machine may be controlled and stopped from any thread.
 - QEMU sets this up while parsing its options and does not re-check its
   parent afterwards, so a coordinator that dies between the exec and
   that point still leaves an orphan.
 - On other platforms the option is not passed, and only `stop`, `kill`
   and the context manager clean up.
-
-Control-link debt (to be replaced under D6/U36): the QMP client is the
-synchronous ``qemu.qmp.legacy`` shim driven through ``qemu.machine``'s
-``QEMUMachine`` (which documents itself as a test library, not for
-production).  It runs its own event loop with ``run_until_complete``,
-so a `MachineProcess` cannot be used from inside a running asyncio loop
-and must be used from the thread that started it; QMP events are queued
-and never drained.  The QMP client and process handling come from the
-in-tree ``qemu.machine`` package and ``qemu.qmp``, both installed in
-QEMU's build venv by configure.
 """
 
 import asyncio
+import collections
+import concurrent.futures
 import logging
+import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from types import TracebackType
-from typing import Any, Dict, List, Optional, Sequence, Type
+from typing import (Any, Callable, Coroutine, Deque, Dict, List, Mapping,
+                    Optional, Sequence, Set, Type, TypeVar)
 
-from qemu.machine import QEMUMachine
-from qemu.machine.machine import (
-    AbnormalShutdown,
-    QEMUMachineError,
-    VMLaunchFailure,
-)
-from qemu.qmp import QMPError
+from qemu.qmp import ExecuteError, QMPClient, QMPError
 
 
 LOG = logging.getLogger(__name__)
@@ -82,6 +93,13 @@ LOG = logging.getLogger(__name__)
 # Platforms where QEMU implements -run-with exit-with-parent=on
 # (include/qemu/exit-with-parent.h).
 EXIT_WITH_PARENT = sys.platform.startswith(('linux', 'freebsd', 'darwin'))
+
+# Seconds to let the QMP client close its stream once the process is
+# reaped (the peer is gone, so this only bounds a library fault), and to
+# let the loop's remaining tasks finish being cancelled.
+_TEARDOWN_TIMEOUT = 5.0
+
+_T = TypeVar('_T')
 
 
 class MachineError(Exception):
@@ -138,72 +156,124 @@ def supports_exit_with_parent(binary: str, timeout: float) -> bool:
     return 'exit-with-parent' in proc.stdout
 
 
-class _QMPMachine(QEMUMachine):
+class _Timeout(Exception):
+    """A bounded QMP operation did not complete in time."""
+
+
+class _LoopClosed(Exception):
+    """The machine's event loop was shut down under a pending call."""
+
+
+class _QMPClient(QMPClient):
     """
-    QEMUMachine with bounded launch and per-command QMP timeouts.
+    QMPClient that hands every event to ``sink`` and keeps no backlog.
 
-    - The QMP greeting must arrive within ``launch_timeout``; a watchdog
-      kills the process otherwise, which fails the launch.
-    - Cleanup after a failed launch waits ``exit_grace``, not 30 s.
-    - Before the SIGKILL fallback of a failed graceful shutdown, give a
-      process that is already exiting ``exit_grace`` to finish.
+    The base class puts each event on its default listener's queue and
+    appends it to that listener's history, both unbounded and never read
+    here; this override replaces that dispatch.  ``sink`` runs on the
+    machine's event loop thread and must not block or raise.
+
+    ``_event_dispatch`` is a private hook of the vendored ``qemu.qmp``
+    (0.0.6, ``qemu/qmp/events.py``); if a later version renames it,
+    construction fails rather than silently queueing every event.
     """
 
-    def __init__(self, *args: Any, command_timeout: Optional[float],
-                 launch_timeout: float, exit_grace: float, **kwargs: Any):
-        super().__init__(*args, **kwargs)
-        self._command_timeout = command_timeout
-        self._launch_timeout = launch_timeout
-        self._exit_grace = exit_grace
-        self._launching = False
-        self.launch_timed_out = False
+    def __init__(self, name: str, sink: Callable[[Mapping[str, Any]], None]):
+        if not callable(getattr(QMPClient, '_event_dispatch', None)):
+            raise MachineError('qemu.qmp.QMPClient has no _event_dispatch;'
+                               ' pyqemu.process needs updating for this'
+                               ' qemu.qmp version')
+        super().__init__(name)
+        self._sink = sink
 
-    @property
-    def command_line(self) -> str:
-        """The full QEMU command line of the last launch."""
-        return ' '.join(self._qemu_full_args)
-
-    def launch(self) -> None:
-        self._launching = True
+    async def _event_dispatch(self, msg: Any) -> None:
         try:
-            super().launch()
-        finally:
-            self._launching = False
+            self._sink(msg)
+        except Exception:  # pylint: disable=broad-except
+            # An exception here would tear down the QMP reader.
+            LOG.exception('%s: QMP event handler failed', self.name)
 
-    def wait(self, timeout: Optional[int] = 30) -> None:
-        if self._launching:
-            timeout = max(1, int(self._exit_grace))
-        super().wait(timeout)
 
-    def _launch_expired(self) -> None:
-        self.launch_timed_out = True
-        popen = self._popen
-        if popen is not None and popen.poll() is None:
-            popen.kill()
+class _LoopThread:
+    """
+    A private asyncio event loop running in its own daemon thread.
 
-    def _post_launch(self) -> None:
-        watchdog = threading.Timer(self._launch_timeout, self._launch_expired)
-        watchdog.daemon = True
-        watchdog.start()
+    `call` runs a coroutine on it from any other thread and blocks for
+    the result.  After `close` starts, `call` raises `_LoopClosed`, and
+    calls still pending when `close` returns raise `_LoopClosed` too,
+    whether or not their task honoured the cancellation.
+    """
+
+    def __init__(self, name: str):
+        self.loop = asyncio.new_event_loop()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._pending: Set['concurrent.futures.Future[Any]'] = set()
+        self._thread = threading.Thread(target=self.loop.run_forever,
+                                        name=f'pyqemu-qmp-{name}',
+                                        daemon=True)
+        self._thread.start()
+
+    def call(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Run coro on the loop and return its result or raise its error."""
+        if threading.current_thread() is self._thread:
+            coro.close()
+            raise MachineError('a machine cannot be controlled from its own'
+                               ' QMP event loop thread')
+        with self._lock:
+            if self._closed:
+                coro.close()
+                raise _LoopClosed('QMP event loop closed')
+            future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+            self._pending.add(future)
         try:
-            super()._post_launch()
+            return future.result()
+        except concurrent.futures.CancelledError as exc:
+            raise _LoopClosed('QMP event loop closed') from exc
         finally:
-            watchdog.cancel()
-            watchdog.join()
-        if self.launch_timed_out:
-            raise QEMUMachineError(
-                f'no QMP greeting within {self._launch_timeout} s')
-        if self._qmp_connection is not None:
-            self._qmp.settimeout(self._command_timeout)
+            with self._lock:
+                self._pending.discard(future)
 
-    def _hard_shutdown(self) -> None:
-        popen = self._popen
-        if not self._user_killed and popen is not None:
-            try:
-                popen.wait(timeout=self._exit_grace)
-            except subprocess.TimeoutExpired:
-                pass
-        super()._hard_shutdown()
+    def close(self) -> None:
+        """
+        Cancel what is pending, stop the loop and join its thread.
+
+        Bounded by about twice ``_TEARDOWN_TIMEOUT``.  Idempotent.  If the
+        thread does not stop in time it is left behind (it is a daemon)
+        and the loop is not closed; the callers are released either way.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+
+        async def cancel_all() -> None:
+            this = asyncio.current_task()
+            tasks = [t for t in asyncio.all_tasks() if t is not this]
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                _TEARDOWN_TIMEOUT)
+
+        try:
+            asyncio.run_coroutine_threadsafe(cancel_all(), self.loop).result(
+                timeout=_TEARDOWN_TIMEOUT + 1)
+        except Exception:  # pylint: disable=broad-except
+            LOG.debug('QMP event loop teardown', exc_info=True)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join(timeout=_TEARDOWN_TIMEOUT)
+        # A caller whose task ignored the cancellation, or never ran
+        # because the loop stopped first, must not wait forever.
+        with self._lock:
+            pending, self._pending = self._pending, set()
+        for future in pending:
+            future.cancel()
+        if self._thread.is_alive():
+            LOG.warning('%s: QMP event loop did not stop; abandoned',
+                        self._thread.name)
+            return
+        self.loop.close()
 
 
 class MachineProcess:
@@ -222,12 +292,20 @@ class MachineProcess:
         be reaped, after its QMP link fails.
     :param exit_with_parent: pass ``-run-with exit-with-parent=on`` where
         QEMU supports it; `start` must then run on the main thread.
+    :param max_events: how many undelivered QMP events to keep; when the
+        buffer is full the oldest is dropped and counted in
+        `events_dropped`.  0 discards (and counts) every event.
 
     Use as a context manager to start the process on entry and stop it
     on exit::
 
         with MachineProcess(binary, ['-M', 'virt']) as machine:
-            machine.command('query-status')
+            machine.command('stop')
+            machine.wait_event('STOP', timeout=5)
+
+    All methods may be called from any thread (`start` only from the
+    main thread with ``exit_with_parent``) and from inside a running
+    asyncio loop, whose thread they block for the duration of the call.
     """
 
     # pylint: disable=too-many-instance-attributes
@@ -238,8 +316,11 @@ class MachineProcess:
                  launch_timeout: float = 30.0,
                  shutdown_timeout: Optional[int] = 30,
                  exit_grace: float = 1.0,
-                 exit_with_parent: bool = True):
+                 exit_with_parent: bool = True,
+                 max_events: int = 1024):
         # pylint: disable=too-many-arguments
+        if max_events < 0:
+            raise ValueError('max_events must not be negative')
         self.binary = binary
         self.name = name or 'machine'
         self._file_name = re.sub(r'[^A-Za-z0-9_.-]', '_', self.name)[:64]
@@ -251,12 +332,21 @@ class MachineProcess:
         self._launch_timeout = launch_timeout
         self._shutdown_timeout = shutdown_timeout
         self._exit_grace = exit_grace
-        self._vm: Optional[_QMPMachine] = None
+        # Serializes start, stop and kill; commands do not take it.
+        self._lock = threading.Lock()
+        self._proc: Optional['subprocess.Popen[bytes]'] = None
+        self._client: Optional[_QMPClient] = None
+        self._loop: Optional[_LoopThread] = None
+        self._log_path: Optional[str] = None
         self._tmpdir: Optional[str] = None
         self._pid: Optional[int] = None
         self._exitcode: Optional[int] = None
         self._output: Optional[str] = None
         self._stopped = False
+        self._events: Deque[Dict[str, Any]] = collections.deque(
+            maxlen=max_events)
+        self._events_dropped = 0
+        self._event_cond = threading.Condition()
 
     # Process state
 
@@ -273,13 +363,15 @@ class MachineProcess:
     @property
     def running(self) -> bool:
         """True while the child process is alive."""
-        return self._vm is not None and self._vm.is_running()
+        proc = self._proc
+        return proc is not None and proc.poll() is None
 
     @property
     def exitcode(self) -> Optional[int]:
         """The exit status, negative for a signal; None while running."""
-        if self._vm is not None:
-            return self._vm.exitcode()
+        proc = self._proc
+        if proc is not None:
+            return proc.poll()
         return self._exitcode
 
     @property
@@ -290,7 +382,7 @@ class MachineProcess:
     # Lifecycle
 
     def _check_start(self) -> None:
-        if self._vm is not None or self._stopped:
+        if self._proc is not None or self._stopped:
             raise MachineError(f'{self.name}: already started')
         loaded = loaded_extensions()
         if loaded:
@@ -321,37 +413,108 @@ class MachineProcess:
 
     def start(self) -> 'MachineProcess':
         """Start the process and connect QMP; raise `LaunchError` on failure."""
-        self._check_start()
-        self._tmpdir = tempfile.mkdtemp(prefix=f'pyqemu-{self._file_name}-')
-        vm = _QMPMachine(self.binary, self._args, name=self._file_name,
-                         base_temp_dir=self._tmpdir, log_dir=self._tmpdir,
-                         command_timeout=self._command_timeout,
-                         launch_timeout=self._launch_timeout,
-                         exit_grace=self._exit_grace)
-        try:
-            vm.launch()
-        except (VMLaunchFailure, AbnormalShutdown) as exc:
-            # launch() has reaped the process (killing it if its own
-            # cleanup failed, which raises AbnormalShutdown).
-            self._stopped = True
-            self._exitcode = vm.exitcode()
-            self._output = vm.get_log()
-            self._remove_tmpdir()
-            if vm.launch_timed_out:
-                reason = (f'no QMP greeting within {self._launch_timeout} s,'
-                          ' process killed')
-            elif isinstance(exc, AbnormalShutdown):
-                reason = 'failed, and its cleanup had to kill the process'
-            else:
-                cause = exc.__cause__ or exc.__context__
-                reason = (f'{type(cause).__name__}: {cause}' if cause
-                          else 'failed')
-            raise LaunchError(f'{self.name}: launch {reason}', self._exitcode,
-                              vm.command_line, self._output) from exc
-        self._vm = vm
-        self._pid = vm.get_pid()
+        with self._lock:
+            self._check_start()
+            self._launch()
         LOG.debug('%s: started pid %s', self.name, self._pid)
         return self
+
+    def _launch(self) -> None:
+        """
+        Fork QEMU and connect QMP.  On any failure nothing is left: no
+        socket, no temporary directory, no loop thread and no process;
+        `pid` stays None and the machine cannot be started again.
+        """
+        parent_sock, child_sock = socket.socketpair()
+        command = [self.binary, '-display', 'none', '-vga', 'none',
+                   '-chardev', f'socket,id=mon,fd={child_sock.fileno()}',
+                   '-object', 'monitor-qmp,id=qmp,chardev=mon'] + self._args
+        command_line = ' '.join(command)
+        try:
+            self._tmpdir = tempfile.mkdtemp(
+                prefix=f'pyqemu-{self._file_name}-')
+            self._log_path = os.path.join(self._tmpdir,
+                                          f'{self._file_name}.log')
+            with open(self._log_path, 'wb') as log_file:
+                proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                        stdout=log_file,
+                                        stderr=subprocess.STDOUT,
+                                        pass_fds=(child_sock.fileno(),))
+        except BaseException as exc:
+            self._stopped = True
+            parent_sock.close()
+            self._exitcode = None
+            self._output = self._read_log()
+            self._remove_tmpdir()
+            if not isinstance(exc, OSError):
+                raise
+            raise LaunchError(f'{self.name}: launch failed: '
+                              f'{type(exc).__name__}: {exc}', None,
+                              command_line, self._output) from exc
+        finally:
+            child_sock.close()
+        loop: Optional[_LoopThread] = None
+        client: Optional[_QMPClient] = None
+        try:
+            loop = _LoopThread(self._file_name)
+            client = loop.call(self._new_client())
+            loop.call(self._connect(client, parent_sock))
+        except BaseException as exc:
+            self._fail_launch(exc, proc, client, loop, parent_sock,
+                              command_line)
+            raise
+        self._proc, self._client, self._loop = proc, client, loop
+        self._pid = proc.pid
+
+    async def _new_client(self) -> _QMPClient:
+        return _QMPClient(self._file_name, self._on_event)
+
+    async def _connect(self, client: _QMPClient,
+                       sock: socket.socket) -> None:
+        try:
+            await asyncio.wait_for(client.connect(sock), self._launch_timeout)
+        except asyncio.TimeoutError as exc:
+            raise _Timeout() from exc
+
+    def _fail_launch(self, exc: BaseException,
+                     proc: 'subprocess.Popen[bytes]',
+                     client: Optional[_QMPClient],
+                     loop: Optional[_LoopThread],
+                     sock: socket.socket, command_line: str) -> None:
+        """Reap a launch that failed after the fork; raise LaunchError."""
+        self._stopped = True
+        killed = False
+        try:
+            if isinstance(exc, _Timeout) or not isinstance(exc, Exception):
+                proc.kill()
+            else:
+                # The process may be exiting by itself (e.g. an invalid
+                # option); give it the grace before killing it.
+                try:
+                    proc.wait(timeout=self._exit_grace)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    killed = True
+            proc.wait()
+        finally:
+            if loop is not None:
+                self._teardown_link(client, loop)
+            sock.close()  # no-op if the client took it over
+            self._exitcode = proc.returncode
+            self._output = self._read_log()
+            self._remove_tmpdir()
+        if not isinstance(exc, Exception):
+            return  # KeyboardInterrupt and the like propagate as they are
+        if isinstance(exc, _Timeout):
+            reason = (f'no QMP greeting within {self._launch_timeout} s,'
+                      ' process killed')
+        elif killed:
+            reason = (f'failed ({type(exc).__name__}: {exc}), and its'
+                      ' cleanup had to kill the process')
+        else:
+            reason = f'{type(exc).__name__}: {exc}'
+        raise LaunchError(f'{self.name}: launch {reason}', self._exitcode,
+                          command_line, self._output) from exc
 
     def stop(self) -> Optional[int]:
         """
@@ -364,45 +527,59 @@ class MachineProcess:
         is reaped in every case.  Stopping a machine that was never
         started returns None.
         """
-        vm = self._vm
-        if vm is None:
+        with self._lock:
+            proc = self._proc
+            if proc is None:
+                return self._exitcode
+            try:
+                if proc.poll() is None:
+                    self._shutdown(proc)
+            finally:
+                self._finish(proc)
             return self._exitcode
-        self._vm = None
-        self._stopped = True
+
+    def _shutdown(self, proc: 'subprocess.Popen[bytes]') -> None:
+        assert self._loop is not None and self._client is not None
+        error: Optional[BaseException] = None
         try:
-            if vm.exitcode() is None:
-                vm.shutdown(timeout=self._shutdown_timeout)
-            else:
-                self._reap_exited(vm)
-        except AbnormalShutdown as exc:
-            code = vm.exitcode()
-            if code is None or code == -signal.SIGKILL:
-                raise MachineError(
-                    f'{self.name}: graceful shutdown failed, process killed'
-                ) from exc
-            # It exited by itself (e.g. a guest or HMP quit) as quit was
-            # being sent: an exit, not a failed shutdown.
-            LOG.debug('%s: exited with %s while being stopped', self.name,
-                      code, exc_info=True)
-        finally:
-            self._finish(vm)
-        return self._exitcode
+            self._loop.call(self._execute(self._client, 'quit', None))
+            proc.wait(timeout=self._shutdown_timeout)
+            return
+        except (_Timeout, _LoopClosed, QMPError, OSError, EOFError,
+                subprocess.TimeoutExpired) as exc:
+            error = exc
+        # Graceful shutdown failed.  A process that is already exiting
+        # (e.g. a guest or HMP quit racing with the quit sent here) gets
+        # exit_grace before it is killed.
+        try:
+            proc.wait(timeout=self._exit_grace)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if proc.returncode == -signal.SIGKILL:
+            raise MachineError(
+                f'{self.name}: graceful shutdown failed, process killed'
+            ) from error
+        # It exited by itself as quit was being sent: an exit, not a
+        # failed shutdown.
+        LOG.debug('%s: exited with %s while being stopped', self.name,
+                  proc.returncode, exc_info=error)
 
     def kill(self) -> Optional[int]:
         """Kill the process with SIGKILL, reap it and return its status."""
-        vm = self._vm
-        if vm is None:
+        with self._lock:
+            proc = self._proc
+            if proc is None:
+                return self._exitcode
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            finally:
+                self._finish(proc)
             return self._exitcode
-        self._vm = None
-        self._stopped = True
-        try:
-            vm.kill()
-        finally:
-            self._finish(vm)
-        return self._exitcode
 
     def __enter__(self) -> 'MachineProcess':
-        if self._vm is None:
+        if self._proc is None:
             self.start()
         return self
 
@@ -417,28 +594,60 @@ class MachineProcess:
             # Do not mask the exception that is already propagating.
             LOG.warning('%s: error while stopping', self.name, exc_info=True)
 
-    def _finish(self, vm: QEMUMachine) -> None:
-        self._exitcode = vm.exitcode()
-        self._output = vm.get_log()
-        self._remove_tmpdir()
+    def _finish(self, proc: 'subprocess.Popen[bytes]') -> None:
+        """Reap proc (killing it if still alive) and release everything."""
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        finally:
+            client, loop = self._client, self._loop
+            self._proc = self._client = self._loop = None
+            self._stopped = True
+            self._exitcode = proc.returncode
+            if loop is not None:
+                self._teardown_link(client, loop)
+            self._output = self._read_log()
+            self._remove_tmpdir()
+            with self._event_cond:
+                self._event_cond.notify_all()
         LOG.debug('%s: pid %s exited with %s', self.name, self._pid,
                   self._exitcode)
+
+    def _teardown_link(self, client: Optional[_QMPClient],
+                       loop: _LoopThread) -> None:
+        """Close the QMP client and its loop; the process is reaped."""
+        if client is not None:
+            try:
+                loop.call(self._disconnect(client))
+            except Exception:  # pylint: disable=broad-except
+                LOG.debug('%s: QMP disconnect', self.name, exc_info=True)
+        loop.close()
+
+    async def _disconnect(self, client: _QMPClient) -> None:
+        # The peer has exited, so this returns promptly; disconnect()
+        # re-raises how the stream ended (e.g. EOFError, or
+        # ConnectionResetError after a crash), which is not an error.
+        try:
+            await asyncio.wait_for(client.disconnect(), _TEARDOWN_TIMEOUT)
+        except Exception:  # pylint: disable=broad-except
+            LOG.debug('%s: QMP link closed uncleanly after exit', self.name,
+                      exc_info=True)
+
+    def _read_log(self) -> Optional[str]:
+        if self._log_path is None:
+            return None
+        try:
+            with open(self._log_path, 'rb') as log_file:
+                return log_file.read().decode(errors='replace')
+        except OSError:
+            return None
 
     def _remove_tmpdir(self) -> None:
         if self._tmpdir is not None:
             shutil.rmtree(self._tmpdir, ignore_errors=True)
             self._tmpdir = None
-
-    def _reap_exited(self, vm: QEMUMachine) -> None:
-        # The process has exited, so no quit is sent.  Closing the QMP
-        # link may still fail (e.g. ConnectionResetError after a crash);
-        # QEMUMachine reports that as AbnormalShutdown, but the process
-        # is already gone and its cleanup has run, so it is not an error.
-        try:
-            vm.wait(timeout=self._shutdown_timeout)
-        except AbnormalShutdown:
-            LOG.debug('%s: QMP link closed uncleanly after exit', self.name,
-                      exc_info=True)
+            self._log_path = None
 
     # Control link
 
@@ -451,28 +660,35 @@ class MachineProcess:
         (after reaping) if the process has exited, and `MachineError`
         if the QMP link failed or timed out while the process is alive.
         """
-        vm = self._vm
-        if vm is None:
+        proc, client, loop = self._proc, self._client, self._loop
+        if proc is None or client is None or loop is None:
             raise MachineError(f'{self.name}: not running')
         try:
-            response = vm.qmp(cmd, args_dict=arguments or {})
-        except asyncio.TimeoutError as exc:
+            return loop.call(self._execute(client, cmd, arguments))
+        except _Timeout as exc:
             # No answer, but the link is up: do not add a grace period.
-            if vm.exitcode() is not None:
+            if proc.poll() is not None:
                 self._raise_exited(exc)
             raise MachineError(
                 f'{self.name}: no QMP response to {cmd} within'
                 f' {self._command_timeout} s') from exc
-        except (QMPError, QEMUMachineError, EOFError, OSError) as exc:
+        except ExecuteError as exc:
+            raise CommandError(cmd, dict(exc.received['error'])) from exc
+        except (_LoopClosed, QMPError, EOFError, OSError) as exc:
             # The link broke: the process is most likely exiting.
-            if self._wait_exit(vm):
+            if self._wait_exit(proc):
                 self._raise_exited(exc)
             raise MachineError(
                 f'{self.name}: QMP {cmd} failed: {type(exc).__name__}: {exc}'
             ) from exc
-        if 'error' in response:
-            raise CommandError(cmd, response['error'])
-        return response['return']
+
+    async def _execute(self, client: _QMPClient, cmd: str,
+                       arguments: Optional[Dict[str, Any]]) -> Any:
+        try:
+            return await asyncio.wait_for(client.execute(cmd, arguments),
+                                          self._command_timeout)
+        except asyncio.TimeoutError as exc:
+            raise _Timeout() from exc
 
     def hmp(self, command_line: str) -> str:
         """Run one HMP command through QMP and return its output."""
@@ -486,10 +702,70 @@ class MachineProcess:
             f'{self.name}: process exited with {self._exitcode}',
             self._exitcode, self._output) from exc
 
-    def _wait_exit(self, vm: QEMUMachine) -> bool:
+    def _wait_exit(self, proc: 'subprocess.Popen[bytes]') -> bool:
         deadline = time.monotonic() + self._exit_grace
-        while vm.exitcode() is None:
+        while proc.poll() is None:
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.02)
         return True
+
+    # QMP events
+
+    def _on_event(self, msg: Mapping[str, Any]) -> None:
+        # On the machine's event loop thread, for every QMP event.
+        event = dict(msg)
+        with self._event_cond:
+            if len(self._events) == self._events.maxlen:
+                self._events_dropped += 1
+            self._events.append(event)
+            self._event_cond.notify_all()
+
+    @property
+    def events_dropped(self) -> int:
+        """How many QMP events were dropped because the buffer was full."""
+        with self._event_cond:
+            return self._events_dropped
+
+    def drain_events(self) -> List[Dict[str, Any]]:
+        """
+        Remove and return every buffered QMP event, oldest first.
+
+        Does not block.  Each event is the QMP message as a dict
+        (``event``, ``data``, ``timestamp``).
+        """
+        with self._event_cond:
+            events = list(self._events)
+            self._events.clear()
+        return events
+
+    def wait_event(self, name: Optional[str] = None,
+                   timeout: Optional[float] = None
+                   ) -> Optional[Dict[str, Any]]:
+        """
+        Remove and return the oldest buffered event called ``name`` (any
+        event if None), waiting up to ``timeout`` seconds (forever if
+        None) for one to arrive.  Other events stay buffered.
+
+        Returns None on timeout, and at once (even with ``timeout=None``)
+        whenever no such event is buffered and the machine is not
+        running in the `start`/`stop` sense: never started, still inside
+        `start`, failed to start, or stopped/killed.  A process that died
+        without being stopped is still "running" here until a command or
+        `stop` reaps it, so give a timeout if that can happen.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._event_cond:
+            while True:
+                for event in self._events:
+                    if name is None or event.get('event') == name:
+                        self._events.remove(event)
+                        return event
+                if self._proc is None:
+                    return None
+                left = None
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return None
+                self._event_cond.wait(left)

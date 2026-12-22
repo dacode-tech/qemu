@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Subprocess isolation and QMP control of two machines (pyqemu U34).
+# Subprocess isolation and QMP control of two machines (pyqemu U34,
+# async QMP client U101).
 #
 # Starts two stock qemu-system-arm machines through pyqemu.MachineProcess,
 # each in its own process with its own QMP socket, exchanges commands
@@ -9,11 +10,13 @@
 # a launch that never greets, a machine that dies, hangs or exits while
 # being stopped, a coordinator that dies without stopping its machine,
 # a worker-thread start and a coordinator that has loaded the extension.
-# Every case checks that no process and no temporary directory is left
+# The U101 cases cover QMP event delivery, use from inside a running
+# asyncio loop and commands from several threads.  Every case checks
+# that no process, no QMP loop thread and no temporary directory is left
 # behind.
 #
 # The coordinator is pure Python: it imports pyqemu from the source tree
-# and qemu.machine/qemu.qmp, never the qemu._qemu_<target> extension.
+# and the async qemu.qmp client, never the qemu._qemu_<target> extension.
 #
 # Usage: test_subprocess.py --binary <qemu-system-arm> [unittest args]
 #    or: PYQEMU_TEST_BINARY=<qemu-system-arm> python3 -m pytest <this file>
@@ -22,6 +25,7 @@
 # qemu.qmp is missing or the host is not POSIX.
 
 import argparse
+import asyncio
 import itertools
 import os
 import shutil
@@ -46,7 +50,9 @@ sys.path[:0] = SYS_PATH
 try:
     from pyqemu import (CommandError, ExtensionLoadedError, LaunchError,
                         MachineError, MachineExited, MachineProcess)
-    from pyqemu.process import EXIT_WITH_PARENT, _QMPMachine
+    from pyqemu import process
+    from pyqemu.process import (EXIT_WITH_PARENT, _LoopClosed, _LoopThread,
+                                _QMPClient)
     IMPORT_ERROR = None
 except ImportError as exc:  # qemu.qmp is not installed
     IMPORT_ERROR = exc
@@ -134,6 +140,9 @@ class MachineProcessTest(unittest.TestCase):
                 pass
         shutil.rmtree(self.scratch)
         self.assertEqual(children(), [], 'processes left behind')
+        self.assertEqual([t.name for t in threading.enumerate()
+                          if t.name.startswith('pyqemu-qmp-')], [],
+                         'QMP loop threads left behind')
         self.assertEqual(os.listdir(TMPDIR), [], 'temporary files left')
         self.assertEqual([m for m in sys.modules
                           if m.startswith('qemu._qemu_')], [])
@@ -200,6 +209,7 @@ class MachineProcessTest(unittest.TestCase):
         self.assertEqual(cm.exception.exitcode, 1)
         self.assertIn('no-such-machine', cm.exception.output)
         self.assertFalse(m.running)
+        self.assertIsNone(m.pid)
         self.assertEqual(m.stop(), 1)
         with self.assertRaises(MachineError):
             m.start()
@@ -243,30 +253,52 @@ class MachineProcessTest(unittest.TestCase):
         self.assertEqual(cm.exception.exitcode, -signal.SIGKILL)
         self.assertLess(elapsed, 2 + 4)
         self.assertFalse(m.running)
+        self.assertIsNone(m.pid)
 
     def test_launch_cleanup_kills(self):
-        # The launch fails after QEMU is up; launch()'s own cleanup does
-        # not send quit, so it has to kill the process and raises
-        # AbnormalShutdown, which start() must turn into LaunchError.
-        real = _QMPMachine._post_launch
+        # The launch fails after QEMU is up and has greeted; the launch
+        # cleanup does not send quit, so it has to kill the live process
+        # after the exit grace, and start() raises LaunchError.
+        real = _QMPClient.connect
 
-        def failing_post_launch(vm):
-            real(vm)
+        async def failing_connect(client, *args, **kwargs):
+            await real(client, *args, **kwargs)
             raise OSError('injected post-launch failure')
 
         m = self.machine(MACHINE, 'u34-cleanup')
-        with mock.patch.object(_QMPMachine, '_post_launch',
-                               failing_post_launch):
+        with mock.patch.object(_QMPClient, 'connect', failing_connect):
             with self.assertRaises(LaunchError) as cm:
                 m.start()
         log(f'launch cleanup: {cm.exception}, '
             f'exitcode={cm.exception.exitcode}, '
             f'cause={type(cm.exception.__cause__).__name__}')
-        self.assertEqual(type(cm.exception.__cause__).__name__,
-                         'AbnormalShutdown')
+        self.assertIsInstance(cm.exception.__cause__, OSError)
+        self.assertIn('injected post-launch failure',
+                      str(cm.exception.__cause__))
+        self.assertIn('cleanup had to kill the process', str(cm.exception))
         self.assertEqual(cm.exception.exitcode, -signal.SIGKILL)
+        self.assertFalse(m.running)
+        self.assertIsNone(m.pid)
         with self.assertRaises(MachineError):
             m.start()
+
+    def test_launch_loop_failure(self):
+        # A failure between the fork and the QMP connect (here: the QMP
+        # loop thread cannot be created) still reaps the child, closes
+        # the socket and removes the temporary directory.
+        def broken_loop(*_args, **_kwargs):
+            raise RuntimeError('injected loop failure')
+
+        m = self.machine(MACHINE, 'u101-noloop')
+        with mock.patch.object(process, '_LoopThread', broken_loop):
+            with self.assertRaises(LaunchError) as cm:
+                m.start()
+        log(f'loop failure: {cm.exception}, '
+            f'exitcode={cm.exception.exitcode}')
+        self.assertIsInstance(cm.exception.__cause__, RuntimeError)
+        self.assertEqual(cm.exception.exitcode, -signal.SIGKILL)
+        self.assertIsNone(m.pid)
+        self.assertFalse(m.running)
 
     def test_machine_killed(self):
         m = self.machine(MACHINE, 'u34-killed')
@@ -319,12 +351,12 @@ class MachineProcessTest(unittest.TestCase):
         # quit is answered: stop() must return the exit status.
         m = self.machine(MACHINE, 'u34-race')
         m.start()
-        m.hmp('quit')  # QEMUMachine does not know about an HMP quit
+        m.hmp('quit')  # the coordinator does not know about an HMP quit
         os.waitid(os.P_PID, m.pid, os.WEXITED | os.WNOWAIT)
-        vm = m._vm  # pylint: disable=protected-access
-        real = vm.exitcode
+        proc = m._proc  # pylint: disable=protected-access
+        real = proc.poll
         calls = itertools.count()
-        with mock.patch.object(vm, 'exitcode',
+        with mock.patch.object(proc, 'poll',
                                lambda: None if next(calls) == 0 else real()):
             self.assertEqual(m.stop(), 0)
         self.assertFalse(alive(m.pid))
@@ -428,6 +460,147 @@ class MachineProcessTest(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertTrue(entries[0].startswith('pyqemu-.._evil_name_x-'))
         self.assertEqual(m.stop(), 0)
+
+    def test_qmp_events(self):
+        # U101: events are taken off the QMP stream as they arrive, kept
+        # in a bounded buffer, and handed out by wait_event/drain_events.
+        m = self.machine(MACHINE, 'u101-events', max_events=4)
+        m.start()
+        self.assertEqual(m.command('stop'), {})
+        event = m.wait_event('STOP', timeout=5)
+        log(f'event: {event}')
+        self.assertEqual(event['event'], 'STOP')
+        self.assertIn('timestamp', event)
+        self.assertEqual(m.command('cont'), {})
+        self.assertEqual(m.wait_event('RESUME', timeout=5)['event'], 'RESUME')
+        self.assertEqual(m.drain_events(), [])
+        self.assertIsNone(m.wait_event('STOP', timeout=0))
+
+        # An event precedes the reply of the command that caused it on
+        # the stream, so it is buffered once the command returns.
+        for _ in range(3):
+            m.command('stop')
+            m.command('cont')
+        names = [e['event'] for e in m.drain_events()]
+        log(f'bounded buffer: {names}, dropped={m.events_dropped}')
+        self.assertEqual(names, ['STOP', 'RESUME', 'STOP', 'RESUME'])
+        self.assertEqual(m.events_dropped, 2)
+        # Nothing piles up in the library's default listener: the
+        # override of the private _event_dispatch hook bypasses it.
+        listener = m._client.events  # pylint: disable=protected-access
+        self.assertEqual(listener.history, ())
+        self.assertTrue(listener.empty())
+
+        # wait_event takes the named event and leaves the others.
+        m.command('stop')
+        m.command('system_reset')
+        reset = m.wait_event('RESET', timeout=5)
+        self.assertEqual(reset['data']['guest'], False)
+        self.assertEqual([e['event'] for e in m.drain_events()], ['STOP'])
+
+        self.assertEqual(m.stop(), 0)
+        # Events stay readable after the process is reaped; a stopped
+        # machine does not block a waiter.
+        shutdown = m.wait_event('SHUTDOWN', timeout=5)
+        log(f'after stop: {shutdown}')
+        self.assertEqual(shutdown['data']['reason'], 'host-qmp-quit')
+        self.assertIsNone(m.wait_event('NO_SUCH_EVENT'))
+        never = self.machine(MACHINE, 'u101-never')
+        self.assertIsNone(never.wait_event('STOP'))  # does not block
+
+    def test_inside_asyncio_loop(self):
+        # U101: the coordinator's own event loop is running; the machine
+        # uses its private one, so neither the sync calls nor the calls
+        # moved off the loop with to_thread collide with it.
+        async def main():
+            m = self.machine(MACHINE + ['-name', 'u101-asyncio'],
+                             'u101-asyncio')
+            m.start()
+            self.assertEqual(m.command('query-name'),
+                             {'name': 'u101-asyncio'})
+            status, hmp = await asyncio.gather(
+                asyncio.to_thread(m.command, 'query-status'),
+                asyncio.to_thread(m.hmp, 'info status'))
+            self.assertEqual(status['status'], 'running')
+            self.assertEqual(hmp, 'VM status: running\r\n')
+            m.command('stop')
+            event = await asyncio.to_thread(m.wait_event, 'STOP', 5)
+            self.assertEqual(event['event'], 'STOP')
+            return await asyncio.to_thread(m.stop)
+
+        self.assertEqual(asyncio.run(main()), 0)
+
+    def test_loop_close_releases_callers(self):
+        # U101: closing a machine's QMP loop is bounded and releases a
+        # caller even when its task ignores cancellation.  close() gives
+        # up on the deliberately stubborn task by design, so under -X dev
+        # asyncio logs "Task was destroyed but it is pending!" for it
+        # (and for close()'s own cancel task) when it is collected: an
+        # expected message, not a leak.
+        async def stubborn():
+            while True:
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    continue
+
+        loop = _LoopThread('u101-close')
+        outcome = {}
+
+        def caller():
+            try:
+                loop.call(stubborn())
+            except Exception as exc:  # pylint: disable=broad-except
+                outcome['exc'] = exc
+
+        thread = threading.Thread(target=caller)
+        thread.start()
+        time.sleep(0.1)
+        start = time.monotonic()
+        with mock.patch.object(process, '_TEARDOWN_TIMEOUT', 0.2):
+            loop.close()
+            loop.close()  # idempotent
+        elapsed = time.monotonic() - start
+        thread.join(5)
+        log(f'loop close: {elapsed:.2f} s, {outcome!r}')
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome.get('exc'), _LoopClosed)
+        self.assertLess(elapsed, 3)
+        with self.assertRaises(_LoopClosed):
+            loop.call(asyncio.sleep(0))
+
+    def test_commands_from_threads(self):
+        # U101: a machine started on the main thread (exit_with_parent
+        # on) is driven concurrently from worker threads and stopped
+        # from one of them.
+        m = self.machine(MACHINE + ['-name', 'u101-threads'], 'u101-threads')
+        m.start()
+        results, errors, outcome = [], [], {}
+
+        def worker():
+            try:
+                for _ in range(25):
+                    results.append(m.command('query-name'))
+            except Exception as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        log(f'threads: {len(results)} answers, errors={errors!r}')
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [{'name': 'u101-threads'}] * 100)
+
+        def stopper():
+            outcome['exit'] = m.stop()
+
+        thread = threading.Thread(target=stopper)
+        thread.start()
+        thread.join()
+        self.assertEqual(outcome, {'exit': 0})
+        self.assertFalse(alive(m.pid))
 
 
 def main():

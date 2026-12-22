@@ -466,8 +466,8 @@ U47 tree where the code is unchanged; U47's changes are section 13):
   child builds the QEMU args in `_child_main` (`pyqemu/board.py:2562-2634`;
   since U47 also the link and the hook).
   `MachineProcess` takes arbitrary QEMU arguments
-  (`pyqemu/process.py:235-250`) and exposes QMP `command`
-  (`pyqemu/process.py:445`). `SpawnedMachine.endpoint` is today QMP,
+  (`pyqemu/process.py:313-330`) and exposes QMP `command`
+  (`pyqemu/process.py:654`). `SpawnedMachine.endpoint` is today QMP,
   with the note that D6 adds the link (`pyqemu/board.py:2290-2292`).
 - **O** The link coordinator is already per-instance (no module-global
   state, `pyqemu/link/coordinator.py:108-109`), has a clock callable

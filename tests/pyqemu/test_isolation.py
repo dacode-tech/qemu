@@ -27,7 +27,7 @@
 # children's VmRSS/VmHWM.  There is no threshold on them.
 #
 # The coordinator is pure Python: it imports pyqemu from the source tree
-# and qemu.machine/qemu.qmp, never the qemu._qemu_<target> extension.
+# and the async qemu.qmp client, never the qemu._qemu_<target> extension.
 #
 # Usage: test_isolation.py --binary <qemu-system-arm> [unittest args]
 #    or: PYQEMU_TEST_BINARY=<qemu-system-arm> python3 -m pytest <this file>
