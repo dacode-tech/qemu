@@ -3153,6 +3153,12 @@ DEF("netdev", HAS_ARG, QEMU_OPTION_netdev,
     "                use 'ifname=name' to select a physical network interface to be bridged,\n"
     "                isolate this interface from others with 'isolated'\n"
 #endif
+#ifdef CONFIG_PYQEMU_LINK
+    "-netdev x-pyqemu-link,id=str,chardev=dev,peer-id=name,auth=none|tls|token\n"
+    "         [,port=name][,token-secret=secretid][,heartbeat-ms=n]\n"
+    "                configure a pyqemu link Ethernet port (experimental),\n"
+    "                carried by the chardev 'dev'\n"
+#endif
     "-netdev hubport,id=str,hubid=n[,netdev=nd]\n"
     "                configure a hub port on the hub with ID 'n'\n", QEMU_ARCH_ALL)
 DEF("nic", HAS_ARG, QEMU_OPTION_nic,
@@ -4055,6 +4061,23 @@ SRST
     the virtio specifications with a vendor specific control path.
     vDPA devices can be both physically located on the hardware or
     emulated by software.
+
+``-netdev x-pyqemu-link,id=id,chardev=dev,peer-id=name,auth=none|tls|token[,port=name][,token-secret=secretid][,heartbeat-ms=n]``
+    Experimental, only in builds configured with
+    ``--enable-pyqemu-link``. Connect to a pyqemu link coordinator over
+    the chardev ``dev`` as the peer ``name``, exporting one Ethernet
+    port ``port`` (default ``eth``). Each frame is carried as one
+    stream event stamped with the virtual clock. The backend is an
+    advisory-time peer: it never takes part in a clock-synchronized
+    (lockstep) run.
+
+    The transport, TLS and authorization are the chardev's (for example
+    a ``socket`` chardev with ``tls-creds`` and ``tls-authz``).
+    ``auth=none`` is for private transports only, ``auth=tls`` presents
+    the chardev's client certificate, and ``auth=token`` the secret
+    object ``secretid``. The session ends after three ``heartbeat-ms``
+    intervals (default 1000, 0 disables the heartbeat) without a frame;
+    a reconnecting socket chardev starts a new session.
 
 ``-netdev hubport,id=id,hubid=hubid[,netdev=nd]``
     Create a hub port on the emulated hub with ID hubid.

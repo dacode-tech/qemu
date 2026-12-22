@@ -441,6 +441,21 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # The E3 eth endpoint (U329; D49, D51-D56): the x-pyqemu-link netdev
+  # of a stock qemu-system-arm (no guest: a hub joins it to a stream
+  # netdev served by the test) with the coordinator, a stub peer, an
+  # Ethernet segment, token auth and a raw protobuf peer for the wire
+  # rules.  Only with --enable-pyqemu-link; same prerequisites and skip
+  # as pyqemu-link.
+  if get_option('pyqemu_link') and 'qemu-system-arm' in emulators
+    test('pyqemu-link-netdev-arm', python,
+         args: [files('test_link_netdev.py'),
+                '--binary', emulators['qemu-system-arm'].full_path(),
+                '--gendir', meson.project_build_root()],
+         depends: [pyqemu_link_schema, emulators['qemu-system-arm']],
+         suite: 'pyqemu',
+         timeout: 120)
+  endif
 endif
 
 # The machine IR value types and error taxonomy (U262, U21): pyqemu.ir

@@ -49,6 +49,8 @@ meson_options_help() {
   printf "%s\n" '                           jemalloc/system/tcmalloc)'
   printf "%s\n" '  --enable-module-upgrades try to load modules from alternate paths for'
   printf "%s\n" '                           upgrades'
+  printf "%s\n" '  --enable-pyqemu-link     x-pyqemu-link netdev backend (pyqemu link eth'
+  printf "%s\n" '                           port)'
   printf "%s\n" '  --enable-rng-none        dummy RNG, avoid using /dev/(u)random and'
   printf "%s\n" '                           getrandom()'
   printf "%s\n" '  --enable-safe-stack      SafeStack Stack Smash Protection (requires'
@@ -464,6 +466,8 @@ _meson_option_parse() {
     --disable-pxdgen) printf "%s" -Dpxdgen=disabled ;;
     --pxdgen-libclang=*) quote_sh "-Dpxdgen_libclang=$2" ;;
     --pxdgen-program=*) quote_sh "-Dpxdgen_program=$2" ;;
+    --enable-pyqemu-link) printf "%s" -Dpyqemu_link=true ;;
+    --disable-pyqemu-link) printf "%s" -Dpyqemu_link=false ;;
     --enable-python-bindings) printf "%s" -Dpython_bindings=enabled ;;
     --disable-python-bindings) printf "%s" -Dpython_bindings=disabled ;;
     --enable-qatzip) printf "%s" -Dqatzip=enabled ;;

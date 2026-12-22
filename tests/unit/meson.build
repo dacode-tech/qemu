@@ -64,6 +64,15 @@ if have_system or have_tools
   endif
 endif
 
+# The generated codec of the x-pyqemu-link netdev (D52): golden frames
+# of the Python protobuf runtime and malformed input.
+if get_option('pyqemu_link')
+  tests += {
+    'test-pyqemu-link-codec': ['../../net/pyqemu-link-pb.c',
+                               pyqemu_link_codec],
+  }
+endif
+
 if have_block
   tests += {
     'test-coroutine': [testblock],

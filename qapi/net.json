@@ -718,6 +718,68 @@
     '*queues':        'int' } }
 
 ##
+# @NetdevXPyqemuLinkAuth:
+#
+# Authentication scheme an x-pyqemu-link backend presents to the link
+# coordinator.
+#
+# @none: no credential; a coordinator accepts it only on a private
+#     transport (a socket pair, an owner-only Unix socket).
+#
+# @tls: the verified client certificate of a TLS chardev, whose
+#     subject common name must equal the peer id.
+#
+# @token: a coordinator-issued secret, see @token-secret of
+#     NetdevXPyqemuLinkOptions.
+#
+# Since: 11.2
+##
+{ 'enum': 'NetdevXPyqemuLinkAuth',
+  'data': [ 'none', 'tls', 'token' ],
+  'if': 'CONFIG_PYQEMU_LINK' }
+
+##
+# @NetdevXPyqemuLinkOptions:
+#
+# x-pyqemu-link network backend: one Ethernet port of a pyqemu link
+# session.  The backend is an advisory-time peer of the link
+# coordinator: it carries each Ethernet frame as one STREAM_DATA event
+# stamped with the virtual clock, and never takes part in lockstep.
+#
+# @chardev: id of the character device that carries the link session
+#     (a socket or fd chardev; TLS and authorization are the
+#     chardev's)
+#
+# @peer-id: the peer id this backend presents to the coordinator
+#
+# @port: name of the Ethernet port the backend declares (default:
+#     eth)
+#
+# @auth: authentication scheme presented to the coordinator
+#
+# @token-secret: id of a secret object holding the token; required
+#     with auth=token and refused otherwise
+#
+# @heartbeat-ms: heartbeat interval in milliseconds; the session goes
+#     down after three intervals without a received frame.  0 disables
+#     the heartbeat.  (default: 1000)
+#
+# The backend is experimental: see the unstable feature of
+# @NetClientDriver member @x-pyqemu-link.
+#
+# Since: 11.2
+##
+{ 'struct': 'NetdevXPyqemuLinkOptions',
+  'data': {
+    'chardev':          'str',
+    'peer-id':          'str',
+    '*port':            'str',
+    'auth':             'NetdevXPyqemuLinkAuth',
+    '*token-secret':    'str',
+    '*heartbeat-ms':    'uint32' },
+  'if': 'CONFIG_PYQEMU_LINK' }
+
+##
 # @NetdevVhostVDPAOptions:
 #     Vhost-vdpa network backend
 #
@@ -936,6 +998,12 @@
 #
 # @passt: since 10.1
 #
+# @x-pyqemu-link: since 11.2
+#
+# Features:
+#
+# @unstable: Member @x-pyqemu-link is experimental.
+#
 # Since: 2.7
 ##
 { 'enum': 'NetClientDriver',
@@ -950,7 +1018,9 @@
             { 'name': 'af-xdp', 'if': 'CONFIG_AF_XDP' },
             { 'name': 'vmnet-host', 'if': 'CONFIG_VMNET' },
             { 'name': 'vmnet-shared', 'if': 'CONFIG_VMNET' },
-            { 'name': 'vmnet-bridged', 'if': 'CONFIG_VMNET' }] }
+            { 'name': 'vmnet-bridged', 'if': 'CONFIG_VMNET' },
+            { 'name': 'x-pyqemu-link', 'if': 'CONFIG_PYQEMU_LINK',
+              'features': [ 'unstable' ] } ] }
 
 ##
 # @Netdev:
@@ -991,7 +1061,9 @@
     'vmnet-shared': { 'type': 'NetdevVmnetSharedOptions',
                       'if': 'CONFIG_VMNET' },
     'vmnet-bridged': { 'type': 'NetdevVmnetBridgedOptions',
-                       'if': 'CONFIG_VMNET' } } }
+                       'if': 'CONFIG_VMNET' },
+    'x-pyqemu-link': { 'type': 'NetdevXPyqemuLinkOptions',
+                       'if': 'CONFIG_PYQEMU_LINK' } } }
 
 ##
 # @RxState:

@@ -2595,6 +2595,9 @@ endif
 config_host_data.set('CONFIG_COROUTINE_POOL', have_coroutine_pool)
 config_host_data.set('CONFIG_DEBUG_GRAPH_LOCK', get_option('debug_graph_lock'))
 config_host_data.set('CONFIG_DEBUG_MUTEX', get_option('debug_mutex'))
+# The x-pyqemu-link netdev (fork, D51/D56): default off; its C codec is
+# generated from pyqemu/link/link.proto by an in-tree script (D52).
+config_host_data.set('CONFIG_PYQEMU_LINK', get_option('pyqemu_link'))
 config_host_data.set('CONFIG_DEBUG_STACK_USAGE', get_option('debug_stack_usage'))
 config_host_data.set('CONFIG_DEBUG_TCG', get_option('debug_tcg'))
 config_host_data.set('CONFIG_DEBUG_REMAP', get_option('debug_remap'))
@@ -5412,6 +5415,7 @@ if host_os == 'darwin'
 endif
 summary_info += {'AF_XDP support':    libxdp}
 summary_info += {'passt support':     enable_passt}
+summary_info += {'x-pyqemu-link netdev': get_option('pyqemu_link')}
 summary_info += {'slirp support':     slirp}
 summary_info += {'vde support':       vde}
 summary_info += {'netmap support':    have_netmap}

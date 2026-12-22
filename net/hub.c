@@ -310,6 +310,9 @@ void net_hub_check_clients(void)
             case NET_CLIENT_DRIVER_VDE:
 #endif
             case NET_CLIENT_DRIVER_VHOST_USER:
+#ifdef CONFIG_PYQEMU_LINK
+            case NET_CLIENT_DRIVER_X_PYQEMU_LINK:
+#endif
                 has_host_dev = 1;
                 break;
             default:

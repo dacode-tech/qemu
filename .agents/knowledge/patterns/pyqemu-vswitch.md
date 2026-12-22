@@ -13,8 +13,9 @@ built by U326 (landed, `c8dd84f1c8`; section 10) and its spelling is
 exported as public API by U330 (D50; landed, `18912e00a8`); P1 and the
 D48 `stream_send` `vtime_ns` by U327 (landed, `1c13c3bdf7`; section
 11; P1 advisory only, D47 open item 2 still open). The uplink, V1/V2,
-pcap and the first `eth` endpoint (U329) are not built. The E3
-endpoint decisions are D51-D56 (section 12); U329 is not landed.
+pcap are not built. The first `eth` endpoint, E3 (D49, D51-D56,
+section 12), is implemented by U329 (branch `qemu/u329`, staged for
+integration; section 13).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -453,8 +454,8 @@ Evaluated adapters (context):
   tests and implementation, not as a separate prerequisite decision.
   None exists today (section 2.1). **D49 chooses E3** (below) for it:
   a fork C `netdev` backend speaking the D6 wire contract with
-  `vtime_ns` (new C; the G1-style binding), built by U329 (not
-  landed), within D21 and D44. **D51-D56 settle E3's surface**
+  `vtime_ns` (new C; the G1-style binding), built by U329 (section
+  13), within D21 and D44. **D51-D56 settle E3's surface**
   (section 12): the unstable QAPI arm `x-pyqemu-link`, a build-time
   generated C codec with no C protobuf runtime, `QEMU_CLOCK_VIRTUAL`
   stamps, a chardev transport, an advisory-only lockstep role and the
@@ -551,8 +552,8 @@ context:
 - **Item 6 (first endpoint choice):** resolved by **D49**: E3, a fork
   C `netdev` backend speaking the D6 wire contract with `vtime_ns`.
   **D51-D56** settle its QAPI surface, codec, clock, transport,
-  lockstep role and build gate (section 12). U329 builds it (not
-  landed; section 6).
+  lockstep role and build gate (section 12). U329 builds it
+  (section 13).
 
 The E3 design choices that were still open after D49 are settled by
 D51-D56 (section 12); they are not open items. Item 2 (P1 in
@@ -730,8 +731,7 @@ capture format decision); a mirror/monitor port (an input-only port
 gets floods only, not every frame); P1 and `stream_send` `vtime_ns`
 (D48, U327, section 11; P1's lockstep open item remains, section 9);
 V1/V2; the uplink; throughput and latency (`skipped`, not measured);
-the first `eth` endpoint (E3, D49, D51-D56; U329, not landed; section
-12). The public
+the first `eth` endpoint (E3, D49, D51-D56; U329, section 13). The public
 spelling (`add_segment`, `segment`, `EthSegment`, its options and
 `status()` keys, the `switch` module names) is exported per D50 by
 U330 (`EthSegment` from `pyqemu.link`; `ForwardingCore`/`Verdict`/
@@ -853,7 +853,7 @@ list).
 
 Store: `qemu:D51`-`qemu:D56`; the signed entries are in
 `.agents/decisions.md` D51-D56. These settle the E3 choices that were
-open after D49. **U329 is not landed**; the code has not been written.
+open after D49. U329 implements them (section 13).
 
 - **D51 — QAPI netdev surface:** public QAPI `Netdev` union arm
   `x-pyqemu-link` (unstable feature; `--enable-pyqemu-link` /
@@ -893,7 +893,85 @@ open after D49. **U329 is not landed**; the code has not been written.
 - The `SwitchPeer` spelling remains proposed and unexported; its
   export is follow-up `qemu:U333`.
 - U326 (stage 1, `c8dd84f1c8`), U327 (P1 and D48, `1c13c3bdf7`) and
-  U330 (D50 export, `18912e00a8`) are landed; U329 is not.
+  U330 (D50 export, `18912e00a8`) are landed; U329 is implemented
+  on `qemu/u329` (section 13).
+
+## 13. U329 implementation record (E3, D49 and D51-D56)
+
+U329 (2026-12-23, branch `qemu/u329` from `76d718f317`, staged, not
+yet integrated). D51-D56 are implemented; D47 open item 2 (P1 in
+clock-synchronized mode) stays open; `SwitchPeer` stays unexported
+(`qemu:U333`). No change to `link.proto` or `pyqemu/link/*.py`.
+
+- **Build gate (D56):** meson option `pyqemu_link` (boolean, default
+  false; configure `--enable-pyqemu-link`), `CONFIG_PYQEMU_LINK` in
+  `config-host.h`. Off: no backend, no generator run, the QAPI arm is
+  compiled out (`-netdev x-pyqemu-link` is an unknown type).
+- **QAPI (D51):** `NetClientDriver` member `x-pyqemu-link` (`'if':
+  'CONFIG_PYQEMU_LINK'`, feature `unstable`), `Netdev` arm
+  `NetdevXPyqemuLinkOptions` {`chardev`, `peer-id`, `auth`
+  (`NetdevXPyqemuLinkAuth`: none/tls/token), optional `port` (default
+  `eth`), `token-secret`, `heartbeat-ms` (uint32, default 1000, 0 =
+  off)}. QAPI does not accept the `unstable` feature on types, so it
+  is on the enum member only. A conditional enum member with features
+  exposed a QAPI generator bug (the `.features` table entry was not
+  under the member's `#if`): fixed in `scripts/qapi/types.py`.
+  Checks: `peer-id`/`port` 1-1024 bytes of UTF-8; `token-secret`
+  required with and only with `auth=token`, resolved with
+  `qcrypto_secret_lookup` (1-4096 bytes, zeroed on free).
+- **Codec (D52):** `scripts/pyqemu-link-codegen.py` parses the proto3
+  subset of `link.proto` (refusing anything outside it) and writes
+  `<build>/net/pyqemu-link-proto.{h,c}`; wire primitives in
+  `net/pyqemu-link-pb.{c,h}`. Deterministic, never checked in; no
+  protoc and no protobuf runtime in C. Decoding rules: see
+  `interconnect-protocol.md` U329 record (groups refused, the one
+  deliberate difference from protobuf).
+- **Netdev (`net/pyqemu-link.c`, D53-D55):** a chardev frontend (D54),
+  everything under the BQL on main-loop callbacks; per-instance state
+  only (no globals). `PEER_QEMU`, one inout `PORT_ETH`, caps
+  `port.stream` only. TX: guest frame -> STREAM_DATA stamped
+  `QEMU_CLOCK_VIRTUAL`, dropped and counted when the session is not up,
+  the port unbound, the frame empty or over `NET_BUFSIZE` (69632), or
+  the send buffer over 1 MiB. RX: STREAM_DATA applied at once with
+  `qemu_send_packet_async`, lateness timed there; dropped and counted
+  over `NET_BUFSIZE` or with 64 frames still queued in the net layer.
+  The link of the client follows the session (down until WELCOME).
+  Counters and state are in `info network`. A session this side ends
+  asks the chardev to disconnect from a bottom half: a socket chardev
+  closes (with `reconnect-ms`, a new session follows); an fd or pipe
+  chardev has no disconnect and stays open, its input discarded.
+  Netdev deletion sends BYE (best effort, non-blocking). A dropped RX
+  frame is never applied, so it counts in `events_dropped` only, not
+  in the lateness counters.
+- **Placement:** in clock-synchronized mode E3 is admitted, never
+  claimed, so its frames follow D47's non-participant rule; P2
+  `EthSegment` remains the lockstep placement.
+- **Security (D56):** a build with E3 is not TCG-only (the backend can
+  serve a KVM machine), so the security boundary of
+  `docs/system/security.rst` can apply to it; the gate is off by
+  default, every frame is bounded and decoded defensively, a malformed
+  frame closes the transport, `auth=none` is for private transports
+  (the coordinator enforces it) and TLS/authz are the chardev's. No
+  vulnerability is classified here.
+- **Tests:** `test-pyqemu-link-codec` (unit: golden frames produced
+  by the Python protobuf runtime, malformed and merge vectors);
+  `pyqemu-link-netdev-arm` (`tests/pyqemu/test_link_netdev.py`: a stock
+  `qemu-system-arm -M none`, hub-bridged to a `stream` netdev served
+  by the test; real coordinator plus stub peer, EthSegment, lockstep
+  admission, token auth/refusal, a raw protobuf peer for the wire
+  rules, TX/RX backpressure, heartbeat, handshake timeout, teardown).
+  Not covered: TLS chardev (`auth=tls`), a guest NIC, pyqemu children
+  (the backend is in `system_ss`, so a pyqemu build with the gate on
+  would carry it; not built or tested here).
+- **Debt:** E3 duplicates the PeerLink session rules in C (kept in
+  step by the conformance test, not by shared code); no trace events
+  (`net/trace-events` was outside the file set); a backend whose NIC
+  peer outlives `netdev_del` keeps its session until the NIC goes
+  (QEMU's usual backend lifetime) and keeps driving that NIC's link
+  state from later sessions, as passt and vhost-user do (untested);
+  the QAPI generator fix (`scripts/qapi/types.py`, conditional enum
+  members with features) is a separate commit before U329 and an
+  upstream candidate.
 
 ## Commands run
 

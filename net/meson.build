@@ -47,6 +47,22 @@ endif
 
 system_ss.add(when: [libxdp, libbpf], if_true: files('af-xdp.c'))
 
+# The x-pyqemu-link netdev (fork, D51/D56; default off).  Its D6 wire
+# codec is generated at build time from pyqemu/link/link.proto by an
+# in-tree script (D52): no protoc and no protobuf runtime in the C
+# build.  The generated files are build outputs, never checked in.
+pyqemu_link_codec = []
+if get_option('pyqemu_link')
+  pyqemu_link_codec = custom_target('pyqemu-link-proto',
+    input: meson.project_source_root() / 'pyqemu' / 'link' / 'link.proto',
+    output: ['pyqemu-link-proto.h', 'pyqemu-link-proto.c'],
+    depend_files: files('../scripts/pyqemu-link-codegen.py'),
+    command: [python, files('../scripts/pyqemu-link-codegen.py'),
+              '@INPUT@', '@OUTPUT0@', '@OUTPUT1@'])
+  system_ss.add(files('pyqemu-link.c', 'pyqemu-link-pb.c'),
+                pyqemu_link_codec)
+endif
+
 if have_vhost_net_user
   system_ss.add(when: 'CONFIG_VIRTIO_NET', if_true: files('vhost-user.c'))
 endif

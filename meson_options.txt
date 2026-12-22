@@ -67,6 +67,8 @@ option('pxdgen_program', type : 'string', value : '',
        description: 'path to pxdgen [found in PATH]')
 option('pxdgen_libclang', type : 'string', value : '',
        description: 'libclang directory for pxdgen')
+option('pyqemu_link', type : 'boolean', value : false,
+       description: 'x-pyqemu-link netdev backend (pyqemu link eth port)')
 option('guest_agent', type : 'feature', value : 'auto',
        description: 'Build QEMU Guest Agent')
 option('guest_agent_msi', type : 'feature', value : 'auto',
