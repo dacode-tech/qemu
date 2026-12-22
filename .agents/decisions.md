@@ -5,8 +5,8 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 41 dossiers are signed as of 2026-12-20, and
-D44 on 2026-12-21; the signed record follows.
+Open decisions: none. All 41 dossiers are signed as of 2026-12-20, D44 on
+2026-12-21, D46 and D47 on 2026-12-22; the signed record follows.
 
 ---
 
@@ -836,6 +836,44 @@ On sign-off: U317 implements the listener/async-iterator event object
 for `MachineProcess` and `SpawnedMachine`, with tests and updated notes
 `high-level-api.md` and `interconnect-protocol.md` section 9. U313
 closes on this record.
+
+## D47 — U78 user-space L2 vSwitch: build now in E8 (P2 + P1, V0, D-strict)
+Store: qemu:D47
+Signed: 2026-12-22, user (after the U78 evaluation note)
+Resolution: Option A: build the pyqemu user-space L2 vSwitch now in E8,
+over the D6 `eth` link ports (`STREAM_DATA`, one frame per message).
+Placement: both P2 (a medium inside the coordinator; the placement that
+works in lockstep) and P1 (a switch that is an ordinary link peer, so a
+foreign switch gets the same treatment), on a shared P3 forwarding core.
+VLAN scope for the first build: V0 (802.1Q tags pass through untouched;
+one learning table). Lockstep ordering: D-strict (the medium buffers a
+quantum's frames and forwards them at the barrier, ordered by
+`(vtime_ns, ingress port id)`). Performance mode forwards on receipt.
+MAC aging uses virtual time in clock-synchronized mode and host time in
+performance mode. Uplink: Linux is the primary target, using QEMU's own
+host networking (tap/bridge); slirp only when the user asks for it;
+vmnet on macOS. The uplink is off by default, at most one per segment,
+and there is no STP. The first `eth` model/endpoint comes with the
+vSwitch tests and implementation; it is not a separate prerequisite
+decision. The P1 originator-timestamp forwarding (a `vtime_ns`
+parameter on `PeerLink.stream_send`) is a public API change and is
+**not approved** by this record; it needs separate approval. No D6 wire
+change and no new external dependency.
+On sign-off: E8 builds the vSwitch in this order:
+- the P3 forwarding core (learning, unknown-unicast/broadcast/multicast
+  flooding, bounded table, the dual aging clock, per-port counters);
+- the P2 coordinator medium with D-strict ordering in lockstep;
+- the P1 switch peer (its timestamp forwarding waits for the API
+  approval above);
+- the V0 tag pass-through;
+- the QEMU-way uplink adapter (off by default, one per segment);
+- the first `eth` model/endpoint, together with the tests.
+Tests run over `eth` ports with stub peers (as `test_can_eth`) and then
+with the endpoint. Notes: update
+`.agents/knowledge/patterns/pyqemu-vswitch.md` (the evaluation and
+decision record), and `interconnect-protocol.md` and
+`pyqemu-adoption-plan.md` where the medium or the endpoint changes them.
+No new external dependency.
 
 Format for a signed decision:
 

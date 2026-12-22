@@ -64,6 +64,7 @@
 | [`qemu-esp-wifi-bt`](patterns/qemu-esp-wifi-bt.md) | Espressif Wi-Fi/Bluetooth and host bridging reference |
 | [`qemu-global-state`](patterns/qemu-global-state.md) | U31 mutable globals on the machine path, TI/PT split, isolation |
 | [`interconnect-protocol`](patterns/interconnect-protocol.md) | U36 D6 R2 link protocol: layers, frame and protobuf schema sketch, handshake, ports, time-sync mechanism, topology, failure, security |
+| [`pyqemu-vswitch`](patterns/pyqemu-vswitch.md) | U78 user-space L2 vSwitch evaluation: placement over E8 `eth` ports, learning/flooding/VLAN options, lockstep ordering, comparison with QEMU hubport/socket/stream/dgram and host bridges, macOS; signed D47: build now in E8 (P2 + P1, V0, D-strict, QEMU-way uplink) |
 | [`synchronization-design`](patterns/synchronization-design.md) | U45 D5 sync modes, quantization, CPU-frequency pacing, RTC semantics, failure/lifecycle, U49 measurement plan |
 | [`virtual-clock-hook`](patterns/virtual-clock-hook.md) | U222 design of the U216/U47 C virtual-clock hook: grant horizon, main-loop park, core guard, icount rules and the `-icount` validation finding, invocation options, U47 tests, open choices |
 | [`synchronization-measurements`](patterns/synchronization-measurements.md) | U49 synchronization accuracy/overhead measurements: environment, quantization/pacing sweep, RTC, invariants, default recommendation; raw data in `measurements/u49-raw.json` |

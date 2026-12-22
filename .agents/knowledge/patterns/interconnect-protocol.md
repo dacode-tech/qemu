@@ -1600,6 +1600,7 @@ not injected into the lockstep time messages or a spawned QEMU child.
 - [`high-level-api`](high-level-api.md) — `Machine.spawn`, `.qmp()`,
   `.peer_id`.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md) — esp-emu provenance.
+- [`pyqemu-vswitch`](pyqemu-vswitch.md) — U78 L2 switch medium over `eth` ports (evaluation, decision pending).
 - `pyqemu/process.py`, `tests/pyqemu/test_subprocess.py`,
   `tests/pyqemu/test_isolation.py` — the landed U34/U35 process model.
 - `docs/system/security.rst`, `qapi/char.json`, `chardev/char-socket.c`,
