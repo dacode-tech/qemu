@@ -308,6 +308,12 @@ here.
   the link pays it twice. In exchange the trust, routing and time
   decisions stay in one process. The direct route is added only if U37/
   U38 measurements show the relay is the bottleneck.
+- Multipoint Ethernet (U326, D47): besides point-to-point links the
+  composition may attach several peers' `eth` ports to a coordinator
+  `EthSegment` (a learning switch, `pyqemu-vswitch.md` section 10).
+  The wire is unchanged: each peer still binds one point-to-point
+  `eth` port (`PORT_ETH`, `port.stream`, one frame per STREAM_DATA),
+  and switching stays a composition concern, not a wire one.
 
 ## 8. QEMU-side endpoint and the 1Q track
 
@@ -1535,6 +1541,44 @@ deadlines and heartbeat loss (`test_link.py`, `test_link_net.py`),
 lockstep grant accounting (`test_lockstep.py`, needs QEMU). Faults are
 not injected into the lockstep time messages or a spawned QEMU child.
 
+## U326 record (Ethernet segment, D47 stage 1)
+
+U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
+(`pyqemu/link/switch.py`) and the coordinator medium `EthSegment`
+(`Coordinator.add_segment`); the full record is
+`pyqemu-vswitch.md` section 10. Effects on this contract:
+
+- No wire or schema change; `PeerLink` unchanged. A segment port is an
+  `eth` port bound at PORTS (any direction; an output-only port only
+  sends, an input-only one only receives); its STREAM_DATA goes to the
+  segment, which sends one copy per egress port.
+- Without a policy or in performance mode a copy keeps the originator's
+  `vtime_ns` (section 7's relay rule for events).
+- Section 10 backpressure applies per copy: a copy for a target over
+  `max_queue_bytes` (or not up) is dropped and counted (target
+  `backpressure`, segment port `dropped`/`dropped_flood`); never an
+  ERROR, the source stays up. In lockstep each port may hold only its
+  fair share of the segment buffer (`dropped_buffer` past it).
+- Lockstep (section 6; D47 clarification, user-confirmed 2026-12-22):
+  the segment holds a quantum's frames and forwards them at the
+  barrier, before the next round's GRANTs are queued, ordered by the
+  stamp on the master timeline (`vtime_ns` minus the participant's
+  base; the last barrier's master time for a peer that is not a
+  participant), then the segment attach index. This is the one place
+  where a relayed event's `vtime_ns` is not forwarded as is: a copy for
+  a claimed participant carries `receiver base + stamp`. Implementer
+  choices (U326, not user-confirmed): the stamp is clamped to the
+  granted quantum, and a copy for a peer that is not a participant
+  carries the master-timeline stamp. A frame stamped in quantum k is therefore
+  applied before GRANT k+1, at most one quantum late, whatever the
+  peers' bases (tested with equal bases and with a receiver base 88 µs
+  above the sender's; no run failure). `run_until` returns once the
+  last barrier's copies are sent; at a failed or closed run the held
+  frames, and any frame received after it, are dropped and counted
+  (`discarded`).
+- A segment port's MAC entries are flushed at DOWN, at a new session
+  of the peer (reconnect) and at a RESET notice (section 10).
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user
@@ -1548,6 +1592,11 @@ not injected into the lockstep time messages or a spawned QEMU child.
   The advisory CLOCK sender of performance mode is implemented by U46
   (`PeerLink._ping`: one CLOCK per heartbeat PING from every peer
   without a vclock; synchronization-design.md section 14).
+- U326: the vSwitch spelling (`Coordinator.add_segment(name,
+  **options)`, `Coordinator.segment`, `EthSegment.attach`/`.status()`/
+  `.mac_table()`, the `EthSegment` options and the counter names,
+  `pyqemu.link.switch.ForwardingCore`) is provisional (D47 open item
+  5) and not exported from `pyqemu.link`; no pcap writer yet.
 - U40: the `pyqemu.link.faults` spelling (`FaultTransport(inner,
   faults, pb=None, private=None)` with `.log`, `.acted`, `.faults`;
   `Fault(action, direction='tx', match=None, skip=0, count=1,
@@ -1600,7 +1649,8 @@ not injected into the lockstep time messages or a spawned QEMU child.
 - [`high-level-api`](high-level-api.md) — `Machine.spawn`, `.qmp()`,
   `.peer_id`.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md) — esp-emu provenance.
-- [`pyqemu-vswitch`](pyqemu-vswitch.md) — U78 L2 switch medium over `eth` ports (evaluation, decision pending).
+- [`pyqemu-vswitch`](pyqemu-vswitch.md) — U78 L2 switch medium over `eth`
+  ports (evaluation, D47 signed; U326 stage 1 built, section 10).
 - `pyqemu/process.py`, `tests/pyqemu/test_subprocess.py`,
   `tests/pyqemu/test_isolation.py` — the landed U34/U35 process model.
 - `docs/system/security.rst`, `qapi/char.json`, `chardev/char-socket.c`,

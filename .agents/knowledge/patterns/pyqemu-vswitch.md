@@ -6,7 +6,9 @@ D5, D6 (R2 amendment), D7, D9, D21, D46 · Decision signed: D47
 (`qemu:D47`, 2026-12-22, user) · Status: **evaluation note and the
 signed decision; build now in E8** (section 9; `.agents/decisions.md`
 D47). Sections 2-7 keep the evaluated alternatives as context; the
-chosen options are marked **D47**. No code exists yet.
+chosen options are marked **D47**. Stage 1 (P3 core + P2 coordinator
+medium, V0, D-strict) is built by U326 (section 10); P1, the uplink,
+V1/V2, pcap and the first `eth` endpoint (U329) are not.
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -203,8 +205,9 @@ no switch (section 3).
   bound above. It is applied at the receiver's barrier instant, which
   is up to one quantum after its stamp and is counted late per D46.
   That stays within the `quantum_ns + 2^shift` run-failure limit
-  (`synchronization-design.md:1102`). The implementation must confirm
-  this with a test; it has not been measured.
+  (`synchronization-design.md:1102`). U326 confirms it with a test,
+  also with unequal peer bases once copies are rebased onto the
+  receiver's timeline (section 10).
 - **I** A host-bridge uplink injects host-time traffic. Any run with
   an active uplink is non-repeatable, as with esp-emu host traffic
   (`pyqemu-adoption-plan.md:202-203` notes the same for esp-emu).
@@ -476,7 +479,9 @@ Evaluated adapters (context):
 
 ## 9. Decision (D47, signed 2026-12-22, user)
 
-Store: `qemu:D47`; record: `.agents/decisions.md` D47. The note had
+Store: `qemu:D47`; record: `.agents/decisions.md` D47 (with the
+2026-12-22 clarification of the ordering stamp and the receiver
+timeline, section 10). The note had
 recommended B; the user chose **A**. The option table is kept as
 context:
 
@@ -525,6 +530,172 @@ The work order is the D47 "On sign-off" entry in
 `.agents/decisions.md`. Store nodes for the build are the main
 session's to open.
 
+## 10. U326 implementation record (D47 stage 1)
+
+U326 (2026-12-22, branch `qemu/u326`, staged) builds the P3 core and
+the P2 coordinator medium. No wire or schema change (`link.proto`
+untouched), no `PeerLink` change, no new dependency, no C change.
+Nothing new is re-exported from `pyqemu.link`.
+
+**P3 core** (`pyqemu/link/switch.py`, `ForwardingCore`): pure Python,
+no transport, clock, thread or module-level mutable state; the owner
+passes the time of each call and serialises the calls.
+
+- `process(port, frame, now) -> Verdict(kind, egress)`; `kind` is
+  `unicast`, `flood`, `filtered` (destination learnt on the ingress
+  port), `invalid`, `down` or `rate`. Learning `src -> port` happens
+  before the destination lookup; a source seen on another port moves
+  (`moved`).
+- Invalid (dropped, `dropped_invalid`, never learnt): shorter than 14
+  bytes, longer than `max_frame` (default 69632 = QEMU's
+  `NET_BUFSIZE`), or a multicast/broadcast source. An all-zero source
+  is learnt (not treated as invalid). A frame of a port that is down by
+  the time it is processed (a D-strict frame whose sender went DOWN
+  before the barrier) is `dropped_down`.
+- V0: only the two MACs at fixed offsets and the length are read; an
+  802.1Q frame passes through byte for byte and all VLANs share one
+  table.
+- Bounds: `max_entries` (default 4096; a new MAC past it is not learnt,
+  `learn_full`, and its traffic floods; existing entries stay),
+  `rate_frames` per `rate_window_ns` per port on the caller's clock
+  (default 100000 per 1 s; `dropped_rate`).
+- Aging: `aging_ns` (default 300 s, the 802.1D default) on the caller's
+  clock. Every `process` call (valid frame or not) and `age(now)` sweep
+  the table first. The core's time is monotone (an earlier time is
+  taken as the latest seen), so the owner must bound the times it
+  passes: one far-future time would stop aging and pin every rate
+  window. The segment clamps its lockstep stamps (below).
+- `set_port(port, up, sink)` and `flush_port(port)`; a port that is
+  down or not a sink (an output-only `eth` port) is never an egress.
+- Per-port counters (`switch.PORT_COUNTERS`): `rx`, `rx_bytes`, `tx`,
+  `tx_bytes`, `unicast`, `flooded`, `filtered`, `dropped_invalid`,
+  `dropped_down`, `dropped_rate`, `dropped_buffer`, `dropped` (unicast
+  copies not delivered), `dropped_flood` (flood copies not delivered),
+  `learnt`, `moved`, `aged`, `flushed`; core-level `learn_full`.
+
+**P2 medium** (`pyqemu/link/coordinator.py`, `EthSegment`;
+`Coordinator.add_segment(name, **options)`, `Coordinator.segment(name)`,
+`EthSegment.attach(peer_id, port) -> index`, `.status()`,
+`.mac_table()`):
+
+- Attachment reuses the point-to-point `eth` stream port: a segment
+  port is bound at PORTS like a linked port (any direction of an `eth`
+  port; a non-`eth` port is not bound) and its STREAM_DATA is routed
+  to the segment instead of one partner (`_route`). A port joins one
+  link or one segment; attach before the peer attaches, as `connect`.
+- No policy or performance mode: forwarded on receipt on the source
+  session's reader thread; aging and rate on host `time.monotonic_ns`
+  (`host_clock=` injects another clock). A copy keeps the originator's
+  `vtime_ns`.
+- `clock_synchronized` (D-strict): frames are buffered and processed at
+  the barrier. `_TimeMaster.waiting` calls `Coordinator._barrier` when
+  every participant stands WAITING, and `run_until` calls it before the
+  grants it makes, so the copies are queued before any GRANT of the
+  next round (per-target FIFO). Learning and aging happen there, in
+  `(stamp, segment attach index, arrival)` order, so flood versus
+  unicast does not depend on reader-thread scheduling.
+- **Ordering stamp (D47 clarification, user-confirmed 2026-12-22):**
+  the stamp on the master timeline, `vtime_ns - base` of a claimed
+  participant (raw stamps of peers with different bases are not
+  comparable); a frame of a peer that is not a participant gets the
+  master time of the last barrier ("stamped on arrival at the
+  composition time", as section 2.5 says for uplink ingress). The
+  tie-break is the segment attach index, not the wire port id. Aging
+  uses the same timeline.
+- **Clamp (implementer choice, U326):** a participant's stamp is clamped to the granted quantum
+  `[last barrier, master time]` (`_TimeMaster.stamp`), so a broken or
+  hostile `vtime_ns` cannot reorder a frame past a barrier, stop aging
+  or pin the rate windows.
+- **Receiver timeline (D47 clarification, user-confirmed):** a copy
+  for a claimed participant is rebased to `its base + stamp`, so a
+  frame stamped in quantum k is at most one quantum late at any
+  participant, whatever the bases. *Implementer choice (U326, not
+  user-confirmed):* a copy for a peer that is not a participant (no
+  base, no timeline) carries the master-timeline stamp itself.
+- **Buffer bounds and fairness (implementer choice, U326):**
+  `max_buffer_frames` (65536) and
+  `max_buffer_bytes` (16 MiB) in total, and per port its fair share
+  (the totals divided by the number of segment ports; the byte share
+  is at least one `max_frame`). Past either, the frame is
+  `dropped_buffer` (segment and port counter) plus the source's
+  `stats['dropped']`; a flooding port loses only its own excess.
+- `run_until` returns only once the last barrier's flush has sent its
+  copies (`_TimeMaster.flushing`, decremented after `_barrier` without
+  `_TimeMaster._lock` held), so `status()`/`mac_table()` right after it
+  show the quantum.
+- At a failed or closed run (`_TimeMaster.fail`/`close`, also through
+  `Coordinator.close`) the held frames are dropped and counted
+  (`discarded`) and the buffer is emptied, which releases the source
+  sessions it referenced; a frame that reaches the segment after that
+  (a non-participant still attached, or one a reader hands over during
+  `Coordinator.close`) is dropped and counted the same way, never held. A lockstep coordinator that never reaches a
+  barrier keeps frames held up to the bounds until it fails or closes.
+- Backpressure per E8 section 10: each copy is checked against its
+  target's `max_queue_bytes`; over it, or a target not up, the copy is
+  dropped and counted (target `stats['backpressure']`, segment port
+  `dropped` or `dropped_flood`; a lost unicast also counts in the
+  source's `stats['dropped']`). No ERROR; the source stays up.
+- MAC flush: session DOWN, a new session binding the port (reconnect)
+  and a RESET notice; the up/down events run under `coord._lock` so a
+  new session's `up` cannot be overtaken by the old one's `down`.
+- Locks: `EthSegment._lock` nests inside `coord._lock` and is never
+  held across a send; `_flush_lock` keeps two barriers' deliveries
+  apart. No new mutable global.
+
+**Tests** (`tests/pyqemu/test_vswitch.py`, meson `pyqemu-vswitch`, 29
+cases: 4 core cases that always run, 7 segment cases without a policy,
+the same 7 plus a mode check in performance mode, and 10 lockstep cases
+with stub virtual-clock peers; the link cases skip like `pyqemu-link`):
+
+| Case | Observed |
+|---|---|
+| core learning/flooding/invalid/down/bounds/aging | as specified above |
+| learning, unicast vs flood | unknown unicast to both others, the reply to one port, counters (`rx`, `tx`, `tx_bytes`, `unicast`, `flooded`, `learnt`) exact |
+| V0 | VID 10, VID 20 and a priority tag pass byte for byte; one entry for a MAC seen on two VLANs |
+| invalid | multicast source and runt counted, source up |
+| host aging | injected host clock: unicast before 1 ms, flood after; `aged` 1 |
+| DOWN / reconnect / RESET | entries flushed each time; a down port gets no flood; reconnect brings the port up with an empty entry set |
+| backpressure | target queue over the limit: 2 flood copies and 1 unicast dropped and counted, the other port still served, no session DOWN |
+| D-strict order | bases 2000/50000, receiver 1000; a frame at offset 7500 arriving 0.2 s before one at offset 2500 is delivered second; a tie at offset 5000 goes to attach index 0 though it arrived second; copies rebased to 1000 + stamp |
+| one-quantum bound | 6 + 1 quanta of 10 µs, frames every quantum: each delivered while the receiver had k grants (before GRANT k+1); max lateness Q/2 and Q-1 ns (<= Q); no run failure |
+| higher-base receiver | sender base 2000, receiver 90000: copies at 90100 and 90000 + Q + 9000, max lateness Q-100, no run failure (without the rebase the run fails) |
+| stamp clamp | a stamp of 2^62: clamped to the master time Q; 2 frames/Q rate never trips for a 1-frame/Q port; the far-future MAC still ages |
+| fair share | 6 frames, 3 ports: a sends 5, b 1; b's and 2 of a's delivered, a's 3 `dropped_buffer` (a's `stats['dropped']` 3), b none |
+| held + non-participant | a frame of a non-participant sent while the run is held is buffered and sent before the next GRANT; in quantum 2 its stamp (Q) orders it before a participant's Q + 100 that arrived first; the non-participant receives a's copy at the stamp Q + 100 |
+| final-barrier status | with a flush slowed by 0.2 s, `status()` right after `run_until` shows `buffered` 0 and the copy sent |
+| discard on close / fail | a held frame: `Coordinator.close` or a participant DOWN (run failed) leaves `buffered` 0, `discarded` 1, the buffer empty; nothing delivered; a frame reaching the segment afterwards (handed to `_ingress` after the close; sent by the still-attached non-participant after the failure) is not held: `discarded` 2, `buffered` 0 |
+| virtual aging | aging 2 quanta: unicast in quantum 2, flood in quantum 6 (`aged` 1); the injected host clock is never read |
+
+Fail-before (each change undone in turn in the source, then restored;
+the restored file was compared against a saved copy): forwarding on
+receipt under lockstep fails `test_strict_order` and
+`test_virtual_aging`; sorting by arrival fails `test_strict_order`;
+no rebase fails `test_strict_order`, `test_higher_base_receiver`,
+`test_held_non_participant`, `test_stamp_clamp`; no clamp fails
+`test_stamp_clamp`; no fair share fails `test_fair_share`; no flush
+wait in `run_until` fails `test_final_barrier_status`; no discard fails
+both discard tests; holding frames that arrive after the run ended
+fails both discard tests.
+
+Commands (in the task worktree's `build-u326`, configured
+`--target-list=arm-softmmu --disable-docs`, `ninja pyvenv/pyqemu.group
+pyqemu-link-schema`): `./run meson test --no-rebuild --suite pyqemu
+pyqemu-vswitch pyqemu-link pyqemu-link-net pyqemu-link-bridge
+pyqemu-link-fault`; `test_lockstep.py --gendir .` and
+`test_performance.py --gendir .` stub cases (the spawned-machine cases
+skip: no `python_bindings` extension in this tree). Results and the
+stability count are in the delivery report.
+
+**Not done / follow-ups:** the pcap writer with virtual timestamps
+(deferred: it needs an output-file option on the provisional API and a
+capture format decision); a mirror/monitor port (an input-only port
+gets floods only, not every frame); P1 and its open items (section 9);
+V1/V2; the uplink; throughput and latency (`skipped`, not measured);
+the first `eth` endpoint (U329). The public spelling (`add_segment`,
+`segment`, `EthSegment`, its options and `status()` keys, the
+`switch` module names) is provisional (D47 open item 5) and goes to
+the user before it is exported.
+
 ## Commands run
 
 All in `/media/2TB/mouse/qemu/qemu-wt-u78` unless noted.
@@ -560,5 +731,5 @@ All in `/media/2TB/mouse/qemu/qemu-wt-u78` unless noted.
   interconnect primitives.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md): host bridge and trust
   boundary.
-- `.agents/decisions.md`: D1, D5, D6, D7, D9, D21, D46.
+- `.agents/decisions.md`: D1, D5, D6, D7, D9, D21, D46, D47.
 - `docs/system/security.rst`, `docs/system/devices/net.rst`, `net/`.

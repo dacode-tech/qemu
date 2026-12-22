@@ -416,6 +416,20 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # The vSwitch, D47 stage 1 (U326): the L2 forwarding core
+  # (pyqemu.link.switch) alone, then the coordinator's Ethernet segment
+  # with stub peers' eth ports: learning and flooding, 802.1Q
+  # pass-through, counters, backpressure drops, MAC flush at DOWN,
+  # reconnect and RESET, host-time aging (no policy, performance mode),
+  # and under lockstep the D-strict order at the barrier, the
+  # one-quantum bound and virtual-time aging.  The core cases always
+  # run; the link cases skip like pyqemu-link without the runtime.
+  test('pyqemu-vswitch', python,
+       args: [files('test_vswitch.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 60)
 endif
 
 # The machine IR value types and error taxonomy (U262, U21): pyqemu.ir

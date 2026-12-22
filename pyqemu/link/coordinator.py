@@ -16,7 +16,8 @@ Relay rules:
   a fresh ``corr_id`` of that session and the remaining deadline; its
   RSP or ERROR comes back with the original ``corr_id`` and port id.
 - An event (GPIO_LEVEL, IRQ, STREAM_DATA) is forwarded as is, with the
-  originator's ``vtime_ns``.
+  originator's ``vtime_ns`` (except a lockstep Ethernet segment's copy,
+  rebased onto the receiver's timeline; below).
 - A request the coordinator cannot route is answered by it: the port is
   not bound (``ERR_UNKNOWN_PORT``), the message type is not negotiated
   or does not fit the port (``ERR_UNSUPPORTED``), or the linked peer is
@@ -144,6 +145,52 @@ coordinator too: an undeclared one is reported under `time_status`
 ``others``; a coordinator without a policy counts them in the
 session's ``stats['clock']``.
 
+Ethernet segments (U326, D47 stage 1; pyqemu-vswitch.md, P2): besides
+point-to-point links, the composition may attach several peers' ``eth``
+ports to one `EthSegment` (`Coordinator.add_segment`), a learning
+switch medium inside the coordinator over the forwarding core of
+switch.py.  The wire does not change: each peer still sees one
+point-to-point ``eth`` port, whose partner happens to be the segment.
+
+- Without a policy or in performance mode a frame is forwarded on
+  receipt, on the source session's reader thread, and the MAC table
+  ages on host time.
+- With a ``clock_synchronized`` policy (D-strict; D47 and its
+  clarification) a frame is buffered and forwarded at the next barrier
+  (every participant WAITING), before any GRANT of the next round is
+  queued, in the order of ``(stamp, segment attach index, arrival)``.
+  The stamp is the frame's ``vtime_ns`` on the master timeline (minus
+  its claimed participant's base), clamped to the granted quantum
+  ``[last barrier, master time]``; a frame of a peer that is not a
+  participant gets the master time of the last barrier.  Learning
+  happens there, in that order, so flood and unicast decisions do not
+  depend on which reader thread ran first; the MAC table ages on that
+  virtual time.  A copy for a participant is rebased onto its
+  timeline (``its base + stamp``), one for a peer that is not a
+  participant carries the stamp itself.  A frame stamped in quantum k
+  thus reaches its targets at barrier k, before GRANT k+1, at most one
+  quantum late whatever the peers' bases (the bound of section 6).
+  `run_until` returns only once the barrier's frames are sent.  Each
+  port may hold its fair share of the buffer (``max_buffer_frames``
+  and ``max_buffer_bytes`` over the number of segment ports); past it,
+  or past the totals, a frame is dropped and counted
+  (``dropped_buffer``).  When the run fails or closes, what is held is
+  dropped and counted (``discarded``), and so is any frame received
+  after it: nothing is held once the run is over.
+- Without a policy or in performance mode nothing is rebased: a copy
+  keeps the originator's ``vtime_ns`` (section 7's relay rule).
+- Each copy is checked against its target's send queue like any relayed
+  event: over ``max_queue_bytes`` it is dropped and counted (the
+  target's ``stats['backpressure']`` and the segment port's ``dropped``
+  or ``dropped_flood``); an event never draws an ERROR.
+- A segment port's MAC entries are flushed when its peer's session goes
+  DOWN, when a new session of the peer binds it and on a RESET notice;
+  a held frame of a port that went down by the barrier is dropped and
+  counted (``dropped_down``).
+
+The segment spelling is provisional (D47 open item 5) and is not
+re-exported from `pyqemu.link`.
+
 The coordinator's state is per instance; nothing is module-global, so
 several coordinators can run in one process.
 """
@@ -161,7 +208,7 @@ import time
 from typing import (Any, Callable, Deque, Dict, List, NamedTuple, Optional,
                     Set, Tuple)
 
-from . import schema, wire
+from . import schema, switch, wire
 from .endpoint import (DEFAULT_DEADLINE_MS, DEFAULT_HEARTBEAT_MISSES,
                        DEFAULT_HEARTBEAT_MS, Endpoint, check_heartbeat,
                        monotonic_deadline)
@@ -347,6 +394,9 @@ class _TimeMaster:
         self.observed: Dict[str, _Observed] = {}
         self.spread_count = 0
         self.spread_over = False
+        # barriers whose segment flush is still running: run_until
+        # returns only once it is 0 (the last quantum's frames are out)
+        self.flushing = 0
 
     # -- composition ------------------------------------------------------
 
@@ -430,6 +480,36 @@ class _TimeMaster:
             if not self.lockstep or self.applied is None:
                 return 0
             return int(self.applied['quantum_ns'])
+
+    def stamp(self, sess: 'Session', vtime: int) -> int:
+        """
+        A D-strict segment's ordering stamp of an event ``sess`` sent
+        stamped ``vtime`` (D47 clarification): its offset from the
+        participant's base (the master timeline), clamped to the
+        granted quantum ``[last barrier, master time]`` so a stamp
+        outside it (a hostile or broken sender) cannot reorder past a
+        barrier or move the segment's aging clock ahead; the master
+        time of the last barrier for a peer that is not a claimed
+        participant (not on the timeline).
+        """
+        with self._lock:
+            low = self.barrier_ns()
+            part = self._part(sess)
+            if part is not None and part.base is not None:
+                return min(max(vtime - part.base, low), self.master_ns)
+            return low
+
+    def base(self, sess: 'Session') -> Optional[int]:
+        """The base (first WAITING) of ``sess`` if it is a claimed
+        participant, else None."""
+        with self._lock:
+            part = self._part(sess)
+            return None if part is None else part.base
+
+    def running(self) -> bool:
+        """The run neither failed nor closed."""
+        with self._lock:
+            return self.state not in ('failed', 'closed')
 
     # -- session events (reader threads) ----------------------------------
 
@@ -548,10 +628,27 @@ class _TimeMaster:
                         self.gate_timer.cancel()
             else:
                 fail = self._check(part, vtime, now)
+            # a barrier: every participant stands WAITING (before
+            # _round takes them out of it); the master time is its time
+            barrier = fail is None and self.gate_passed and \
+                all(p.waiting for p in self.peers.values())
+            barrier_ns = self.master_ns
+            if barrier:
+                self.flushing += 1
             grants = None if fail else self._round(now)
         if fail is not None:
             self.fail(fail)
             return
+        if barrier:
+            # D-strict segments forward this quantum's frames before
+            # any GRANT of the next round is queued (per-target FIFO);
+            # _lock is not held (a send can take a session DOWN)
+            try:
+                self.coord._barrier(barrier_ns)
+            finally:
+                with self._lock:
+                    self.flushing -= 1
+                    self._cond.notify_all()
         self._send_grants(grants)
 
     def _check(self, part: _Participant, vtime: int,
@@ -780,6 +877,7 @@ class _TimeMaster:
                         if p.session is not None]
             self._cond.notify_all()
         LOG.error('lockstep run failed: %s', reason)
+        self.coord._discard()
         for sess in sessions:
             if sess.is_down:
                 continue
@@ -804,6 +902,7 @@ class _TimeMaster:
                 self.gate_timer.cancel()
             timer = self.gate_timer
             self._cond.notify_all()
+        self.coord._discard()
         if timer is not None and timer is not threading.current_thread():
             timer.join(5)
 
@@ -825,7 +924,12 @@ class _TimeMaster:
             if self.failure is None and self.state != 'closed':
                 self._start_gate()
             self.limit = target_ns
+            barrier_ns = self.master_ns
             grants = self._round(time.monotonic())
+        if grants:
+            # frames buffered since the last barrier (a peer that is not
+            # a participant) go before the grants
+            self.coord._barrier(barrier_ns)
         self._send_grants(grants)
         with self._lock:
             while True:
@@ -834,7 +938,8 @@ class _TimeMaster:
                 if self.state == 'closed':
                     raise LinkError('the coordinator closed')
                 if self.gate_passed and self.master_ns == target_ns and \
-                   all(p.waiting for p in self.peers.values()):
+                   all(p.waiting for p in self.peers.values()) and \
+                   not self.flushing:
                     break
                 left = None if end is None else end - time.monotonic()
                 if left is not None and left <= 0:
@@ -1401,6 +1506,10 @@ class Coordinator:
         self.stats: Dict[str, int] = {}
         self._lock = threading.Lock()
         self._links: Dict[PortRef, PortRef] = {}
+        # Ethernet segments (U326) by name, and each attached port's
+        # segment and index there; guarded by _lock
+        self._segments: Dict[str, 'EthSegment'] = {}
+        self._segment_ports: Dict[PortRef, Tuple['EthSegment', int]] = {}
         self._peers: Dict[str, Session] = {}
         self._sessions: List[Session] = []
         self._tokens: Dict[bytes, Tuple[str, float]] = {}
@@ -1426,12 +1535,71 @@ class Coordinator:
             if peer_a == peer_b:
                 raise ValueError('a link joins two different peers')
             for ref in (a, b):
-                if ref in self._links:
+                if ref in self._links or ref in self._segment_ports:
                     raise ValueError(f'port {ref} is already linked')
                 if ref[0] in self._peers:
                     raise ValueError(f'peer {ref[0]} is already attached')
             self._links[a] = b
             self._links[b] = a
+
+    def add_segment(self, name: str, **options: Any) -> 'EthSegment':
+        """
+        A new Ethernet segment ``name`` (U326; provisional spelling, D47
+        open item 5): a learning switch medium that several peers'
+        ``eth`` ports attach to with `EthSegment.attach`.  ``options``
+        are those of `EthSegment`.
+        """
+        if not isinstance(name, str) or not name:
+            raise ValueError(f'segment name {name!r}')
+        segment = EthSegment(self, name, **options)
+        with self._lock:
+            if name in self._segments:
+                raise ValueError(f'segment {name} exists')
+            self._segments[name] = segment
+        return segment
+
+    def segment(self, name: str) -> Optional['EthSegment']:
+        """The segment ``name``, or None."""
+        with self._lock:
+            return self._segments.get(name)
+
+    def _attach_segment(self, segment: 'EthSegment', ref: PortRef) -> int:
+        """`EthSegment.attach`: register ``ref`` (_lock not held)."""
+        with self._lock:
+            if ref in self._links or ref in self._segment_ports:
+                raise ValueError(f'port {ref} is already linked')
+            if ref[0] in self._peers:
+                raise ValueError(f'peer {ref[0]} is already attached')
+            index = segment._add_port(ref)
+            self._segment_ports[ref] = (segment, index)
+            return index
+
+    def _barrier(self, barrier_ns: int) -> None:
+        """A lockstep barrier at master time ``barrier_ns``: the
+        D-strict segments forward their buffered frames (no lock
+        held; before the next round's GRANTs)."""
+        with self._lock:
+            segments = list(self._segments.values())
+        for segment in segments:
+            segment._flush(barrier_ns)
+
+    def _discard(self) -> None:
+        """The lockstep run failed or closed: the D-strict segments
+        drop and count what they hold (no lock held)."""
+        with self._lock:
+            segments = list(self._segments.values())
+        for segment in segments:
+            segment._discard()
+
+    def _segment_event(self, sess: Session, event: str) -> None:
+        """``sess`` bound (``up``), lost (``down``) or reset
+        (``reset``) its segment ports: flush their MAC entries.  Under
+        _lock, so a new session's ``up`` cannot be overtaken by the old
+        session's ``down`` (the segment's own lock nests inside)."""
+        for decl in sess.by_id.values():
+            found = self._segment_ports.get((sess.peer_id, decl.name))
+            if found is not None:
+                found[0]._port_event(found[1], event, decl.dir in _SINK)
 
     def declare(self, peer_id: str, cpu_hz: Optional[int] = None) -> None:
         """
@@ -1742,9 +1910,14 @@ class Coordinator:
                 continue
             other = self._links.get((sess.peer_id, decl.name))
             if other is None:
-                continue
-            peer = self._peers.get(other[0])
-            if peer is not None:
+                # a segment port: any direction of an eth port (an
+                # input-only port receives floods, an output-only one
+                # only sends)
+                if (sess.peer_id, decl.name) not in self._segment_ports \
+                   or decl.kind != 'PORT_ETH':
+                    continue
+            elif other[0] in self._peers:
+                peer = self._peers[other[0]]
                 them = peer.decls.get(other[1])
                 if them is None or not them.id or \
                    not _compatible(decl, them):
@@ -1755,6 +1928,7 @@ class Coordinator:
         if self._time is not None:
             self._time.attach(sess)
         self._peers[sess.peer_id] = sess
+        self._segment_event(sess, 'up')
 
     def _detach(self, sess: Session, reason: str) -> None:
         admitted = False
@@ -1762,6 +1936,7 @@ class Coordinator:
             if sess.peer_id and self._peers.get(sess.peer_id) is sess:
                 del self._peers[sess.peer_id]
                 admitted = True
+                self._segment_event(sess, 'down')
             if sess in self._sessions:
                 self._sessions.remove(sess)
             orphans = list(sess.relay.values())
@@ -1782,6 +1957,9 @@ class Coordinator:
                 self._time.down_unadmitted(sess, reason)
 
     def _on_reset(self, sess: Session, reason: str) -> None:
+        with self._lock:
+            if self._peers.get(sess.peer_id) is sess:
+                self._segment_event(sess, 'reset')
         if self.on_reset is not None:
             try:
                 self.on_reset(sess.peer_id, reason)
@@ -1807,6 +1985,12 @@ class Coordinator:
         if decl.kind in wire.LINE_KINDS and \
            wire.body(env, name).line >= decl.width:
             src.stats['bad_line'] += 1
+            return
+        with self._lock:
+            found = self._segment_ports.get((src.peer_id, decl.name))
+        if found is not None:
+            # an eth port of a segment: STREAM_DATA only (wire.KIND)
+            found[0]._ingress(src, found[1], env, payload)
             return
         request = name in wire.RESPONSE
         refusal = None
@@ -1936,3 +2120,313 @@ class Coordinator:
             entry.origin.stats['dropped'] += 1
         except OversizeFrame as exc:
             entry.origin.send_error(req, 'ERR_INTERNAL', f'relay: {exc}')
+
+
+DEFAULT_SEGMENT_BUFFER_FRAMES = 65536
+DEFAULT_SEGMENT_BUFFER_BYTES = 16 * 1024 * 1024
+
+
+class _Buffered(NamedTuple):
+    """A frame a D-strict segment holds until the next barrier."""
+    stamp: int              # master-timeline ns (_TimeMaster.stamp)
+    index: int              # ingress segment port
+    seq: int                # arrival order in the segment
+    src: 'Session'
+    env: Any
+    payload: bytes
+
+
+class EthSegment:
+    """
+    An Ethernet segment: a learning switch medium in the coordinator
+    (U326, D47 stage 1, P2 over the P3 core of switch.py; the module
+    docstring has the forwarding, ordering and backpressure rules).
+    Made by `Coordinator.add_segment`; the spelling is provisional (D47
+    open item 5) and not re-exported from `pyqemu.link`.
+
+    :param max_entries: MACs the table holds at most.
+    :param aging_ns: MAC aging time: virtual ns of the master timeline
+        with a ``clock_synchronized`` policy, host ns otherwise.
+    :param max_frame: the longest frame forwarded, bytes.
+    :param rate_frames: frames a port accepts per ``rate_window_ns`` (on
+        the same clock as aging); None: no rate bound.
+    :param rate_window_ns: the rate window.
+    :param max_buffer_frames: D-strict: frames held between two barriers
+        at most (more are dropped and counted).  Each port holds at most
+        its fair share, ``max_buffer_frames`` divided by the number of
+        segment ports (at least 1), so a flooding port cannot starve
+        the others.
+    :param max_buffer_bytes: D-strict: payload bytes held at most; a
+        port's share is the same fraction, but never less than one
+        ``max_frame``.
+    :param host_clock: the host clock in ns of performance mode (and of
+        a coordinator without a policy); defaults to
+        `time.monotonic_ns` (a test injects its own).
+    """
+
+    # pylint: disable=too-many-instance-attributes
+
+    def __init__(self, coord: 'Coordinator', name: str, *,
+                 max_entries: int = switch.DEFAULT_MAX_ENTRIES,
+                 aging_ns: int = switch.DEFAULT_AGING_NS,
+                 max_frame: int = switch.DEFAULT_MAX_FRAME,
+                 rate_frames: Optional[int] = switch.DEFAULT_RATE_FRAMES,
+                 rate_window_ns: int = switch.DEFAULT_RATE_WINDOW_NS,
+                 max_buffer_frames: int = DEFAULT_SEGMENT_BUFFER_FRAMES,
+                 max_buffer_bytes: int = DEFAULT_SEGMENT_BUFFER_BYTES,
+                 host_clock: Optional[Callable[[], int]] = None):
+        # pylint: disable=too-many-arguments
+        for key, value in (('max_buffer_frames', max_buffer_frames),
+                           ('max_buffer_bytes', max_buffer_bytes)):
+            if isinstance(value, bool) or not isinstance(value, int) or \
+               value < 1:
+                raise ValueError(f'{key} {value!r}')
+        if host_clock is not None and not callable(host_clock):
+            raise TypeError('host_clock must be callable')
+        self.coord = coord
+        self.name = name
+        self.max_buffer_frames = max_buffer_frames
+        self.max_buffer_bytes = max_buffer_bytes
+        self._host_clock = host_clock or time.monotonic_ns
+        self._core = switch.ForwardingCore(
+            max_entries=max_entries, aging_ns=aging_ns, max_frame=max_frame,
+            rate_frames=rate_frames, rate_window_ns=rate_window_ns)
+        # _lock guards the core, the ports and the buffer; it nests
+        # inside coord._lock and is never held across a send.
+        # _flush_lock keeps two barriers' deliveries apart.
+        self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
+        self._refs: List[PortRef] = []
+        self._buffer: List[_Buffered] = []
+        self._buffer_bytes = 0
+        # what each port holds in the buffer: [frames, bytes]
+        self._held: List[List[int]] = []
+        # the lockstep run failed or closed (_discard): nothing is held
+        # any more, a later frame is dropped at ingress
+        self._over = False
+        self._seq = 0
+        self.counters: Dict[str, int] = {
+            'flushes': 0, 'buffered_max': 0, 'dropped_buffer': 0,
+            'discarded': 0}
+
+    def __repr__(self) -> str:
+        return f'<EthSegment {self.name} {len(self._refs)} ports>'
+
+    @property
+    def strict(self) -> bool:
+        """D-strict: frames wait for the lockstep barrier."""
+        master = self.coord._time
+        return master is not None and master.lockstep
+
+    # -- composition ------------------------------------------------------
+
+    def attach(self, peer_id: str, port: str) -> int:
+        """
+        Attach the ``eth`` port ``port`` of ``peer_id``, before the peer
+        attaches (as `Coordinator.connect`); return its segment port
+        index, the tie-break of the D-strict order.  A port joins one
+        link or one segment.
+        """
+        if not isinstance(peer_id, str) or not peer_id or \
+           not isinstance(port, str) or not port:
+            raise ValueError(f'port ({peer_id!r}, {port!r})')
+        return self.coord._attach_segment(self, (peer_id, port))
+
+    def _add_port(self, ref: PortRef) -> int:
+        """coord._lock held."""
+        with self._lock:
+            index = len(self._refs)
+            self._refs.append(ref)
+            self._held.append([0, 0])
+            self._core.add_port(index)
+            return index
+
+    def _port_event(self, index: int, event: str, sink: bool) -> None:
+        """coord._lock held (Coordinator._segment_event)."""
+        with self._lock:
+            if event == 'reset':
+                self._core.flush_port(index)
+            else:
+                self._core.set_port(index, event == 'up', sink)
+
+    # -- traffic ----------------------------------------------------------
+
+    def _ingress(self, src: 'Session', index: int, env: Any,
+                 payload: bytes) -> None:
+        """A STREAM_DATA of ``src`` on segment port ``index`` (its
+        reader thread, no lock held)."""
+        master = self.coord._time
+        if master is not None and master.lockstep:
+            stamp = master.stamp(src, env.vtime_ns)
+            size = len(payload)
+            with self._lock:
+                ports = len(self._refs)
+                share = max(1, self.max_buffer_frames // ports)
+                share_bytes = max(self.max_buffer_bytes // ports,
+                                  self._core.max_frame)
+                held = self._held[index]
+                full = len(self._buffer) >= self.max_buffer_frames or \
+                    self._buffer_bytes + size > self.max_buffer_bytes or \
+                    held[0] >= share or held[1] + size > share_bytes
+                if self._over:
+                    # the run failed or closed: never held again
+                    self.counters['discarded'] += 1
+                    full = True
+                elif full:
+                    self.counters['dropped_buffer'] += 1
+                    self._core.count(index, 'dropped_buffer')
+                else:
+                    self._seq += 1
+                    self._buffer.append(_Buffered(stamp, index, self._seq,
+                                                  src, env, payload))
+                    self._buffer_bytes += size
+                    held[0] += 1
+                    held[1] += size
+                    self.counters['buffered_max'] = max(
+                        self.counters['buffered_max'], len(self._buffer))
+            if full:
+                src.stats['dropped'] += 1
+            return
+        now = self._host_clock()
+        with self._lock:
+            verdict = self._core.process(index, payload, now)
+        self._deliver(src, env, payload, verdict, None)
+
+    def _take(self) -> List[_Buffered]:
+        """Empty the buffer (_lock held); return what it held."""
+        batch, self._buffer = self._buffer, []
+        self._buffer_bytes = 0
+        for held in self._held:
+            held[0] = held[1] = 0
+        return batch
+
+    def _discard(self) -> None:
+        """The run failed or closed: drop and count the held frames
+        (and release their sessions); from now on a frame is dropped at
+        ingress and counted the same way."""
+        with self._lock:
+            self._over = True
+            self.counters['discarded'] += len(self._take())
+
+    def _flush(self, barrier_ns: int) -> None:
+        """A barrier at master time ``barrier_ns``: process the buffered
+        frames in ``(stamp, index, arrival)`` order and forward them
+        (Coordinator._barrier, no lock held)."""
+        master = self.coord._time
+        running = master is not None and master.running()
+        with self._flush_lock:
+            with self._lock:
+                batch = self._take()
+                if not running:
+                    self._over = True
+                    self.counters['discarded'] += len(batch)
+                    return
+                batch.sort(key=lambda b: (b.stamp, b.index, b.seq))
+                decided = [(b, self._core.process(b.index, b.payload,
+                                                  b.stamp)) for b in batch]
+                self._core.age(barrier_ns)
+                if batch:
+                    self.counters['flushes'] += 1
+            for item, verdict in decided:
+                self._deliver(item.src, item.env, item.payload, verdict,
+                              item.stamp)
+
+    def _deliver(self, src: 'Session', env: Any, payload: bytes,
+                 verdict: switch.Verdict, stamp: Optional[int]) -> None:
+        """
+        Send one copy per egress port, each checked like a relayed event
+        (no lock held).  On receipt (``stamp`` None) a copy keeps the
+        originator's ``vtime_ns``.  D-strict (``stamp`` the master-
+        timeline stamp; D47 clarification) a copy for a claimed
+        participant is rebased onto its timeline (``base + stamp``), so
+        its lateness is measured against the same quantum whatever the
+        two peers' bases; a copy for a peer that is not a participant
+        (no base, no timeline) carries the master-timeline stamp.
+        """
+        # pylint: disable=too-many-arguments,too-many-locals
+        if not verdict.egress:
+            return
+        master = self.coord._time
+        coord = self.coord
+        drop = 'dropped_flood' if verdict.flood else 'dropped'
+        sends = []
+        results: List[Tuple[int, str, int]] = []
+        with coord._lock:
+            for port in verdict.egress:
+                peer_id, port_name = self._refs[port]
+                dst = coord._peers.get(peer_id)
+                them = dst.decls.get(port_name) if dst is not None else None
+                if dst is None or not dst.up.is_set() or dst.is_down or \
+                   them is None or not them.id or them.dir not in _SINK:
+                    results.append((port, drop, 1))
+                elif dst.backlog >= coord.max_queue_bytes:
+                    dst.stats['backpressure'] += 1
+                    results.append((port, drop, 1))
+                else:
+                    sends.append((port, dst, them.id))
+        for port, dst, port_id in sends:
+            fwd = coord.pb.Envelope()
+            fwd.CopyFrom(env)
+            fwd.port = port_id
+            if stamp is not None and master is not None:
+                base = master.base(dst)
+                fwd.vtime_ns = stamp if base is None else base + stamp
+            # a failure to send is the target's, never the source's
+            try:
+                dst.send(fwd, payload)
+            except (LinkDown, OversizeFrame):
+                results.append((port, drop, 1))
+            else:
+                results.append((port, 'tx', 1))
+                results.append((port, 'tx_bytes', len(payload)))
+        if not verdict.flood and any(k == drop for _, k, _ in results):
+            src.stats['dropped'] += 1
+        with self._lock:
+            for port, key, n in results:
+                self._core.count(port, key, n)
+
+    # -- report -----------------------------------------------------------
+
+    def status(self) -> Dict[str, Any]:
+        """
+        ``name``, ``mode`` (``strict``: forwarded at the lockstep
+        barrier; ``receipt``: on receipt), ``clock`` of aging and rate
+        (``virtual`` or ``host``), the table size and bounds, the frames
+        ``buffered`` now, the segment ``counters`` (``flushes``:
+        barriers that forwarded at least one frame, ``buffered_max``,
+        ``dropped_buffer``, ``discarded``: frames held at a failed or
+        closed run plus those received after it,
+        ``learn_full``) and per segment port, by index,
+        ``peer``, ``port``, ``up`` and the counters of
+        `switch.PORT_COUNTERS`.
+        """
+        strict = self.strict
+        with self._lock:
+            ports = []
+            for index, (peer_id, port) in enumerate(self._refs):
+                entry: Dict[str, Any] = {
+                    'index': index, 'peer': peer_id, 'port': port,
+                    'up': self._core.port_up(index)}
+                entry.update(self._core.port_counters(index))
+                ports.append(entry)
+            counters = dict(self.counters, **self._core.counters)
+            return {
+                'name': self.name,
+                'mode': 'strict' if strict else 'receipt',
+                'clock': 'virtual' if strict else 'host',
+                'entries': len(self._core),
+                'max_entries': self._core.max_entries,
+                'aging_ns': self._core.aging_ns,
+                'buffered': len(self._buffer),
+                'counters': counters,
+                'ports': ports,
+            }
+
+    def mac_table(self) -> List[Dict[str, Any]]:
+        """The learnt MACs, least recently seen first: ``mac``,
+        ``index``, ``peer``, ``port`` and ``last_seen_ns`` (the aging
+        clock)."""
+        with self._lock:
+            return [{'mac': mac, 'index': index, 'peer': self._refs[index][0],
+                     'port': self._refs[index][1], 'last_seen_ns': seen}
+                    for mac, index, seen in self._core.table()]

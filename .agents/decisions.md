@@ -874,6 +874,20 @@ with the endpoint. Notes: update
 decision record), and `interconnect-protocol.md` and
 `pyqemu-adoption-plan.md` where the medium or the endpoint changes them.
 No new external dependency.
+Clarification (2026-12-22, user, at the U326 review), user-confirmed:
+the D-strict key `(vtime_ns, ingress port id)` means the stamp on the
+master timeline (`vtime_ns` minus the sending participant's base); a
+sender that is not a lockstep participant gets the master time of the
+last barrier; the tie-break is the segment attach index, not the wire
+port id. A copy the P2 medium forwards to a participant carries that
+participant's base plus the stamp (rebased onto the receiver's
+timeline), so the one-quantum lateness bound holds with unequal bases.
+No wire change.
+Implementer choices in U326, not part of the user's clarification (the
+user may revisit them; `pyqemu-vswitch.md` section 10): a copy for a
+receiver that is not a participant carries the master-timeline stamp;
+a participant's stamp is clamped to the granted quantum; each port may
+hold only its fair share of the D-strict buffer.
 
 Format for a signed decision:
 
