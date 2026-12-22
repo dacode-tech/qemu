@@ -15,8 +15,11 @@ backpressure. U47 adds the time mechanism (U47 record; D34-D36 signed
 Python peripheral in a spawned child (U217 record; D44 signed
 2026-12-21). U39 adds the first foreign-simulator adapter,
 `pyqemu/link/bridge.py`, in front of a stub simulator (U39 record).
-Not implemented: the pipe/stdio transport (see the U37, U38, U47,
-U217 and U39 records and "Open choices" below).
+U40 adds the fault-injecting transport `pyqemu/link/faults.py` and the
+fault-case tests (U40 record). Not implemented: the pipe/stdio
+transport and a conformance suite a foreign peer runs against a
+reference peer (see the U37, U38, U47, U217, U39 and U40 records and
+"Open choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -523,7 +526,7 @@ fixed here; the U38 record states the rule and the defaults (1000 ms,
 | U217 | the G3 endpoint (D44): Python peripheral IRQ outputs and `LINK_PORTS`, the link-thread BQL hand-off, a register access and an interrupt between two spawned children (U217 record) |
 | U38 | TCP/TLS transport, deadlines, heartbeat, reconnect-as-new-session; Python stdlib only, no new dependency under P1 |
 | U39 | (landed for a stub simulator on `PeerLink`, by user decision: U39 record) the first foreign adapter is a wire-spec implementer. Behavioural references: Renode ExternalControl (`$R/src/Renode/Network/ExternalControl/ICommand.cs:17-32`) and CoSimulationPlugin (`$R/src/Plugins/CoSimulationPlugin/Connection/Protocols/ActionType.cs:11-46`), esp-emu co-simulation (`$E/proto/esp_cosim.proto`); licences MIT and Apache-2.0, D9 applies. Verilator needs a small C shim speaking the wire contract |
-| U40 | fault-injection transport and the wire conformance suite (section 12) |
+| U40 | fault-injection transport and the fault-case tests landed (U40 record); the foreign-peer conformance suite against a reference peer is still open |
 | U101 | async QMP control client for `MachineProcess` (landed); link endpoint beside QMP (section 9) |
 | U45/U47 | only the time mechanism is fixed (section 6); U47 adds the C virtual-clock hook |
 | U215 | optional gRPC binding over the same schema, later, with approval |
@@ -1449,17 +1452,110 @@ stepping contract, or `PeerLink(vclock=...)`); a pipe or stdio
 transport for a filter-process simulator (deferred, U38); the U40
 conformance suite.
 
+## U40 record (fault injection)
+
+U40 (2026-12-22, branch `qemu/u40`, staged) adds a fault-injecting
+transport and the fault-case tests. No wire or schema change
+(`link.proto` untouched), no change to the endpoint, peer or
+coordinator, no new dependency, no QEMU change.
+
+**Wrapper** (`pyqemu/link/faults.py`; provisional spelling, not
+re-exported from `pyqemu.link`, like the U39 bridge):
+`FaultTransport(inner, faults, pb=None, private=None)` wraps any
+`Transport` and applies `Fault(action, direction='tx', match=None,
+skip=0, count=1, delay=0.0, edit=None)` rules to whole frames. Actions
+`drop`, `duplicate`, `reorder` (held until the next frame in that
+direction), `delay`, `disconnect` (closes the inner transport instead of
+passing the frame), `tamper` (decode, `edit(env)`, re-encode, same
+payload). `tx` cuts frames out of what `send` gets; `rx` reads one
+frame at a time. `match` is a MsgType name or a predicate on the
+`Envelope`; the first rule that acts decides. It never renumbers `seq`,
+passes broken framing through untouched, and keeps what one `send`
+carried in one inner write unless a delay or disconnect splits it (the
+first version wrote frame by frame; then a REFUSE after HELLO was lost
+to the failed PORTS write in 2 of 40 parallel runs, the U38 handshake
+rule). A frame whose header does not decode is never tampered with
+(it passes untouched and does not count). A frame a reorder or a delay
+still holds when the stream ends or the transport closes is lost and
+logged `held_lost` (a `close()` cuts a delay short). `private=`
+overrides the inner transport's privacy. `log` and `acted` record what
+it did; a `Fault`'s `seen`/`acted` are run-time counters, not
+constructor arguments, so a rule belongs to one transport.
+
+**Observed behaviour** (`tests/pyqemu/test_link_fault.py`, meson
+`pyqemu-link-fault`, 32 cases: 28 link cases summarized below and 4
+wrapper self-tests (rule checks, frame splitting with skip/count, an
+undecodable header under `tamper`, an rx delay cut short by `close`);
+heartbeat off unless stated; the log ends with one PASS/FAIL row per
+case, 32 rows):
+
+| Fault | Observed |
+|---|---|
+| drop request (peer -> coordinator) | requester `LinkTimeout`, target not called; the next frame: coordinator DOWN `seq gap: 4 after 2`, the next request `LinkDown` |
+| drop response | target served once, requester `LinkTimeout`; the next frame: requester DOWN `seq gap: 3 after 1` |
+| drop event | nothing notices until the next frame; then coordinator DOWN, neither event delivered |
+| drop the last event, heartbeat 50 ms | the next PING shows the gap, DOWN after about 50 ms |
+| duplicate request / response / event / HELLO | copy discarded by `seq` and counted (`duplicate` 1); target served once; event delivered once; link up |
+| reorder peer -> coordinator | coordinator DOWN at the early frame, no event delivered |
+| reorder coordinator -> peer | that peer DOWN; the coordinator detaches it (`on_down`); the other peer gets `ERR_CLOSED` and stays up |
+| slow response 0.2 s, deadline 2 s | answered after 0.2 s |
+| slow response 0.5 s, deadline 0.1 s | requester `LinkTimeout`; the late answer is dropped at the relay (`late` 1); link up |
+| peer's send stalled 1.5 s, coordinator heartbeat 100 ms x 3 | coordinator DOWN (`heartbeat`) after 0.3 s (the stalled sender's pinger cannot send); relayed request `ERR_CLOSED` at 0.3 s |
+| peer's reader stalled 0.8 s, same heartbeat | session stays up: its pinger still sends, so the heartbeat proves the sender alive, not the reader; the request times out by its deadline and the late answer is dropped |
+| target disconnects while answering | requester `ClosedError` (`peer dev went down`); target DOWN; reconnect is a new session (`seq` from 1) and serves |
+| requester's transport ends mid-request | its outstanding request fails `LinkDown` at once, not at the deadline |
+| disconnect at HELLO | `start()` raises `LinkDown`; no session, no `on_down` |
+| token altered in flight | REFUSE `ERR_AUTH` `token rejected`; the real token was not seen, stays valid and is accepted afterwards |
+| `none` on a transport marked shared | REFUSE `ERR_AUTH`; a token is accepted |
+| unknown auth scheme; major altered to 2 | REFUSE `ERR_AUTH`; REFUSE `ERR_VERSION` |
+| HELLO peer id altered over TLS | REFUSE `ERR_AUTH` `client certificate names 'cpu', not 'dev'` |
+| unknown Envelope field (number 100) on every frame, unknown capability `x.future`/9 | the field reaches the coordinator in every frame (checked on the decoded headers) and is ignored; capability left out of the intersection; traffic served |
+| unknown message type 99 | request: `ERR_UNSUPPORTED`; event: dropped and counted; link up |
+| duplicate + delay + drop over loopback, socketpair, owner-only Unix socket, TCP/mutual TLS | the same on each: duplicate discarded, delayed read answered, the drop takes the coordinator session DOWN |
+
+All match section 10 and the U37/U38 records; no divergence was found.
+The TLS cases need `openssl` (skipped without it, as in
+`test_link_net.py`); the test skips (77) as `pyqemu-link` does.
+
+Stability: 80 of 80 runs pass (10 rounds of 8 copies at once with the
+build venv's Python), both for the 30-case version and again for the
+32-case version after the review round. Fail-before: with the endpoint's `seq` checks removed (a /tmp
+copy, one run, 30-case version), 14 of the 30 cases fail (every drop,
+duplicate, reorder and transport-matrix case); with the pre-review
+wrapper, the two review-round wrapper tests fail (tamper called `edit`
+with no envelope; a closed rx delay still delivered its frame).
+
+**Not done:** section 12's conformance suite in its foreign-peer form
+(a minimal reference peer and a suite a foreign implementation runs
+against it): how the suite reaches a peer outside Python (a spawned
+process over socketpair/Unix socket, a script of frames) is a design
+choice for the user. Not added here because already covered elsewhere:
+framing limits, every request/response pair and the ERROR codes,
+deadlines and heartbeat loss (`test_link.py`, `test_link_net.py`),
+lockstep grant accounting (`test_lockstep.py`, needs QEMU). Faults are
+not injected into the lockstep time messages or a spawned QEMU child.
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user
-  2026-12-18); the conformance suite and fault-injection transport
-  (U40); `mem` and stream ports of a Python peripheral and the
+  2026-12-18); a wire conformance suite that drives a foreign peer
+  against a minimal reference peer (section 12; how the suite reaches
+  a peer outside Python is not decided; U40 record); `mem` and stream
+  ports of a Python peripheral and the
   line-level resync on DOWN/RESET/attach (D44 follow-ups; the U217
   record). Holding an early event until its stamp was not taken (D46;
   U301 record).
   The advisory CLOCK sender of performance mode is implemented by U46
   (`PeerLink._ping`: one CLOCK per heartbeat PING from every peer
   without a vclock; synchronization-design.md section 14).
+- U40: the `pyqemu.link.faults` spelling (`FaultTransport(inner,
+  faults, pb=None, private=None)` with `.log`, `.acted`, `.faults`;
+  `Fault(action, direction='tx', match=None, skip=0, count=1,
+  delay=0.0, edit=None)` with the counters `.seen`/`.acted`; the
+  action names `drop`, `duplicate`, `reorder`, `delay`, `disconnect`,
+  `tamper`, and the log action `held_lost`) is provisional test
+  infrastructure, not exported from `pyqemu.link`; the user should
+  confirm or rename it before anything outside the tests uses it.
 - U39: the `pyqemu.link.bridge` spelling (`SimBridge`, `SimPort`,
   `Simulator`, `drive`, `BRIDGE_CAPS`) is provisional and not exported
   from `pyqemu.link`; it needs a user review before it is public. The

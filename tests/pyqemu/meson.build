@@ -404,6 +404,18 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # Fault injection (U40): pyqemu.link.faults.FaultTransport drops,
+  # duplicates, reorders, delays or tampers with frames of the U37 stub
+  # peers, or disconnects, over every transport; authentication and
+  # handshake failures on the wire.  The log ends with a pass/fail table
+  # of the fault cases and the behaviour observed.  Same prerequisites
+  # and skip as pyqemu-link; the TLS cases also need openssl.
+  test('pyqemu-link-fault', python,
+       args: [files('test_link_fault.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 60)
 endif
 
 # The machine IR value types and error taxonomy (U262, U21): pyqemu.ir

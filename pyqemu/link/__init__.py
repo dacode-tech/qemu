@@ -72,8 +72,13 @@ A foreign simulator (U39) attaches through ``pyqemu.link.bridge``:
 `PeerLink` with ``kind='foreign'`` (a layer-3 adapter).  Its spelling
 is provisional and it is not re-exported here.
 
-Not here: the pipe/stdio transport; the fault-injection transport and
-the conformance suite (U40).
+Link tests (U40) wrap any transport in ``pyqemu.link.faults``'
+`FaultTransport` to drop, duplicate, reorder, delay or tamper with
+frames, or to disconnect; its spelling is provisional and it is not
+re-exported here.
+
+Not here: the pipe/stdio transport; a wire conformance suite that a
+foreign peer runs against a reference peer.
 """
 
 from .coordinator import Coordinator, Session
