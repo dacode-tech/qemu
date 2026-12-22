@@ -345,49 +345,90 @@ here.
   stop, `system_reset`, query. U101 replaced the legacy synchronous
   `QEMUMachine`/`qemu.qmp.legacy` shim in `MachineProcess` with the
   async `qemu.qmp.QMPClient` (the vendored `qemu.qmp` wheel, no new
-  dependency), O `pyqemu/process.py:30-48`:
+  dependency), O `pyqemu/process.py:30-56`:
   - one private event loop per machine, in a daemon thread started by
     `start` and joined (bounded) when the process is reaped (`_LoopThread`,
-    `pyqemu/process.py:197`); no state shared between machines;
+    `pyqemu/process.py:205`); no state shared between machines;
   - the public API stays synchronous and callable from any thread and
     from inside a running asyncio loop (which it blocks for the call;
     `asyncio.to_thread(machine.command, ...)` does not). Only `start`
     forks, so the exit-with-parent main-thread rule applies to `start`
     alone;
-  - QMP events are drained as they arrive into a bounded buffer
-    (`max_events=1024`, oldest dropped, `events_dropped`), read with
-    `drain_events()` (non-blocking) and `wait_event(name, timeout)`,
-    which returns None at once on a machine that is not started or
-    already stopped;
+  - QMP events are drained as they arrive into the machine's
+    `QMPEvents` object (`machine.events`, U317, below): a bounded
+    buffer (`max_events=1024`, oldest dropped and counted). The U101
+    methods `drain_events()`, `wait_event(name, timeout)` and
+    `events_dropped` stay on `MachineProcess` as its synchronous face
+    and delegate to it; `wait_event` still returns None at once on a
+    machine that is not started or already stopped;
   - `_LoopThread.close()` is bounded (about twice `_TEARDOWN_TIMEOUT`)
     and cancels any caller still pending, which then raises
     `_LoopClosed`;
   - `_QMPClient` overrides `QMPClient._event_dispatch` because the
     library's default listener keeps an unbounded queue and history
-    (`pyqemu/process.py:167`). That hook is private to the pinned
+    (`pyqemu/process.py:175`). That hook is private to the pinned
     vendored `qemu.qmp` 0.0.6 (`python/wheels/qemu_qmp-0.0.6-*.whl`,
     `qemu/qmp/events.py`); `_QMPClient` refuses to construct if it is
     gone, and `test_qmp_events` checks the default listener stays
-    empty. Re-check it whenever the wheel is bumped. The public event
-    API is settled by qemu:U313 option C (2026-12-22,
-    `.agents/decisions.md`): a listener/async-iterator object,
-    implemented by qemu:U317;
+    empty. Re-check it whenever the wheel is bumped. The sink is
+    `QMPEvents._deliver`, so the event object, not the library, holds
+    the only (bounded) backlog;
   - tests: `tests/pyqemu/test_subprocess.py` (`test_qmp_events`,
     `test_inside_asyncio_loop`, `test_commands_from_threads`).
+- **Public event API (U313 option C, implemented by U317).**
+  `pyqemu.QMPEvents` (`pyqemu/process.py`), one per machine, created
+  with it and reached as `MachineProcess.events` or
+  `SpawnedMachine.events`; it owns no thread or task and shares nothing
+  between machines (D1). Surface:
+  - `add_listener(listener, *names)` / `remove_listener(listener)`:
+    `listener(event)` gets a shallow copy of every new event (or the
+    named ones), buffered or not, on the machine's QMP loop thread; it
+    must not block; its exceptions are logged
+    (`pyqemu.process`, ERROR) and do not stop delivery. Re-adding
+    replaces the names; nothing is replayed; an event being delivered
+    goes to the listeners registered when it arrived (one removed
+    meanwhile may still get it). The `data` of the copy is shared, not
+    copied. From a listener, `drain`, a non-blocking `wait` (timeout
+    0 or less) and (un)registration work. Everything that would wait
+    for the QMP loop thread raises `MachineError` there instead of
+    hanging: a blocking `wait`, `MachineProcess.command`/`hmp`
+    (`_LoopThread.call`) and `start`/`stop`/`kill` (refused before
+    `_lock`), `SpawnedMachine.qmp`/`close`/`kill`/`_reap`
+    (`_refuse_on_loop_thread`). Stop a machine on an event from
+    another thread. `_finish`/`_close_qmp` release the waiters in a
+    `finally`, so a failed link teardown cannot leave them blocked;
+  - `drain()`, `wait(name=None, timeout=None)`: the synchronous face;
+  - `await get(name=None, timeout=None)`, `async for e in events`,
+    `async for e in events.watch(*names)`: the asyncio face. Waits are
+    futures on the caller's loop, woken with `call_soon_threadsafe`
+    from the QMP thread; the consumer takes the event itself, so a
+    cancelled or timed-out wait loses nothing. Each event goes to one
+    consumer (sync or async);
+  - `dropped`, `max_events`. `max_events=0` (MachineProcess) buffers
+    nothing and counts every event dropped, for listener-only use;
+  - end: `wait`/`get` return None and iteration stops when nothing
+    matching is buffered and the machine is not running in its
+    start/stop sense; `_stop()` (`MachineProcess._finish`,
+    `SpawnedMachine._close_qmp`) releases every blocked waiter. A child
+    that died unreaped still counts as running; give a timeout.
+  Tests: `test_subprocess.py` `test_event_listeners`,
+  `test_event_async_iteration`, `test_event_waits_end_at_stop`,
+  `test_listener_cannot_stop`, `test_waiters_released_on_failed_teardown`,
+  `SpawnedQMPTest.test_events_object`, `test_listener_cannot_close`,
+  `test_waiters_released_on_failed_close`; `test_highlevel.py`
+  `test_spawn_qmp_close_and_events`.
   U312 moved `SpawnedMachine` onto the same client: `_connect`, `qmp`,
   `close`/`kill`/`_reap` use `_LoopThread`, `_QMPClient` and the shared
   module helpers `_qmp_connect`, `_qmp_execute`, `_close_qmp_link`
-  (O `pyqemu/process.py:279-320`; in `pyqemu/board.py`
+  (O `pyqemu/process.py:292-333`; in `pyqemu/board.py`
   `SpawnedMachine._connect`, `_close_qmp`, `qmp`, `close`, `kill` and
   `_reap`), which `MachineProcess` now calls too. Its public
   contract is unchanged (connect within `launch_timeout`, commands
   bounded by `launch_timeout` as the legacy socket timeout was,
   `MachineExited` after the exit grace, `LaunchError` on timeout or an
-  alive child, `CommandError`). Its events go into a private bounded
-  deque (`_SPAWN_MAX_EVENTS=1024`, drops counted) that nothing public
-  reads: the public event API of `SpawnedMachine` is the
-  listener/async-iterator object settled by U313 option C
-  (implementation qemu:U317). U312 briefly exposed that client as
+  alive child, `CommandError`). Its events go into its `QMPEvents`
+  (`SpawnedMachine.events`, buffer `_SPAWN_MAX_EVENTS=1024`, drops
+  counted; U317 above). U312 briefly exposed that client as
   `.endpoint`; U316
   retired the property (U316 in `decisions.md`): the client is
   pyqemu's private `_QMPClient` on the machine's private loop, and
@@ -403,9 +444,8 @@ here.
 - Consequence: a spawned machine has no `.endpoint` (removed by
   U316). QMP control is `SpawnedMachine.qmp()`; link data goes through
   the caller's `Link`, addressed by the child's `.peer_id`, so the D6
-  link sits beside QMP, not in its place. The public event API is the
-  listener/async-iterator object settled by U313 option C
-  (implementation qemu:U317).
+  link sits beside QMP, not in its place. QMP events are
+  `SpawnedMachine.events` (`pyqemu.QMPEvents`, U317).
 
 ## 10. Failure semantics
 

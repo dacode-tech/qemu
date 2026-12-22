@@ -23,7 +23,6 @@
 #       <build>/pyvenv/bin/python3 -m pytest tests/pyqemu/test_highlevel.py
 # Without PYQEMU_PKGDIR the suite skips.
 
-import collections
 import glob
 import json
 import os
@@ -798,9 +797,7 @@ def fake_spawned(b, proc, qmp=None):
     sm._proc = proc
     sm._qmp = qmp
     sm._qmp_loop = None if qmp is None else b._LoopThread('u312-fake')
-    sm._events = collections.deque(maxlen=b._SPAWN_MAX_EVENTS)
-    sm._events_dropped = 0
-    sm._event_lock = threading.Lock()
+    sm._events = b.QMPEvents(b._SPAWN_MAX_EVENTS)
     sm._stderr = None
     sm._output = None
     sm._exitcode = None
@@ -949,8 +946,9 @@ def test_spawn_qmp_connect_timeout():
 def test_spawn_qmp_close_and_events():
     # U312: qmp() returns the command's return value through the async
     # client, an error response is CommandError, close() sends quit,
-    # reaps the child and closes the link; QMP events are drained into a
-    # bounded private backlog (no public API until U313).
+    # reaps the child and closes the link; QMP events are drained into
+    # the bounded buffer of SpawnedMachine.events (U317), which ends its
+    # waits once the child is reaped.
     b = board()
 
     class Quits:
@@ -992,14 +990,36 @@ def test_spawn_qmp_close_and_events():
         'CommandNotFound', 'nope')
 
     # the sink keeps a bounded backlog and counts what it drops
+    assert sm.events is sm.events
+    sm.events._start()             # pylint: disable=protected-access
+    seen = []
+    sm.events.add_listener(seen.append, 'E')
     for i in range(b._SPAWN_MAX_EVENTS + 3):  # pylint: disable=W0212
-        sm._on_event({'event': 'E', 'data': {'i': i}})  # pylint: disable=W0212
-    events = sm._events            # pylint: disable=protected-access
-    assert len(events) == b._SPAWN_MAX_EVENTS  # pylint: disable=W0212
-    assert events[0]['data']['i'] == 3
-    assert sm._events_dropped == 3  # pylint: disable=protected-access
+        # pylint: disable-next=protected-access
+        sm.events._deliver({'event': 'E', 'data': {'i': i}})
+    assert sm.events.max_events == b._SPAWN_MAX_EVENTS  # pylint: disable=W0212
+    assert sm.events.dropped == 3
+    assert len(seen) == b._SPAWN_MAX_EVENTS + 3  # pylint: disable=W0212
+    assert sm.events.wait('E', timeout=0)['data']['i'] == 3
+    events = sm.events.drain()
+    assert len(events) == b._SPAWN_MAX_EVENTS - 1  # pylint: disable=W0212
+    assert events[0]['data']['i'] == 4
 
+    # a waiter blocked on the running machine is released by close()
+    released = {}
+
+    def waiter():
+        released['event'] = sm.events.wait('NEVER')
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    time.sleep(0.1)
+    assert thread.is_alive()
     assert sm.close() == 0
+    thread.join(5)
+    assert not thread.is_alive()
+    assert released == {'event': None}
+    assert sm.events.wait() is None
     assert qmp.commands[-1] == ('quit', None)
     assert qmp.closed
     assert not proc.killed

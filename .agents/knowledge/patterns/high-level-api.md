@@ -28,7 +28,7 @@ example and its recorded output, see
 | Generated `.pxd` (`<build>/pxd/common`, `<build>/pxd/target-<arch>`, glib tree; D30) | E2 | raw declarations | never edited, no policy (D10, D11) |
 | `qemu._qemu_<target>` low level | U12/U13 (landed) | `ObjectHandle`/`ClassHandle`, thin C-named functions, BQL/phase guards, `QEMUError` | one ref per handle, checks before C (`pyqemu/qemu/_qemu.pyx:30-84`) |
 | High level (this note) | U16-U19 | `Machine`, `CPU`, `Memory`, `Bus`, `Device`, `Clock`, the M1 hook | QOM visible plus Pythonic helpers (D8); lifetime and errors owned here (D11) |
-| Coordinator `pyqemu` | U34 (landed) | `MachineProcess`, QMP | never imports the extension (`pyqemu/__init__.py:5-9`, `pyqemu/process.py:384-392`) |
+| Coordinator `pyqemu` | U34 (landed) | `MachineProcess`, QMP | never imports the extension (`pyqemu/__init__.py:5-9`, `pyqemu/process.py:729-735`) |
 
 The high level composes U13; it does not add a second ownership scheme.
 Every QOM pointer a wrapper holds is an `ObjectHandle` (`_qemu.pyx:323-338`),
@@ -56,7 +56,7 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   multi-machine path). Both return a context manager with `close()`.
   Local: `.handle`, `.props`, `.cpus`, `.memory`, `.ram`, `.sysbus`,
   `.clock()`, `.attach()`, `.reset()`, `.run()`, `.rtc`. Spawned
-  (`SpawnedMachine`): `.qmp()`, `.pid`, `.peer_id`, `.rtc`,
+  (`SpawnedMachine`): `.qmp()`, `.events`, `.pid`, `.peer_id`, `.rtc`,
   `.rtc_time()`.
 - **Construction:** `build(m)` runs only inside the hook (section 5);
   `Machine.local` validates `opts` in Python before `qemu_init` (R8).
@@ -474,14 +474,16 @@ client object is exposed (U316 retired `.endpoint`). Since U312 the
 connection behind it is pyqemu's private async `_QMPClient` on the
 machine's private loop thread, shared with `MachineProcess`
 (interconnect-protocol.md section 9). The D6 link runs beside QMP,
-through the caller's `Link` and the child's `.peer_id`; the public
-event API is a listener/async-iterator object covering `MachineProcess`
-and `SpawnedMachine`, settled by qemu:U313 option C (2026-12-22,
-`.agents/decisions.md`), implementation qemu:U317. `Machine.local` is the
-single-machine/test path; it inherits D23's conditions: QEMU installs
-signal handlers (`vl.c:2720`) and an `atexit` (`runstate.c:1116`),
-`exec_dir` is the Python binary (`binding-boundary.md:125-130`), and
-the process cannot fork afterwards.
+through the caller's `Link` and the child's `.peer_id`. QMP events are
+`.events`, a `pyqemu.QMPEvents` (listeners, `async for`/`watch()`,
+`await get()`, `wait()`/`drain()`, a bounded buffer with `dropped`),
+the same type as `MachineProcess.events` (qemu:U313 option C,
+implemented by U317; interconnect-protocol.md section 9).
+`Machine.local` is the single-machine/test path; it inherits D23's
+conditions: QEMU installs signal handlers (`vl.c:2720`) and an
+`atexit` (`runstate.c:1116`), `exec_dir` is the Python binary
+(`binding-boundary.md:125-130`), and the process cannot fork
+afterwards.
 
 **R8:** `qemu_init` still `exit()`s on bad options; mitigation is a
 fixed, Python-validated argv and the subprocess default. **R7:** one

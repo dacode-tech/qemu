@@ -41,11 +41,19 @@ QMP client (U101):
   machine's loop and block the calling thread until the answer.  An
   asyncio caller that must not block its own loop uses
   ``await asyncio.to_thread(machine.command, ...)``.
-- QMP events are drained continuously by the machine's loop into a
-  bounded buffer (``max_events``, oldest dropped and counted in
-  `events_dropped`).  `drain_events` takes them all without blocking;
-  `wait_event` blocks for one by name.  The buffer stays readable after
-  the process has exited.
+- QMP events are drained continuously by the machine's loop into the
+  machine's `QMPEvents` object, ``machine.events`` (U313 option C,
+  U317): a bounded buffer (``max_events``, oldest dropped and counted),
+  listeners called on the machine's loop thread, and async iteration
+  and ``await events.get()`` for asyncio callers, which wait without
+  blocking their loop.  `drain_events`, `wait_event` and
+  `events_dropped` stay as the machine's synchronous face of that
+  object.  The buffer stays readable after the process has exited.
+  Listeners run on the machine's QMP loop thread, so everything that
+  waits for that thread (commands, `start`, `stop`, `kill`, blocking
+  event waits) raises `MachineError` there instead of hanging.
+- ``_QMPClient`` replaces the library's event dispatch, so the
+  library's own unbounded default listener never receives an event.
 
 Exit with the coordinator (``exit_with_parent``, the default):
 
@@ -82,8 +90,8 @@ import tempfile
 import threading
 import time
 from types import TracebackType
-from typing import (Any, Callable, Coroutine, Deque, Dict, List, Mapping,
-                    Optional, Sequence, Set, Type, TypeVar)
+from typing import (Any, AsyncIterator, Callable, Coroutine, Deque, Dict,
+                    List, Mapping, Optional, Sequence, Set, Type, TypeVar)
 
 from qemu.qmp import ExecuteError, QMPClient, QMPError
 
@@ -214,6 +222,11 @@ class _LoopThread:
                                         daemon=True)
         self._thread.start()
 
+    @property
+    def thread(self) -> threading.Thread:
+        """The thread that runs the loop (and the QMP event listeners)."""
+        return self._thread
+
     def call(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Run coro on the loop and return its result or raise its error."""
         if threading.current_thread() is self._thread:
@@ -320,6 +333,284 @@ def _close_qmp_link(client: Optional[_QMPClient], loop: _LoopThread) -> None:
     loop.close()
 
 
+def _refuse_on_loop_thread(thread: Optional[threading.Thread], name: str,
+                           what: str) -> None:
+    """
+    MachineError if called on ``thread``, a machine's QMP loop thread,
+    i.e. from one of its QMP event listeners: `start`, `stop`, `kill`
+    (and ``SpawnedMachine.close``/``kill``/``qmp``) would wait for that
+    very thread, or for a lock held by a caller that waits for it.
+    """
+    if thread is not None and threading.current_thread() is thread:
+        raise MachineError(f'{name}: {what} cannot run on the machine\'s own'
+                           ' QMP event loop thread (from a QMP event'
+                           ' listener)')
+
+
+_EventListener = Callable[[Dict[str, Any]], None]
+
+
+class QMPEvents:
+    """
+    The QMP events of one machine (U313 option C, U317): a bounded
+    buffer, the listeners and the async iterators over it.
+
+    Get it from the machine: `MachineProcess.events` or
+    ``pyqemu.board.SpawnedMachine.events``.  It is created with the
+    machine and belongs to it alone; it owns no thread and no task.
+    Each event is the QMP message as a dict (``event``, ``data``,
+    ``timestamp``).
+
+    - Buffer: every event is appended as it arrives; when ``max_events``
+      are buffered the oldest is dropped and counted in `dropped`
+      (``max_events`` 0 drops, and counts, every event).  `drain`,
+      `wait`, `get` and async iteration remove what they return; other
+      events stay buffered.  The buffer stays readable after the
+      machine has exited.
+    - Listeners: `add_listener` registers a callable that receives a
+      shallow copy of every new event (or of those named), whether or
+      not the buffer keeps it: the nested ``data`` is shared with the
+      buffered event and the other listeners, so do not modify it.  It
+      runs on the machine's private QMP loop thread, so it must not
+      block; an exception it raises is logged and does not stop the
+      delivery.  Each event is delivered to the listeners registered
+      when it arrived: one removed while that event is being delivered
+      may still receive it.  A listener may call `drain`, ``wait``
+      without blocking (``timeout`` 0 or less), `add_listener` and
+      `remove_listener`.  A blocking `wait` from it raises
+      `MachineError`, and so do the machine operations that would wait
+      for the QMP thread: ``command``/``hmp``/``start``/``stop``/
+      ``kill`` of a `MachineProcess`, ``qmp``/``close``/``kill`` of a
+      ``SpawnedMachine``.  To stop the machine on an event, do it from
+      another thread (e.g. wake one with the listener).
+    - Async: ``async for event in machine.events`` and
+      ``async for event in machine.events.watch('STOP', ...)`` yield
+      buffered events first, then wait for new ones without blocking the
+      caller's event loop; `get` awaits one.  Any number of loops and
+      threads may wait at once; each event goes to one consumer.
+      Cancelling a wait loses no event.
+    - End: `wait` and `get` return None, and iteration stops, whenever
+      no matching event is buffered and the machine is not running in
+      its start/stop sense (never started, still starting, failed to
+      start, stopped, killed, closed); a waiter blocked at that moment
+      is released.  A machine process that died without being stopped
+      still counts as running until a command or `stop`/`close` reaps
+      it, so give a timeout if that can happen.
+
+    Thread-safe: every method may be called from any thread and from
+    inside any running asyncio loop.
+    """
+
+    def __init__(self, max_events: int = 1024):
+        if max_events < 0:
+            raise ValueError('max_events must not be negative')
+        self._cond = threading.Condition()
+        self._buffer: Deque[Dict[str, Any]] = collections.deque(
+            maxlen=max_events)
+        self._dropped = 0
+        self._running = False
+        self._listeners: List[Any] = []
+        # Async waits: future -> the loop it belongs to
+        self._waiters: Dict['asyncio.Future[None]',
+                            asyncio.AbstractEventLoop] = {}
+        # The thread running the listeners (the machine's QMP loop
+        # thread), while it runs them
+        self._in_listener: Optional[int] = None
+
+    @property
+    def max_events(self) -> int:
+        """How many undelivered events the buffer keeps."""
+        maxlen = self._buffer.maxlen
+        assert maxlen is not None
+        return maxlen
+
+    @property
+    def dropped(self) -> int:
+        """How many events were dropped because the buffer was full."""
+        with self._cond:
+            return self._dropped
+
+    # Machine side
+
+    def _start(self) -> None:
+        """The machine has started: waits block for events."""
+        with self._cond:
+            self._running = True
+
+    def _stop(self) -> None:
+        """The machine is reaped: release every waiter.  Idempotent."""
+        with self._cond:
+            self._running = False
+            self._cond.notify_all()
+            waiters = list(self._waiters.items())
+        self._wake(waiters)
+
+    def _deliver(self, msg: Mapping[str, Any]) -> None:
+        """The QMP sink; on the machine's QMP loop thread, never raises."""
+        event = dict(msg)
+        with self._cond:
+            if len(self._buffer) == self._buffer.maxlen:
+                self._dropped += 1
+            self._buffer.append(event)
+            self._cond.notify_all()
+            waiters = list(self._waiters.items())
+            listeners = list(self._listeners)
+        self._wake(waiters)
+        name = event.get('event')
+        self._in_listener = threading.get_ident()
+        try:
+            for listener, names in listeners:
+                if names and name not in names:
+                    continue
+                try:
+                    listener(dict(event))
+                except Exception:  # pylint: disable=broad-except
+                    LOG.exception('QMP event listener %r failed', listener)
+        finally:
+            self._in_listener = None
+
+    @staticmethod
+    def _wake(waiters: List[Any]) -> None:
+        for future, loop in waiters:
+            try:
+                loop.call_soon_threadsafe(QMPEvents._set, future)
+            except RuntimeError:
+                pass  # that loop is closed; nobody waits there any more
+
+    @staticmethod
+    def _set(future: 'asyncio.Future[None]') -> None:
+        if not future.done():
+            future.set_result(None)
+
+    def _take(self, names: Optional[Set[str]]) -> Optional[Dict[str, Any]]:
+        # With self._cond held
+        for event in self._buffer:
+            if not names or event.get('event') in names:
+                self._buffer.remove(event)
+                return event
+        return None
+
+    # Listeners
+
+    def add_listener(self, listener: _EventListener, *names: str) -> None:
+        """
+        Call ``listener(event)`` for every new event, or only for the
+        events called one of ``names``, on the machine's QMP loop thread
+        (see the class).  Registering the same callable again replaces
+        its names.  Events buffered before the call are not replayed;
+        an event being delivered while it is added may miss it.
+        """
+        if not callable(listener):
+            raise TypeError('listener must be callable')
+        with self._cond:
+            self._listeners = [entry for entry in self._listeners
+                               if entry[0] != listener]
+            self._listeners.append((listener, frozenset(names)))
+
+    def remove_listener(self, listener: _EventListener) -> None:
+        """
+        Stop calling ``listener``; no error if it is not registered.  An
+        event already being delivered may still reach it once.
+        """
+        with self._cond:
+            self._listeners = [entry for entry in self._listeners
+                               if entry[0] != listener]
+
+    # Synchronous face
+
+    def drain(self) -> List[Dict[str, Any]]:
+        """Remove and return every buffered event, oldest first."""
+        with self._cond:
+            events = list(self._buffer)
+            self._buffer.clear()
+        return events
+
+    def wait(self, name: Optional[str] = None,
+             timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """
+        Remove and return the oldest buffered event called ``name`` (any
+        event if None), blocking the calling thread up to ``timeout``
+        seconds (forever if None) for one to arrive.  None on timeout and
+        when the machine is not running (see the class).
+        """
+        names = None if name is None else {name}
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            if (timeout is None or timeout > 0) and \
+                    self._in_listener == threading.get_ident():
+                raise MachineError('a QMP event listener cannot block'
+                                   ' waiting for an event')
+            while True:
+                event = self._take(names)
+                if event is not None or not self._running:
+                    return event
+                left = None
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return None
+                self._cond.wait(left)
+
+    # Asynchronous face
+
+    async def get(self, name: Optional[str] = None,
+                  timeout: Optional[float] = None
+                  ) -> Optional[Dict[str, Any]]:
+        """`wait` for asyncio: awaits instead of blocking the thread."""
+        names = None if name is None else {name}
+        try:
+            return await asyncio.wait_for(self._next(names), timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    def watch(self, *names: str) -> AsyncIterator[Dict[str, Any]]:
+        """An async iterator over the events called one of ``names``
+        (all events without names); it stops as `get` returns None."""
+        return _EventIterator(self, set(names))
+
+    def __aiter__(self) -> AsyncIterator[Dict[str, Any]]:
+        return _EventIterator(self, set())
+
+    async def _next(self, names: Optional[Set[str]]
+                    ) -> Optional[Dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        while True:
+            with self._cond:
+                event = self._take(names)
+                if event is not None or not self._running:
+                    return event
+                future = loop.create_future()
+                self._waiters[future] = loop
+            try:
+                await future
+            finally:
+                with self._cond:
+                    self._waiters.pop(future, None)
+
+    def __repr__(self) -> str:
+        with self._cond:
+            return (f'<QMPEvents buffered={len(self._buffer)}'
+                    f' dropped={self._dropped} running={self._running}>')
+
+
+class _EventIterator:
+    """The async iterator of `QMPEvents.watch`."""
+
+    def __init__(self, events: QMPEvents, names: Set[str]):
+        self._events = events
+        self._names = names
+
+    def __aiter__(self) -> '_EventIterator':
+        return self
+
+    async def __anext__(self) -> Dict[str, Any]:
+        # pylint: disable-next=protected-access
+        event = await self._events._next(self._names)
+        if event is None:
+            raise StopAsyncIteration
+        return event
+
+
 class MachineProcess:
     """
     One QEMU machine in its own process, controlled over QMP.
@@ -336,9 +627,10 @@ class MachineProcess:
         be reaped, after its QMP link fails.
     :param exit_with_parent: pass ``-run-with exit-with-parent=on`` where
         QEMU supports it; `start` must then run on the main thread.
-    :param max_events: how many undelivered QMP events to keep; when the
-        buffer is full the oldest is dropped and counted in
-        `events_dropped`.  0 discards (and counts) every event.
+    :param max_events: how many undelivered QMP events `events` keeps;
+        when the buffer is full the oldest is dropped and counted in
+        `events_dropped`.  0 discards (and counts) every event; the
+        listeners still receive them.
 
     Use as a context manager to start the process on entry and stop it
     on exit::
@@ -347,9 +639,15 @@ class MachineProcess:
             machine.command('stop')
             machine.wait_event('STOP', timeout=5)
 
+    ``machine.events`` (`QMPEvents`) also delivers the events to
+    listeners and to ``async for``.
+
     All methods may be called from any thread (`start` only from the
     main thread with ``exit_with_parent``) and from inside a running
-    asyncio loop, whose thread they block for the duration of the call.
+    asyncio loop, whose thread they block for the duration of the call,
+    except from the machine's own QMP loop thread, where its event
+    listeners run: there `start`, `stop`, `kill`, `command`, `hmp` and
+    blocking event waits raise `MachineError`.
     """
 
     # pylint: disable=too-many-instance-attributes
@@ -381,16 +679,16 @@ class MachineProcess:
         self._proc: Optional['subprocess.Popen[bytes]'] = None
         self._client: Optional[_QMPClient] = None
         self._loop: Optional[_LoopThread] = None
+        # The QMP loop thread, kept after it stops: start/stop/kill
+        # refuse to run on it (a listener), before taking _lock
+        self._loop_thread: Optional[threading.Thread] = None
         self._log_path: Optional[str] = None
         self._tmpdir: Optional[str] = None
         self._pid: Optional[int] = None
         self._exitcode: Optional[int] = None
         self._output: Optional[str] = None
         self._stopped = False
-        self._events: Deque[Dict[str, Any]] = collections.deque(
-            maxlen=max_events)
-        self._events_dropped = 0
-        self._event_cond = threading.Condition()
+        self._events = QMPEvents(max_events)
 
     # Process state
 
@@ -457,6 +755,7 @@ class MachineProcess:
 
     def start(self) -> 'MachineProcess':
         """Start the process and connect QMP; raise `LaunchError` on failure."""
+        _refuse_on_loop_thread(self._loop_thread, self.name, 'start')
         with self._lock:
             self._check_start()
             self._launch()
@@ -501,6 +800,7 @@ class MachineProcess:
         client: Optional[_QMPClient] = None
         try:
             loop = _LoopThread(self._file_name)
+            self._loop_thread = loop.thread
             client = loop.call(self._new_client())
             loop.call(self._connect(client, parent_sock))
         except BaseException as exc:
@@ -509,9 +809,11 @@ class MachineProcess:
             raise
         self._proc, self._client, self._loop = proc, client, loop
         self._pid = proc.pid
+        self._events._start()  # pylint: disable=protected-access
 
     async def _new_client(self) -> _QMPClient:
-        return _QMPClient(self._file_name, self._on_event)
+        # pylint: disable-next=protected-access
+        return _QMPClient(self._file_name, self._events._deliver)
 
     async def _connect(self, client: _QMPClient,
                        sock: socket.socket) -> None:
@@ -566,8 +868,10 @@ class MachineProcess:
         `MachineError`; if it exited on its own meanwhile, return its
         status.  If it had already exited, only reap it.  The process
         is reaped in every case.  Stopping a machine that was never
-        started returns None.
+        started returns None.  `MachineError` from one of its QMP event
+        listeners (`QMPEvents`).
         """
+        _refuse_on_loop_thread(self._loop_thread, self.name, 'stop')
         with self._lock:
             proc = self._proc
             if proc is None:
@@ -607,7 +911,11 @@ class MachineProcess:
                   proc.returncode, exc_info=error)
 
     def kill(self) -> Optional[int]:
-        """Kill the process with SIGKILL, reap it and return its status."""
+        """
+        Kill the process with SIGKILL, reap it and return its status.
+        `MachineError` from one of its QMP event listeners (`QMPEvents`).
+        """
+        _refuse_on_loop_thread(self._loop_thread, self.name, 'kill')
         with self._lock:
             proc = self._proc
             if proc is None:
@@ -646,12 +954,16 @@ class MachineProcess:
             self._proc = self._client = self._loop = None
             self._stopped = True
             self._exitcode = proc.returncode
-            if loop is not None:
-                self._teardown_link(client, loop)
-            self._output = self._read_log()
-            self._remove_tmpdir()
-            with self._event_cond:
-                self._event_cond.notify_all()
+            try:
+                if loop is not None:
+                    self._teardown_link(client, loop)
+            finally:
+                try:
+                    self._output = self._read_log()
+                    self._remove_tmpdir()
+                finally:
+                    # waiters are released whatever the teardown did
+                    self._events._stop()  # pylint: disable=W0212
         LOG.debug('%s: pid %s exited with %s', self.name, self._pid,
                   self._exitcode)
 
@@ -735,32 +1047,30 @@ class MachineProcess:
 
     # QMP events
 
-    def _on_event(self, msg: Mapping[str, Any]) -> None:
-        # On the machine's event loop thread, for every QMP event.
-        event = dict(msg)
-        with self._event_cond:
-            if len(self._events) == self._events.maxlen:
-                self._events_dropped += 1
-            self._events.append(event)
-            self._event_cond.notify_all()
+    @property
+    def events(self) -> QMPEvents:
+        """
+        This machine's QMP events: listeners, async iteration and the
+        bounded buffer (`QMPEvents`).  The same object for the machine's
+        whole life, readable before `start` and after `stop`.
+        """
+        return self._events
 
     @property
     def events_dropped(self) -> int:
-        """How many QMP events were dropped because the buffer was full."""
-        with self._event_cond:
-            return self._events_dropped
+        """How many QMP events were dropped because the buffer was full
+        (``events.dropped``)."""
+        return self._events.dropped
 
     def drain_events(self) -> List[Dict[str, Any]]:
         """
-        Remove and return every buffered QMP event, oldest first.
+        Remove and return every buffered QMP event, oldest first
+        (``events.drain()``).
 
         Does not block.  Each event is the QMP message as a dict
         (``event``, ``data``, ``timestamp``).
         """
-        with self._event_cond:
-            events = list(self._events)
-            self._events.clear()
-        return events
+        return self._events.drain()
 
     def wait_event(self, name: Optional[str] = None,
                    timeout: Optional[float] = None
@@ -768,7 +1078,8 @@ class MachineProcess:
         """
         Remove and return the oldest buffered event called ``name`` (any
         event if None), waiting up to ``timeout`` seconds (forever if
-        None) for one to arrive.  Other events stay buffered.
+        None) for one to arrive.  Other events stay buffered
+        (``events.wait(name, timeout)``).
 
         Returns None on timeout, and at once (even with ``timeout=None``)
         whenever no such event is buffered and the machine is not
@@ -777,18 +1088,4 @@ class MachineProcess:
         without being stopped is still "running" here until a command or
         `stop` reaps it, so give a timeout if that can happen.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
-        with self._event_cond:
-            while True:
-                for event in self._events:
-                    if name is None or event.get('event') == name:
-                        self._events.remove(event)
-                        return event
-                if self._proc is None:
-                    return None
-                left = None
-                if deadline is not None:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        return None
-                self._event_cond.wait(left)
+        return self._events.wait(name, timeout)

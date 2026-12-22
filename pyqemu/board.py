@@ -129,7 +129,6 @@ a construction-time descriptor (`pyqemu.regblock`); its guest accesses
 run QEMU's Register API in C, without Python.
 """
 
-import collections
 import datetime
 import importlib
 import importlib.util
@@ -145,8 +144,7 @@ import tempfile
 import threading
 import time
 import weakref
-from typing import (Any, Callable, Deque, Dict, List, Mapping, Optional,
-                    Sequence)
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from qemu.qmp import ExecuteError
 
@@ -184,6 +182,7 @@ from .process import (
     LaunchError,
     MachineError,
     MachineExited,
+    QMPEvents,
     loaded_extensions,
     # the async QMP client path shared with MachineProcess (U101, U312)
     _close_qmp_link,
@@ -191,6 +190,7 @@ from .process import (
     _qmp_connect,
     _qmp_execute,
     _QMPClient,
+    _refuse_on_loop_thread,
     _Timeout,
 )
 from .regblock import RegBlockDescriptor
@@ -225,9 +225,9 @@ _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
 # grace MachineProcess uses for a broken QMP link.  It stays short so a
 # genuinely unresponsive child is reported quickly.
 _EXIT_GRACE = 1.0
-# How many QMP events a spawned machine keeps; when full the oldest is
-# dropped and counted (MachineProcess's default max_events).  Nothing
-# public reads them yet (U313 settles that API); the bound keeps the
+# How many QMP events a spawned machine's QMPEvents buffer keeps
+# (SpawnedMachine.events, U317); when full the oldest is dropped and
+# counted (MachineProcess's default max_events).  The bound keeps the
 # QMP stream drained without an unbounded backlog.
 _SPAWN_MAX_EVENTS = 1024
 # object_property_add_str() says "string", the qdev string property "str"
@@ -2593,11 +2593,17 @@ class SpawnedMachine:
     process that has not imported an extension, and the child exits
     with its parent where QEMU supports it.  Its QMP client is the one
     of `pyqemu.MachineProcess` (async, on a private loop thread joined
-    when the child is reaped); QMP events are drained into a bounded
-    private backlog.
+    when the child is reaped); its QMP events are `events`, the
+    `pyqemu.QMPEvents` of `pyqemu.MachineProcess.events` with a
+    ``_SPAWN_MAX_EVENTS`` buffer.  Its event listeners run on that loop
+    thread, where `qmp`, `close` and `kill` raise MachineError.
     """
 
     # pylint: disable=too-many-instance-attributes
+
+    # The QMP loop thread once connected, kept after it stops: qmp,
+    # close, kill and _reap refuse to run on it (a QMP event listener)
+    _qmp_thread: Optional[threading.Thread] = None
 
     def __init__(self, target: str, build: str, opts: Dict[str, Any]):
         module = _module_name(target)
@@ -2633,10 +2639,7 @@ class SpawnedMachine:
             self._launch_lockstep(link, local)
         self._qmp: Optional[_QMPClient] = None
         self._qmp_loop: Optional[_LoopThread] = None
-        self._events: Deque[Dict[str, Any]] = collections.deque(
-            maxlen=_SPAWN_MAX_EVENTS)
-        self._events_dropped = 0
-        self._event_lock = threading.Lock()
+        self._events = QMPEvents(_SPAWN_MAX_EVENTS)
         self._proc: Optional[subprocess.Popen] = None  # type: ignore
         self._stderr: Any = None
         self._output: Optional[str] = None
@@ -2907,6 +2910,7 @@ class SpawnedMachine:
         client: Optional[_QMPClient] = None
         try:
             loop = _LoopThread(f'spawn-{proc.pid}')
+            self._qmp_thread = loop.thread
             client = loop.call(self._new_client(f'spawn-{proc.pid}'))
             loop.call(_qmp_connect(client, sock, self._launch_timeout))
         except BaseException as exc:
@@ -2940,26 +2944,40 @@ class SpawnedMachine:
             raise LaunchError(f'QMP connect failed: {reason}', self._exitcode,
                               'pyqemu.board child', self._output) from exc
         self._qmp, self._qmp_loop = client, loop
+        self._events._start()  # pylint: disable=protected-access
 
     async def _new_client(self, name: str) -> _QMPClient:
-        # Built on the machine's loop, like MachineProcess._new_client
-        return _QMPClient(name, self._on_event)
-
-    def _on_event(self, msg: Mapping[str, Any]) -> None:
-        # On the QMP loop thread, for every event: keep a bounded backlog
-        with self._event_lock:
-            if len(self._events) == self._events.maxlen:
-                self._events_dropped += 1
-            self._events.append(dict(msg))
+        # Built on the machine's loop, like MachineProcess._new_client;
+        # events go to the bounded QMPEvents buffer and its listeners
+        # pylint: disable-next=protected-access
+        return _QMPClient(name, self._events._deliver)
 
     def _close_qmp(self) -> None:
-        """Close the QMP client and its loop thread.  Idempotent."""
+        """Close the QMP client and its loop thread, and end the event
+        waits.  Idempotent."""
         client, loop = self._qmp, self._qmp_loop
         self._qmp = self._qmp_loop = None
-        if loop is not None:
-            _close_qmp_link(client, loop)
+        try:
+            if loop is not None:
+                _close_qmp_link(client, loop)
+        finally:
+            # waiters are released whatever the teardown did
+            self._events._stop()  # pylint: disable=protected-access
+
+    def _refuse_listener(self, what: str) -> None:
+        _refuse_on_loop_thread(self._qmp_thread, 'spawned machine', what)
 
     # Control
+
+    @property
+    def events(self) -> QMPEvents:
+        """
+        The child's QMP events (U317, `pyqemu.QMPEvents`): listeners,
+        async iteration, `QMPEvents.wait`/`QMPEvents.drain` and the drop
+        count of a bounded buffer.  Waits end once the child is reaped
+        (`close`, `kill`, or a command that found it exited).
+        """
+        return self._events
 
     @property
     def pid(self) -> Optional[int]:
@@ -3020,8 +3038,10 @@ class SpawnedMachine:
         Run one QMP command and return its return value; CommandError
         for an error response, MachineExited (after reaping) if the
         child exited, and MachineError if the link failed or timed out
-        (launch_timeout) while the child stays alive.
+        (launch_timeout) while the child stays alive.  MachineError from
+        one of its QMP event listeners (`events`).
         """
+        self._refuse_listener('qmp')
         client, loop = self._qmp, self._qmp_loop
         if client is None or loop is None:
             raise MachineError('the machine is not running')
@@ -3056,8 +3076,10 @@ class SpawnedMachine:
         """
         Quit the machine over QMP and reap the child; its exit status.
         Idempotent.  A child that does not exit within shutdown_timeout
-        is killed and MachineError is raised.
+        is killed and MachineError is raised.  MachineError from one of
+        its QMP event listeners (`events`): do that from another thread.
         """
+        self._refuse_listener('close')
         if self._proc is None:
             self._close_qmp()
             return self._exitcode
@@ -3075,7 +3097,9 @@ class SpawnedMachine:
         return self._exitcode
 
     def kill(self) -> Optional[int]:
-        """Kill the child and reap it."""
+        """Kill the child and reap it; MachineError from one of its QMP
+        event listeners (`events`)."""
+        self._refuse_listener('kill')
         if self._proc is not None:
             if self._proc.poll() is None:
                 self._proc.kill()
@@ -3084,6 +3108,7 @@ class SpawnedMachine:
         return self._exitcode
 
     def _reap(self, timeout: Optional[float]) -> bool:
+        self._refuse_listener('reap')
         proc = self._proc
         if proc is None:
             return True

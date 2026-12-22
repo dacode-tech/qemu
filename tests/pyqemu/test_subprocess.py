@@ -11,11 +11,13 @@
 # being stopped, a coordinator that dies without stopping its machine,
 # a worker-thread start and a coordinator that has loaded the extension.
 # The U101 cases cover QMP event delivery, use from inside a running
-# asyncio loop and commands from several threads.  The U312 cases drive
-# pyqemu.board.SpawnedMachine's QMP side (the same async client) against
-# a stock QEMU instead of a pyqemu child.  Every case checks
-# that no process, no QMP loop thread and no temporary directory is left
-# behind.
+# asyncio loop and commands from several threads; the U317 cases the
+# public event object (machine.events: listeners, async iteration,
+# drops, the end of the waits at stop) of both machine kinds.  The U312
+# cases drive pyqemu.board.SpawnedMachine's QMP side (the same async
+# client) against a stock QEMU instead of a pyqemu child.  Every case
+# checks that no process, no QMP loop thread and no temporary directory
+# is left behind.
 #
 # The coordinator is pure Python: it imports pyqemu from the source tree
 # and the async qemu.qmp client, never the qemu._qemu_<target> extension.
@@ -28,7 +30,6 @@
 
 import argparse
 import asyncio
-import collections
 import itertools
 import os
 import shutil
@@ -51,17 +52,22 @@ SYS_PATH = [SRCDIR, os.path.join(SRCDIR, 'python')]
 sys.path[:0] = SYS_PATH
 
 # pylint: disable=wrong-import-position
+# Only the qemu.qmp prerequisite is a reason to skip; a pyqemu name that
+# is missing (an API regression) fails the import below.
 try:
-    from pyqemu import (CommandError, ExtensionLoadedError, LaunchError,
-                        MachineError, MachineExited, MachineProcess)
-    from pyqemu import process
-    from pyqemu.process import (EXIT_WITH_PARENT, _LoopClosed, _LoopThread,
-                                _QMPClient)
-    from pyqemu import board
+    import qemu.qmp  # noqa: F401  pylint: disable=unused-import
     IMPORT_ERROR = None
 except ImportError as exc:  # qemu.qmp is not installed
     IMPORT_ERROR = exc
     EXIT_WITH_PARENT = False
+if IMPORT_ERROR is None:
+    from pyqemu import (CommandError, ExtensionLoadedError, LaunchError,
+                        MachineError, MachineExited, MachineProcess,
+                        QMPEvents)
+    from pyqemu import process
+    from pyqemu.process import (EXIT_WITH_PARENT, _LoopClosed, _LoopThread,
+                                _QMPClient)
+    from pyqemu import board
 
 BINARY = os.environ.get('PYQEMU_TEST_BINARY')
 MACHINE = ['-M', 'virt', '-nodefaults']
@@ -125,6 +131,27 @@ def children():
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
+
+
+def poll(predicate, timeout=10.0):
+    """Wait until predicate() is true; False if it never became so."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def sync_waiters(events):
+    """Threads blocked in events.wait(): the waiters of its Condition
+    (a CPython detail of threading.Condition, used to sequence tests)."""
+    return len(events._cond._waiters)  # pylint: disable=protected-access
+
+
+def async_waiters(events):
+    """Pending asyncio waits (get, async iteration) of events."""
+    return len(events._waiters)  # pylint: disable=protected-access
 
 
 class MachineProcessTest(unittest.TestCase):
@@ -607,6 +634,264 @@ class MachineProcessTest(unittest.TestCase):
         self.assertEqual(outcome, {'exit': 0})
         self.assertFalse(alive(m.pid))
 
+    def test_event_listeners(self):
+        # U317: machine.events delivers every event to its listeners on
+        # the machine's QMP thread, named ones only to a filtered
+        # listener, and keeps the bounded buffer apart (max_events=0:
+        # buffer nothing, count every drop).  Each machine has its own
+        # object.
+        a = self.machine(MACHINE, 'u317-a', max_events=0)
+        b = self.machine(MACHINE, 'u317-b')
+        self.assertIsInstance(a.events, QMPEvents)
+        self.assertIs(a.events, a.events)
+        self.assertIsNot(a.events, b.events)
+        everything, stops, threads, reentrant = [], [], set(), []
+
+        def on_any(event):
+            everything.append(event['event'])
+            threads.add(threading.current_thread().name)
+
+        def on_reentrant(event):
+            # drain and a non-blocking wait are fine; a blocking wait
+            # from the QMP thread would hang it, so it is refused
+            reentrant.append(a.events.wait('X', timeout=0))
+            reentrant.append(a.events.drain())
+            try:
+                a.events.wait('X', timeout=1)
+            except MachineError as exc:
+                reentrant.append(type(exc).__name__)
+
+        def broken(event):
+            raise RuntimeError(f'listener fault on {event["event"]}')
+
+        a.events.add_listener(broken)
+        a.events.add_listener(on_any)
+        a.events.add_listener(stops.append, 'STOP')
+        a.events.add_listener(on_reentrant, 'RESUME')
+        with a, b:
+            with self.assertLogs('pyqemu.process', 'ERROR') as logs:
+                a.command('stop')
+                a.command('cont')
+            self.assertEqual(len(logs.records), 2)
+            self.assertIn('listener fault on RESUME',
+                          str(logs.records[1].exc_info[1]))
+            a.events.remove_listener(broken)
+            b.command('stop')
+            log(f'listeners: {everything} {threads} {reentrant}')
+            self.assertEqual(everything, ['STOP', 'RESUME'])
+            self.assertEqual([e['event'] for e in stops], ['STOP'])
+            self.assertEqual(threads, {'pyqemu-qmp-u317-a'})
+            self.assertEqual(reentrant, [None, [], 'MachineError'])
+            self.assertEqual(a.events.drain(), [])
+            self.assertEqual((a.events.dropped, a.events_dropped), (2, 2))
+            self.assertEqual(a.events.max_events, 0)
+            self.assertEqual([e['event'] for e in b.events.drain()], ['STOP'])
+            self.assertEqual(b.events.dropped, 0)
+            # Removed listeners hear nothing more; the wheel's default
+            # listener stays empty.
+            a.events.remove_listener(on_any)
+            a.events.remove_listener(on_any)  # not an error
+            a.events.remove_listener(on_reentrant)
+            a.command('stop')
+            self.assertEqual(everything, ['STOP', 'RESUME'])
+            self.assertEqual(len(stops), 2)
+            # pylint: disable-next=protected-access
+            listener = a._client.events
+            self.assertEqual(listener.history, ())
+            self.assertTrue(listener.empty())
+
+    def test_event_async_iteration(self):
+        # U317: async iteration and get() from a running asyncio loop:
+        # buffered events first, then events that arrive while awaiting;
+        # a timed-out or cancelled wait loses nothing and leaves no
+        # waiter; stop() ends the iteration instead of hanging it.
+        m = self.machine(MACHINE, 'u317-async', max_events=3)
+
+        async def main():
+            self.assertEqual([e async for e in m.events], [])  # not started
+            m.start()
+            m.command('stop')  # buffered before anyone iterates
+            stream = m.events.watch('STOP', 'RESUME')
+            self.assertIs(stream.__aiter__(), stream)
+            self.assertEqual((await anext(stream))['event'], 'STOP')
+
+            # arrives while a task awaits it
+            pending = asyncio.ensure_future(m.events.get('RESUME'))
+            await asyncio.sleep(0.1)
+            self.assertFalse(pending.done())
+            await asyncio.to_thread(m.command, 'cont')
+            self.assertEqual((await pending)['event'], 'RESUME')
+
+            self.assertIsNone(await m.events.get('RESET', timeout=0.1))
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(anext(stream), 0.1)
+            self.assertEqual(m.events._waiters, {})  # pylint: disable=W0212
+            m.command('system_reset')  # nobody waits: buffered
+            self.assertEqual((await m.events.get('RESET'))['event'], 'RESET')
+
+            # Overflow while nobody reads: the oldest go, counted.
+            for _ in range(3):
+                m.command('stop')
+                m.command('cont')
+            self.assertEqual(m.events.dropped, 3)
+            names = [(await anext(stream))['event'] for _ in range(3)]
+            self.assertEqual(names, ['RESUME', 'STOP', 'RESUME'])
+
+            # stop() from another thread ends a pending iteration after
+            # the last events (SHUTDOWN) are taken.
+            async def collect():
+                return [e['event'] async for e in m.events]
+
+            task = asyncio.ensure_future(collect())
+            await asyncio.sleep(0.1)
+            self.assertFalse(task.done())
+            self.assertEqual(await asyncio.to_thread(m.stop), 0)
+            seen = await asyncio.wait_for(task, 10)
+            log(f'async iteration after stop: {seen}')
+            self.assertIn('SHUTDOWN', seen)
+            self.assertEqual([e async for e in m.events], [])
+            self.assertIsNone(await m.events.get())
+            self.assertEqual(m.events._waiters, {})  # pylint: disable=W0212
+            this = asyncio.current_task()
+            return [t for t in asyncio.all_tasks() if t is not this]
+
+        self.assertEqual(asyncio.run(main()), [])
+
+    def test_event_waits_end_at_stop(self):
+        # U317: waits blocked in worker threads and in another thread's
+        # asyncio loop are released by stop() (from yet another thread)
+        # with None; an event goes to exactly one waiter.
+        m = self.machine(MACHINE, 'u317-wait')
+        m.start()
+        results = []
+        lock = threading.Lock()
+
+        def blocked(how):
+            if how == 'wait':
+                event = m.events.wait('NEVER')
+            elif how == 'wait_event':
+                event = m.wait_event('NEVER')
+            elif how == 'get':
+                event = asyncio.run(m.events.get('NEVER'))
+            else:
+                event = asyncio.run(anext(m.events.watch('NEVER'), 'end'))
+            with lock:
+                results.append((how, event))
+
+        def stop_waiter():
+            event = m.events.wait('STOP', 10)
+            with lock:
+                results.append(('stop', event and event['event']))
+
+        hows = ('wait', 'wait_event', 'get', 'iterate')
+        threads = [threading.Thread(target=blocked, args=(how,))
+                   for how in hows]
+        threads += [threading.Thread(target=stop_waiter) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        # every waiter is blocked before the event: 4 threads in wait(),
+        # 2 futures of the asyncio loops
+        self.assertTrue(poll(lambda: sync_waiters(m.events) == 4 and
+                             async_waiters(m.events) == 2))
+        m.command('stop')
+        self.assertTrue(poll(lambda: len(results) == 1))
+        self.assertTrue(poll(lambda: sync_waiters(m.events) == 3))
+        with lock:
+            self.assertEqual(results, [('stop', 'STOP')])
+        stopper = threading.Thread(target=m.stop)
+        stopper.start()
+        stopper.join(30)
+        for thread in threads:
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        log(f'released waits: {results}')
+        self.assertEqual(sorted(results, key=repr), sorted(
+            [('stop', 'STOP'), ('stop', None), ('wait', None),
+             ('wait_event', None), ('get', None), ('iterate', 'end')],
+            key=repr))
+        self.assertEqual(m.events._waiters, {})  # pylint: disable=W0212
+
+    def test_listener_cannot_stop(self):
+        # U317: a listener runs on the machine's QMP loop thread, which
+        # stop/kill/start/command would wait for (or wait for _lock held
+        # by a stop() that waits for it): they raise MachineError at
+        # once.  The machine is stopped from another thread, woken by
+        # the listener; a waiter is released and nothing is left.
+        m = self.machine(MACHINE, 'u317-hazard')
+        m.start()
+        refused, wake = [], threading.Event()
+        calls = {'stop': m.stop, 'kill': m.kill, 'start': m.start,
+                 'command': lambda: m.command('query-status')}
+
+        def listener(event):
+            for what, call in calls.items():
+                start = time.monotonic()
+                try:
+                    call()
+                    refused.append((event['event'], what, 'returned'))
+                except MachineError as exc:
+                    refused.append((event['event'], what,
+                                    type(exc).__name__,
+                                    time.monotonic() - start < 1))
+            wake.set()
+
+        m.events.add_listener(listener, 'STOP', 'SHUTDOWN')
+        released = {}
+
+        def waiter():
+            released['event'] = m.events.wait('NEVER')
+
+        def stopper():
+            wake.wait(10)
+            released['exit'] = m.stop()
+
+        threads = [threading.Thread(target=waiter),
+                   threading.Thread(target=stopper)]
+        for thread in threads:
+            thread.start()
+        self.assertTrue(poll(lambda: sync_waiters(m.events) == 1))
+        start = time.monotonic()
+        self.assertEqual(m.command('stop'), {})
+        self.assertLess(time.monotonic() - start, 3)
+        for thread in threads:
+            thread.join(30)
+            self.assertFalse(thread.is_alive())
+        log(f'listener hazard: {refused} {released}')
+        self.assertEqual(released, {'event': None, 'exit': 0})
+        # STOP's listener, then SHUTDOWN's while stopper's stop() holds
+        # _lock: all refused promptly, none deadlocked
+        expected = [(name, what, 'MachineError', True)
+                    for name in ('STOP', 'SHUTDOWN') for what in calls]
+        self.assertEqual(refused, expected)
+        self.assertFalse(alive(m.pid))
+        # tearDown checks: no process, loop thread or tmpdir left
+
+    def test_waiters_released_on_failed_teardown(self):
+        # U317: even if closing the QMP link fails, the reaped machine
+        # releases its event waiters and removes its tmpdir.
+        m = self.machine(MACHINE, 'u317-teardown')
+        m.start()
+        real = m._teardown_link  # pylint: disable=protected-access
+        released = {}
+
+        def broken(client, loop):
+            real(client, loop)
+            raise RuntimeError('teardown fault')
+
+        def waiter():
+            released['event'] = m.events.wait('NEVER')
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        self.assertTrue(poll(lambda: sync_waiters(m.events) == 1))
+        with mock.patch.object(m, '_teardown_link', broken):
+            with self.assertRaisesRegex(RuntimeError, 'teardown fault'):
+                m.kill()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(released, {'event': None})
+        self.assertIsNone(m.events.wait())
+
 
 class SpawnedQMPTest(unittest.TestCase):
     """
@@ -653,9 +938,7 @@ class SpawnedQMPTest(unittest.TestCase):
         sm = object.__new__(board.SpawnedMachine)
         sm._proc = proc
         sm._qmp = sm._qmp_loop = None
-        sm._events = collections.deque(maxlen=max_events)
-        sm._events_dropped = 0
-        sm._event_lock = threading.Lock()
+        sm._events = QMPEvents(max_events)
         sm._stderr = output
         sm._output = sm._exitcode = sm._session = None
         sm._launch_timeout = launch_timeout
@@ -684,10 +967,10 @@ class SpawnedQMPTest(unittest.TestCase):
         for _ in range(3):
             sm.qmp('stop')
             sm.qmp('cont')
-        names = [e['event'] for e in sm._events]
-        log(f'spawned events: {names}, dropped={sm._events_dropped}')
+        names = [e['event'] for e in sm.events.drain()]
+        log(f'spawned events: {names}, dropped={sm.events.dropped}')
         self.assertEqual(names, ['STOP', 'RESUME', 'STOP', 'RESUME'])
-        self.assertEqual(sm._events_dropped, 2)
+        self.assertEqual(sm.events.dropped, 2)
         self.assertEqual(sm._qmp.events.history, ())
         self.assertTrue(sm._qmp.events.empty())
         pid = sm.pid
@@ -698,6 +981,110 @@ class SpawnedQMPTest(unittest.TestCase):
         with self.assertRaises(MachineError):
             sm.qmp('query-status')
         self.assertEqual(sm.close(), 0)
+
+    def test_events_object(self):
+        # U317: SpawnedMachine.events is the same QMPEvents API as
+        # MachineProcess.events: listener, async iteration from a
+        # running loop, drop counting, and the end of the waits once
+        # the child is reaped (here by kill, not quit).
+        sm = self.spawned(max_events=2)
+        self.assertIsInstance(sm.events, QMPEvents)
+        heard = []
+        sm.events.add_listener(lambda e: heard.append(e['event']), 'STOP')
+
+        async def main():
+            sm.qmp('stop')
+            first = await anext(sm.events.watch('STOP'))
+            pending = asyncio.ensure_future(sm.events.get('RESUME'))
+            await asyncio.sleep(0.1)
+            await asyncio.to_thread(sm.qmp, 'cont')
+            resumed = await pending
+            for _ in range(2):
+                sm.qmp('stop')
+                sm.qmp('cont')
+            names = [e['event'] for e in sm.events.drain()]
+            task = asyncio.ensure_future(
+                anext(sm.events.watch('NEVER'), 'end'))
+            await asyncio.sleep(0.1)
+            await asyncio.to_thread(sm.kill)
+            return first['event'], resumed['event'], names, await task
+
+        result = asyncio.run(main())
+        log(f'spawned events object: {result} heard={heard}')
+        self.assertEqual(result, ('STOP', 'RESUME', ['STOP', 'RESUME'],
+                                  'end'))
+        self.assertEqual(heard, ['STOP'] * 3)
+        self.assertEqual(sm.events.dropped, 2)
+        self.assertIsNone(sm.events.wait())
+        self.assertEqual(sm.events._waiters, {})
+        self.assertEqual(sm._qmp, None)
+
+    def test_listener_cannot_close(self):
+        # U317: qmp/close/kill (and _reap) from a listener, on the QMP
+        # loop thread, raise MachineError at once instead of closing
+        # that loop from itself; close() from the main thread then
+        # releases a waiter.
+        sm = self.spawned()
+        refused = []
+        calls = {'qmp': lambda: sm.qmp('query-status'), 'close': sm.close,
+                 'kill': sm.kill, 'reap': lambda: sm._reap(None)}
+
+        def listener(event):
+            for what, call in calls.items():
+                start = time.monotonic()
+                try:
+                    call()
+                    refused.append((what, 'returned'))
+                except MachineError as exc:
+                    refused.append((what, type(exc).__name__,
+                                    time.monotonic() - start < 1))
+
+        sm.events.add_listener(listener, 'STOP')
+        released = {}
+
+        def waiter():
+            released['event'] = sm.events.wait('NEVER')
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        self.assertTrue(poll(lambda: sync_waiters(sm.events) == 1))
+        start = time.monotonic()
+        self.assertEqual(sm.qmp('stop'), {})
+        self.assertLess(time.monotonic() - start, 3)
+        log(f'spawned listener hazard: {refused}')
+        self.assertEqual(refused, [(what, 'MachineError', True)
+                                   for what in calls])
+        pid = sm.pid
+        self.assertEqual(sm.close(), 0)
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(released, {'event': None})
+        self.assertFalse(alive(pid))
+
+    def test_waiters_released_on_failed_close(self):
+        # U317: _close_qmp releases the event waiters even if closing
+        # the QMP link fails.
+        sm = self.spawned()
+        real = board._close_qmp_link
+        released = {}
+
+        def broken(client, loop):
+            real(client, loop)
+            raise RuntimeError('teardown fault')
+
+        def waiter():
+            released['event'] = sm.events.wait('NEVER')
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        self.assertTrue(poll(lambda: sync_waiters(sm.events) == 1))
+        with mock.patch.object(board, '_close_qmp_link', broken):
+            with self.assertRaisesRegex(RuntimeError, 'teardown fault'):
+                sm.kill()
+        sm._stderr.close()  # _reap stopped before its output step
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(released, {'event': None})
 
     def test_exited_before_connect(self):
         # The child dies between its launch and the QMP connect: a typed

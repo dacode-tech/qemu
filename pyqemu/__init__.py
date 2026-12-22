@@ -8,7 +8,8 @@ constructors when loaded (the call_rcu thread, atfork handlers) and is
 single-shot per process, so it must only ever be loaded inside a machine
 subprocess.
 
-Each machine runs in its own process (D1); see `pyqemu.process`.  The
+Each machine runs in its own process (D1); see `pyqemu.process`.  Its
+QMP events are a `QMPEvents` object, ``machine.events`` (U317).  The
 link protocol between instances (E8, D6 R2) is the subpackage
 `pyqemu.link`; it is imported explicitly and needs the protobuf runtime
 (D33).  `RTCPolicy` (`pyqemu.rtc`, U48, D5) is the composition's RTC
@@ -26,6 +27,7 @@ from .process import (
     MachineError,
     MachineExited,
     MachineProcess,
+    QMPEvents,
 )
 from .rtc import RTCPolicy
 from .sync import SyncPolicy
@@ -37,6 +39,7 @@ __all__ = (
     'MachineError',
     'MachineExited',
     'MachineProcess',
+    'QMPEvents',
     'RTCPolicy',
     'SyncPolicy',
 )
