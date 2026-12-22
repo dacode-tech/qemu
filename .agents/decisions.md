@@ -6,7 +6,7 @@ sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
 Open decisions: none. All 41 dossiers are signed as of 2026-12-20, D44 on
-2026-12-21, D46 and D47 on 2026-12-22; the signed record follows.
+2026-12-21, D46, D47, D48-D50 on 2026-12-22; the signed record follows.
 
 ---
 
@@ -888,6 +888,46 @@ user may revisit them; `pyqemu-vswitch.md` section 10): a copy for a
 receiver that is not a participant carries the master-timeline stamp;
 a participant's stamp is clamped to the granted quantum; each port may
 hold only its fair share of the D-strict buffer.
+Follow-up (2026-12-22, user): D47 open items 1, 5 and 6 are resolved
+by D48, D50 and D49 respectively.
+
+## D48 — PeerLink.stream_send optional vtime_ns for P1 timestamp forwarding
+Store: qemu:D48
+Signed: 2026-12-22, user
+Resolution: Approve an optional `vtime_ns` parameter on
+`PeerLink.stream_send` (default `None` = the sender's own clock), so
+the P1 switch peer can forward the originator's timestamp. Resolves
+D47 open item 1 (P1 originator-timestamp forwarding). No D6 wire
+change and no new external dependency.
+On sign-off: U327 adds the optional `vtime_ns` parameter to
+`PeerLink.stream_send`, with tests, and updates the notes
+(`pyqemu-vswitch.md` section 2.2 and section 9).
+
+## D49 — First eth endpoint: E3 fork C netdev backend with vtime_ns
+Store: qemu:D49
+Signed: 2026-12-22, user
+Resolution: The first `eth` endpoint (`qemu:U329`) is **E3**: a fork C
+`netdev` backend speaking the D6 wire contract with `vtime_ns` (new C;
+G1-style binding). Resolves D47 open item 6 (the E1/E2/E3 choice,
+`pyqemu-vswitch.md` section 6). No new external dependency; no D6
+wire change.
+On sign-off: U329 builds the E3 C netdev with `vtime_ns`, tests and
+`scripts/checkpatch.pl`, respecting QEMU's code conventions and the
+security boundary in `docs/system/security.rst`; updates the notes.
+
+## D50 — Export the U326 vSwitch spelling as public API
+Store: qemu:D50
+Signed: 2026-12-22, user
+Resolution: Approve exporting the U326 vSwitch spelling as public API:
+`Coordinator.add_segment`/`segment`, `EthSegment`
+(`attach`/`status`/`mac_table` and options), and `pyqemu.link.switch`
+`ForwardingCore`/`Verdict`/`PORT_COUNTERS`. Resolves D47 open item 5
+(the public spelling). Export implementation is task `qemu:U330`; the
+spelling is approved but not exported yet. No new dependency and no
+D6 wire change.
+On sign-off: U330 exports the spelling from `pyqemu.link`, adds tests,
+and drops the provisional wording in `pyqemu-vswitch.md` section 10
+and `interconnect-protocol.md` "Open choices".
 
 Format for a signed decision:
 

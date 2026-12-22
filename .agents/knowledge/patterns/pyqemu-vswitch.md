@@ -2,13 +2,16 @@
 
 Store: `qemu:U78` (finding) · Epics: E8 (interconnect), touches E9
 (Wi-Fi/BT, D7) and E10 (synchronization, D5) · Decisions read: D1,
-D5, D6 (R2 amendment), D7, D9, D21, D46 · Decision signed: D47
-(`qemu:D47`, 2026-12-22, user) · Status: **evaluation note and the
-signed decision; build now in E8** (section 9; `.agents/decisions.md`
-D47). Sections 2-7 keep the evaluated alternatives as context; the
-chosen options are marked **D47**. Stage 1 (P3 core + P2 coordinator
-medium, V0, D-strict) is built by U326 (section 10); P1, the uplink,
-V1/V2, pcap and the first `eth` endpoint (U329) are not.
+D5, D6 (R2 amendment), D7, D9, D21, D46 · Decisions signed: D47,
+D48, D49, D50 (`qemu:D47`-`qemu:D50`, 2026-12-22, user) · Status:
+**evaluation note and the signed decisions; build now in E8**
+(section 9; `.agents/decisions.md` D47-D50). Sections 2-7 keep the
+evaluated alternatives as context; the chosen options are marked
+**D47**. Stage 1 (P3 core + P2 coordinator medium, V0, D-strict) is
+built by U326 (section 10); P1, the uplink, V1/V2, pcap and the first
+`eth` endpoint (U329) are not. Follow-ups from D48-D50: U327
+(`stream_send` `vtime_ns`), U329 (the E3 C `eth` netdev) and U330
+(export the U326 spelling); none has landed yet.
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -111,9 +114,10 @@ QEMU-internal in any of them.
 - **I** P1 needs a small `PeerLink` change to forward the originator's
   stamp. `stream_send` stamps the sender's own clock today
   (`pyqemu/link/peer.py:667`, via `_req` at `:583-587`). That is a
-  public API change. **D47 does not approve it**: P1 is built, but its
-  originator-timestamp forwarding waits for a separate approval
-  (section 9).
+  public API change: **D48 approves** an optional `vtime_ns`
+  parameter (default `None` = sender's own clock); implementation is
+  U327 (not landed). Until it lands, a P1 switch stamps its own
+  clock (section 9).
 - **I** P1 still sits outside the lockstep barrier (section 2.5), so
   in clock-synchronized mode the lockstep-safe placement is P2. How P1
   behaves in lockstep is open (section 9).
@@ -441,16 +445,18 @@ Evaluated adapters (context):
   uplink's concern, not the switch's.
 - **D47:** the first `eth` model/endpoint is built with the vSwitch
   tests and implementation, not as a separate prerequisite decision.
-  None exists today (section 2.1). Which candidate below comes first is
-  left to that work, within D21 and D44. A public API or wire change
-  it needs still goes to the user.
+  None exists today (section 2.1). **D49 chooses E3** (below) for it:
+  a fork C `netdev` backend speaking the D6 wire contract with
+  `vtime_ns` (new C; the G1-style binding), built by U329 (not
+  landed), within D21 and D44.
 - **I** D21/G3 candidates for that endpoint:
   - (E1) a stock-child adapter between `-netdev stream,addr.type=fd`
     and an `eth` port: no C change, advisory only (no timestamps);
   - (E2) a Python peripheral NIC with an `eth` `LINK_PORT`: needs
     stream ports for G3 peripherals, a D44 follow-up;
   - (E3) a fork C netdev backend speaking the wire contract with
-    `vtime_ns`: new C, the deferred G1-style binding.
+    `vtime_ns`: new C, the deferred G1-style binding. **Chosen by
+    D49**.
 
 ## 7. What the vSwitch adds over QEMU + host bridges (summary)
 
@@ -504,12 +510,8 @@ context:
 | First `eth` endpoint | built with the vSwitch tests and implementation; no separate prerequisite decision (section 6) |
 | Dependencies / wire | no new external dependency; no D6 wire change |
 
-**Still open (not approved by D47):**
+**Still open (not approved by D47; items 1, 5 and 6 resolved below):**
 
-1. **P1 originator-timestamp forwarding:** a `vtime_ns` parameter on
-   `PeerLink.stream_send` (`pyqemu/link/peer.py:653-668`) is a public
-   API change and needs separate user approval. Until it is approved,
-   a P1 switch stamps its own clock.
 2. **P1 in clock-synchronized mode:** the second relay leg sits
    outside the barrier (section 2.5). Whether P1 is refused in
    lockstep, limited to advisory mode, or given a barrier protocol is
@@ -518,24 +520,34 @@ context:
 4. **Uplink adapter shape:** a QEMU tap/bridge child joined by
    `hubport`/`stream`, or a coordinator adapter holding a passed TAP
    fd (section 2.6). Also the macOS vmnet entitlement/root handling.
-5. **Public spelling:** the coordinator medium/segment API, the switch
-   peer class, counters and pcap options. A public spelling goes to
-   the user before it is exported, as for U39/U40
-   (`interconnect-protocol.md:1551-1563`).
-6. **First endpoint choice:** which of E1/E2/E3 (section 6) comes
-   first, decided inside the D47 work. A public API or C change it
-   needs goes to the user.
+
+**D47 items 1, 5 and 6, resolved later:**
+
+- **Item 1 (P1 originator-timestamp forwarding):** resolved by **D48**:
+  an optional `vtime_ns` parameter on `PeerLink.stream_send`
+  (`pyqemu/link/peer.py:653-668`; default `None` = sender's own clock).
+  U327 adds it with tests (not landed).
+- **Item 5 (public spelling):** resolved by **D50**: the U326 spelling
+  is approved for export (`Coordinator.add_segment`/`segment`,
+  `EthSegment` with `attach`/`status`/`mac_table` and options,
+  `pyqemu.link.switch` `ForwardingCore`/`Verdict`/`PORT_COUNTERS`).
+  U330 exports it (not landed). A public spelling goes to the user
+  before export, as for U39/U40 (`interconnect-protocol.md:1551-1563`).
+- **Item 6 (first endpoint choice):** resolved by **D49**: E3, a fork
+  C `netdev` backend speaking the D6 wire contract with `vtime_ns`.
+  U329 builds it (not landed; section 6).
 
 The work order is the D47 "On sign-off" entry in
-`.agents/decisions.md`. Store nodes for the build are the main
-session's to open.
+`.agents/decisions.md`, plus D48 (U327), D49 (U329) and D50 (U330)
+below it. Store nodes for the build are the main session's to open.
 
 ## 10. U326 implementation record (D47 stage 1)
 
 U326 (2026-12-22, branch `qemu/u326`, staged) builds the P3 core and
 the P2 coordinator medium. No wire or schema change (`link.proto`
 untouched), no `PeerLink` change, no new dependency, no C change.
-Nothing new is re-exported from `pyqemu.link`.
+Nothing new is re-exported from `pyqemu.link` (the export is approved
+by D50, task U330; not landed).
 
 **P3 core** (`pyqemu/link/switch.py`, `ForwardingCore`): pure Python,
 no transport, clock, thread or module-level mutable state; the owner
@@ -687,14 +699,15 @@ skip: no `python_bindings` extension in this tree). Results and the
 stability count are in the delivery report.
 
 **Not done / follow-ups:** the pcap writer with virtual timestamps
-(deferred: it needs an output-file option on the provisional API and a
+(deferred: it needs an output-file option on the segment API and a
 capture format decision); a mirror/monitor port (an input-only port
-gets floods only, not every frame); P1 and its open items (section 9);
-V1/V2; the uplink; throughput and latency (`skipped`, not measured);
-the first `eth` endpoint (U329). The public spelling (`add_segment`,
+gets floods only, not every frame); P1 (timestamp forwarding approved
+by D48, U327; its lockstep open item remains, section 9); V1/V2; the
+uplink; throughput and latency (`skipped`, not measured); the first
+`eth` endpoint (E3, D49; U329). The public spelling (`add_segment`,
 `segment`, `EthSegment`, its options and `status()` keys, the
-`switch` module names) is provisional (D47 open item 5) and goes to
-the user before it is exported.
+`switch` module names) was approved for export by D50 (task U330);
+it is not exported yet.
 
 ## Commands run
 
@@ -731,5 +744,5 @@ All in `/media/2TB/mouse/qemu/qemu-wt-u78` unless noted.
   interconnect primitives.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md): host bridge and trust
   boundary.
-- `.agents/decisions.md`: D1, D5, D6, D7, D9, D21, D46, D47.
+- `.agents/decisions.md`: D1, D5, D6, D7, D9, D21, D46, D47-D50.
 - `docs/system/security.rst`, `docs/system/devices/net.rst`, `net/`.
