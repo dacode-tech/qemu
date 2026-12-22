@@ -188,8 +188,8 @@ point-to-point ``eth`` port, whose partner happens to be the segment.
   a held frame of a port that went down by the barrier is dropped and
   counted (``dropped_down``).
 
-The segment spelling is provisional (D47 open item 5) and is not
-re-exported from `pyqemu.link`.
+`EthSegment`, `Coordinator.add_segment` and `Coordinator.segment` are
+public API (U326, D50) and exported from `pyqemu.link`.
 
 The coordinator's state is per instance; nothing is module-global, so
 several coordinators can run in one process.
@@ -1544,10 +1544,10 @@ class Coordinator:
 
     def add_segment(self, name: str, **options: Any) -> 'EthSegment':
         """
-        A new Ethernet segment ``name`` (U326; provisional spelling, D47
-        open item 5): a learning switch medium that several peers'
-        ``eth`` ports attach to with `EthSegment.attach`.  ``options``
-        are those of `EthSegment`.
+        A new Ethernet segment ``name`` (U326; public API, D50): a
+        learning switch medium that several peers' ``eth`` ports
+        attach to with `EthSegment.attach`.  ``options`` are those of
+        `EthSegment`.
         """
         if not isinstance(name, str) or not name:
             raise ValueError(f'segment name {name!r}')
@@ -2141,8 +2141,8 @@ class EthSegment:
     An Ethernet segment: a learning switch medium in the coordinator
     (U326, D47 stage 1, P2 over the P3 core of switch.py; the module
     docstring has the forwarding, ordering and backpressure rules).
-    Made by `Coordinator.add_segment`; the spelling is provisional (D47
-    open item 5) and not re-exported from `pyqemu.link`.
+    Made by `Coordinator.add_segment`; public API (D50), exported from
+    `pyqemu.link`.
 
     :param max_entries: MACs the table holds at most.
     :param aging_ns: MAC aging time: virtual ns of the master timeline

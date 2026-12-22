@@ -239,6 +239,40 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(core.port_counters(1)['flushed'], 1)
 
 
+# --- The D50 public spelling -------------------------------------------------
+
+class ExportTest(unittest.TestCase):
+    """The U326 spelling exported per D50 (U330)."""
+
+    def test_exports(self):
+        # pylint: disable=import-outside-toplevel
+        import pyqemu.link as link_mod
+        from pyqemu.link import Coordinator, EthSegment
+        self.assertIn('EthSegment', link_mod.__all__)
+        self.assertIs(link_mod.Coordinator, Coordinator)
+        self.assertIs(link_mod.EthSegment, EthSegment)
+        self.assertIs(EthSegment,
+                      sys.modules['pyqemu.link.coordinator'].EthSegment)
+        for name in ('add_segment', 'segment'):
+            self.assertTrue(callable(getattr(Coordinator, name)))
+        for name in ('attach', 'status', 'mac_table'):
+            self.assertTrue(callable(getattr(EthSegment, name)))
+        for name in ('ForwardingCore', 'Verdict', 'PORT_COUNTERS'):
+            self.assertTrue(hasattr(switch, name))
+        for name in ('BRIDGE_CAPS', 'Fault', 'FaultTransport', 'SimBridge',
+                     'SimPort', 'Simulator'):
+            self.assertNotIn(name, link_mod.__all__)
+
+    def test_no_provisional_wording(self):
+        # pylint: disable=import-outside-toplevel
+        from pyqemu.link import Coordinator, EthSegment, coordinator
+        for doc in (switch.__doc__, coordinator.__doc__,
+                    Coordinator.add_segment.__doc__,
+                    Coordinator.segment.__doc__, EthSegment.__doc__):
+            self.assertNotIn('provisional', (doc or '').lower())
+            self.assertNotIn('not re-exported', (doc or '').lower())
+
+
 # --- The P2 segment: forward on receipt --------------------------------------
 
 class Station:

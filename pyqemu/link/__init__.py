@@ -67,6 +67,13 @@ counts the event late (``events_late``, ``max_lateness_ns``) when its
 ignored and the event is timed at receipt, against the session clock.
 Events are applied on receipt: a future stamp is early, not late.
 
+Ethernet segments (U326, D50): `EthSegment`, made by
+`Coordinator.add_segment` and looked up with `Coordinator.segment`,
+is a learning switch medium that several peers' ``eth`` ports attach
+to (`EthSegment.attach`), with `.status` and `.mac_table` for its
+state and counters.  Its forwarding core is `pyqemu.link.switch`
+(`ForwardingCore`, `Verdict`, `PORT_COUNTERS`), public in that module.
+
 A foreign simulator (U39) attaches through ``pyqemu.link.bridge``:
 `SimBridge` maps a ``Simulator``'s ports onto the link over a
 `PeerLink` with ``kind='foreign'`` (a layer-3 adapter).  Its spelling
@@ -81,7 +88,7 @@ Not here: the pipe/stdio transport; a wire conformance suite that a
 foreign peer runs against a reference peer.
 """
 
-from .coordinator import Coordinator, Session
+from .coordinator import Coordinator, EthSegment, Session
 from .errors import (AuthError, BusError, BusyError, ClosedError,
                      FrameError, InternalError, LinkDown, LinkError,
                      LinkTimeout, LockstepError, MalformedError,
@@ -98,9 +105,9 @@ from .wire import MAJOR, MAX_FRAME, MAX_MEM_CHUNK, MAX_STREAM_CHUNK, MINOR
 
 __all__ = (
     'AuthError', 'BusError', 'BusyError', 'ClosedError', 'Coordinator',
-    'FrameError', 'InternalError', 'LinkDown', 'LinkError', 'LinkTimeout',
-    'Listener', 'LockstepError', 'LoopbackTransport', 'MAJOR',
-    'MAX_FRAME', 'MAX_MEM_CHUNK', 'MAX_STREAM_CHUNK', 'MINOR',
+    'EthSegment', 'FrameError', 'InternalError', 'LinkDown', 'LinkError',
+    'LinkTimeout', 'Listener', 'LockstepError', 'LoopbackTransport',
+    'MAJOR', 'MAX_FRAME', 'MAX_MEM_CHUNK', 'MAX_STREAM_CHUNK', 'MINOR',
     'MalformedError', 'OversizeFrame',
     'PeerLink', 'Port', 'Refused', 'RemoteError',
     'SchemaUnavailable', 'Session', 'SocketTransport', 'TlsError',

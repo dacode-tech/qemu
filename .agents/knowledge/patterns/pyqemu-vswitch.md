@@ -8,10 +8,11 @@ D48, D49, D50 (`qemu:D47`-`qemu:D50`, 2026-12-22, user) · Status:
 (section 9; `.agents/decisions.md` D47-D50). Sections 2-7 keep the
 evaluated alternatives as context; the chosen options are marked
 **D47**. Stage 1 (P3 core + P2 coordinator medium, V0, D-strict) is
-built by U326 (section 10); P1, the uplink, V1/V2, pcap and the first
-`eth` endpoint (U329) are not. Follow-ups from D48-D50: U327
-(`stream_send` `vtime_ns`), U329 (the E3 C `eth` netdev) and U330
-(export the U326 spelling); none has landed yet.
+built by U326 (section 10) and its spelling is exported as public API
+by U330 (D50); P1, the uplink, V1/V2, pcap and the first `eth`
+endpoint (U329) are not. Follow-ups from D48-D50: U330 (export the
+U326 spelling) has landed; U327 (`stream_send` `vtime_ns`) and U329
+(the E3 C `eth` netdev) have not landed yet.
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -527,12 +528,13 @@ context:
   an optional `vtime_ns` parameter on `PeerLink.stream_send`
   (`pyqemu/link/peer.py:653-668`; default `None` = sender's own clock).
   U327 adds it with tests (not landed).
-- **Item 5 (public spelling):** resolved by **D50**: the U326 spelling
-  is approved for export (`Coordinator.add_segment`/`segment`,
-  `EthSegment` with `attach`/`status`/`mac_table` and options,
-  `pyqemu.link.switch` `ForwardingCore`/`Verdict`/`PORT_COUNTERS`).
-  U330 exports it (not landed). A public spelling goes to the user
-  before export, as for U39/U40 (`interconnect-protocol.md:1551-1563`).
+- **Item 5 (public spelling):** resolved by **D50** and exported by
+  **U330**: `Coordinator.add_segment`/`segment` and `EthSegment`
+  (`attach`/`status`/`mac_table` and options) are exported from
+  `pyqemu.link`; `pyqemu.link.switch` `ForwardingCore`/`Verdict`/
+  `PORT_COUNTERS` are public in that module. A public spelling goes to
+  the user before export, as for U39/U40
+  (`interconnect-protocol.md:1551-1563`).
 - **Item 6 (first endpoint choice):** resolved by **D49**: E3, a fork
   C `netdev` backend speaking the D6 wire contract with `vtime_ns`.
   U329 builds it (not landed; section 6).
@@ -546,8 +548,9 @@ below it. Store nodes for the build are the main session's to open.
 U326 (2026-12-22, branch `qemu/u326`, staged) builds the P3 core and
 the P2 coordinator medium. No wire or schema change (`link.proto`
 untouched), no `PeerLink` change, no new dependency, no C change.
-Nothing new is re-exported from `pyqemu.link` (the export is approved
-by D50, task U330; not landed).
+U326 itself re-exported nothing from `pyqemu.link`; U330 (D50) exports
+`EthSegment` from `pyqemu.link` and makes `ForwardingCore`, `Verdict`
+and `PORT_COUNTERS` public in `pyqemu.link.switch`.
 
 **P3 core** (`pyqemu/link/switch.py`, `ForwardingCore`): pure Python,
 no transport, clock, thread or module-level mutable state; the owner
@@ -654,10 +657,11 @@ passes the time of each call and serialises the calls.
   held across a send; `_flush_lock` keeps two barriers' deliveries
   apart. No new mutable global.
 
-**Tests** (`tests/pyqemu/test_vswitch.py`, meson `pyqemu-vswitch`, 29
-cases: 4 core cases that always run, 7 segment cases without a policy,
-the same 7 plus a mode check in performance mode, and 10 lockstep cases
-with stub virtual-clock peers; the link cases skip like `pyqemu-link`):
+**Tests** (`tests/pyqemu/test_vswitch.py`, meson `pyqemu-vswitch`, 31
+cases: 4 core cases and 2 export/wording cases that always run, 7
+segment cases without a policy, the same 7 plus a mode check in
+performance mode, and 10 lockstep cases with stub virtual-clock peers;
+the link cases skip like `pyqemu-link`):
 
 | Case | Observed |
 |---|---|
@@ -677,6 +681,7 @@ with stub virtual-clock peers; the link cases skip like `pyqemu-link`):
 | final-barrier status | with a flush slowed by 0.2 s, `status()` right after `run_until` shows `buffered` 0 and the copy sent |
 | discard on close / fail | a held frame: `Coordinator.close` or a participant DOWN (run failed) leaves `buffered` 0, `discarded` 1, the buffer empty; nothing delivered; a frame reaching the segment afterwards (handed to `_ingress` after the close; sent by the still-attached non-participant after the failure) is not held: `discarded` 2, `buffered` 0 |
 | virtual aging | aging 2 quanta: unicast in quantum 2, flood in quantum 6 (`aged` 1); the injected host clock is never read |
+| public exports (D50, U330) | `EthSegment` in `pyqemu.link.__all__` and importable; `Coordinator.add_segment`/`segment`, `EthSegment.attach`/`status`/`mac_table` and `switch.ForwardingCore`/`Verdict`/`PORT_COUNTERS` reachable; provisional `faults`/`bridge` names not exported; the edited docstrings say no provisional wording |
 
 Fail-before (each change undone in turn in the source, then restored;
 the restored file was compared against a saved copy): forwarding on
@@ -701,13 +706,14 @@ stability count are in the delivery report.
 **Not done / follow-ups:** the pcap writer with virtual timestamps
 (deferred: it needs an output-file option on the segment API and a
 capture format decision); a mirror/monitor port (an input-only port
-gets floods only, not every frame); P1 (timestamp forwarding approved
-by D48, U327; its lockstep open item remains, section 9); V1/V2; the
-uplink; throughput and latency (`skipped`, not measured); the first
-`eth` endpoint (E3, D49; U329). The public spelling (`add_segment`,
-`segment`, `EthSegment`, its options and `status()` keys, the
-`switch` module names) was approved for export by D50 (task U330);
-it is not exported yet.
+gets floods only, not every frame); P1 and `stream_send` `vtime_ns`
+(D48, U327, not landed; P1's lockstep open item remains, section 9);
+V1/V2; the uplink; throughput and latency (`skipped`, not measured);
+the first `eth` endpoint (E3, D49; U329, not landed). The public
+spelling (`add_segment`, `segment`, `EthSegment`, its options and
+`status()` keys, the `switch` module names) is exported per D50 by
+U330 (`EthSegment` from `pyqemu.link`; `ForwardingCore`/`Verdict`/
+`PORT_COUNTERS` public in `pyqemu.link.switch`).
 
 ## Commands run
 

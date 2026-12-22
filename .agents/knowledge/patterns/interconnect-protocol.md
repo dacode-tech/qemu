@@ -1546,7 +1546,8 @@ not injected into the lockstep time messages or a spawned QEMU child.
 U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
 (`pyqemu/link/switch.py`) and the coordinator medium `EthSegment`
 (`Coordinator.add_segment`); the full record is
-`pyqemu-vswitch.md` section 10. Effects on this contract:
+`pyqemu-vswitch.md` section 10. U330 (D50) exports the spelling from
+`pyqemu.link`. Effects on this contract:
 
 - No wire or schema change; `PeerLink` unchanged. A segment port is an
   `eth` port bound at PORTS (any direction; an output-only port only
@@ -1595,13 +1596,13 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
 - U326: the vSwitch spelling (`Coordinator.add_segment(name,
   **options)`, `Coordinator.segment`, `EthSegment.attach`/`.status()`/
   `.mac_table()`, the `EthSegment` options and the counter names,
-  `pyqemu.link.switch.ForwardingCore`/`Verdict`/`PORT_COUNTERS`) was
-  approved for export by D50 (task U330); it is not exported from
-  `pyqemu.link` yet. No pcap writer yet. The first `eth` endpoint is
-  E3 (a fork C `netdev` backend with `vtime_ns`, D49; task U329, not
-  landed), and D48 approves the optional `vtime_ns` on
-  `PeerLink.stream_send` for P1 (U327, not landed). See
-  `pyqemu-vswitch.md` section 9.
+  `pyqemu.link.switch.ForwardingCore`/`Verdict`/`PORT_COUNTERS`) is
+  public API per D50: U330 exports `EthSegment` from `pyqemu.link` and
+  keeps the `switch` names public in `pyqemu.link.switch`. No pcap
+  writer yet. The first `eth` endpoint is E3 (a fork C `netdev`
+  backend with `vtime_ns`, D49; task U329, not landed), and D48
+  approves the optional `vtime_ns` on `PeerLink.stream_send` for P1
+  (U327, not landed). See `pyqemu-vswitch.md` section 9.
 - U40: the `pyqemu.link.faults` spelling (`FaultTransport(inner,
   faults, pb=None, private=None)` with `.log`, `.acted`, `.faults`;
   `Fault(action, direction='tx', match=None, skip=0, count=1,
@@ -1655,8 +1656,8 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
   `.peer_id`.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md) — esp-emu provenance.
 - [`pyqemu-vswitch`](pyqemu-vswitch.md) — U78 L2 switch medium over `eth`
-  ports (evaluation; D47-D50 signed; U326 stage 1 built, section 10;
-  U327/U329/U330 follow-ups not landed).
+  ports (evaluation; D47-D50 signed; U326 stage 1 built and U330
+  export landed, section 10; U327/U329 not landed).
 - `pyqemu/process.py`, `tests/pyqemu/test_subprocess.py`,
   `tests/pyqemu/test_isolation.py` — the landed U34/U35 process model.
 - `docs/system/security.rst`, `qapi/char.json`, `chardev/char-socket.c`,

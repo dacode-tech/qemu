@@ -49,8 +49,10 @@ The core is not thread safe; one owner serialises its calls.  Its
 state is per instance (no module-level mutable state), so any number of
 segments coexist in one process.
 
-The spelling of this module is provisional (D47 open item 5) and it is
-not re-exported from `pyqemu.link`.
+`ForwardingCore`, `Verdict` and `PORT_COUNTERS` are the public API of
+this module (D50, U330); they are reached as `pyqemu.link.switch`, not
+re-exported from `pyqemu.link`.  The coordinator medium `EthSegment`
+is exported from `pyqemu.link`.
 """
 
 import collections
