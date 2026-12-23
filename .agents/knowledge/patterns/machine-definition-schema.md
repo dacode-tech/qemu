@@ -24,6 +24,11 @@ The two worked examples are in section 6: the STM32F405/Netduino Plus 2
 board using the existing C board as the oracle, and a minimal board with
 a Python peripheral, a construction-time hook and an SVD-backed stub.
 
+See also [`stm32mp1-bringup.md`](stm32mp1-bringup.md) for the STM32MP1
+bring-up analysis that extends this schema with views, link-valued
+properties, CPU-sourced IRQs, the boot section, shared memory and the
+DTS importer. It leaves the choices in this note unchanged.
+
 ## 1. Scope, layers and the contract
 
 ### 1.1 Layers and owners

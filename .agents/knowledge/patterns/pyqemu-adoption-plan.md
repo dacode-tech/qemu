@@ -425,5 +425,9 @@ an O citation is given.
   consequences
 - [`qemu-global-state.md`](qemu-global-state.md) — U31 inventory
 - [`pxdgen-contract.md`](pxdgen-contract.md) — D10/D11/D15 output rules
+- [`stm32mp1-bringup.md`](stm32mp1-bringup.md) — STM32MP1 bring-up
+  (qemu:U342/U344): multi-CPU pyqemu-board, TrustZone NS/S views,
+  shared memory M1/M2, boot schema, DTS-DTB importer, device inventory;
+  builds on this plan's layers without changing the signed choices
 - `.agents/decisions.md` — D3, D8, D9, D11, D17
 - `.agents/handover/E1.md`, `E5.md` — epic context
