@@ -20,7 +20,11 @@
 #   unicast to a MAC learnt on an in-only port is a plain drop (no
 #   warning, no error), as the coordinator medium counts it;
 # - advisory only: no time.lockstep offered (also not through caps), no
-#   vclock accepted; status "up" only while the session is.
+#   vclock accepted; status "up" only while the session is;
+# - partner lifecycle (D57, U334): the coordinator's per-port RESET
+#   notice of a station's DOWN, reconnect or RESET flushes that switch
+#   port's entries only (unicast becomes flood until relearnt); none at
+#   a first attach, none for a segment port or an unrelated port.
 #
 # The cases need the protobuf runtime and the generated schema module
 # (meson passes the build directory with --gendir; without it the test
@@ -220,6 +224,12 @@ class SwitchPeerTest(unittest.TestCase):
         self.assertEqual((st['mode'], st['clock'], st['lockstep'], st['up']),
                          ('receipt', 'host', False, True))
         self.assertTrue(all(p['up'] for p in st['ports']))
+        # the stations' first attach (after the switch's) sent no
+        # partner notice (D57: only DOWN, reconnect and RESET do)
+        self.assertEqual([(p['resets'], p['reset_reason'])
+                          for p in st['ports']], [(0, None)] * 3)
+        self.assertEqual(self.sw.link.stats['reset'], 0)
+        self.assertNotIn('reset_sent', self.coord.stats)
         # the switch is a plain peer on the wire: its ports are bound eth
         # ports, no lockstep offered
         self.assertEqual(sorted(self.sw.link.bound), ['p0', 'p1', 'p2'])
@@ -408,23 +418,148 @@ class SwitchPeerTest(unittest.TestCase):
         self.assertEqual(self.sw.link.stats['dropped'], 0)
         self.assertFalse(self.sw.is_down)
 
-    def test_flush_port(self):
-        self.peer['a'].stream_send('eth0', frame(BCAST, mac(1)))
-        self.assertTrue(self.st['b'].wait(1))
-        # station a goes DOWN: the switch cannot see it (the coordinator
-        # drops the relayed copy); its owner flushes the port
-        self.peer['a'].close()
-        self.assertTrue(wait_for(lambda: self.coord.session('a') is None))
-        self.peer['b'].stream_send('eth0', frame(mac(1), mac(2)))
-        self.assertTrue(wait_for(lambda: self.port(1)['unicast'] == 1))
-        self.assertEqual(self.sw.flush_port('p0'), 1)
-        self.assertEqual(self.port(0)['flushed'], 1)
-        self.assertTrue(self.port(0)['up'])
-        self.peer['b'].stream_send('eth0', frame(mac(1), mac(2), b'f'))
-        self.assertTrue(self.st['c'].wait(2))
-        self.assertEqual(self.port(1)['flooded'], 1)
+    def learn_all(self):
+        """mac(1) on p0, mac(2) on p1, mac(3) on p2."""
+        for i, name in enumerate(NAMES):
+            self.peer[name].stream_send('eth0', frame(BCAST, mac(i + 1)))
+        self.assertTrue(wait_for(lambda: len(self.sw.mac_table()) == 3))
+        self.assertTrue(all(self.st[n].wait(2) for n in NAMES))
+
+    def table(self):
+        return {e['mac']: e['port'] for e in self.sw.mac_table()}
+
+    def unicast_to_a(self, body):
+        """b -> mac(1), once the switch processed it: p1's (unicast,
+        flooded) counts (unicast to a when mac(1) is known, flooded to a
+        and c otherwise)."""
+        rx = self.port(1)['rx']
+        self.peer['b'].stream_send('eth0', frame(mac(1), mac(2), body))
+        self.assertTrue(wait_for(lambda: self.port(1)['rx'] == rx + 1))
+        p1 = self.port(1)
+        return p1['unicast'], p1['flooded']
+
+    def test_partner_down(self):
+        # D57/U334: station a goes DOWN; the coordinator's RESET notice
+        # flushes p0's entries only, p0 stays up
+        self.learn_all()
+        self.assertEqual(self.unicast_to_a(b'1'), (1, 1))  # known: unicast
+        self.peer['a'].close('a stops')
+        self.assertTrue(wait_for(lambda: self.port(0)['resets'] == 1))
+        p0 = self.port(0)
+        self.assertEqual((p0['flushed'], p0['up']), (1, True))
+        self.assertTrue(p0['reset_reason'].startswith(
+            'partner a/eth0 down: '), p0['reset_reason'])
+        self.assertEqual(self.table(), {switch.mac_str(mac(2)): 'p1',
+                                        switch.mac_str(mac(3)): 'p2'})
+        self.assertEqual((self.port(1)['resets'], self.port(2)['resets']),
+                         (0, 0))
+        # b -> mac(1) floods now (to c; a's copy dies at the coordinator)
+        self.assertEqual(self.unicast_to_a(b'2'), (1, 2))
+        self.assertEqual(self.coord.stats['reset_sent'], 1)
+        self.assertEqual(self.sw.link.stats['dropped'], 0)
+        # the owner's flush_port still works
+        self.peer['b'].stream_send('eth0', frame(BCAST, mac(2), b'again'))
+        self.assertTrue(self.st['c'].wait(4))
+        self.assertEqual(self.sw.flush_port('p1'), 1)
+        self.assertEqual(self.port(1)['flushed'], 1)
         with self.assertRaises(ValueError):
             self.sw.flush_port('nope')
+
+    def test_recipient_port_id(self):
+        # the notice carries the recipient's bound id, not the sender's:
+        # b's eth0 is id 1 at b, its partner p1 is id 2 at the switch
+        # (and p0, the switch's id 1, must not be touched)
+        self.assertEqual(self.peer['b'].bound, {'eth0': 1})
+        self.assertEqual(self.sw.link.bound['p1'], 2)
+        self.assertEqual(self.sw.link.bound['p0'], 1)
+        self.learn_all()
+        got = []
+        # pylint: disable-next=protected-access
+        real = self.sw.link._reset_notice
+
+        def spy(env):
+            got.append((env.port, env.reset.reason))
+            real(env)
+        with mock.patch.object(self.sw.link, '_reset_notice', spy):
+            self.peer['b'].notify_reset('b reset')
+            self.assertTrue(wait_for(lambda: self.port(1)['resets'] == 1))
+            self.peer['c'].close('c stops')
+            self.assertTrue(wait_for(lambda: self.port(2)['resets'] == 1))
+        self.assertEqual(got[0], (2, 'partner b/eth0 reset: b reset'))
+        self.assertEqual(got[1][0], 3)
+        self.assertTrue(got[1][1].startswith('partner c/eth0 down: '))
+        self.assertEqual([self.port(i)['resets'] for i in range(3)],
+                         [0, 1, 1])
+        self.assertEqual([self.port(i)['flushed'] for i in range(3)],
+                         [0, 1, 1])
+        self.assertEqual(self.table(), {switch.mac_str(mac(1)): 'p0'})
+        # a's frames still go unicast to a
+        self.assertEqual(self.unicast_to_a(b'u'), (1, 1))
+
+    def test_partner_reconnect(self):
+        # the reconnect notice flushes p0 by itself: with a's DOWN notice
+        # suppressed, the old session's entry survives a's DOWN and goes
+        # at the new session's bind
+        self.learn_all()
+        # pylint: disable-next=protected-access
+        real = self.coord._partner_notices
+
+        def no_down(sess, event, detail):
+            return [] if event == 'down' else real(sess, event, detail)
+        with mock.patch.object(self.coord, '_partner_notices', no_down):
+            self.peer['a'].close('a stops')
+            self.assertTrue(wait_for(
+                lambda: self.coord.session('a') is None))
+        self.assertEqual(self.port(0)['resets'], 0)
+        self.assertIn(switch.mac_str(mac(1)), self.table())
+        c_end, p_end = link.socketpair()
+        self.coord.attach(c_end)
+        a2 = self.peer['a'].reconnect(p_end)
+        self.links.append(a2)
+        self.assertTrue(wait_for(lambda: self.port(0)['resets'] == 1))
+        self.assertEqual(self.port(0)['reset_reason'],
+                         f'partner a/eth0 reconnect: new session '
+                         f'{a2.session_id}')
+        self.assertEqual(self.table(), {switch.mac_str(mac(2)): 'p1',
+                                        switch.mac_str(mac(3)): 'p2'})
+        # the new session's frames are learnt again; unicast resumes
+        a2.stream_send('eth0', frame(BCAST, mac(1), b'back'))
+        self.assertTrue(wait_for(
+            lambda: self.table().get(switch.mac_str(mac(1))) == 'p0'))
+        self.peer['b'].stream_send('eth0', frame(mac(1), mac(2), b'u'))
+        self.assertTrue(wait_for(lambda: self.port(1)['unicast'] == 1))
+        # with the DOWN notice as well: a reconnect is two notices
+        a2.close('again')
+        self.assertTrue(wait_for(lambda: self.port(0)['resets'] == 2))
+        self.assertTrue(wait_for(lambda: self.coord.session('a') is None))
+        c_end, p_end = link.socketpair()
+        self.coord.attach(c_end)
+        self.links.append(a2.reconnect(p_end))
+        self.assertTrue(wait_for(lambda: self.port(0)['resets'] == 3))
+        self.assertEqual((self.port(1)['resets'], self.port(2)['resets']),
+                         (0, 0))
+        self.assertFalse(self.sw.is_down)
+
+    def test_partner_reset_notice(self):
+        self.learn_all()
+        self.peer['a'].notify_reset('guest reboot')
+        self.assertTrue(wait_for(lambda: self.port(0)['resets'] == 1))
+        p0 = self.port(0)
+        self.assertEqual((p0['flushed'], p0['up'], p0['reset_reason']),
+                         (1, True, 'partner a/eth0 reset: guest reboot'))
+        self.assertEqual(self.table(), {switch.mac_str(mac(2)): 'p1',
+                                        switch.mac_str(mac(3)): 'p2'})
+        # b -> mac(1) floods (a and c), until a speaks again
+        self.assertEqual(self.unicast_to_a(b'1'), (0, 2))
+        self.assertTrue(self.st['a'].wait(3))
+        self.peer['a'].stream_send('eth0', frame(BCAST, mac(1), b'hi'))
+        self.assertTrue(wait_for(
+            lambda: self.table().get(switch.mac_str(mac(1))) == 'p0'))
+        self.assertEqual(self.unicast_to_a(b'2'), (1, 2))
+        self.assertEqual([self.port(i)['resets'] for i in range(3)],
+                         [1, 0, 0])
+        self.assertFalse(self.peer['a'].is_down)
+        self.assertEqual(self.sw.status()['counters']['errors'], 0)
 
     def test_teardown(self):
         self.peer['a'].stream_send('eth0', frame(BCAST, mac(1)))
@@ -582,6 +717,81 @@ class DirectionTest(unittest.TestCase):
         self.assertEqual(self.sw.link.stats['dropped'], 0)
         self.assertEqual(len(self.st['c'].got), 2)
         self.assertFalse(self.sw.is_down)
+
+
+class MixedNoticeTest(unittest.TestCase):
+    """D57/U334 scope: station a has eth0 linked to switch port p0 and
+    eth1 on a coordinator segment with station z; station b is on p1.
+    a's DOWN or RESET reaches p0 only: no point-to-point notice for the
+    segment (it flushes itself), none for unrelated ports."""
+
+    def setUp(self):
+        if link is None:
+            self.skipTest(SKIP_REASON)
+        self.coord = link.Coordinator()
+        self.links = []
+        self.coord.connect('a', 'eth0', 'sw', 'p0')
+        self.coord.connect('b', 'eth0', 'sw', 'p1')
+        self.seg = self.coord.add_segment('lan')
+        self.seg.attach('a', 'eth1')
+        self.seg.attach('z', 'eth0')
+        c_end, p_end = link.socketpair()
+        self.coord.attach(c_end)
+        self.sw = switch.SwitchPeer(p_end, 'sw', ['p0', 'p1'])
+        self.sw.start(WAIT)
+        self.st = {n: Station(n) for n in ('a', 'b', 'z')}
+        self.peer = {}
+        for name, ports in (('a', ('eth0', 'eth1')), ('b', ('eth0',)),
+                            ('z', ('eth0',))):
+            c_end, p_end = link.socketpair()
+            self.coord.attach(c_end)
+            peer = link.PeerLink(p_end, name, [
+                link.Port(p, 'eth', 'inout', event=self.st[name].on_frame)
+                for p in ports])
+            self.links.append(peer)
+            self.peer[name] = peer.start(WAIT)
+
+    def tearDown(self):
+        if link is None:
+            return
+        self.coord.close()
+        self.sw.close()
+        for peer in self.links:
+            peer.close()
+        self.assertTrue(wait_for(lambda: not link_threads()),
+                        f'threads left: {link_threads()}')
+
+    def test_scope(self):
+        a = self.peer['a']
+        a.stream_send('eth0', frame(BCAST, mac(1)))    # p0 learns mac(1)
+        a.stream_send('eth1', frame(BCAST, mac(1)))    # the segment too
+        self.peer['b'].stream_send('eth0', frame(BCAST, mac(2)))
+        self.assertTrue(self.st['z'].wait(1) and self.st['b'].wait(1))
+        self.assertTrue(wait_for(lambda: len(self.sw.mac_table()) == 2))
+        self.assertTrue(wait_for(lambda: len(self.seg.mac_table()) == 1))
+        a.notify_reset('a reset')
+        self.assertTrue(wait_for(
+            lambda: self.sw.status()['ports'][0]['resets'] == 1))
+        # the segment flushed a's port itself
+        self.assertTrue(wait_for(lambda: self.seg.mac_table() == []))
+        a.close('a stops')
+        self.assertTrue(wait_for(
+            lambda: self.sw.status()['ports'][0]['resets'] == 2))
+        self.assertTrue(wait_for(lambda: self.coord.session('a') is None))
+        ports = self.sw.status()['ports']
+        self.assertEqual([p['resets'] for p in ports], [2, 0])
+        self.assertTrue(ports[0]['reset_reason'].startswith(
+            'partner a/eth0 down: '))
+        self.assertEqual([e['port'] for e in self.sw.mac_table()], ['p1'])
+        # exactly the two notices for p0: none for eth1's segment partner
+        # z, none for b
+        self.assertEqual(self.coord.stats['reset_sent'], 2)
+        for name in ('b', 'z'):
+            self.peer[name].ping()
+            self.assertEqual((self.peer[name].stats['reset'],
+                              self.peer[name].stats['dropped']), (0, 0))
+        self.assertEqual(self.sw.link.stats['reset'], 2)
+        self.assertEqual(self.sw.link.stats['dropped'], 0)
 
 
 def main():

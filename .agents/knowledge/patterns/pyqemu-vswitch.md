@@ -4,10 +4,11 @@ Store: `qemu:U78` (finding) · Epics: E8 (interconnect), touches E9
 (Wi-Fi/BT, D7) and E10 (synchronization, D5) · Decisions read: D1,
 D5, D6 (R2 amendment), D7, D9, D21, D33 (amended by D52), D46 ·
 Decisions signed: D47-D50 (`qemu:D47`-`qemu:D50`, 2026-12-22, user),
-D51-D56 (`qemu:D51`-`qemu:D56`, 2026-12-23, user), D58 (`qemu:D58`,
-2026-12-23, user) · Status:
+D51-D56 (`qemu:D51`-`qemu:D56`, 2026-12-23, user), D57 (`qemu:D57`,
+2026-12-23, user; option A1), D58 (`qemu:D58`, 2026-12-23, user) ·
+Status:
 **evaluation note and the signed decisions; build now in E8**
-(section 9; `.agents/decisions.md` D47-D56). Sections 2-7 keep the
+(section 9; `.agents/decisions.md` D47-D58). Sections 2-7 keep the
 evaluated alternatives as context; the chosen options are marked
 **D47**. Stage 1 (P3 core + P2 coordinator medium, V0, D-strict) is
 built by U326 (landed, `c8dd84f1c8`; section 10) and its spelling is
@@ -17,7 +18,9 @@ D48 `stream_send` `vtime_ns` by U327 (landed, `1c13c3bdf7`; section
 section 11; P1 advisory only, D47 open item 2 still open). The uplink,
 V1/V2, pcap are not built. The first `eth` endpoint, E3 (D49,
 D51-D56, section 12), is implemented by U329 (landed, `6dff42eda5`;
-section 13).
+section 13). D57 (P1 partner DOWN/reconnect/RESET via the
+coordinator's per-port RESET notice) is implemented by U334
+(section 14).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -284,7 +287,9 @@ Evaluated adapters (context):
 - **I** Switch-specific failures: P1 switch peer DOWN = every port of
   the segment down (a fatal run in lockstep). The P2 medium shares the
   coordinator's fate, which is already a single point of failure. A
-  port DOWN or reconnect flushes that port's MAC entries.
+  port DOWN or reconnect flushes that port's MAC entries: P2 in the
+  segment, P1 on the coordinator's per-port RESET notice (D57, U334;
+  section 14).
 
 ### 2.8 Security boundary (framing only, no classification)
 
@@ -809,9 +814,9 @@ host_clock=None, on_down=None, **link_options)` with `.start()`,
   switch's.
 - Teardown: the switch's session DOWN (close, BYE, a failure) takes
   every port down and flushes the table, then calls `on_down`. A new
-  session is a new `SwitchPeer`. The switch cannot see a link partner
-  go DOWN, reconnect or reset (not relayed); those entries age out on
-  host time or the owner calls `flush_port`.
+  session is a new `SwitchPeer`. As built by U327 the switch could not
+  see a link partner go DOWN, reconnect or reset; U334 (D57) adds the
+  coordinator's per-port RESET notice for that (section 14).
 - Locking: `SwitchPeer._lock` serialises the core between the reader
   thread, the DOWN hook and `status`/`mac_table`/`flush_port`; it is
   never held across a send.
@@ -848,7 +853,8 @@ pyqemu-link-fault`. Results are in the delivery report.
 
 **Not done / follow-ups:** P1 in clock-synchronized mode (D47 open
 item 2: refuse, advisory-only, or a barrier protocol); a partner
-DOWN/RESET signal for P1 (no wire change made).
+DOWN/RESET signal for P1 is implemented by U334 under D57 (section
+14).
 
 **U333 (D58, 2026-12-23, user): export `SwitchPeer`.** U333 exports
 `SwitchPeer` from `pyqemu.link`: `pyqemu/link/__init__.py` imports it
@@ -987,6 +993,60 @@ No change to `link.proto` or `pyqemu/link/*.py`.
   the QAPI generator fix (`scripts/qapi/types.py`, conditional enum
   members with features) is a separate commit before U329 and an
   upstream candidate.
+
+## 14. U334 implementation record (D57 A1: P1 partner notices)
+
+U334 (2026-12-23, branch `qemu/u334` from `6dff42eda5`, staged, not
+yet integrated). D57 (signed, option A1) is recorded in
+`.agents/decisions.md` by U338, not here. No change to `link.proto`,
+`wire.py` or `pyqemu/link/__init__.py`; the wire side is in
+`interconnect-protocol.md` (U334 record).
+
+- The coordinator sends MSG_RESET to a point-to-point link partner's
+  bound port when a peer's session goes DOWN, when a new session of it
+  binds a port an earlier session bound (reconnect; a first attach
+  sends none) and when it sends a RESET notice; a closing coordinator
+  sends none. Segment ports (P2) keep their own flush and get no
+  notice; unrelated ports get none.
+- `PeerLink` passes a notice for a bound port to the new optional
+  `Port.reset(reason)` field (default None).
+- `SwitchPeer` gives each switch port `reset=partial(_partner_reset,
+  index)`: under `_lock` it flushes only that port's entries
+  (`flushed` counter), leaves the port up and records `resets` and
+  `reset_reason` per port in `status()['ports']`. Until the partner
+  speaks again its MACs flood. A reconnect is two notices (DOWN, then
+  the new session's bind); the DOWN notice may trail the new session's
+  first frames (then one entry is relearnt after a flood).
+  `flush_port` stays for an owner that knows more.
+- Still advisory only: no `time.lockstep`, no vclock; D47 open item 2
+  stays open. `SwitchPeer` export is U333's (not assumed here; the tests
+  import it from `pyqemu.link.switch`). No new module globals: the
+  per-port lists are per instance and the coordinator's `_was_bound`
+  set is per instance and bounded by its links.
+- Tests (`tests/pyqemu/test_vswitch_peer.py`, meson
+  `pyqemu-vswitch-peer`, now 18 cases): no notice at the stations'
+  first attach (`resets` 0, no `reset_sent`); `test_partner_down`
+  (a's DOWN: p0 flushed and up, mac(2)/mac(3) kept, b -> mac(1)
+  unicast before and flood after, `reset_sent` 1, `flush_port` still
+  works); `test_recipient_port_id` (b's eth0 is id 1, its partner p1
+  is id 2 at the switch: the notice carries 2 and flushes p1, c's DOWN
+  carries 3 and flushes p2, p0 untouched); `test_partner_reconnect`
+  (with the DOWN notice suppressed the reconnect notice alone flushes
+  the old entry; its reason names the
+  new session id; unicast resumes after relearning; a second reconnect
+  gives DOWN plus reconnect, other ports 0); `test_partner_reset_notice`
+  (exact reason, flood until a speaks, then unicast);
+  `MixedNoticeTest.test_scope` (a's eth0 on p0 and eth1 on a segment
+  with z: only p0 notified, the segment flushed itself, b and z get no
+  notice, `reset_sent` 2). The old `test_flush_port` (which relied on
+  the switch not seeing a partner DOWN) became `test_partner_down`.
+  Fail-before: with the U334 coordinator reverted, `test_partner_down`,
+  `test_partner_reconnect`, `test_partner_reset_notice` and
+  `test_scope` fail; with the sender's port id put in `Envelope.port`
+  only `test_recipient_port_id` fails (the other links have equal ids);
+  without the close guard `test_link.py`
+  `PartnerNoticeTest.test_close_sends_none` fails; with all three
+  source files reverted every new case fails (no `Port.reset`).
 
 ## Commands run
 

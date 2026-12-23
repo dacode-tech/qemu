@@ -57,10 +57,11 @@ is exported from `pyqemu.link`.
 `SwitchPeer` (P1, U327) wraps the core as an ordinary link peer: a
 `PeerLink` with N ``eth`` ports, each linked point-to-point by
 `Coordinator.connect`.  It adds no wire semantics; the coordinator and
-the other peers see plain ``eth`` ports and STREAM_DATA.  `SwitchPeer`
-is public API exported from `pyqemu.link` (D58, U333; D50's export
-list is extended by D58) and remains available as
-`pyqemu.link.switch.SwitchPeer`.
+the other peers see plain ``eth`` ports and STREAM_DATA, and a port is
+flushed on the coordinator's per-port RESET notice of its partner's
+DOWN, reconnect or RESET (D57, U334).  `SwitchPeer` is public API
+exported from `pyqemu.link` (D58, U333; D50's export list is extended
+by D58) and remains available as `pyqemu.link.switch.SwitchPeer`.
 """
 
 import collections
@@ -369,16 +370,25 @@ class SwitchPeer:
 
     Ports are up once the session is WELCOMEd and bound by the
     coordinator (a port the composition does not link stays down).  The
-    switch cannot see the link partner of a port go DOWN, reconnect or
-    reset (the coordinator does not relay that); its entries then age
-    out, or the owner calls `flush_port`.  When this switch's session
-    goes DOWN every port goes down and the table is flushed; a new
-    session is a new `SwitchPeer` (empty table).
+    switch learns that the link partner of a port went DOWN, reconnected
+    (a new session bound the port again; a first attach sends nothing)
+    or sent a RESET notice from the coordinator's per-port RESET notice
+    (D57, U334; `Port.reset`): the entries learnt on that port only are
+    flushed, the port stays up and the other ports keep theirs
+    (``resets`` and ``reset_reason`` of `status`).  A partner reconnect
+    gives two notices (DOWN, then the new session's bind).  The
+    coordinator sends a DOWN notice after releasing its lock, so it may
+    reach the switch after the new session's first frames and flush an
+    entry learnt from them: that MAC floods until relearnt.  The notice
+    does not make P1 a lockstep participant (D47 open item 2 stays
+    open).  When this switch's session goes DOWN every port goes down
+    and the table is flushed; a new session is a new `SwitchPeer`
+    (empty table).
 
     State is per instance (no module-level mutable state).  ``_lock``
-    serialises the core between the reader thread, the DOWN hook and
-    `status`/`mac_table`/`flush_port` callers; it is never held across a
-    send.
+    serialises the core between the reader thread (frames and partner
+    RESET notices), the DOWN hook and `status`/`mac_table`/`flush_port`
+    callers; it is never held across a send.
 
     :param transport: the switch's end of a transport.
     :param peer_id: the switch's name in the coordinator's composition.
@@ -448,12 +458,17 @@ class SwitchPeer:
             self._dirs.append(direction)
             self._core.add_port(index)
             decls.append(Port(name, 'eth', direction,
-                              event=functools.partial(self._frame, index)))
+                              event=functools.partial(self._frame, index),
+                              reset=functools.partial(self._partner_reset,
+                                                      index)))
         if not decls:
             raise ValueError('a switch peer needs at least one port')
         self._lock = threading.Lock()
         self._up = False        # ports brought up for this session
         self._down = False      # the session went DOWN
+        # per port: partner RESET notices seen, and the last one's reason
+        self._resets: List[int] = [0] * len(self._names)
+        self._reset_reason: List[Optional[str]] = [None] * len(self._names)
         self.counters: Dict[str, int] = {'errors': 0}
         self.link = PeerLink(transport, peer_id, decls,
                              on_down=self._session_down, **link_options)
@@ -560,6 +575,18 @@ class SwitchPeer:
                 for port, key, n in results:
                     self._core.count(port, key, n)
 
+    def _partner_reset(self, index: int, reason: str) -> None:
+        """The ``reset`` handler of switch port ``index`` (the reader
+        thread; D57, U334): the coordinator's RESET notice that the
+        port's link partner went DOWN, bound a new session or reset.
+        Flush the entries learnt on that port only; the port stays up
+        (its partner's next frames are learnt again, until then they
+        flood).  Nothing escapes (`PeerLink` contains it too)."""
+        with self._lock:
+            self._core.flush_port(index)
+            self._resets[index] += 1
+            self._reset_reason[index] = reason
+
     # -- control and report -----------------------------------------------
 
     def _index(self, port: str) -> int:
@@ -569,8 +596,10 @@ class SwitchPeer:
             raise ValueError(f'no switch port {port!r}') from None
 
     def flush_port(self, port: str) -> int:
-        """Remove the entries learnt on switch port ``port`` (e.g. its
-        link partner went DOWN or reset); return how many."""
+        """Remove the entries learnt on switch port ``port``; return how
+        many.  A partner's DOWN, reconnect or RESET already flushes the
+        port (the coordinator's notice, D57); this is for an owner that
+        knows more (e.g. a partner that changed MACs while up)."""
         index = self._index(port)
         with self._lock:
             return self._core.flush_port(index)
@@ -582,8 +611,10 @@ class SwitchPeer:
         False: advisory only), ``up`` (the session is WELCOMEd and not
         DOWN; False before `start`), the table size and
         bounds, the ``counters`` (``errors``, ``learn_full``) and per
-        switch port, by index, ``port``, ``direction``, ``up`` and the
-        counters of `PORT_COUNTERS`.
+        switch port, by index, ``port``, ``direction``, ``up``,
+        ``resets`` (partner RESET notices received, each a flush of the
+        port; D57), ``reset_reason`` (the last one's reason, or None)
+        and the counters of `PORT_COUNTERS`.
         """
         with self._lock:
             ports = []
@@ -591,7 +622,9 @@ class SwitchPeer:
                 entry: Dict[str, Any] = {
                     'index': index, 'port': name,
                     'direction': self._dirs[index],
-                    'up': self._core.port_up(index)}
+                    'up': self._core.port_up(index),
+                    'resets': self._resets[index],
+                    'reset_reason': self._reset_reason[index]}
                 entry.update(self._core.port_counters(index))
                 ports.append(entry)
             return {

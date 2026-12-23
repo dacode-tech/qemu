@@ -52,6 +52,33 @@ A peer whose session went DOWN may attach again with the same peer id:
 a new session, ``seq`` from 1, nothing replayed; ``on_down`` reports
 the DOWN.
 
+Partner lifecycle notices (D57, U334): when an admitted peer's session
+goes DOWN, when a new session of a peer binds a port an earlier session
+of it bound (a reconnect; a first attach sends none, its partner holds
+no state of it) and when a peer sends a RESET notice, the coordinator
+sends MSG_RESET to the link partner of each of that peer's bound
+point-to-point ports.  The notice goes to the partner's bound port
+(``Envelope.port`` is the recipient's port id), stamped with the
+coordinator's clock, with a bounded ``reason`` naming the event
+(``partner <peer>/<port> down: <reason>``, ``... reconnect: new
+session <id>``, ``... reset: <reason>``); `PeerLink`
+passes it to that port's ``reset`` handler (a switch peer flushes the
+port's MAC entries).  Only a partner that is WELCOMEd, not DOWN and has
+the linked port bound gets one; segment ports are flushed by their
+segment instead (below) and get none.  Targets are collected under the
+coordinator's lock and sent without it, as events: a partner over
+``max_queue_bytes`` or DOWN gets none (``stats['reset_dropped']``;
+``stats['reset_sent']`` counts the others), and neither side's session
+is taken down for it; once `close` started none is sent (every
+session gets BYE).  A ``reconnect`` notice is queued before the new
+session's WELCOME and a ``reset`` notice before the next frame of its
+sender is read, so neither can overtake that session's traffic; a
+``down`` notice is sent after the lock is released and may reach the
+partner after a following session's first frames (a flush is
+idempotent: at worst an entry learnt from the new session is relearnt
+after one flood).  A peer's own RESET is unchanged: it is a notice to
+the coordinator (``on_reset``), never an error.
+
 Authentication (section 11), checked at HELLO in this order:
 
 1. on a TLS transport the client certificate's single subject
@@ -1409,7 +1436,8 @@ class Coordinator:
         None refuses that scheme.
     :param pb: the schema module; defaults to `schema.load()`.
     :param on_reset: called as ``on_reset(peer_id, reason)`` on a RESET
-        notice, on the session's reader thread.
+        notice, on the session's reader thread, after the notice was
+        passed on to the peer's link partners (module docstring).
     :param on_down: called as ``on_down(peer_id, reason)`` when an
         admitted peer's session goes DOWN (section 10: the port is
         detached and the run reports it), on the thread that saw it.
@@ -1506,6 +1534,10 @@ class Coordinator:
         self.stats: Dict[str, int] = {}
         self._lock = threading.Lock()
         self._links: Dict[PortRef, PortRef] = {}
+        # the linked ports some session has bound (D57: a later session
+        # binding one is a reconnect); a subset of _links, so bounded by
+        # the composition; guarded by _lock
+        self._was_bound: Set[PortRef] = set()
         # Ethernet segments (U326) by name, and each attached port's
         # segment and index there; guarded by _lock
         self._segments: Dict[str, 'EthSegment'] = {}
@@ -1884,6 +1916,7 @@ class Coordinator:
         """
         refusal = None if self._time is None else \
             self._time.admit_check(sess)
+        notices: List[Tuple[Session, int, str]] = []
         with self._lock:
             if self._closed:
                 return 'ERR_CLOSED', 'coordinator closed'
@@ -1891,10 +1924,15 @@ class Coordinator:
                 return 'ERR_BUSY', f'peer id {sess.peer_id} in use'
             if refusal is None:
                 self._bind(sess)
+                notices = self._partner_notices(
+                    sess, 'reconnect', f'new session {sess.session_id}')
         if refusal is not None:
             if refusal[2] is not None and self._time is not None:
                 self._time.fail(refusal[2])
             return refusal[0], refusal[1]
+        # before sess's WELCOME: each notice is queued ahead of anything
+        # the partner can get from the new session
+        self._send_notices(notices)
         return None
 
     def _bind(self, sess: Session) -> None:
@@ -1930,13 +1968,79 @@ class Coordinator:
         self._peers[sess.peer_id] = sess
         self._segment_event(sess, 'up')
 
+    def _partner_notices(self, sess: Session, event: str,
+                         detail: str) -> List[Tuple[Session, int, str]]:
+        """
+        The RESET lifecycle notices (D57, U334) for the point-to-point
+        link partners of ``sess``'s bound ports, after ``event``
+        (``reconnect``: a new session bound them; ``down``; ``reset``:
+        its RESET notice): ``(partner session, its bound port id,
+        reason)`` for each partner that is admitted, WELCOMEd, not DOWN
+        and has its linked port bound.  ``reconnect`` is sent only for a
+        port that an earlier session of the peer bound: a port no
+        earlier session of the peer bound has no state at its partner
+        (the first attach sends none).  Segment ports are left to
+        `_segment_event`.  _lock held; the caller sends with
+        `_send_notices` after releasing it.  A closing coordinator
+        (`close`) sends none: its sessions are ending with a BYE.
+        """
+        notices: List[Tuple[Session, int, str]] = []
+        if self._closed:
+            return notices
+        for decl in sess.by_id.values():
+            ref = (sess.peer_id, decl.name)
+            other = self._links.get(ref)
+            if other is None:
+                continue
+            if event == 'reconnect':
+                if ref not in self._was_bound:
+                    self._was_bound.add(ref)
+                    continue
+            dst = self._peers.get(other[0])
+            if dst is None or dst is sess or not dst.up.is_set() or \
+               dst.is_down:
+                continue
+            them = dst.decls.get(other[1])
+            if them is None or not them.id:
+                continue
+            reason = f'partner {sess.peer_id}/{decl.name} {event}'
+            if detail:
+                reason = f'{reason}: {detail}'
+            notices.append((dst, them.id, wire.detail(reason)))
+        return notices
+
+    def _send_notices(self, notices: List[Tuple[Session, int, str]]) -> None:
+        """
+        Send each RESET notice of `_partner_notices` (no lock held).
+        A notice is an event: a partner over ``max_queue_bytes`` gets
+        none (its ``stats['backpressure']``), and a failed send is the
+        partner's, never the affected session's; either is counted in
+        ``stats['reset_dropped']``, a sent one in ``stats['reset_sent']``.
+        """
+        for dst, port_id, reason in notices:
+            if dst.backlog >= self.max_queue_bytes:
+                dst.stats['backpressure'] += 1
+                self._bump('reset_dropped')
+                continue
+            env = wire.make(self.pb, 'MSG_RESET', port=port_id,
+                            vtime_ns=self.clock())
+            env.reset.reason = reason
+            try:
+                dst.send(env)
+            except (LinkDown, OversizeFrame):
+                self._bump('reset_dropped')
+            else:
+                self._bump('reset_sent')
+
     def _detach(self, sess: Session, reason: str) -> None:
         admitted = False
+        notices: List[Tuple[Session, int, str]] = []
         with self._lock:
             if sess.peer_id and self._peers.get(sess.peer_id) is sess:
                 del self._peers[sess.peer_id]
                 admitted = True
                 self._segment_event(sess, 'down')
+                notices = self._partner_notices(sess, 'down', reason)
             if sess in self._sessions:
                 self._sessions.remove(sess)
             orphans = list(sess.relay.values())
@@ -1945,6 +2049,7 @@ class Coordinator:
             env = self.pb.Envelope(corr_id=entry.corr, port=entry.port)
             entry.origin.send_error(env, 'ERR_CLOSED',
                                     f'peer {sess.peer_id} went down')
+        self._send_notices(notices)
         if admitted and self.on_down is not None:
             try:
                 self.on_down(sess.peer_id, reason)
@@ -1957,9 +2062,14 @@ class Coordinator:
                 self._time.down_unadmitted(sess, reason)
 
     def _on_reset(self, sess: Session, reason: str) -> None:
+        notices: List[Tuple[Session, int, str]] = []
         with self._lock:
             if self._peers.get(sess.peer_id) is sess:
                 self._segment_event(sess, 'reset')
+                notices = self._partner_notices(sess, 'reset', reason)
+        # on sess's reader thread, before it reads its next frame: the
+        # notice is queued ahead of anything sess sends after its RESET
+        self._send_notices(notices)
         if self.on_reset is not None:
             try:
                 self.on_reset(sess.peer_id, reason)

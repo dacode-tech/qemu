@@ -3,7 +3,7 @@
 Store: `qemu:U36` · Epic: E8 · Decisions: D6 (R2 amendment, signed
 2026-12-17), D1 (subprocess isolation), D5 (sync semantics), D9
 (reference trees), D21 (G3 first), D33 (protobuf runtime; amended by
-D52), D47-D56, D58 · Input:
+D52), D47-D58 · Input:
 `qemu:U213` (read-only variant comparison, user-reviewed) · Status:
 design signed. U37 implements the first slice in `pyqemu/link/` with
 the normative schema `pyqemu/link/link.proto`: framing, schema,
@@ -21,10 +21,11 @@ fault-case tests (U40 record). U329 adds the first C endpoint, the
 fork's E3 `x-pyqemu-link` netdev behind the default-off
 `--enable-pyqemu-link` gate, with a C codec generated from
 `link.proto` (U329 record; D49, D51-D56). U333 exports the P1 switch
-peer `SwitchPeer` from `pyqemu.link` (D58; U327 record). Not
-implemented: the pipe/stdio transport and a conformance suite a foreign
-peer runs against a reference peer (see the U37, U38, U47, U217, U39
-and U40 records and "Open choices" below).
+peer `SwitchPeer` from `pyqemu.link` (D58; U327 record). U334 adds the
+coordinator -> peer partner RESET notice and `Port.reset` (U334 record;
+D57). Not implemented: the pipe/stdio transport and a conformance suite
+a foreign peer runs against a reference peer (see the U37, U38, U47,
+U217, U39 and U40 records and "Open choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -250,6 +251,7 @@ coordinator  -> peer        : WELCOME{major, minor, caps ∩, ports, quantum_ns}
 | Byte streams (`uart`, `can`, `eth`) | STREAM_DATA | either | none; CAN/Ethernet keep frame boundaries |
 | Time | CLAIM, GRANT, WAITING, CLOCK | section 6 | none (WAITING answers GRANT exhaustion) |
 | Lifecycle notice | RESET | peer → coordinator | none: "my side reset"; port state reverts to reset values. Not a reset command (section 9) |
+| Partner lifecycle notice (D57, U334) | RESET | coordinator → peer | none: "the link partner of this port went DOWN, reconnected or reset"; `Envelope.port` is the recipient's bound port id, `reason` names the event. Not a reset command; peer → coordinator RESET is unchanged |
 | Liveness | PING/PONG | either | PONG echoes the nonce |
 | Errors | ERROR{code, detail} | either | refers to the request by `corr_id` |
 
@@ -503,6 +505,7 @@ here.
 | link DOWN while in lockstep | fatal to the run: the coordinator stops every peer (QMP or adapter) and reports the failure |
 | link DOWN in advisory mode | the port is detached; the run continues and reports it |
 | reconnect | a new session: HELLO again, new `seq` from 1, no state replay; port state restarts from reset values |
+| a peer's DOWN, reconnect or RESET notice (D57, U334) | the coordinator sends RESET to each point-to-point link partner's bound port (`Envelope.port` = the partner's port id; reason `partner <peer>/<port> down\|reconnect\|reset: ...`); a segment port is flushed by its segment instead; a first attach sends none |
 
 Heartbeat interval and miss count are U38 link configuration, not
 fixed here; the U38 record states the rule and the defaults (1000 ms,
@@ -1669,6 +1672,66 @@ meson option `pyqemu_link`, default off; D56). Full record:
   `test-pyqemu-link-codec`); not tested: `auth=tls`, pyqemu children,
   a guest NIC.
 
+## U334 record (partner lifecycle notice, D57)
+
+U334 (2026-12-23, branch `qemu/u334` from `6dff42eda5`, staged)
+implements D57 option A1. No wire or schema change: `link.proto` and
+`wire.py` are untouched; the existing MSG_RESET carries the notice.
+
+- Coordinator (`pyqemu/link/coordinator.py`, `_partner_notices`,
+  `_send_notices`): on an admitted session's DOWN (`_detach`), on a new
+  session binding a linked port that an earlier session of the peer
+  bound (`_admit` after `_bind`: a reconnect; the first attach of a
+  port sends none, its partner holds no state of it) and on the peer's
+  RESET notice (`_on_reset`), one MSG_RESET per point-to-point link of
+  the peer's bound ports to the partner's bound port: `Envelope.port`
+  = the recipient's port id, `vtime_ns` = the coordinator's clock,
+  `reset.reason` = `partner <peer>/<port> <down|reconnect|reset>[:
+  <detail>]` cut to `MAX_DETAIL`. Only a partner that is admitted,
+  WELCOMEd, not DOWN and has the linked port bound gets one. Segment
+  ports keep `_segment_event` (no point-to-point notice). Targets are
+  collected under `coord._lock`, sent without it, as events: a partner
+  over `max_queue_bytes` gets none (its `backpressure`), a failed send
+  is the partner's; coordinator `stats['reset_dropped']` and
+  `stats['reset_sent']`. Neither session is taken down for a notice.
+  Once `Coordinator.close` has started none is sent (its sessions end
+  with BYE; the detaches it causes are not partner events).
+  Which ports were bound before is `_was_bound`, a per-instance subset
+  of the composition's links.
+- Ordering: a reconnect notice is queued before the new session's
+  WELCOME, and a reset notice before the coordinator reads the
+  sender's next frame, so neither overtakes that session's traffic. A
+  DOWN notice is sent after the lock is released and may reach the
+  partner after a following session's first frames (a flush is
+  idempotent; at worst one relearn after a flood). `Port.reset`'s
+  docstring tells handlers to be idempotent for that reason.
+- `PeerLink` (`pyqemu/link/peer.py`): inbound MSG_RESET after
+  WELCOME is validated by `wire.check` (malformed: dropped and
+  counted), never answered (an event, also with a `corr_id`); port 0
+  (no coordinator → peer session-level meaning is defined) and an
+  unbound id are dropped and counted (`stats['dropped']`); a bound
+  port's notice is counted (`stats['reset']`) and passed to the new
+  optional `Port.reset(reason)` field (default None: counted only); a
+  handler exception (a `LinkDown` included) is logged and counted
+  (`stats['reset_errors']`) and never ends the session. `notify_reset`
+  (peer → coordinator) is unchanged.
+- Other endpoints: the C netdev E3 (`net/pyqemu-link.c`, not changed)
+  answers an unexpected RESET event by dropping and counting it
+  (`rx_drop`/`events_dropped`); a `SimBridge` port gets it through
+  `PeerLink` (counted, no handler).
+- The P1 switch (`SwitchPeer`) wires each port's `reset` to a per-port
+  flush; `pyqemu-vswitch.md` section 14.
+- Tests: `tests/pyqemu/test_link.py` `PeerResetNoticeTest` (a
+  hand-driven coordinator: handler called with the reason, a port
+  without handler counted, handler exceptions contained, port 0 /
+  unbound id / `corr_id` / wrong body / payload dropped without an
+  ERROR) and `PartnerNoticeTest` (no notice at a first attach; 7
+  notices, one per linked port, mapped to the partner's port names, at
+  RESET, DOWN and reconnect; none when the partner is down; none under
+  backpressure, counted; none at `Coordinator.close`);
+  `tests/pyqemu/test_vswitch_peer.py` (section 14, including unequal
+  sender/recipient port ids).
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user
@@ -1702,6 +1765,13 @@ meson option `pyqemu_link`, default off; D56). Full record:
   (no `time.lockstep`, no vclock); D47 open item 2 (P1 in
   clock-synchronized mode) stays open, and D55 keeps E3 advisory-only
   too. See `pyqemu-vswitch.md` section 11.
+- U334 (D57 A1): the coordinator → peer RESET partner notice and the
+  `Port.reset` spelling (an optional dataclass field, default None)
+  are implemented (U334 record). Open: no session-level (port 0)
+  coordinator → peer RESET is defined (dropped and counted); the E3 C
+  netdev drops the notice (it has no MAC state); the DOWN notice can
+  trail a following session's first frames (documented, not ordered);
+  D47 open item 2 stays open.
 - U329: the E3 C `eth` endpoint is decided by D49 and D51-D56
   (section 8): the unstable public QAPI arm `x-pyqemu-link`, a
   build-time generated C codec with no protobuf runtime in the C

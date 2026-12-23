@@ -30,6 +30,14 @@ event was received.  A request handler answers ERROR by raising a
 at that boundary and answered with ``ERR_INTERNAL``, so no Python
 exception leaves the link thread.
 
+Partner lifecycle (D57, U334): the coordinator sends a bound port a
+RESET notice when that port's link partner goes DOWN, reconnects or
+sends RESET; the session calls the port's optional ``reset``
+handler with the notice's reason (`Port`).  A notice is an event: never
+answered, a handler's exception is contained, one for port 0 or an
+unbound id is dropped and counted.  `notify_reset` (this side's own
+RESET to the coordinator) is unchanged.
+
 Time (U47, virtual-clock-hook.md section 6): a peer built with a
 virtual-clock hook (``vclock=``, the ``_VClock`` of a pyqemu child, or
 any object with its ``post_grant``, ``snapshot``, ``now``, ``wake_fd``
@@ -123,6 +131,21 @@ class Port:
     event's ``vtime_ns`` is before it; an earlier time, a future stamp,
     is not counted).  Any other return value, None included, is ignored
     and the event is timed against the session clock read at receipt.
+
+    ``reset`` (D57, U334), any kind and direction, is called as
+    ``reset(reason)`` on the reader thread when the coordinator sends
+    this port a RESET notice: the port's link partner went DOWN,
+    reconnected (a new session of it bound the link again), or sent a
+    RESET notice.  Its return
+    value is ignored; an exception is logged and counted
+    (``stats['reset_errors']``), never answered and never ends the
+    session.  None (the default): the notice is counted only.  Order
+    is not guaranteed across the partner's sessions: the coordinator
+    sends a ``down`` notice after releasing its lock, so it may arrive
+    after the next session's ``reconnect`` notice and even after that
+    session's first events.  A handler should be idempotent (a flush,
+    a resync) and not infer the partner's current state from the last
+    reason.  A coordinator that is closing sends none.
     """
     name: str
     kind: str
@@ -131,6 +154,7 @@ class Port:
     read: Optional[Callable[..., Any]] = None
     write: Optional[Callable[..., Any]] = None
     event: Optional[Callable[..., Any]] = None
+    reset: Optional[Callable[[str], Any]] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -563,7 +587,9 @@ class PeerLink(Endpoint):
         return time.monotonic() - start
 
     def notify_reset(self, reason: str = '') -> None:
-        """Send the RESET notice: this side's port state was reset."""
+        """Send the RESET notice: this side's port state was reset (the
+        coordinator passes it on to the link partners' ``reset``
+        handlers, D57)."""
         env = wire.make(self.pb, 'MSG_RESET', vtime_ns=self.clock())
         env.reset.reason = reason
         self.send(env)
@@ -697,6 +723,8 @@ class PeerLink(Endpoint):
                 self._fail(env, *fault)
             elif name in wire.RESPONSES:
                 self._complete(env, payload)
+            elif name == 'MSG_RESET':
+                self._reset_notice(env)
             elif name in wire.TIME_TYPES:
                 self._time_message(name, env)
             elif name in wire.TYPE_CAP:
@@ -829,6 +857,33 @@ class PeerLink(Endpoint):
         else:
             self.stats['dropped'] += 1
             LOG.debug('%s: dropped: %s %s', self.name, code, detail)
+
+    def _reset_notice(self, env: Any) -> None:
+        """
+        A RESET notice from the coordinator (D57, U334): the link partner
+        of the bound port ``env.port`` went DOWN, reconnected or reset.
+        RESET is an event: nothing is answered.  A notice for port 0 (no
+        session-level meaning is defined from the coordinator) or for an
+        id that is not bound is dropped and counted (``stats['dropped']``,
+        as an unroutable event).  Otherwise it is counted
+        (``stats['reset']``) and passed to the port's ``reset`` handler,
+        whose exceptions stop here.
+        """
+        port = self._by_id.get(env.port) if env.port else None
+        if port is None:
+            self._fail(env, 'ERR_UNKNOWN_PORT',
+                       f'RESET notice for port id {env.port}')
+            return
+        self.stats['reset'] += 1
+        if port.reset is None:
+            return
+        try:
+            port.reset(env.reset.reason)
+        except Exception:  # pylint: disable=broad-except
+            # a LinkDown too: another session's (as in _serve), not this
+            self.stats['reset_errors'] += 1
+            LOG.exception('%s: reset handler of port %s failed', self.name,
+                          port.name)
 
     def _serve(self, name: str, env: Any, payload: bytes) -> None:
         port = self._by_id.get(env.port)
