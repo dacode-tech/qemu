@@ -44,14 +44,30 @@ upstream-bound text. The upstream repository's `AGENTS.md` and
 - Nature: generic QAPI generator fix, an upstream candidate.
 - Status: local patch kept in the fork; no submission now.
 
-### U335 — QMP `-qmp ...,server=on` duplicate greeting
+### U335 — QMP event before the greeting (`-qmp ...,server=on`)
 
-- Task: `qemu:U335` (store); local patch in progress in its own
-  worktree.
-- Commit: its hash is recorded in the store's `qemu:U335` evidence; no
-  commit hash is claimed here before it is in git.
-- Nature: pre-existing QEMU race; local fix.
-- Status: no upstream report or submission now.
+- Task: `qemu:U335` (store); local fix landed.
+- Local commit: `3b2e692f1b` ("monitor/qmp: prevent events before the
+  QMP greeting").
+- Cause: `MonitorQMP.commands` was NULL until the first
+  `CHR_EVENT_OPENED`, so `monitor_qmp_emit_event` let events through.
+  With `-qmp unix:...,server=on,wait=off`, a startup `RESUME` event
+  could reach a client accepted before the monitor finished setting up
+  its handlers, arriving ahead of the QMP greeting (the U329 endpoint
+  test saw it as a stray message).
+- Fix: start the monitor in capabilities-negotiation mode in
+  `monitor_qmp_init` (`monitor/qmp.c:163`), suppressing events until the
+  greeting has been sent. The new `qmp/greeting-first` qtest
+  (`tests/qtest/qmp-test.c:542`) connects early and checks the first
+  message is the greeting; the `tests/pyqemu/test_link_netdev.py:123`
+  docstring is corrected to describe this cause.
+- Open debt: `qemu:U340` — the reconnect path is still unguarded;
+  `CHR_EVENT_CLOSED` does not reset `commands`, so a reconnecting client
+  can still receive an event before its greeting, and the event
+  check/write is not atomic under `mon_lock`.
+- Nature: pre-existing QEMU race; local fix, an upstream candidate.
+- Status: local patch kept in the fork; no upstream report or
+  submission now.
 
 ## Status
 
