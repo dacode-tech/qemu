@@ -4,7 +4,8 @@ Store: `qemu:U78` (finding) · Epics: E8 (interconnect), touches E9
 (Wi-Fi/BT, D7) and E10 (synchronization, D5) · Decisions read: D1,
 D5, D6 (R2 amendment), D7, D9, D21, D33 (amended by D52), D46 ·
 Decisions signed: D47-D50 (`qemu:D47`-`qemu:D50`, 2026-12-22, user),
-D51-D56 (`qemu:D51`-`qemu:D56`, 2026-12-23, user) · Status:
+D51-D56 (`qemu:D51`-`qemu:D56`, 2026-12-23, user), D58 (`qemu:D58`,
+2026-12-23, user) · Status:
 **evaluation note and the signed decisions; build now in E8**
 (section 9; `.agents/decisions.md` D47-D56). Sections 2-7 keep the
 evaluated alternatives as context; the chosen options are marked
@@ -12,10 +13,11 @@ evaluated alternatives as context; the chosen options are marked
 built by U326 (landed, `c8dd84f1c8`; section 10) and its spelling is
 exported as public API by U330 (D50; landed, `18912e00a8`); P1 and the
 D48 `stream_send` `vtime_ns` by U327 (landed, `1c13c3bdf7`; section
-11; P1 advisory only, D47 open item 2 still open). The uplink, V1/V2,
-pcap are not built. The first `eth` endpoint, E3 (D49, D51-D56,
-section 12), is implemented by U329 (branch `qemu/u329`, staged for
-integration; section 13).
+11), with `SwitchPeer` exported from `pyqemu.link` by U333 (D58;
+section 11; P1 advisory only, D47 open item 2 still open). The uplink,
+V1/V2, pcap are not built. The first `eth` endpoint, E3 (D49,
+D51-D56, section 12), is implemented by U329 (landed, `6dff42eda5`;
+section 13).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -567,7 +569,7 @@ main session's to open.
 
 ## 10. U326 implementation record (D47 stage 1)
 
-U326 (2026-12-22, branch `qemu/u326`, staged) builds the P3 core and
+U326 (2026-12-22, landed `c8dd84f1c8`) builds the P3 core and
 the P2 coordinator medium. No wire or schema change (`link.proto`
 untouched), no `PeerLink` change, no new dependency, no C change.
 U326 itself re-exported nothing from `pyqemu.link`; U330 (D50) exports
@@ -735,15 +737,16 @@ the first `eth` endpoint (E3, D49, D51-D56; U329, section 13). The public
 spelling (`add_segment`, `segment`, `EthSegment`, its options and
 `status()` keys, the `switch` module names) is exported per D50 by
 U330 (`EthSegment` from `pyqemu.link`; `ForwardingCore`/`Verdict`/
-`PORT_COUNTERS` public in `pyqemu.link.switch`).
+`PORT_COUNTERS` public in `pyqemu.link.switch`); `SwitchPeer` (P1) is
+exported from `pyqemu.link` by U333 (D58, section 11).
 
 ## 11. U327 implementation record (P1 and D48)
 
-U327 (2026-12-22, branch `qemu/u327`, staged) adds the D48 parameter
-and the P1 switch peer. No wire or schema change (`link.proto`
-untouched), no coordinator change, no new dependency, no C change, no
-module-level mutable state; `pyqemu/link/__init__.py` untouched
-(nothing new exported).
+U327 (2026-12-22, branch `qemu/u327`, landed `1c13c3bdf7`) adds the
+D48 parameter and the P1 switch peer. No wire or schema change
+(`link.proto` untouched), no coordinator change, no new dependency, no
+C change, no module-level mutable state; `pyqemu/link/__init__.py`
+was untouched by U327 (U333 later exports `SwitchPeer`, below).
 
 **D48** (`pyqemu/link/peer.py`, `PeerLink.stream_send(port, data,
 vtime_ns=None)`): None stamps each event with the sender's clock, as
@@ -754,13 +757,13 @@ several events carries the same explicit stamp on each chunk (the
 bytes were made at one time). The CAN/ETH one-frame-per-event cap and
 the empty check are unchanged.
 
-**P1** (`pyqemu/link/switch.py`, `SwitchPeer`; **proposed spelling**,
-not in the D50 export list, not exported from `pyqemu.link`; the user
-confirms or renames it before any export): `SwitchPeer(transport,
-peer_id, ports, *, <ForwardingCore options>, host_clock=None,
-on_down=None, **link_options)` with `.start()`, `.close()`, `.bye()`,
-`.is_down`, `.link` (the `PeerLink`), `.flush_port(name)`,
-`.status()` and `.mac_table()`.
+**P1** (`pyqemu/link/switch.py`, `SwitchPeer`; **public API** per D58,
+exported from `pyqemu.link` by U333 below; the spelling is the U327
+proposal and D50's export list is extended by D58):
+`SwitchPeer(transport, peer_id, ports, *, <ForwardingCore options>,
+host_clock=None, on_down=None, **link_options)` with `.start()`,
+`.close()`, `.bye()`, `.is_down`, `.link` (the `PeerLink`),
+`.flush_port(name)`, `.status()` and `.mac_table()`.
 
 - An ordinary `PeerLink` with N `eth` ports (names = `inout`, or
   `(name, direction)`; an `in` port is never a flood egress, and a
@@ -845,9 +848,21 @@ pyqemu-link-fault`. Results are in the delivery report.
 
 **Not done / follow-ups:** P1 in clock-synchronized mode (D47 open
 item 2: refuse, advisory-only, or a barrier protocol); a partner
-DOWN/RESET signal for P1 (no wire change made); the export of the
-`SwitchPeer` spelling (needs a user decision; U330 covers only the D50
-list).
+DOWN/RESET signal for P1 (no wire change made).
+
+**U333 (D58, 2026-12-23, user): export `SwitchPeer`.** U333 exports
+`SwitchPeer` from `pyqemu.link`: `pyqemu/link/__init__.py` imports it
+from `.switch`, adds it to `__all__` and documents P1 in the module
+docstring; the `pyqemu.link.switch` docstring states it is public API
+per D58/U333 (no logic change in `switch.py`). `ForwardingCore`,
+`Verdict` and `PORT_COUNTERS` stay public in `pyqemu.link.switch` and
+are not re-exported; the provisional `bridge` and `faults` names stay
+out of `__all__`. `SwitchPeer` remains advisory-only (no
+`time.lockstep`, no vclock); D47 open item 2 remains open. Tests:
+`tests/pyqemu/test_vswitch.py` `ExportTest` checks `SwitchPeer` in
+`__all__`, importable from `pyqemu.link` and still
+`pyqemu.link.switch.SwitchPeer`; the wording check fails on "not
+exported". No wire, schema, dependency or C change.
 
 ## 12. E3 endpoint decisions (D51-D56, signed 2026-12-23, user)
 
@@ -890,18 +905,18 @@ open after D49. U329 implements them (section 13).
   in lockstep; D55 resolves that by keeping E3 advisory-only rather
   than giving it a lockstep role.
 - E3 duplicates the D6 session machinery in C.
-- The `SwitchPeer` spelling remains proposed and unexported; its
-  export is follow-up `qemu:U333`.
-- U326 (stage 1, `c8dd84f1c8`), U327 (P1 and D48, `1c13c3bdf7`) and
-  U330 (D50 export, `18912e00a8`) are landed; U329 is implemented
-  on `qemu/u329` (section 13).
+- The `SwitchPeer` spelling is approved and exported by U333 (D58,
+  section 11); D47 open item 2 remains open.
+- U326 (stage 1, `c8dd84f1c8`), U327 (P1 and D48, `1c13c3bdf7`),
+  U330 (D50 export, `18912e00a8`) and U329 (E3, `6dff42eda5`) are
+  landed.
 
 ## 13. U329 implementation record (E3, D49 and D51-D56)
 
-U329 (2026-12-23, branch `qemu/u329` from `76d718f317`, staged, not
-yet integrated). D51-D56 are implemented; D47 open item 2 (P1 in
-clock-synchronized mode) stays open; `SwitchPeer` stays unexported
-(`qemu:U333`). No change to `link.proto` or `pyqemu/link/*.py`.
+U329 (2026-12-23, landed, `6dff42eda5`, on top of `76d718f317`).
+D51-D56 are implemented; D47 open item 2 (P1 in clock-synchronized
+mode) stays open; `SwitchPeer` is exported by U333 (D58, section 11).
+No change to `link.proto` or `pyqemu/link/*.py`.
 
 - **Build gate (D56):** meson option `pyqemu_link` (boolean, default
   false; configure `--enable-pyqemu-link`), `CONFIG_PYQEMU_LINK` in

@@ -263,6 +263,16 @@ class ExportTest(unittest.TestCase):
                      'SimPort', 'Simulator'):
             self.assertNotIn(name, link_mod.__all__)
 
+    def test_switch_peer_export(self):
+        # pylint: disable=import-outside-toplevel
+        import pyqemu.link as link_mod
+        from pyqemu.link import SwitchPeer
+        self.assertIn('SwitchPeer', link_mod.__all__)
+        self.assertIs(link_mod.SwitchPeer, SwitchPeer)
+        self.assertIs(SwitchPeer, switch.SwitchPeer)
+        for name in ('ForwardingCore', 'Verdict', 'PORT_COUNTERS'):
+            self.assertNotIn(name, link_mod.__all__)
+
     def test_no_provisional_wording(self):
         # pylint: disable=import-outside-toplevel
         from pyqemu.link import Coordinator, EthSegment, coordinator
@@ -271,6 +281,7 @@ class ExportTest(unittest.TestCase):
                     Coordinator.segment.__doc__, EthSegment.__doc__):
             self.assertNotIn('provisional', (doc or '').lower())
             self.assertNotIn('not re-exported', (doc or '').lower())
+        self.assertNotIn('not exported', switch.__doc__.lower())
 
 
 # --- The P2 segment: forward on receipt --------------------------------------

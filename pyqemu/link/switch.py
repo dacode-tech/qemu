@@ -57,9 +57,10 @@ is exported from `pyqemu.link`.
 `SwitchPeer` (P1, U327) wraps the core as an ordinary link peer: a
 `PeerLink` with N ``eth`` ports, each linked point-to-point by
 `Coordinator.connect`.  It adds no wire semantics; the coordinator and
-the other peers see plain ``eth`` ports and STREAM_DATA.  The spelling
-``SwitchPeer`` is not part of the D50 export list and is not exported
-from `pyqemu.link`.
+the other peers see plain ``eth`` ports and STREAM_DATA.  `SwitchPeer`
+is public API exported from `pyqemu.link` (D58, U333; D50's export
+list is extended by D58) and remains available as
+`pyqemu.link.switch.SwitchPeer`.
 """
 
 import collections

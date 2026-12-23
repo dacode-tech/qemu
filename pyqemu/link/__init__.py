@@ -73,6 +73,11 @@ is a learning switch medium that several peers' ``eth`` ports attach
 to (`EthSegment.attach`), with `.status` and `.mac_table` for its
 state and counters.  Its forwarding core is `pyqemu.link.switch`
 (`ForwardingCore`, `Verdict`, `PORT_COUNTERS`), public in that module.
+`SwitchPeer` (P1, U327) is an ordinary link peer with N ``eth`` ports
+wrapping the same `ForwardingCore`, each port linked point-to-point by
+`Coordinator.connect`; it is advisory-only (no ``time.lockstep``, no
+vclock; D47 open item 2 for P1 in clock-synchronized mode remains
+open).  `SwitchPeer` is exported from `pyqemu.link` (D58, U333).
 
 A foreign simulator (U39) attaches through ``pyqemu.link.bridge``:
 `SimBridge` maps a ``Simulator``'s ports onto the link over a
@@ -97,6 +102,7 @@ from .errors import (AuthError, BusError, BusyError, ClosedError,
                      UnknownPortError, UnsupportedError, VersionError)
 from .peer import PeerLink, Port
 from .schema import load as load_schema
+from .switch import SwitchPeer
 from .transport import (Listener, LoopbackTransport, SocketTransport,
                         TlsListener, TlsTransport, Transport, UnixListener,
                         loopback, socketpair, tls_client_context,
@@ -110,9 +116,10 @@ __all__ = (
     'MAJOR', 'MAX_FRAME', 'MAX_MEM_CHUNK', 'MAX_STREAM_CHUNK', 'MINOR',
     'MalformedError', 'OversizeFrame',
     'PeerLink', 'Port', 'Refused', 'RemoteError',
-    'SchemaUnavailable', 'Session', 'SocketTransport', 'TlsError',
-    'TlsListener', 'TlsTransport', 'Transport', 'UnixListener',
-    'UnknownPortError', 'UnsupportedError', 'VersionError', 'load_schema',
+    'SchemaUnavailable', 'Session', 'SocketTransport', 'SwitchPeer',
+    'TlsError', 'TlsListener', 'TlsTransport', 'Transport',
+    'UnixListener', 'UnknownPortError', 'UnsupportedError',
+    'VersionError', 'load_schema',
     'loopback', 'socketpair', 'tls_client_context', 'tls_connect',
     'tls_server_context', 'unix_connect',
 )

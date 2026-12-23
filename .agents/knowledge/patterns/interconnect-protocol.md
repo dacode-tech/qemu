@@ -3,7 +3,7 @@
 Store: `qemu:U36` · Epic: E8 · Decisions: D6 (R2 amendment, signed
 2026-12-17), D1 (subprocess isolation), D5 (sync semantics), D9
 (reference trees), D21 (G3 first), D33 (protobuf runtime; amended by
-D52), D47-D56 · Input:
+D52), D47-D56, D58 · Input:
 `qemu:U213` (read-only variant comparison, user-reviewed) · Status:
 design signed. U37 implements the first slice in `pyqemu/link/` with
 the normative schema `pyqemu/link/link.proto`: framing, schema,
@@ -20,10 +20,11 @@ U40 adds the fault-injecting transport `pyqemu/link/faults.py` and the
 fault-case tests (U40 record). U329 adds the first C endpoint, the
 fork's E3 `x-pyqemu-link` netdev behind the default-off
 `--enable-pyqemu-link` gate, with a C codec generated from
-`link.proto` (U329 record; D49, D51-D56). Not implemented: the pipe/stdio
-transport and a conformance suite a foreign peer runs against a
-reference peer (see the U37, U38, U47, U217, U39 and U40 records and
-"Open choices" below).
+`link.proto` (U329 record; D49, D51-D56). U333 exports the P1 switch
+peer `SwitchPeer` from `pyqemu.link` (D58; U327 record). Not
+implemented: the pipe/stdio transport and a conformance suite a foreign
+peer runs against a reference peer (see the U37, U38, U47, U217, U39
+and U40 records and "Open choices" below).
 
 Reference-tree abbreviations (behavioural references only, D9):
 
@@ -1617,7 +1618,7 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
 
 ## U329 record (E3 eth netdev, D49 and D51-D56)
 
-U329 (2026-12-23, branch `qemu/u329`, staged) adds the first C peer of
+U329 (2026-12-23, landed `6dff42eda5`) adds the first C peer of
 this contract: the QEMU netdev `x-pyqemu-link` (`net/pyqemu-link.c`),
 compiled only with `--enable-pyqemu-link` (`CONFIG_PYQEMU_LINK`,
 meson option `pyqemu_link`, default off; D56). Full record:
@@ -1695,12 +1696,12 @@ meson option `pyqemu_link`, default off; D56). Full record:
 - U327: `PeerLink.stream_send(port, data, vtime_ns=None)` (D48; no
   wire or schema change): None stamps the sender's clock as before; an
   explicit uint64 is forwarded as given, on every event of a split UART
-  stream. The P1 switch peer is `pyqemu.link.switch.SwitchPeer`
-  (proposed spelling, not in the D50 export list, not exported from
-  `pyqemu.link`; follow-up `qemu:U333` confirms or renames it before
-  any export). P1 is advisory only (no `time.lockstep`, no vclock);
-  D47 open item 2 (P1 in clock-synchronized mode) stays open, and D55
-  keeps E3 advisory-only too. See `pyqemu-vswitch.md` section 11.
+  stream. The P1 switch peer is `SwitchPeer`, public API exported from
+  `pyqemu.link` by U333 (D58, extending D50's export list; still
+  available as `pyqemu.link.switch.SwitchPeer`). P1 is advisory only
+  (no `time.lockstep`, no vclock); D47 open item 2 (P1 in
+  clock-synchronized mode) stays open, and D55 keeps E3 advisory-only
+  too. See `pyqemu-vswitch.md` section 11.
 - U329: the E3 C `eth` endpoint is decided by D49 and D51-D56
   (section 8): the unstable public QAPI arm `x-pyqemu-link`, a
   build-time generated C codec with no protobuf runtime in the C
@@ -1713,8 +1714,7 @@ meson option `pyqemu_link`, default off; D56). Full record:
   (`auth=tls` over a TLS chardev), pyqemu-child runs, a guest NIC
   peer, a backend whose NIC peer outlives `netdev_del` (it keeps its
   session and still drives the NIC's link state, as passt and
-  vhost-user do); D47 open item 2 stays open; `SwitchPeer` stays
-  unexported (`qemu:U333`).
+  vhost-user do); D47 open item 2 stays open.
 - U40: the `pyqemu.link.faults` spelling (`FaultTransport(inner,
   faults, pb=None, private=None)` with `.log`, `.acted`, `.faults`;
   `Fault(action, direction='tx', match=None, skip=0, count=1,
@@ -1769,10 +1769,11 @@ meson option `pyqemu_link`, default off; D56). Full record:
   `.peer_id`.
 - [`qemu-esp-wifi-bt`](qemu-esp-wifi-bt.md) — esp-emu provenance.
 - [`pyqemu-vswitch`](pyqemu-vswitch.md) — U78 L2 switch medium over `eth`
-  ports (evaluation; D47-D56 signed; U326 stage 1 built and U330
+  ports (evaluation; D47-D56, D58 signed; U326 stage 1 built and U330
   export landed, section 10; U327 P1 switch peer and `stream_send`
-  `vtime_ns` built, section 11; E3 decisions D51-D56, section 12;
-  E3 implemented by U329, section 13).
+  `vtime_ns` built, section 11, with `SwitchPeer` exported by U333
+  (D58); E3 decisions D51-D56, section 12; E3 implemented by U329,
+  section 13).
 - `pyqemu/process.py`, `tests/pyqemu/test_subprocess.py`,
   `tests/pyqemu/test_isolation.py` — the landed U34/U35 process model.
 - `docs/system/security.rst`, `qapi/char.json`, `chardev/char-socket.c`,
