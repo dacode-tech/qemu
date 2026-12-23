@@ -5,9 +5,10 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 41 dossiers are signed as of 2026-12-20, D44 on
-2026-12-21, D46, D47, D48-D50 on 2026-12-22, D51-D58 on 2026-12-23; the
-signed record follows.
+Open decisions: none. All 64 dossiers D1-D64 are signed: all 41 earlier
+dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47, D48-D50 on
+2026-12-22, D51-D58 on 2026-12-23, and D59-D64 on 2026-12-23; the signed
+record follows.
 
 ---
 
@@ -1028,6 +1029,83 @@ with `__all__`, docstring and export tests; `pyqemu.link.switch` keeps
 `SwitchPeer`/`ForwardingCore`/`Verdict`/`PORT_COUNTERS` public. Resolves
 U333; D50's export list is extended by `SwitchPeer`. Work order U333.
 On sign-off: U333 implements it with tests and updates the notes.
+
+## D59 — STM32MP1 topology: 2xCortex-A7 cluster in one pyqemu instance, Cortex-M4 in a second
+Store: qemu:D59
+Signed: 2026-12-23, user
+Resolution: Option A. The 2xCortex-A7 cluster runs in one pyqemu instance
+(one pyqemu-board) and the Cortex-M4 in a separate pyqemu instance; the
+link carries the control path (mmio/irq/gpio). Native A7 SMP semantics
+(shared GICv2, arch timers, LDREX/STREX, barriers, coherency) stay inside
+one QEMU process; Option B (three single-CPU instances) is rejected
+because SMP semantics do not survive a link round trip; Option C (one
+heterogeneous pyqemu instance with all three CPUs) is not taken now.
+On sign-off: multi-CPU pyqemu-board support (currently max_cpus=1) is
+required.
+
+## D60 — Cross-instance memory model: M1 shared memfd RAM plus M2 link MMIO windows
+Store: qemu:D60
+Signed: 2026-12-23, user
+Resolution: M1+M2. Shared data (MCU SRAM / shared SRAM / DDR windows
+visible to both instances) uses M1: shared memfd (Linux; shared file
+later) mapped into both QEMU children, with access control at region
+granularity by mapping only the permitted windows per instance. Small
+control windows use M2: link-served mmio ports from Python peripherals
+(existing G3/U217). M2-only is rejected for bandwidth and DMA; M1-only is
+rejected for small control windows where link access is simpler.
+On sign-off: the design notes record the caveats: no executable shared
+memory across processes, per-process icount/dirty state, guest coherence
+via barriers/atomics, memfd Linux-only (Windows later via shared file).
+
+## D61 — STM32MP1 first target: full secure boot flow and NS/S memory views in our implementation
+Store: qemu:D61
+Signed: 2026-12-23, user
+Resolution: Option A. STM32MP1 is the first board target and uses the full
+boot chain (TF-A/TEE, U-Boot, OS) with secure context switches; NS/S
+memory views and execution are handled in our implementation on top of
+QEMU's Cortex-A7 TrustZone primitives. Direct kernel/initrd/dtb boot
+remains an optional machine-definition mode. Option C is not the
+milestone; GD32 comes later (no tech docs on hand).
+On sign-off: the full boot chain and secure context switches; the design
+wave also surveys architecture-specific machine-builder features beyond
+arm32/arm64.
+
+## D62 — STM32MP1 peripheral source: re-implement from user-authored private Renode models
+Store: qemu:D62
+Signed: 2026-12-23, user
+Resolution: Option A. The user authored the STM32MP1 Renode models and
+they were never public, so no third-party licence constraint applies.
+Record provenance as user-authored private models; re-implement in this
+tree under QEMU conventions. Hot/high-rate peripherals should be C qdev or
+the C register block; control/low-rate peripherals may be Python
+peripherals.
+On sign-off: any reuse of public third-party code still needs a licence
+check and a user decision.
+
+## D63 — DTS importer: partial MachineIR plus prebuilt cached DTB
+Store: qemu:D63
+Signed: 2026-12-23, user
+Resolution: Option A. The importer uses cpp + dtc -@ -> DTB -> small
+Python FDT reader -> partial MachineIR (D19), with hashes/caches keyed by
+inputs, includes, overlays, flags and tool identity
+(`machine-definition-schema.md` section 3.4), catalogue-pinned sources
+(D22, no vendoring) and SVD cross-check. The compiled DTB is a
+first-class cached output reusable for guest boot and the optional
+direct-boot mode. dtc is gated build-time or system-provided (none
+currently installed). Hand-written IR stays legal.
+On sign-off: new E5 task implementing the importer and cached DTB.
+
+## D64 — Proteus VSM bridge: separate foreign bridge, SimBridge stream/lockstep later, advisory clock first
+Store: qemu:D64
+Signed: 2026-12-23, user
+Resolution: Option A. The bridge runs outside QEMU and talks to pyqemu over
+the D6 wire protocol (SimBridge/PeerLink kind=foreign); SimBridge gains
+stream ports and a future lockstep mode, but the first mode is advisory
+CLOCK with the mode selectable later. First transport is TLS TCP over the
+same 1 GbE network (existing transport); a native Windows pyqemu port is
+a later alternative, not the first path.
+On sign-off: work starts after STM32MP1 bring-up; VSM 2.00 SDK details
+await the user receiving Proteus.
 
 Format for a signed decision:
 
