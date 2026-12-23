@@ -90,6 +90,7 @@
 | Doc | Covers |
 |---|---|
 | [`.agents/decisions.md`](../decisions.md) | Open and signed local design decisions |
+| [`upstream-todo.md`](upstream-todo.md) | Upstream candidates from fork work (deferred; upstreaming not currently a priority): U335, U337 and policy reminder |
 | [`.agents/handover/`](../handover/) | Frozen per-epic handover history (the store holds the live recording) |
 | [`.agents/pitfalls.md`](../pitfalls.md) | Confirmed lessons |
 | [`.agents/pitfalls-live.md`](../pitfalls-live.md) | In-flight lessons |

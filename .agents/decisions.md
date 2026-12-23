@@ -6,7 +6,7 @@ sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
 Open decisions: none. All 41 dossiers are signed as of 2026-12-20, D44 on
-2026-12-21, D46, D47, D48-D50 on 2026-12-22, D51-D56 on 2026-12-23; the
+2026-12-21, D46, D47, D48-D50 on 2026-12-22, D51-D58 on 2026-12-23; the
 signed record follows.
 
 ---
@@ -1003,6 +1003,31 @@ accordingly; no vulnerability is classified here.
 On sign-off: U329 adds the default-off Meson option/define and the
 conditional build, and updates the notes to state that a build with E3
 is not TCG-only and to frame the security boundary accordingly.
+
+## D57 — P1 partner link-state notice: per-port RESET via coordinator
+Store: qemu:D57
+Signed: 2026-12-23, user
+Resolution: A1: when a link partner's session goes DOWN, reconnects (new
+session binds), or sends a RESET notice, the coordinator sends
+`MSG_RESET` to the linked peer's bound port (`Envelope.port` = recipient
+bound id, reason text) without holding `coord._lock` across the send;
+`PeerLink` handles inbound `MSG_RESET` by invoking an optional per-port
+reset callback (a new optional `Port` field or equivalent), and
+`SwitchPeer` flushes that port's MAC entries. `link.proto` is unchanged;
+D6 protocol docs allow the coordinator-to-peer RESET lifecycle notice
+while peer-to-coordinator RESET/session-level handling stays unchanged.
+P1 remains advisory-only (D47 open item 2 open); P2 `EthSegment`
+unchanged.
+On sign-off: U334 implements it with tests and updates the notes.
+
+## D58 — P1 SwitchPeer public spelling and export
+Store: qemu:D58
+Signed: 2026-12-23, user
+Resolution: keep the name `SwitchPeer` and export it from `pyqemu.link`
+with `__all__`, docstring and export tests; `pyqemu.link.switch` keeps
+`SwitchPeer`/`ForwardingCore`/`Verdict`/`PORT_COUNTERS` public. Resolves
+U333; D50's export list is extended by `SwitchPeer`. Work order U333.
+On sign-off: U333 implements it with tests and updates the notes.
 
 Format for a signed decision:
 
