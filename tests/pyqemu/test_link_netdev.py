@@ -119,13 +119,16 @@ class Qmp:
     QEMU connected to.
 
     QEMU is the socket client (``server=off``): it connects while it
-    creates the chardev, before the monitor attaches, so the monitor
-    sends exactly one greeting.  With QEMU as the server, a connection
-    accepted while the QMP monitor's handlers are still being set up
-    (a bottom half of the monitor iothread) is announced twice
-    (CHR_EVENT_OPENED from the accept and again from the handlers'
-    state sync), and the second greeting arrived where the
-    qmp_capabilities answer was expected.
+    creates the chardev, before the monitor attaches, so the greeting
+    is the first message.  With QEMU as the server, a client that
+    connected during startup could receive an event (the RESUME at the
+    end of startup) before the greeting: the monitor's command table
+    was unset until its first CHR_EVENT_OPENED, so events were not held
+    back.  The event was read as the greeting and the real greeting
+    arrived where the qmp_capabilities answer was expected.  The
+    monitor now starts in capabilities negotiation mode; the test keeps
+    QEMU as the client and checks that the first message is the
+    greeting.
     """
 
     def __init__(self, sock):

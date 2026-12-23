@@ -19,6 +19,10 @@
 #include "qapi/qobject-input-visitor.h"
 #include "qobject/qstring.h"
 
+#ifndef _WIN32
+#include <sys/un.h>
+#endif
+
 const char common_args[] = "-nodefaults -machine none";
 
 static void test_version(QObject *version)
@@ -524,6 +528,71 @@ static void test_qmp_monitor_remove_hmp(void)
 }
 #endif
 
+#ifndef _WIN32
+/*
+ * A client that connects to a "-qmp unix:...,server=on,wait=off"
+ * socket while QEMU is still starting up must receive the greeting
+ * before anything else.  The monitor joins the event broadcast list
+ * before its first client connects, and the RESUME event emitted at
+ * the end of startup could reach the socket between the accept and
+ * the greeting.  The window is narrow, so try several times.
+ */
+#define GREETING_FIRST_RUNS 20
+
+static void test_qmp_greeting_first(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("qmp-test-XXXXXX", NULL);
+    g_autofree char *path = NULL;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    int i;
+
+    g_assert(tmpdir);
+    path = g_strdup_printf("%s/qmp.sock", tmpdir);
+    g_assert(strlen(path) < sizeof(addr.sun_path));
+    strcpy(addr.sun_path, path);
+
+    for (i = 0; i < GREETING_FIRST_RUNS; i++) {
+        g_autofree char *args = g_strdup_printf(
+            "%s -qmp unix:%s,server=on,wait=off", common_args, path);
+        QTestState *qts;
+        QDict *resp;
+        gint64 end;
+        int fd;
+
+        qts = qtest_init_ext(NULL, args, NULL, false);
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        g_assert(fd >= 0);
+        end = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+        while (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            g_assert(errno == ENOENT || errno == ECONNREFUSED ||
+                     errno == EINTR || errno == EAGAIN);
+            g_assert(g_get_monotonic_time() < end);
+        }
+
+        resp = qmp_fd_receive(fd);
+        g_assert(qdict_haskey(resp, "QMP"));
+        qobject_unref(resp);
+        qmp_fd_send(fd, "{ 'execute': 'qmp_capabilities' }");
+        for (;;) {
+            resp = qmp_fd_receive(fd);
+            if (!qdict_haskey(resp, "event")) {
+                break;
+            }
+            qobject_unref(resp);
+        }
+        g_assert(qdict_haskey(resp, "return"));
+        qobject_unref(resp);
+        close(fd);
+
+        qtest_connect(qts);
+        qtest_qmp_handshake(qts, NULL);
+        qtest_quit(qts);
+        unlink(path);
+    }
+    rmdir(tmpdir);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
@@ -541,6 +610,9 @@ int main(int argc, char *argv[])
     qtest_add_func("qmp/monitor-chardev-in-use",
                     test_qmp_monitor_chardev_in_use);
     qtest_add_func("qmp/monitor-remove-cli", test_qmp_monitor_remove_cli);
+#ifndef _WIN32
+    qtest_add_func("qmp/greeting-first", test_qmp_greeting_first);
+#endif
 #ifdef CONFIG_HMP
     qtest_add_func("qmp/monitor-remove-hmp", test_qmp_monitor_remove_hmp);
 #endif

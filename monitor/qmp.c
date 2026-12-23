@@ -153,6 +153,14 @@ static void monitor_qmp_init(Object *obj)
 {
     MonitorQMP *mon = MONITOR_QMP(obj);
 
+    /*
+     * Start in capabilities negotiation mode, so that no event is
+     * emitted before CHR_EVENT_OPENED has sent the greeting.  The
+     * monitor can join mon_list before a client connects, and a
+     * client accepted in the monitor I/O thread is writable before
+     * the greeting goes out.
+     */
+    mon->commands = &qmp_cap_negotiation_commands;
     qemu_mutex_init(&mon->qmp_queue_lock);
     mon->qmp_requests = g_queue_new();
 
