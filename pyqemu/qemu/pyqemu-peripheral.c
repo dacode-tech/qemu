@@ -59,6 +59,12 @@
  * GIL released, so the callback takes it itself.  The inputs stay
  * allocated until device_finalize(): Device.destroy refuses a device
  * whose input a connected output still references.
+ * Synchronous proxy regions (D71, pyqemu-peripheral.h): a region bound
+ * with sync_proxy gets pp_sync_read/pp_sync_write instead, which post
+ * the access to the device's sync slot and wait, with the BQL released,
+ * on its condition until a server thread completes it (mpqemu-style:
+ * hw/remote/mpqemu-link.c).  The slot's mutex and condition live from
+ * instance_init to finalize; the retirement closes the slot first.
  * The vmsd is unmigratable, so savevm and migration fail instead of
  * silently skipping the Python state (U227); the type is not
  * hotpluggable (U232b).
@@ -69,6 +75,8 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/main-loop.h"
+#include "qemu/coroutine.h"
+#include "qemu/thread.h"
 #include "qom/object.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev.h"
@@ -77,6 +85,7 @@
 #include "exec/memop.h"
 #include "migration/vmstate.h"
 #include "migration/savevm.h"
+#include "system/iothread.h"
 #include "system/memory.h"
 #include "pyqemu-peripheral.h"
 
@@ -92,6 +101,8 @@ typedef struct PyqemuRegion {
     char *name;
     uint64_t size;
     unsigned index;
+    /* D71: a synchronous proxy region (pp_sync_read/pp_sync_write) */
+    bool sync_proxy;
 } PyqemuRegion;
 
 struct PyqemuPeripheralClass {
@@ -129,6 +140,31 @@ struct PyqemuPeripheral {
     unsigned ngpio_in;
     /* qdev_init_gpio_in() ran (realize) */
     bool gpio_init;
+    /*
+     * D71: the sync slot (pyqemu-peripheral.h).  sync_lock guards every
+     * sync_* field below; it is a leaf lock.  nsync is the number of
+     * sync_proxy regions (set by bind).
+     */
+    unsigned nsync;
+    QemuMutex sync_lock;
+    QemuCond sync_cond;
+    /* a server is attached (sync_open() until sync_close()/retire) */
+    bool sync_serving;
+    /* retired: sync_open() is refused for good */
+    bool sync_retired;
+    /* an accessor owns the slot (posted, taken or done) */
+    bool sync_busy;
+    /* the request waits for sync_take() */
+    bool sync_posted;
+    /* the server completed the request */
+    bool sync_done;
+    uint64_t sync_seq;
+    /* bumped by every sync_open() */
+    uint64_t sync_epoch;
+    PyqemuSyncRequest sync_req;
+    MemTxResult sync_result;
+    uint64_t sync_value;
+    PyqemuSyncStats sync_stats;
 };
 
 static bool pp_size_ok(unsigned min, unsigned max)
@@ -214,6 +250,241 @@ static MemTxResult pp_write(void *opaque, hwaddr addr, uint64_t data,
     return pp_result(p->ops->write(p->cb_opaque, r->index, addr,
                                    data & MAKE_64BIT_MASK(0, size * 8),
                                    size, &a));
+}
+
+/*
+ * D71: one access of a sync_proxy region, on the accessing thread with
+ * the BQL held on entry and on return; see pyqemu-peripheral.h.  The
+ * attributes are not forwarded (the link carries none, D72).
+ */
+static MemTxResult pp_sync_access(PyqemuRegion *r, hwaddr addr,
+                                  uint64_t *data, unsigned size,
+                                  bool is_write)
+{
+    PyqemuPeripheral *p = r->owner;
+    uint64_t mask = MAKE_64BIT_MASK(0, size * 8);
+    uint64_t epoch;
+    MemTxResult res;
+
+    if (!bql_locked()) {
+        return MEMTX_ACCESS_ERROR;
+    }
+    if (!pp_access_ok(r, addr, size)) {
+        return MEMTX_DECODE_ERROR;
+    }
+    /*
+     * The BQL may be released here only on a thread that took it
+     * outside a coroutine and an iothread (the mpqemu rule), and only
+     * if the thread holds nothing the server needs (the GIL: may_block
+     * asks the wrapper, without calling Python).  Else refuse at once.
+     */
+    if (qemu_in_coroutine() || qemu_in_iothread() ||
+        (p->ops->may_block && !p->ops->may_block(p->cb_opaque))) {
+        qemu_mutex_lock(&p->sync_lock);
+        p->sync_stats.refused++;
+        qemu_mutex_unlock(&p->sync_lock);
+        return MEMTX_ACCESS_ERROR;
+    }
+
+    bql_unlock();
+    qemu_mutex_lock(&p->sync_lock);
+    p->sync_stats.waiters++;
+    /* one request at a time: wait for the slot */
+    while (p->sync_serving && p->sync_busy) {
+        qemu_cond_wait(&p->sync_cond, &p->sync_lock);
+    }
+    if (!p->sync_serving) {
+        p->sync_stats.failed++;
+        res = MEMTX_ERROR;
+    } else {
+        p->sync_busy = true;
+        p->sync_posted = true;
+        p->sync_done = false;
+        epoch = p->sync_epoch;
+        p->sync_req = (PyqemuSyncRequest) {
+            .epoch = epoch,
+            .seq = ++p->sync_seq,
+            .region = r->index,
+            .addr = addr,
+            .size = size,
+            .is_write = is_write,
+            .data = is_write ? (*data & mask) : 0,
+        };
+        p->sync_stats.posted++;
+        qemu_cond_broadcast(&p->sync_cond);
+        /*
+         * The server's sync_complete() or a close wakes this; a close
+         * followed by a new open before this thread runs again is a new
+         * epoch, whose server never sees this request: fail it too.
+         */
+        while (p->sync_serving && p->sync_epoch == epoch &&
+               !p->sync_done) {
+            qemu_cond_wait(&p->sync_cond, &p->sync_lock);
+        }
+        if (p->sync_done) {
+            res = p->sync_result;
+            if (!is_write && res == MEMTX_OK) {
+                *data = p->sync_value & mask;
+            }
+            p->sync_stats.completed++;
+        } else {
+            /* closed before the answer: a late one is stale */
+            res = MEMTX_ERROR;
+            p->sync_stats.failed++;
+        }
+        p->sync_busy = false;
+        p->sync_posted = false;
+        p->sync_done = false;
+        qemu_cond_broadcast(&p->sync_cond);
+    }
+    p->sync_stats.waiters--;
+    qemu_mutex_unlock(&p->sync_lock);
+    bql_lock();
+    return res;
+}
+
+static MemTxResult pp_sync_read(void *opaque, hwaddr addr, uint64_t *data,
+                                unsigned size, MemTxAttrs attrs)
+{
+    *data = 0;
+    return pp_sync_access(opaque, addr, data, size, false);
+}
+
+static MemTxResult pp_sync_write(void *opaque, hwaddr addr, uint64_t data,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    return pp_sync_access(opaque, addr, &data, size, true);
+}
+
+/* D71: detach the server and wake every waiter; @retire for good */
+static void pp_sync_shut(PyqemuPeripheral *p, bool retire)
+{
+    qemu_mutex_lock(&p->sync_lock);
+    p->sync_serving = false;
+    if (retire) {
+        p->sync_retired = true;
+    }
+    qemu_cond_broadcast(&p->sync_cond);
+    qemu_mutex_unlock(&p->sync_lock);
+}
+
+static PyqemuPeripheral *pp_cast(DeviceState *dev)
+{
+    if (!object_dynamic_cast(OBJECT(dev), TYPE_PYQEMU_PERIPHERAL)) {
+        return NULL;
+    }
+    return PYQEMU_PERIPHERAL(dev);
+}
+
+bool pyqemu_peripheral_sync_open(DeviceState *dev, uint64_t *epoch,
+                                 Error **errp)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+    const char *why = NULL;
+
+    assert(bql_locked());
+    if (!p) {
+        error_setg(errp, "%s is not a " TYPE_PYQEMU_PERIPHERAL,
+                   object_get_typename(OBJECT(dev)));
+        return false;
+    }
+    if (!p->nsync) {
+        error_setg(errp, "the peripheral has no synchronous proxy region");
+        return false;
+    }
+    qemu_mutex_lock(&p->sync_lock);
+    if (!p->realize_ok || p->sync_retired) {
+        why = "the peripheral is not realized or was retired";
+    } else if (p->sync_serving) {
+        why = "a server is attached already";
+    } else if (p->sync_busy) {
+        why = "an access of the previous server still owns the slot";
+    } else {
+        p->sync_serving = true;
+        *epoch = ++p->sync_epoch;
+        qemu_cond_broadcast(&p->sync_cond);
+    }
+    qemu_mutex_unlock(&p->sync_lock);
+    if (why) {
+        error_setg(errp, "%s", why);
+        return false;
+    }
+    return true;
+}
+
+void pyqemu_peripheral_sync_close(DeviceState *dev)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+
+    if (p) {
+        pp_sync_shut(p, false);
+    }
+}
+
+bool pyqemu_peripheral_sync_take(DeviceState *dev, uint64_t epoch,
+                                 PyqemuSyncRequest *req)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+    bool ok;
+
+    if (!p) {
+        return false;
+    }
+    qemu_mutex_lock(&p->sync_lock);
+    while (p->sync_serving && p->sync_epoch == epoch && !p->sync_posted) {
+        qemu_cond_wait(&p->sync_cond, &p->sync_lock);
+    }
+    ok = p->sync_serving && p->sync_epoch == epoch;
+    if (ok) {
+        *req = p->sync_req;
+        p->sync_posted = false;
+    }
+    qemu_mutex_unlock(&p->sync_lock);
+    return ok;
+}
+
+bool pyqemu_peripheral_sync_complete(DeviceState *dev, uint64_t seq,
+                                     MemTxResult result, uint64_t data)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+    bool ok;
+
+    if (!p) {
+        return false;
+    }
+    qemu_mutex_lock(&p->sync_lock);
+    /*
+     * Refused once closed even if the woken accessor has not freed the
+     * slot yet (it fails the access then), and for a previous epoch.
+     */
+    ok = p->sync_serving && p->sync_busy && !p->sync_posted &&
+         !p->sync_done && p->sync_req.seq == seq &&
+         p->sync_req.epoch == p->sync_epoch;
+    if (ok) {
+        p->sync_result = pp_result(result);
+        p->sync_value = data & MAKE_64BIT_MASK(0, p->sync_req.size * 8);
+        p->sync_done = true;
+        qemu_cond_broadcast(&p->sync_cond);
+    } else {
+        p->sync_stats.stale++;
+    }
+    qemu_mutex_unlock(&p->sync_lock);
+    return ok;
+}
+
+bool pyqemu_peripheral_sync_stats(DeviceState *dev, PyqemuSyncStats *out)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+
+    if (!p) {
+        return false;
+    }
+    qemu_mutex_lock(&p->sync_lock);
+    *out = p->sync_stats;
+    out->serving = p->sync_serving;
+    out->epoch = p->sync_epoch;
+    qemu_mutex_unlock(&p->sync_lock);
+    return true;
 }
 
 static bool pp_spec_ok(const PyqemuRegionSpec *s, unsigned i, Error **errp)
@@ -314,8 +585,9 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
         r->index = i;
         r->name = g_strdup(s->name);
         r->size = s->size;
-        r->ops.read_with_attrs = pp_read;
-        r->ops.write_with_attrs = pp_write;
+        r->sync_proxy = s->sync_proxy;
+        r->ops.read_with_attrs = s->sync_proxy ? pp_sync_read : pp_read;
+        r->ops.write_with_attrs = s->sync_proxy ? pp_sync_write : pp_write;
         r->ops.endianness = s->endianness;
         r->ops.valid.min_access_size = s->valid_min;
         r->ops.valid.max_access_size = s->valid_max;
@@ -325,6 +597,10 @@ bool pyqemu_peripheral_bind(DeviceState *dev, const PyqemuPeripheralOps *ops,
         r->ops.impl.unaligned = s->impl_unaligned;
     }
     p->nregions = n;
+    p->nsync = 0;
+    for (i = 0; i < n; i++) {
+        p->nsync += specs[i].sync_proxy;
+    }
     p->irqs = g_new0(qemu_irq, nirqs);
     p->irq_level = g_new0(bool, nirqs);
     p->nirqs = nirqs;
@@ -367,6 +643,7 @@ static void pp_retire(PyqemuPeripheral *p)
     bool was_ready = p->realize_ok;
 
     p->realize_ok = false;
+    pp_sync_shut(p, true);
     pp_release(p, was_ready);
 }
 
@@ -552,6 +829,15 @@ static void pp_realize(DeviceState *dev, Error **errp)
 
         memory_region_init_io(&r->mr, OBJECT(dev), &r->ops, r, r->name,
                               r->size);
+        /*
+         * D71: a sync access releases the BQL while it waits; the
+         * per-device guard would stay engaged meanwhile and refuse
+         * every other region of the device.  The sync slot serializes
+         * the proxy's own accesses instead.
+         */
+        if (r->sync_proxy) {
+            r->mr.disable_reentrancy_guard = true;
+        }
         sysbus_init_mmio(sbd, &r->mr);
     }
     p->regions_init = true;
@@ -589,6 +875,8 @@ static void pp_unrealize(DeviceState *dev)
     assert(bql_locked());
     /* from here on every access is a decode error, without Python */
     p->realize_ok = false;
+    /* D71: no access waits for a server any more */
+    pp_sync_shut(p, true);
     if (p->regions_init) {
         /* the wrapper unmaps first; this is the defensive, idempotent net */
         for (i = 0; i < p->nregions; i++) {
@@ -708,6 +996,14 @@ bool pyqemu_peripheral_savevm_blocked(Error **errp)
     return qemu_savevm_state_blocked(errp);
 }
 
+static void pp_instance_init(Object *obj)
+{
+    PyqemuPeripheral *p = PYQEMU_PERIPHERAL(obj);
+
+    qemu_mutex_init(&p->sync_lock);
+    qemu_cond_init(&p->sync_cond);
+}
+
 static void pp_finalize(Object *obj)
 {
     PyqemuPeripheral *p = PYQEMU_PERIPHERAL(obj);
@@ -721,7 +1017,16 @@ static void pp_finalize(Object *obj)
      * interpreter state, which ops->release takes itself (U228).
      */
     p->realize_ok = false;
+    pp_sync_shut(p, true);
     pp_release(p, false);
+    /*
+     * No accessor can be in the slot: it would be inside the dispatch of
+     * one of the regions, whose flat view holds a reference on this
+     * device; no server either: it holds one too.
+     */
+    assert(!p->sync_stats.waiters);
+    qemu_cond_destroy(&p->sync_cond);
+    qemu_mutex_destroy(&p->sync_lock);
     for (i = 0; i < p->nregions; i++) {
         g_free(p->regions[i].name);
     }
@@ -778,6 +1083,7 @@ static const TypeInfo pp_info = {
     .name = TYPE_PYQEMU_PERIPHERAL,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(PyqemuPeripheral),
+    .instance_init = pp_instance_init,
     .instance_finalize = pp_finalize,
     .class_size = sizeof(PyqemuPeripheralClass),
     .class_init = pp_class_init,

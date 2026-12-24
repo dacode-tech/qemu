@@ -387,6 +387,34 @@ if pyqemu_protoc.found()
            env: pyqemu_test_env,
            suite: 'pyqemu',
            timeout: 300)
+      # D71, the default sync semantics: an IPCC-like doorbell with
+      # event-mirrored state between two spawned children (level events
+      # on gpio link ports; no guest access waits for the link).  Same
+      # prerequisites and skip as pyqemu-lockstep.
+      test('pyqemu-link-doorbell-' + target, python,
+           args: [files('test_link_sync.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--gendir', meson.project_build_root(),
+                  '--module', info['module'], '-k', 'doorbell'],
+           depends: [info['ext'], pyqemu_link_schema],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 300)
+      # D71, the synchronous blocking proxy (LinkPort(sync=True)) for an
+      # HSEM-like device with one owner: the sync slot on a local
+      # machine (block/wake, cancellation, refusal, retirement), the
+      # two-child handover through the owner, deadline and owner loss,
+      # and the handover under icount lockstep.  Same prerequisites and
+      # skip as pyqemu-lockstep.
+      test('pyqemu-link-sync-' + target, python,
+           args: [files('test_link_sync.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--gendir', meson.project_build_root(),
+                  '--module', info['module'], '-k', 'hsem'],
+           depends: [info['ext'], pyqemu_link_schema],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 600)
     endif
   endforeach
 endif

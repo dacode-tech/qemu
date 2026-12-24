@@ -185,6 +185,7 @@ from .peripheral import (
     _irq_outputs,
     _link_ports,
     _regions,
+    _sync_regions,
 )
 from .process import (
     EXIT_WITH_PARENT,
@@ -240,6 +241,7 @@ _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
 # grace MachineProcess uses for a broken QMP link.  It stays short so a
 # genuinely unresponsive child is reported quickly.
 _EXIT_GRACE = 1.0
+_UINT64_MASK = (1 << 64) - 1
 # How many QMP events a spawned machine's QMPEvents buffer keeps
 # (SpawnedMachine.events, U317); when full the oldest is dropped and
 # counted (MachineProcess's default max_events).  The bound keeps the
@@ -2511,9 +2513,12 @@ class Machine:
                                  f'region to map at base=')
             self._check_peripheral_map(regions[0], base, priority,
                                        container)
+        # D71: a region proxied by a sync port is a sync_proxy region
+        proxied = _sync_regions(ports)
         specs = [(r.name, r.size, r.endian.value, r.valid.min, r.valid.max,
                   r.valid.unaligned, r.impl.min, r.impl.max,
-                  r.impl.unaligned) for r in regions]
+                  r.impl.unaligned, i in proxied)
+                 for i, r in enumerate(regions)]
         handle = PeripheralHandle(name, nirqs, tuple(p for p, _ in ports),
                                   gpio_inputs=ngpio)
 
@@ -3697,11 +3702,28 @@ class _PortService:
       refuses and the handle counts the operation dropped (a guest that
       rings faster than the link drains loses operations, never
       memory).
-    - `stop` (the machine's thread, BQL held) refuses new work and
-      detaches the handles; the caller then closes the link and joins
-      the thread with the BQL released (``_without_bql``), because a
-      link thread may be waiting for the BQL in a hand-off.  All of it
-      ends before `Machine.close`.
+    - A synchronous proxy region (D71, ``LinkPort(sync=True)``) is
+      served by one sync thread per device (``link-<id>-sync-<n>``):
+      `start` opens the device's sync slot and starts the thread, which
+      takes each access the slot posts (``_peripheral_sync_take``, with
+      neither the BQL nor the GIL), runs it on the link as a blocking
+      request with the port's deadline, and completes it
+      (``_peripheral_sync_complete``), which wakes the accessor waiting
+      without the BQL.  A failure (``LinkError``: bus error, timeout,
+      link down, closed) completes it with MEMTX_ERROR.
+    - `stop` (the machine's thread, BQL held) refuses new work, detaches
+      the handles and closes the sync slots (their accessors and sync
+      threads wake; an access in flight fails); the caller then closes
+      the link and joins the threads with the BQL released
+      (``_without_bql``), because a link thread may be waiting for the
+      BQL in a hand-off and an accessor woken by the close retakes it.
+      All of it ends before `Machine.close`.
+
+    Lock order (D71 included): the BQL, the GIL, then a leaf lock (this
+    object's ``_lock``, a sync slot's mutex, the endpoint's lock).  No
+    thread waits for the link while it holds the BQL: a sync accessor
+    released it, a sync or service thread never takes it, and a reader
+    thread takes it only to serve and never waits for the link there.
     """
 
     def __init__(self, machine: Machine, peer_id: str):
@@ -3728,7 +3750,16 @@ class _PortService:
         # 'sent', 'failed', 'dropped')
         self.stats: Dict[str, int] = {'served': 0, 'events': 0,
                                       'closed': 0, 'overflow': 0,
-                                      'sent': 0, 'failed': 0, 'dropped': 0}
+                                      'sent': 0, 'failed': 0, 'dropped': 0,
+                                      'sync_served': 0, 'sync_failed': 0}
+        # D71: (Device, region -> (port name, deadline_ms)) of each
+        # device with synchronous proxy regions; start() gives each a
+        # sync thread and an own reference on the device (a handle that
+        # the thread uses, dropped by release() after the join)
+        self._sync: List[Any] = []
+        self._sync_threads: List[threading.Thread] = []
+        self._sync_refs: List[Any] = []
+        self._peer_id = peer_id
         # id(handle) -> (Device, peripheral, handle)
         self._owners: Dict[int, Any] = {}
         self.ports: List[Any] = []
@@ -3736,6 +3767,10 @@ class _PortService:
             if dev.closed or periph.handle is not handle:
                 continue        # destroyed, or bound again since
             self._owners[id(handle)] = (dev, periph, handle)
+            proxied = {region: (f'{name}.{port.name}', port.deadline_ms)
+                       for port, region in ports if port.sync}
+            if proxied:
+                self._sync.append((dev, proxied))
             for port, region in ports:
                 kw: Dict[str, Any] = {}
                 if port.serves and port.kind == 'mmio':
@@ -3823,6 +3858,80 @@ class _PortService:
                 self._bump('closed')
             return applied if status == 'ok' else None
         return event
+
+    # -- the sync threads (D71) ---------------------------------------------
+
+    def _sync_abandon(self, handle: Any, what: str,
+                      exc: BaseException) -> None:
+        """The sync thread cannot go on: close its slot, so that no
+        accessor posts to a slot without a server (there is no C-side
+        timeout), and report."""
+        print(f'pyqemu: link sync proxy: {what} failed: '
+              f'{type(exc).__name__}: {exc}; closing the slot',
+              file=sys.stderr, flush=True)
+        try:
+            self._ext._peripheral_sync_close(handle)
+        except Exception:  # pylint: disable=broad-except
+            pass                # QEMU cleaned up: nothing waits any more
+
+    def _sync_run(self, handle: Any, epoch: int,
+                  regions: Dict[int, Any]) -> None:
+        """
+        One device's sync thread (server epoch ``epoch``): take each
+        posted access, run it on the link with the GIL (a blocking
+        request: the GIL is released while the endpoint waits for the
+        answer) and complete it.  Ends when the slot is closed or
+        reopened; if a take or a completion fails, it closes the slot
+        first.  Never holds the BQL.
+        """
+        # pylint: disable=import-outside-toplevel
+        from .link import ClosedError, LinkError
+        ext = self._ext
+        while True:
+            try:
+                req = ext._peripheral_sync_take(handle, epoch)
+            except Exception as exc:  # pylint: disable=broad-except
+                self._sync_abandon(handle, 'take', exc)
+                return
+            if req is None:
+                return
+            seq, region, addr, size, is_write, data = req
+            qname, deadline = regions.get(region, (None, None))
+            result, value = MEMTX_ERROR, 0
+            try:
+                if qname is None or self._closed or self.peer is None:
+                    raise ClosedError('the machine is stopping')
+                if is_write:
+                    self.peer.mmio_write(qname, addr, size, data,
+                                         deadline_ms=deadline)
+                else:
+                    value = self.peer.mmio_read(qname, addr, size,
+                                                deadline_ms=deadline)
+                result = MEMTX_OK
+                self._bump('sync_served')
+            except LinkError:
+                self._bump('sync_failed')
+            except Exception as exc:  # pylint: disable=broad-except
+                self._bump('sync_failed')
+                print(f'pyqemu: link sync proxy: {qname}: '
+                      f'{type(exc).__name__}: {exc}', file=sys.stderr,
+                      flush=True)
+            try:
+                ext._peripheral_sync_complete(handle, seq, result,
+                                              int(value) & _UINT64_MASK)
+            except Exception as exc:  # pylint: disable=broad-except
+                # the accessor is woken by the close (MEMTX_ERROR)
+                self._sync_abandon(handle, 'complete', exc)
+                return
+
+    def _sync_close(self) -> None:
+        """Close every sync slot (idempotent; any thread): the
+        accessors and the sync threads wake."""
+        for ref in self._sync_refs:
+            try:
+                self._ext._peripheral_sync_close(ref)
+            except RuntimeError:
+                pass            # QEMU cleaned up: nothing waits any more
 
     # -- the service thread ------------------------------------------------
 
@@ -3984,6 +4093,25 @@ class _PortService:
             if self._closed:
                 # stop() ran before the thread was marked started
                 self._queue.put((None, None))
+        try:
+            # D71: one sync thread per device with proxy regions; the
+            # slot is opened first (BQL held), closed by stop().  The
+            # service thread is marked started already, so a failure
+            # here stops it with its stop mark and the caller can join.
+            for n, (dev, regions) in enumerate(self._sync):
+                if dev.closed:
+                    continue
+                ref = self._ext.object_ref(dev.handle)
+                self._sync_refs.append(ref)
+                epoch = self._ext._peripheral_sync_open(ref)
+                t = threading.Thread(
+                    target=self._sync_run, args=(ref, epoch, regions),
+                    daemon=True, name=f'link-{self._peer_id}-sync-{n}')
+                t.start()
+                self._sync_threads.append(t)
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         """
@@ -4000,10 +4128,13 @@ class _PortService:
         for _, _, handle in self._owners.values():
             if handle._service is self:  # pylint: disable=W0212
                 handle._service = None  # pylint: disable=W0212
+        self._sync_close()
 
     def join(self, timeout: Optional[float] = None) -> None:
         if self._started:
             self._thread.join(timeout)
+        for t in self._sync_threads:
+            t.join(timeout)
 
     def release(self) -> None:
         """After join: drop the references to the devices and the
@@ -4011,10 +4142,19 @@ class _PortService:
         object goes)."""
         if not self.alive:
             self._owners = {}
+            self._sync = []
+            self._sync_threads = []
+            refs, self._sync_refs = self._sync_refs, []
+            for ref in refs:
+                try:
+                    self._ext.object_unref(ref)
+                except (RuntimeError, ValueError):
+                    pass        # cleaned up already: leaked, never dropped
 
     @property
     def alive(self) -> bool:
-        return self._thread.is_alive()
+        return self._thread.is_alive() or any(
+            t.is_alive() for t in self._sync_threads)
 
 
 class _ChildLink:

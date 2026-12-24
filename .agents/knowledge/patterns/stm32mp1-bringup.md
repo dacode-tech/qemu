@@ -313,6 +313,58 @@ for a `cpus`/IR mismatch.
   blocking proxy following the mpqemu precedent
   (`hw/remote/mpqemu-link.c:36-79` drops the BQL and waits) for
   HSEM-like devices.
+- Status (U358, E8 W3, staged on `qemu/u358`): implemented.
+  - Default, unchanged: doorbell/IPCC/EXTI-style devices keep their
+    state per instance and mirror changes as level events on
+    `irq`/`gpio` link ports plus asynchronous `mmio_read`/`mmio_write`
+    (`pyqemu/peripheral.py` module docstring, "Sync semantics across
+    the link").
+  - Marked devices: `LinkPort(name, 'mmio', 'out', region=...,
+    sync=True, deadline_ms=None)` makes that region a synchronous
+    proxy of the one owner's served `in` port. The generic C side is
+    the per-device sync slot of `pyqemu-peripheral`
+    (`PyqemuRegionSpec.sync_proxy`, `pyqemu_peripheral_sync_*`,
+    `pyqemu/qemu/pyqemu-peripheral.h`): the accessing vCPU releases the
+    BQL, posts, and waits on a `QemuCond`; the child's
+    `link-<id>-sync-<n>` thread takes the request without BQL/GIL, runs
+    a blocking `PeerLink.mmio_read/write` with the deadline, and
+    completes it. No STM32 name in generic code; HSEM appears only in
+    `tests/pyqemu/sync_build.py`.
+  - One owner: a region is local/served or proxied, never both, and by
+    one sync port (`_link_ports`); the owner is the peer whose `in` port
+    the proxy port is connected to.
+  - Failure/teardown: no server (local machine, spawn without link),
+    link down, deadline: MEMTX_ERROR; a thread that holds the GIL or
+    runs a peripheral callback (the machine's thread in `build`,
+    `Machine.memory`): MEMTX_ACCESS_ERROR at once (no deadlock with the
+    link thread). `_PortService.stop()` and the device's retirement
+    close the slot and wake every waiter; a late completion is stale.
+  - Lockstep: the waiting vCPU does not reach its park, so the barrier
+    waits for the round trip; the owner serves on its reader thread
+    whatever its own lockstep state. Virtual time does not advance
+    during the wait (the access is instantaneous in guest time).
+  - Caveats: the waiter stays in its RCU read-side section (as mpqemu),
+    delaying grace periods for up to the request deadline (the port's
+    `deadline_ms`, at most `MAX_SYNC_DEADLINE_MS` = 60000, or the
+    link's `DEFAULT_DEADLINE_MS` = 5000 when None), not just one round
+    trip; there is no C-side timeout: the link deadline and the close
+    or retirement are the only ways a wait ends; MemTxAttrs are not
+    forwarded (D72 is a separate task); one request in flight per
+    device (the slot serializes vCPUs and the monitor); every
+    `sync_open()` is a new server epoch (a stale server's take ends,
+    its completion is refused).
+  - BQL continuity: an access to a proxy region releases the BQL. A
+    main-loop timer, bottom half or DMA path that reaches a proxy region
+    sees other threads run during its access; the main loop blocks for
+    the wait (intentional, the mpqemu precedent). Map proxy regions only
+    where guest CPUs (and the monitor) access them.
+  - Lifetime: a waiting accessor that came through the flat view
+    (`address_space_*`, TCG `cpu_exec`) is protected by RCU and the
+    flat view's reference; a direct `memory_region_dispatch_*` caller
+    with only the BQL must hold its own device reference.
+  - Not tested: a retirement while an access waits (Python cannot
+    destroy a device after machine-ready; the retirement shares the
+    close's wake path, which is tested).
 
 ### 3.3 Tests
 
@@ -327,6 +379,16 @@ B's refused windows (Python and C) and `path=`;
 `pyqemu-shared-ram-<target>` runs the rest: migrate/savevm refusal,
 `-only-migratable`, the stale-then-flushed code from shared RAM, two
 refused flushes in one callback, the memfd seals and the IR lowering.
+
+M2 status (U358): `tests/pyqemu/test_link_sync.py` with
+`sync_build.py`, meson `pyqemu-link-doorbell-<target>` (the
+event-mirrored IPCC-like doorbell, two children) and
+`pyqemu-link-sync-<target>` (descriptor checks; the sync slot on a
+local machine: GIL refusal, no server, block/wake with four concurrent
+accessors, cancellation by close with a stale late completion, a
+retired device; the two-child HSEM handover through the owner, a
+monitor read through the proxy, the deadline against a stalled owner,
+owner loss; the handover under icount lockstep).
 
 ## 4. Boot schema and firmware flow (D61)
 
@@ -613,7 +675,7 @@ heavy implementer roles. Dependent work waits for the next wave.
 | W2 | E5 | default | IR views/links/CPU-source/boot/shared_memory: `pyqemu/ir.py`, `pyqemu/construct.py`, `pyqemu/overrides.py` | `pyqemu-ir`, `pyqemu-construct`, `pyqemu-overrides` |
 | W2 | E5 | default | DTS reader: `pyqemu/dts.py` | new `pyqemu-dts` |
 | W3 | E7/E8 | heavy | M1 `RAM_FD` plus spawn handoff (done, U356) | `pyqemu-shared-ram-<target>`, `pyqemu-shared-ram-linked-<target>` |
-| W3 | E8 | heavy | M2 sync proxy (hybrid) and per-port `Attrs` template plus initiator gate (D71, D72) | — (covered by the two-child + doorbell tests) |
+| W3 | E8 | heavy | M2 sync proxy (hybrid) (done, U358) and per-port `Attrs` template plus initiator gate (D71, D72; D72 done U357) | — (covered by the two-child + doorbell tests); section 3.2 status |
 | W3 | E10 | default | Multi-core icount shift | — (SMP tests under icount RR) |
 | W4 | E6/E11 | — | STM32MP1 stubs, ETZPC/TZC gate, IPCC; then SDMMC, I2C/PMIC, UART | — (device tests as added) |
 | W5 | E11 | — | Boot (firmware view loader, Python direct boot, rewritten mask-ROM stub); then TF-A boot (D68, D69, D74) | manual: boot log reaches BL2 and BL32, then U-Boot |

@@ -101,6 +101,12 @@ static inline MemTxAttrs pyqemu_mem_attrs(const PyqemuMemAttrs *a)
  *   Python peripheral.  Only between a successful realize and the
  *   retirement; needed only when the peripheral has GPIO inputs.
  *
+ * - may_block (D71, optional) is asked, with the BQL held and before
+ *   anything is released, whether the accessing thread may wait for a
+ *   synchronous proxy access (see PyqemuSyncRequest): false when it
+ *   holds a lock the link thread needs (the GIL).  It must not take any
+ *   lock itself.  NULL means it may.
+ *
  * Lock order: the BQL, then the GIL.  read/write/realize/reset/
  * unrealize/gpio_in take the GIL under the BQL; a thread that holds the
  * GIL never waits for the BQL while a peripheral callback can run.
@@ -117,12 +123,16 @@ typedef struct PyqemuPeripheralOps {
     void (*unrealize)(void *opaque);
     void (*release)(void *opaque);
     void (*gpio_in)(void *opaque, unsigned n, bool level);
+    bool (*may_block)(void *opaque);
 } PyqemuPeripheralOps;
 
 /*
  * One MMIO region of a peripheral.  @endianness is DEVICE_BIG_ENDIAN or
  * DEVICE_LITTLE_ENDIAN (the legacy native value is refused); the access
- * sizes are 1, 2, 4 or 8 with min <= max.  @name is copied.
+ * sizes are 1, 2, 4 or 8 with min <= max.  @name is copied.  With
+ * @sync_proxy the region is a synchronous blocking proxy (D71): its
+ * accesses never reach ops->read/write but the device's sync slot (see
+ * PyqemuSyncRequest).
  */
 typedef struct PyqemuRegionSpec {
     const char *name;
@@ -134,7 +144,101 @@ typedef struct PyqemuRegionSpec {
     unsigned impl_min;
     unsigned impl_max;
     bool impl_unaligned;
+    bool sync_proxy;
 } PyqemuRegionSpec;
+
+/*
+ * The synchronous blocking proxy of a pyqemu-peripheral (D71; the
+ * mpqemu precedent, hw/remote/mpqemu-link.c, drops the BQL and waits).
+ *
+ * A guest (or any BQL holder's) access to a @sync_proxy region is
+ * executed elsewhere — on the link — by a server thread, while the
+ * accessing thread waits with the BQL released:
+ *
+ *   accessing thread (BQL held on entry)       server thread (no lock)
+ *   ops->may_block()? else MEMTX_ACCESS_ERROR
+ *   bql_unlock()
+ *   lock; wait for the slot; post the request  sync_take() wakes, copies
+ *   wait on the cond (QemuCond, no spin)       ... runs it on the link ...
+ *                                              sync_complete(seq, ...)
+ *   wakes; result; free the slot; unlock
+ *   bql_lock()
+ *
+ * One slot per device: concurrent accesses (several vCPUs, the monitor)
+ * queue on the condition, so the remote sees them one at a time, in
+ * the order the slot was taken.  The region's re-entrancy guard is
+ * disabled (the BQL is released while "engaged"; the slot serializes
+ * instead), so the device's other regions stay usable meanwhile.
+ *
+ * The slot accepts requests only while a server is attached
+ * (sync_open() until sync_close()); otherwise an access fails at once
+ * with MEMTX_ERROR.  sync_close(), and the device's retirement
+ * (unrealize, unbind, close_all, finalize), detach the server and wake
+ * every waiter: a request not completed before the close fails with
+ * MEMTX_ERROR.  sync_complete() checks that a server is attached and
+ * that the request belongs to the current server epoch, so a
+ * completion that races with (or follows) the close is refused and
+ * counted stale, whether or not the woken accessor has freed the slot
+ * yet.  Each sync_open() starts a new epoch; sync_take() is given the
+ * epoch its server was opened with and returns false once it is not
+ * the current one, so a server of a previous open never takes a new
+ * request.  sync_open() is refused while an accessor of the previous
+ * epoch still owns the slot.
+ *
+ * Timeouts are the server's only: the link request carries a deadline
+ * (the port's, or the link's default) and completes with an error when
+ * it expires; close and retirement cancel.  There is no C-side timeout:
+ * a server that neither completes nor is closed keeps its accessor
+ * waiting.
+ *
+ * Lock order: the BQL, then the GIL; the slot's mutex is a leaf, never
+ * held while waiting for the BQL or the GIL and never held across a
+ * QEMU call.  The accessing thread holds no BQL while it waits: any
+ * caller that relies on the BQL staying held across a memory access
+ * (a main-loop timer or bottom half, a DMA path) sees other threads run
+ * in between when the access reaches a proxy region; the main loop
+ * itself blocks for the wait (the mpqemu precedent, intentional).  A
+ * guest access stays inside its RCU read-side section (as in mpqemu),
+ * which delays grace periods (call_rcu) for at most the server's
+ * deadline.
+ * Lifetime: the server holds a reference on the device for the whole
+ * of sync_take()/sync_complete().  An accessor that came through the
+ * flat view (address_space_*, TCG's cpu_exec) is inside an RCU read-side
+ * section, and the flat view's reference on the region's owner is
+ * dropped only after a grace period, so the device outlives it; a
+ * caller of memory_region_dispatch_read/write() on the region itself,
+ * with only the BQL, must hold its own reference on the device
+ * (pyqemu_peripheral_dispatch()'s callers do).
+ */
+typedef struct PyqemuSyncRequest {
+    uint64_t epoch;
+    uint64_t seq;
+    unsigned region;
+    hwaddr addr;
+    unsigned size;
+    bool is_write;
+    uint64_t data;
+} PyqemuSyncRequest;
+
+typedef struct PyqemuSyncStats {
+    /*
+     * requests posted, completed by the server, failed (no server, or
+     * closed before the completion)
+     */
+    uint64_t posted;
+    uint64_t completed;
+    uint64_t failed;
+    /* accesses refused because the thread may not block (may_block) */
+    uint64_t refused;
+    /* late completions discarded */
+    uint64_t stale;
+    /* accessors inside the slot right now */
+    unsigned waiters;
+    /* filled by sync_stats() from the slot: a server is attached */
+    bool serving;
+    /* filled by sync_stats(): the current server epoch */
+    uint64_t epoch;
+} PyqemuSyncStats;
 
 /* The most IRQ outputs of one peripheral (a pyqemu limit, not QEMU's). */
 #define PYQEMU_PERIPHERAL_MAX_IRQS 64
@@ -233,6 +337,50 @@ bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
                                 const PyqemuMemAttrs *attrs,
                                 uint64_t *data, MemTxResult *result,
                                 bool without_bql, Error **errp);
+
+/*
+ * D71: attach a server to the sync slot of the realized
+ * pyqemu-peripheral @dev, with the BQL held: from now on accesses to
+ * its @sync_proxy regions are posted for sync_take().  The new server
+ * epoch (non-zero) in *@epoch.  False with @errp set for another
+ * device, one without a sync region, one that is not ready (not
+ * realized, retired), one with a server attached already, or one whose
+ * slot an accessor of the previous epoch still owns (retry later).
+ */
+bool pyqemu_peripheral_sync_open(DeviceState *dev, uint64_t *epoch,
+                                 Error **errp);
+
+/*
+ * D71: detach the server of @dev's sync slot (idempotent; nothing for a
+ * device that is not a pyqemu-peripheral): new accesses fail at once,
+ * every waiter (accessor or server) is woken, a request in flight fails
+ * with MEMTX_ERROR.  Any thread; takes only the slot's mutex.
+ */
+void pyqemu_peripheral_sync_close(DeviceState *dev);
+
+/*
+ * D71, the server thread, without the BQL (and without the GIL): wait
+ * for the next posted request of @dev's slot and copy it to @req.
+ * True with a request; false once the slot is closed or @epoch (the
+ * server's, from sync_open()) is no longer the current one, or @dev is
+ * not a pyqemu-peripheral.  The caller holds a reference on @dev.
+ */
+bool pyqemu_peripheral_sync_take(DeviceState *dev, uint64_t epoch,
+                                 PyqemuSyncRequest *req);
+
+/*
+ * D71, the server thread: complete request @seq of @dev's slot with
+ * @result (only the MEMTX_* bits are kept) and, for a read, @data
+ * (masked to the access size), and wake its accessor.  False, with
+ * nothing done, when no server is attached (closed, retired), the
+ * request is of a previous epoch, or it is no longer waited for: a
+ * stale completion.  Any thread; takes only the mutex.
+ */
+bool pyqemu_peripheral_sync_complete(DeviceState *dev, uint64_t seq,
+                                     MemTxResult result, uint64_t data);
+
+/* D71: the counters of @dev's slot; false for another device. */
+bool pyqemu_peripheral_sync_stats(DeviceState *dev, PyqemuSyncStats *out);
 
 /*
  * For tests: resettable_reset() of the realized pyqemu-peripheral @dev

@@ -1350,6 +1350,59 @@ advisory mode the peers' clocks are independent, so lateness also
 includes their offset (synchronization-design.md 14.3). An event for a
 retired device is not applied and is timed at receipt.
 
+## U358 record (D71: event-mirrored default, synchronous proxy)
+
+U358 (2026-12-24, branch `qemu/u358`, staged) implements D71 on the
+G3 endpoint; the wire is unchanged (a sync proxy is an ordinary `out`
+mmio port; `link.proto` untouched).
+
+- **Default, event-mirrored.** Doorbell/IPCC/EXTI-style state lives in
+  each instance and is mirrored by level events (U217/U300/U301) and
+  asynchronous requests; no guest access waits for the link. Test:
+  `pyqemu-link-doorbell-<target>` (four-phase tx/clr handshake per
+  channel between two spawned children).
+- **Synchronous blocking proxy** for explicitly marked devices
+  (`LinkPort(..., 'mmio', 'out', region=, sync=True, deadline_ms=)`):
+  the region's accesses go to the device's C sync slot
+  (`pyqemu-peripheral.h`, "synchronous blocking proxy"). The accessor
+  checks `may_block` (no GIL, not in a callback, not a coroutine or
+  iothread), releases the BQL, posts and waits on a `QemuCond`; the
+  child's `link-<id>-sync-<n>` thread (`_PortService._sync_run`) takes
+  the request without BQL and GIL, calls `PeerLink.mmio_read/write`
+  with the port's deadline (relayed on receipt by the coordinator, not
+  held to a barrier), and completes it with MEMTX_OK or, for any
+  `LinkError`, MEMTX_ERROR.
+- **Lock order.** BQL, GIL, then a leaf (the slot mutex, the
+  service/endpoint locks). The accessor holds none while waiting; the
+  sync thread never takes the BQL; the owner's reader thread takes only
+  the owner's BQL to serve. Two proxies pointing at each other cannot
+  deadlock (each vCPU waits BQL-free; each reader serves).
+- **Lockstep.** The waiting vCPU cannot reach its park, so a pending
+  `pause_all_vcpus()` waits for the round trip, which completes in real
+  time because the owner serves on its reader thread whether RUNNING or
+  WAITING; the guest's virtual time does not advance during the wait.
+  Tested by the handover under `SyncPolicy(quantum_ns=100_000)`.
+- **Teardown.** `_PortService.stop()` (and the device's retirement:
+  unrealize, close_all, finalize) closes the slot: waiters wake with
+  MEMTX_ERROR, the sync thread's take returns None, a late completion
+  is counted stale. The thread holds its own QOM reference
+  (`object_ref`), dropped by `release()` after the join with the BQL.
+- **One owner.** The owner hosts the model on an `in` port; a region is
+  either served/local or proxied, by one sync port (`_link_ports`).
+- **Epochs (review round).** `sync_open()` returns a new epoch and is
+  refused while a server is attached or an accessor of the previous
+  epoch still owns the slot; `sync_take(epoch)` ends for a stale epoch;
+  `sync_complete()` is refused once the slot is closed (even before the
+  woken accessor freed it) or for another epoch, counted stale. A sync
+  thread whose take or completion raises closes its slot first.
+- **Caveats.** No C-side timeout (the deadline is the link's: the
+  port's `deadline_ms` up to 60000 ms, else `DEFAULT_DEADLINE_MS` =
+  5000); RCU grace periods wait up to that deadline; the access
+  releases the BQL, so a main-loop/DMA/timer caller reaching a proxy
+  region loses BQL continuity and the main loop blocks for the wait
+  (mpqemu precedent, intentional). Retirement while an access waits is
+  untested (same wake path as close).
+
 ## U39 implementation record (first foreign-simulator bridge)
 
 U39 (2026-12-22, branch `qemu/u39`, staged) implements the first

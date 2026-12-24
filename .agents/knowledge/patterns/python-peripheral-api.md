@@ -397,6 +397,7 @@ class MMIORegion:
 | MMIO | memory core dispatch | BQL held by core for `read`/`write`; GIL taken at boundary | `read`/`write`; `accepts` is also reachable off-BQL (`system/physmem.c:3681-3712`), deferred or guarded (section 10, Q4/U225) |
 | reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state; the IRQ levels it sets are committed after it (U217/D44) |
 | link port | link reader/service thread (U217/D44) | taken by the hand-off / taken under the BQL | an mmio request dispatches to the region (read/write above); an irq/gpio event calls `link_event()` (with `applied_ns`, U301/D46); a `done` completion; all as callbacks with IRQ commit |
+| sync proxy access (D71, U358) | the accessing thread (vCPU, monitor) | held on entry, released while waiting / never | a `sync=True` port's region: no Python on the accessor; the `link-<id>-sync-<n>` thread runs the link request (GIL, no BQL) and completes the C slot; a GIL holder or a callback is refused (MEMTX_ACCESS_ERROR) |
 | unrealize | shim `DeviceClass.unrealize` or `device_unparent` | held / held | unmap/disable regions, `Peripheral.unrealize()`, release the Python ref exactly once |
 | finalize | QOM finalization (may run on the RCU thread) | held / no GIL (`util/rcu.c:309`) | free shim arrays/regions; Python ref release is `with gil` and a no-op after cleanup/interpreter finalization (U228) |
 
@@ -1647,6 +1648,56 @@ without a gate nothing changes.
   `test_gate_refused`, `test_served_attrs_through_gate` (two children:
   B's served write carries `secure`+`requester_id`, A's Secure guest
   goes through the gate, A's monitor read is blocked).
+
+### U358 implementation notes (2026-12-24, D71)
+
+`qemu:U358` adds the synchronous blocking proxy of D71 to the generic
+shim; the default for state shared over the link stays event-mirrored
+(U217/U300 ports). Spelling: `LinkPort(name, 'mmio', 'out',
+region=<region>, sync=True, deadline_ms=None)`; the region becomes a
+`sync_proxy` region (`PyqemuRegionSpec.sync_proxy`, a 10th spec field
+in `_peripheral_bind`, 9 still accepted) whose accesses never reach
+`read`/`write`.
+
+- **C slot** (`pyqemu-peripheral.c`, `pp_sync_access`): one per device,
+  `QemuMutex` + `QemuCond` from `instance_init` to `finalize`. The
+  accessor (BQL held) asks `ops->may_block` (new, optional;
+  `_pp_may_block_cb` is `nogil` and returns false inside a callback or
+  on a thread holding the GIL), refuses in a coroutine/iothread, then
+  `bql_unlock()`, waits for the slot, posts, waits for `sync_done` or a
+  close, frees the slot, `bql_lock()`. The proxy region's re-entrancy
+  guard is disabled (the per-device guard would stay engaged while the
+  BQL is released and refuse the device's other regions); the slot
+  serializes instead.
+- **Server API** (`_qemu.pyx`): `_peripheral_sync_open` (BQL),
+  `_peripheral_sync_close` (any thread), `_peripheral_sync_take`
+  (no BQL, GIL released while waiting; None once closed),
+  `_peripheral_sync_complete` (False when stale), `_peripheral_sync_stats`.
+- **Lifetime.** Retirement (`pp_retire`, `pp_unrealize`, finalize)
+  closes the slot for good before releasing the binding. A waiting
+  accessor that came through the flat view (`address_space_*`, TCG
+  `cpu_exec`) is protected by RCU and the flat view's reference; a
+  direct `memory_region_dispatch_*` caller with only the BQL must hold
+  its own device reference. `finalize` asserts no waiter. The child's
+  sync thread holds its own `object_ref`.
+- **Lock order** unchanged plus a leaf: BQL, GIL, slot mutex. The
+  machine's thread holding the GIL is refused, never deadlocked: use the
+  monitor or the guest for proxy accesses.
+- **Epochs and stale completions (review round).** `_peripheral_sync_open`
+  returns the server epoch; `_peripheral_sync_take(dev, epoch)` ends when
+  the slot is closed or reopened; `_peripheral_sync_complete` is refused
+  after a close even if the woken accessor has not freed the slot yet,
+  so a closed access always fails with MEMTX_ERROR.
+- **Caveats.** No C-side timeout (link deadline: `deadline_ms` <=
+  `MAX_SYNC_DEADLINE_MS` = 60000, default 5000); RCU grace periods wait
+  up to it; the BQL is released mid-access, so a main-loop timer, BH or
+  DMA path reaching a proxy region loses BQL continuity (and the main
+  loop blocks: mpqemu precedent). The lifetime argument (RCU plus the
+  flat view's reference) holds for `address_space_*`/TCG accessors; a
+  BQL-only `memory_region_dispatch_*` caller holds its own reference.
+  Retirement while an access waits is untested (shared wake path).
+- Tests: `tests/pyqemu/test_link_sync.py` (`pyqemu-link-sync-*`,
+  `pyqemu-link-doorbell-*`).
 
 ## Pitfalls
 

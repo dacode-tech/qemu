@@ -103,6 +103,24 @@ IRQ outputs and link ports (U217, D44, amending U230 option B):
   I/O.  The queue holds at most `PORT_QUEUE_MAX` operations; past that,
   and without a link (a local machine, or a spawn without ``link=``),
   operations are dropped and counted (``handle.stats``).
+- Sync semantics across the link (D71): **event-mirrored state is the
+  default**.  A doorbell, an IPCC- or EXTI-like flag keeps its state in
+  each instance and mirrors changes as level events (stamped, applied on
+  receipt) and asynchronous requests, so no guest access ever waits for
+  the link.  A device with one owner whose state must not be mirrored
+  (an HSEM-like semaphore, where the access itself takes the lock) is
+  marked explicitly instead: an ``out`` mmio `LinkPort` with
+  ``sync=True`` and a ``region`` makes that region a synchronous
+  blocking proxy of the owner's served (``in``) port.  The accessing
+  thread (a vCPU) releases the BQL and waits on a condition until the
+  child's link thread (``link-<id>-sync-<n>``) has the answer, so the
+  access completes before the guest's next instruction, under icount
+  lockstep too (the vCPU does not reach its park while it waits; the
+  owner serves on its reader thread whatever its own state).  A region
+  is either served/local or proxied, never both; the owner is the one
+  peer whose ``in`` port the proxy port is connected to.  Without a
+  link, after the link stopped, or past the port's ``deadline_ms`` an
+  access fails with a bus error; see `LinkPort`.
 - ``GPIO_INPUTS = n`` (U300, D44) gives the device n unnamed qdev GPIO
   inputs (``Device.gpio_in(0..n-1)``, at most `MAX_GPIO_INPUTS`), all
   low at first, which a C device's IRQ/GPIO output (or another
@@ -138,7 +156,8 @@ from typing import Any, Callable, Dict, List, Optional, Union
 __all__ = ('MEMTX_OK', 'MEMTX_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ACCESS_ERROR', 'MAX_REGIONS', 'MAX_IRQ_OUTPUTS',
            'MAX_GPIO_INPUTS',
-           'MAX_LINK_PORTS', 'PORT_QUEUE_MAX', 'AccessSize', 'Attrs',
+           'MAX_LINK_PORTS', 'MAX_SYNC_DEADLINE_MS', 'PORT_QUEUE_MAX',
+           'AccessSize', 'Attrs',
            'Endian', 'LinkPort', 'MMIORegion', 'Peripheral',
            'PeripheralAccessDenied', 'PeripheralAccessError',
            'PeripheralBusError',
@@ -159,6 +178,11 @@ MAX_GPIO_INPUTS = 64
 MAX_LINK_PORTS = 64
 # the operations a child's link port service queues (a pyqemu limit)
 PORT_QUEUE_MAX = 1024
+# the longest deadline of a synchronous proxy access, in ms: the
+# coordinator's default cap on a relayed request's deadline
+# (pyqemu.link.coordinator.DEFAULT_MAX_DEADLINE_MS), which also bounds
+# how long a waiting vCPU delays RCU grace periods
+MAX_SYNC_DEADLINE_MS = 60000
 # the wire's PortDecl.width is a uint32
 _MAX_WIDTH = (1 << 32) - 1
 _LINK_KINDS = ('mmio', 'irq', 'gpio')
@@ -371,7 +395,8 @@ class LinkPort:
     ``REGIONS`` or a region name (checked against ``REGIONS`` by
     ``Machine.add_peripheral``).  A served request's address is an
     offset in that region.  An ``out`` port, and a line port, has no
-    region.
+    region.  A serving mmio port may additionally carry an ``attrs``
+    template and an ``out`` mmio port may be a synchronous proxy.
 
     ``attrs`` (D72) is the transaction-attribute template of a serving
     ``mmio`` port (``in``/``inout``): an `Attrs` whose fields fit the
@@ -391,6 +416,25 @@ class LinkPort:
     TypeError for attrs that is not an Attrs (or a field of the wrong
     type), ValueError for attrs on a port that does not serve mmio, a
     field out of range or ``unspecified=True``.
+
+    ``sync=True`` (D71) marks an ``out`` mmio port as the synchronous
+    blocking proxy of ``region``: every access to that region (by the
+    guest, or any other BQL holder) is forwarded on the port and the
+    accessing thread waits, with the BQL released, until the peer's
+    answer arrives; the peripheral's ``read``/``write`` never see it.
+    Use it for a device with one owner whose state must not be mirrored
+    (an HSEM-like semaphore, where the lock is taken by the access
+    itself); the default for everything else (doorbells, IPCC- or
+    EXTI-like flags) is event-mirrored state: level events on
+    ``irq``/``gpio`` ports and asynchronous `PeripheralHandle` requests.
+    ``deadline_ms`` (sync ports only, 1 to `MAX_SYNC_DEADLINE_MS`; None:
+    the link's default, 5000 ms) bounds
+    each forwarded access: an access that is not answered in time, or
+    once the link is down or the machine stops, fails with a bus error
+    (MEMTX_ERROR); one made from a thread that may not wait (inside a
+    peripheral callback, or holding the GIL, as the machine's own thread
+    does in ``build`` or with ``Machine.memory``) fails at once with
+    MEMTX_ACCESS_ERROR.
     """
 
     name: str
@@ -399,6 +443,8 @@ class LinkPort:
     width: int = 0
     region: Optional[Union[int, str]] = None
     attrs: Optional[Attrs] = None
+    sync: bool = False
+    deadline_ms: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME.match(self.name):
@@ -411,11 +457,30 @@ class LinkPort:
                              f'{self.direction!r} is not one of '
                              f'{", ".join(_LINK_DIRS)}')
         _check_int(f'link port {self.name}: width', self.width)
+        if not isinstance(self.sync, bool):
+            raise TypeError(f'link port {self.name}: sync must be a bool')
+        if self.deadline_ms is not None:
+            if not self.sync:
+                raise ValueError(f'link port {self.name}: deadline_ms goes '
+                                 f'with sync=True')
+            _check_int(f'link port {self.name}: deadline_ms',
+                       self.deadline_ms)
+            if not 0 < self.deadline_ms <= MAX_SYNC_DEADLINE_MS:
+                raise ValueError(f'link port {self.name}: deadline_ms must '
+                                 f'be 1 to {MAX_SYNC_DEADLINE_MS}, not '
+                                 f'{self.deadline_ms}')
+        if self.sync and (self.kind != 'mmio' or self.direction != 'out'):
+            raise ValueError(f'link port {self.name}: only an out mmio port '
+                             f'can be a synchronous proxy')
         if self.kind == 'mmio':
             if self.width != 0:
                 raise ValueError(f'link port {self.name}: an mmio port has '
                                  f'width 0')
-            if self.direction == 'out':
+            if self.sync:
+                if self.region is None:
+                    raise ValueError(f'link port {self.name}: a synchronous '
+                                     f'proxy names the region it forwards')
+            elif self.direction == 'out':
                 if self.region is not None:
                     raise ValueError(f'link port {self.name}: an out mmio '
                                      f'port serves no region')
@@ -811,6 +876,10 @@ def _link_ports(obj: Any, regions: tuple) -> tuple:
     if len(set(names)) != len(names):
         raise ValueError(f'{who}: duplicate link port names')
     out = []
+    # D71: a region is owned here (local or served) or proxied to its
+    # one remote owner, never both, and by at most one sync port
+    proxied: Dict[int, str] = {}
+    served: Dict[int, str] = {}
     for p in ports:
         index = None
         if p.region is not None:
@@ -826,5 +895,23 @@ def _link_ports(obj: Any, regions: tuple) -> tuple:
                     raise ValueError(f'{who}: link port {p.name}: no region '
                                      f'{p.region}')
                 index = p.region
+        if index is not None:
+            if p.sync:
+                if index in proxied or index in served:
+                    raise ValueError(f'{who}: link port {p.name}: region '
+                                     f'{regions[index].name} is proxied or '
+                                     f'served by another port already')
+                proxied[index] = p.name
+            else:
+                if index in proxied:
+                    raise ValueError(f'{who}: link port {p.name}: region '
+                                     f'{regions[index].name} is a '
+                                     f'synchronous proxy; it is not served')
+                served[index] = p.name
         out.append((p, index))
     return tuple(out)
+
+
+def _sync_regions(ports: tuple) -> Dict[int, LinkPort]:
+    """The synchronous proxy regions of checked ports: index -> port."""
+    return {index: p for p, index in ports if p.sync}

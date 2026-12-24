@@ -314,6 +314,9 @@ cdef extern from "pyqemu-peripheral.h":
         void (*release)(void *opaque) noexcept
         # U300: an edge on a GPIO input, BQL held
         void (*gpio_in)(void *opaque, unsigned n, c_bool level) noexcept
+        # D71: may this thread wait for a sync proxy access (BQL held,
+        # no lock taken)
+        c_bool (*may_block)(void *opaque) noexcept nogil
     ctypedef struct PyqemuRegionSpec:
         const char *name
         uint64_t size
@@ -324,6 +327,25 @@ cdef extern from "pyqemu-peripheral.h":
         unsigned impl_min
         unsigned impl_max
         c_bool impl_unaligned
+        c_bool sync_proxy
+    # D71: the synchronous blocking proxy's slot
+    ctypedef struct PyqemuSyncRequest:
+        uint64_t epoch
+        uint64_t seq
+        unsigned region
+        uint64_t addr
+        unsigned size
+        c_bool is_write
+        uint64_t data
+    ctypedef struct PyqemuSyncStats:
+        uint64_t posted
+        uint64_t completed
+        uint64_t failed
+        uint64_t refused
+        uint64_t stale
+        unsigned waiters
+        c_bool serving
+        uint64_t epoch
     enum:
         PYQEMU_PERIPHERAL_BOUND
         PYQEMU_PERIPHERAL_REGIONS
@@ -353,6 +375,16 @@ cdef extern from "pyqemu-peripheral.h":
                                       uint64_t *data, uint32_t *result,
                                       c_bool without_bql,
                                       Error **errp) nogil
+    c_bool pyqemu_peripheral_sync_open(qdev.DeviceState *dev,
+                                       uint64_t *epoch, Error **errp)
+    void pyqemu_peripheral_sync_close(qdev.DeviceState *dev) nogil
+    c_bool pyqemu_peripheral_sync_take(qdev.DeviceState *dev, uint64_t epoch,
+                                       PyqemuSyncRequest *req) nogil
+    c_bool pyqemu_peripheral_sync_complete(qdev.DeviceState *dev,
+                                           uint64_t seq, uint32_t result,
+                                           uint64_t data) nogil
+    c_bool pyqemu_peripheral_sync_stats(qdev.DeviceState *dev,
+                                        PyqemuSyncStats *out) nogil
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
     c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
@@ -3286,6 +3318,23 @@ cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
     return 0
 
 
+cdef c_bool _pp_may_block_cb(void *opaque) noexcept nogil:
+    """
+    D71: whether the accessing thread may wait, with the BQL released,
+    for a synchronous proxy access to be served by the link thread: not
+    inside a peripheral callback, and not while it holds the GIL (the
+    link thread needs it to run the request: the wait would never end).
+    Called by the shim with the BQL held; takes no lock, calls no Python
+    (PyGILState_Check() needs no GIL).
+    """
+    if pyqemu_pp_in_callback():
+        return False
+    if (Py_IsInitialized() and pyqemu_py_tstate() != NULL and
+            PyGILState_Check()):
+        return False
+    return True
+
+
 # Immutable after the import: one table for every peripheral.
 cdef PyqemuPeripheralOps _pp_ops
 _pp_ops.read = _pp_read_cb
@@ -3295,6 +3344,7 @@ _pp_ops.reset = _pp_reset_cb
 _pp_ops.unrealize = _pp_unrealize_cb
 _pp_ops.release = _pp_release_cb
 _pp_ops.gpio_in = _pp_gpio_in_cb
+_pp_ops.may_block = _pp_may_block_cb
 
 # enum device_endian (system/memory.h); the legacy native value is refused
 _ENDIANNESS = {1: 'big', 2: 'little'}
@@ -3309,8 +3359,10 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
     specs are its MMIO regions, each (name, size, endianness, valid_min,
-    valid_max, valid_unaligned, impl_min, impl_max, impl_unaligned),
-    endianness 1 (big) or 2 (little), sizes 1, 2, 4 or 8.  A callback
+    valid_max, valid_unaligned, impl_min, impl_max, impl_unaligned
+    [, sync_proxy]), endianness 1 (big) or 2 (little), sizes 1, 2, 4 or
+    8; a true sync_proxy (D71) makes the region a synchronous blocking
+    proxy served through _peripheral_sync_take/_complete.  A callback
     exception that is an access_error instance returns its .result (a
     MemTxResult, kept if it is 1..7); attrs(secure=..., space=..., ...)
     makes the attributes object passed to impl.read/impl.write.  The
@@ -3394,8 +3446,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         raise ValueError(f'{n} MMIO regions; at most {QDEV_MAX_MMIO}')
     names = []
     for spec in specs:
-        if len(spec) != 9:
-            raise ValueError('a region spec has 9 fields')
+        if len(spec) not in (9, 10):
+            raise ValueError('a region spec has 9 or 10 fields')
         if not isinstance(spec[0], str) or not spec[0]:
             raise ValueError('a region needs a name')
         if spec[2] not in _ENDIANNESS:
@@ -3419,6 +3471,7 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
             cspecs[i].impl_min = spec[6]
             cspecs[i].impl_max = spec[7]
             cspecs[i].impl_unaligned = bool(spec[8])
+            cspecs[i].sync_proxy = len(spec) == 10 and bool(spec[9])
         binding = _PeripheralBinding.__new__(_PeripheralBinding)
         binding._impl = impl
         binding._access_error = access_error
@@ -3766,6 +3819,110 @@ def _peripheral_link_event(ObjectHandle dev not None,
     cdef int r = _link_hand_off(dev, binding, fn, args,
                                 '_peripheral_link_event()', &applied)
     return _LINK_STATUS[r], (None if r == 1 else applied)
+
+
+# --- The synchronous blocking proxy (D71) ----------------------------------
+#
+# The sync slot of a pyqemu-peripheral with sync_proxy regions
+# (pyqemu-peripheral.h): the accessing thread posts the access and waits
+# on the slot's QemuCond with the BQL released; a server thread (the
+# child's link port service, "link-<id>-sync-<n>") takes it here with
+# neither the BQL nor the GIL, runs it on the link (a blocking request
+# with a deadline) with the GIL, and completes it here, which signals
+# the condition.  The caller holds dev's handle (a reference on the
+# device) across every call.  Lock order: BQL, GIL, the slot's mutex (a
+# leaf): take/complete/close release the GIL first and never touch the
+# BQL.
+
+def _peripheral_sync_open(ObjectHandle dev not None):
+    """
+    Attach a server to the sync slot of the realized pyqemu-peripheral
+    dev (BQL held, the machine's thread): its sync_proxy regions' accesses
+    are posted from now on.  The new server epoch, which the server
+    passes to _peripheral_sync_take().  QEMUError for a device without
+    such a region, one that is not ready, one with a server attached,
+    or one whose slot an access of the previous epoch still owns.
+    """
+    _check_bql('_peripheral_sync_open()')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef Error *err = NULL
+    cdef uint64_t epoch = 0
+    if pyqemu_peripheral_flags(d) < 0:
+        raise TypeError(f'{object_get_typename(dev)} is not a '
+                        f'pyqemu-peripheral')
+    if not pyqemu_peripheral_sync_open(d, &epoch, &err):
+        _raise_error(err)
+    return epoch
+
+
+def _peripheral_sync_close(ObjectHandle dev not None):
+    """
+    Detach the server of dev's sync slot (idempotent, any thread, BQL or
+    not): accesses fail from now on, waiters (accessors and the server's
+    _peripheral_sync_take) are woken, a request in flight fails.
+    """
+    _check_alive()
+    cdef qdev.DeviceState *d = _get_device(dev)
+    with nogil:
+        pyqemu_peripheral_sync_close(d)
+
+
+def _peripheral_sync_take(ObjectHandle dev not None, uint64_t epoch):
+    """
+    The server thread of epoch (from _peripheral_sync_open()): wait,
+    with neither the BQL nor the GIL, for the next access posted to
+    dev's sync slot.  (seq, region, addr, size, is_write, data), or None
+    once the slot is closed or reopened (another epoch).  RuntimeError on a
+    thread that holds the BQL or inside a callback (the wait would hold
+    up the accessor that posts).
+    """
+    _check_alive()
+    if pyqemu_pp_in_callback():
+        raise RuntimeError('_peripheral_sync_take() inside a Python '
+                           'peripheral callback')
+    if pyqemu_bql_locked():
+        raise RuntimeError('_peripheral_sync_take() waits without the BQL')
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef PyqemuSyncRequest req
+    cdef c_bool ok
+    with nogil:
+        ok = pyqemu_peripheral_sync_take(d, epoch, &req)
+    if not ok:
+        return None
+    return (req.seq, req.region, req.addr, req.size, bool(req.is_write),
+            req.data)
+
+
+def _peripheral_sync_complete(ObjectHandle dev not None, uint64_t seq,
+                              uint32_t result, uint64_t data=0):
+    """
+    The server thread: complete request seq of dev's sync slot with the
+    MemTxResult result and, for a read, data; wake its accessor.  False
+    for a stale completion (the request was cancelled meanwhile).
+    """
+    _check_alive()
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef c_bool ok
+    with nogil:
+        ok = pyqemu_peripheral_sync_complete(d, seq, result, data)
+    return bool(ok)
+
+
+def _peripheral_sync_stats(ObjectHandle dev not None):
+    """The counters of dev's sync slot (any thread)."""
+    _check_alive()
+    cdef qdev.DeviceState *d = _get_device(dev)
+    cdef PyqemuSyncStats st
+    cdef c_bool ok
+    with nogil:
+        ok = pyqemu_peripheral_sync_stats(d, &st)
+    if not ok:
+        raise TypeError(f'{object_get_typename(dev)} is not a '
+                        f'pyqemu-peripheral')
+    return {'posted': st.posted, 'completed': st.completed,
+            'failed': st.failed, 'refused': st.refused, 'stale': st.stale,
+            'waiters': st.waiters, 'serving': bool(st.serving),
+            'epoch': st.epoch}
 
 
 def _without_bql(fn):
