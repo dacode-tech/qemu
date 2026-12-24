@@ -281,7 +281,10 @@ qtests_arm = \
    ['stm32-sdmmc-test'] : []) + \
   ['arm-cpu-features',
    'boot-serial-test'] + \
-  (config_all_devices.has_key('CONFIG_ALLWINNER_A10')? ['allwinner-gpio-test'] : [])
+  (config_all_devices.has_key('CONFIG_ALLWINNER_A10')? ['allwinner-gpio-test'] : []) + \
+  (host_os != 'windows' and
+   config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+   config_all_devices.has_key('CONFIG_SDHCI') ? ['emmc-partition-test'] : [])
 
 # TODO: once aarch64 TCG is fixed on ARM 32 bit host, make bios-tables-test unconditional
 qtests_aarch64 = \
@@ -441,6 +444,7 @@ qtests = {
   'dbus-vmstate-test': files('migration/migration-qmp.c',
                              'migration/migration-util.c') + dbus_vmstate1 +
                        [gio],
+  'emmc-partition-test': [crypto],
   'erst-test': files('erst-test.c'),
   'ivshmem-test': [rt, '../../contrib/ivshmem-server/ivshmem-server.c'],
   'migration-test': test_migration_files + migration_tls_files + migration_colo_files,

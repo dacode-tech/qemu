@@ -39,8 +39,11 @@
 #include "hw/core/irq.h"
 #include "hw/core/registerfields.h"
 #include "system/block-backend.h"
+#include "block/block-io.h"
+#include "qobject/qdict.h"
 #include "hw/sd/sd.h"
 #include "migration/vmstate.h"
+#include "migration/blocker.h"
 #include "qapi/error.h"
 #include "qemu/bitmap.h"
 #include "hw/core/qdev-properties.h"
@@ -140,6 +143,35 @@ typedef struct QEMU_PACKED {
 QEMU_BUILD_BUG_MSG(sizeof(RPMBDataFrame) != 512,
                    "invalid RPMBDataFrame size");
 
+#define EMMC_VOLATILE_BLOCK_SHIFT 9
+#define EMMC_GPP_UNIT             (512 * KiB)
+
+enum EmmcPartition {
+    EMMC_PART_USER  = EXT_CSD_PART_CONFIG_ACC_DEFAULT,
+    EMMC_PART_BOOT1 = EXT_CSD_PART_CONFIG_ACC_BOOT1,
+    EMMC_PART_BOOT2 = EXT_CSD_PART_CONFIG_ACC_BOOT2,
+    EMMC_PART_RPMB  = EXT_CSD_PART_CONFIG_ACC_RPMB,
+    EMMC_PART_GPP1  = 4,
+    EMMC_PART_GPP2,
+    EMMC_PART_GPP3,
+    EMMC_PART_GPP4,
+    EMMC_PART_NUM,
+};
+
+typedef struct SDEmmcFile {
+    char *filename;
+    BlockBackend *blk;
+} SDEmmcFile;
+
+typedef struct SDEmmcPartition {
+    BlockBackend *blk;
+    GHashTable *volatile_blocks;
+    uint64_t offset;
+    uint64_t size;
+    bool present;
+    bool volatile_backing;
+} SDEmmcPartition;
+
 struct SDState {
     DeviceState parent_obj;
 
@@ -166,6 +198,20 @@ struct SDState {
     uint64_t rpmb_part_size;
     BlockBackend *blk;
     uint8_t boot_config;
+
+    /* eMMC per-partition backing properties */
+    char *user_file;
+    uint64_t user_offset;
+    uint64_t user_size;
+    char *boot1_file;
+    uint64_t boot1_offset;
+    char *boot2_file;
+    uint64_t boot2_offset;
+    char *rpmb_file;
+    uint64_t rpmb_offset;
+    char *gpp_file[4];
+    uint64_t gpp_offset[4];
+    uint64_t gpp_size[4];
 
     const SDProto *proto;
 
@@ -206,6 +252,12 @@ struct SDState {
     uint8_t dat_lines;
     bool cmd_line;
     char *preset_auth_key;
+
+    bool emmc_partitioned;
+    SDEmmcPartition partitions[EMMC_PART_NUM];
+    SDEmmcFile *emmc_files;
+    size_t emmc_file_count;
+    Error *migration_blocker;
 };
 
 static void sd_realize(DeviceState *dev, Error **errp);
@@ -503,6 +555,7 @@ static void emmc_set_cid(SDState *sd)
 #define WPGROUP_SHIFT   7        /* 2 megs */
 #define CMULT_SHIFT     9        /* 512 times HWBLOCK_SIZE */
 #define WPGROUP_SIZE    (1 << (HWBLOCK_SHIFT + SECTOR_SHIFT + WPGROUP_SHIFT))
+#define EMMC_MAX_PART_SIZE (UINT64_C(0xffffffff) << HWBLOCK_SHIFT)
 
 static const uint8_t sd_csd_rw_mask[16] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -512,6 +565,7 @@ static const uint8_t sd_csd_rw_mask[16] = {
 static void emmc_set_ext_csd(SDState *sd, uint64_t size)
 {
     uint32_t sectcount = size >> HWBLOCK_SHIFT;
+    unsigned int i;
 
     memset(sd->ext_csd, 0, sizeof(sd->ext_csd)); /* FIXME only RW at reset */
 
@@ -540,6 +594,16 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
     sd->ext_csd[EXT_CSD_REV] = 5;
     sd->ext_csd[EXT_CSD_RPMB_MULT] = sd->rpmb_part_size / (128 * KiB);
     sd->ext_csd[EXT_CSD_PARTITION_SUPPORT] = 0b111;
+    if (sd->emmc_partitioned) {
+        for (i = 0; i < ARRAY_SIZE(sd->gpp_size); i++) {
+            SDEmmcPartition *p = &sd->partitions[EMMC_PART_GPP1 + i];
+
+            if (p->present) {
+                st24_le_p(&sd->ext_csd[EXT_CSD_GP_SIZE_MULT + i * 3],
+                          p->size / EMMC_GPP_UNIT);
+            }
+        }
+    }
 
     /* Mode segment (RW) */
     sd->ext_csd[EXT_CSD_PART_CONFIG] = sd->boot_config;
@@ -863,34 +927,388 @@ static uint32_t sd_blk_len(SDState *sd)
     return sd->blk_len;
 }
 
-/*
- * This requires a disk image that has two boot partitions inserted at the
- * beginning of it, followed by an RPMB partition. The size of the boot
- * partitions is the "boot-partition-size" property, the one of the RPMB
- * partition is 'rpmb-partition-size'.
- */
-static uint32_t sd_part_offset(SDState *sd)
+static unsigned int sd_part_access(SDState *sd)
 {
-    unsigned partition_access;
+    return sd->ext_csd[EXT_CSD_PART_CONFIG] & EXT_CSD_PART_CONFIG_ACC_MASK;
+}
 
-    if (!sd_is_emmc(sd)) {
-        return 0;
+static uint64_t sd_address_limit(SDState *sd)
+{
+    if (sd->emmc_partitioned) {
+        return sd->partitions[sd_part_access(sd)].size;
     }
+    return sd->size;
+}
 
-    partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
-                                 & EXT_CSD_PART_CONFIG_ACC_MASK;
-    switch (partition_access) {
-    case EXT_CSD_PART_CONFIG_ACC_DEFAULT:
+static uint64_t sd_wp_size_limit(SDState *sd, uint64_t user_size)
+{
+    uint64_t limit = user_size;
+    unsigned int i;
+
+    if (sd->emmc_partitioned) {
+        for (i = 0; i < EMMC_PART_NUM; i++) {
+            if (sd->partitions[i].present) {
+                limit = MAX(limit, sd->partitions[i].size);
+            }
+        }
+    }
+    return limit;
+}
+
+/*
+ * The legacy single-image layout has two boot partitions at the beginning of
+ * the image, followed by an RPMB partition and then the user data area.  The
+ * size of the boot partitions is the "boot-partition-size" property, the one
+ * of the RPMB partition is "rpmb-partition-size".
+ */
+static uint64_t sd_legacy_part_offset(SDState *sd, unsigned int part)
+{
+    switch (part) {
+    case EMMC_PART_USER:
         return sd->boot_part_size * 2 + sd->rpmb_part_size;
-    case EXT_CSD_PART_CONFIG_ACC_BOOT1:
+    case EMMC_PART_BOOT1:
         return 0;
-    case EXT_CSD_PART_CONFIG_ACC_BOOT2:
-        return sd->boot_part_size * 1;
-    case EXT_CSD_PART_CONFIG_ACC_RPMB:
+    case EMMC_PART_BOOT2:
+        return sd->boot_part_size;
+    case EMMC_PART_RPMB:
         return sd->boot_part_size * 2;
     default:
-         g_assert_not_reached();
+        g_assert_not_reached();
     }
+}
+
+static const char *sd_partition_name(unsigned int part)
+{
+    static const char *const names[EMMC_PART_NUM] = {
+        [EMMC_PART_USER]  = "user",
+        [EMMC_PART_BOOT1] = "boot1",
+        [EMMC_PART_BOOT2] = "boot2",
+        [EMMC_PART_RPMB]  = "rpmb",
+        [EMMC_PART_GPP1]  = "gpp1",
+        [EMMC_PART_GPP2]  = "gpp2",
+        [EMMC_PART_GPP3]  = "gpp3",
+        [EMMC_PART_GPP4]  = "gpp4",
+    };
+
+    assert(part < ARRAY_SIZE(names));
+    return names[part];
+}
+
+static void sd_volatile_read(SDEmmcPartition *part, uint64_t addr,
+                             uint32_t len, void *buf)
+{
+    const uint32_t blk_size = 1 << EMMC_VOLATILE_BLOCK_SHIFT;
+    uint8_t *dst = buf;
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint64_t block = (addr + done) >> EMMC_VOLATILE_BLOCK_SHIFT;
+        uint32_t boff = (addr + done) & (blk_size - 1);
+        uint32_t chunk = MIN(len - done, blk_size - boff);
+        uint8_t *data = g_hash_table_lookup(part->volatile_blocks, &block);
+
+        if (data) {
+            memcpy(dst + done, data + boff, chunk);
+        } else {
+            memset(dst + done, 0xff, chunk);
+        }
+        done += chunk;
+    }
+}
+
+static void sd_volatile_write(SDEmmcPartition *part, uint64_t addr,
+                              uint32_t len, const void *buf)
+{
+    const uint32_t blk_size = 1 << EMMC_VOLATILE_BLOCK_SHIFT;
+    const uint8_t *src = buf;
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint64_t block = (addr + done) >> EMMC_VOLATILE_BLOCK_SHIFT;
+        uint32_t boff = (addr + done) & (blk_size - 1);
+        uint32_t chunk = MIN(len - done, blk_size - boff);
+        uint8_t *data;
+        bool erased = true;
+        uint32_t i;
+
+        for (i = 0; i < chunk; i++) {
+            if (src[done + i] != 0xff) {
+                erased = false;
+                break;
+            }
+        }
+        data = g_hash_table_lookup(part->volatile_blocks, &block);
+        if (!data) {
+            if (erased) {
+                done += chunk;
+                continue;
+            }
+            data = g_malloc(blk_size);
+            memset(data, 0xff, blk_size);
+            g_hash_table_insert(part->volatile_blocks, g_memdup2(&block,
+                                 sizeof(block)), data);
+        }
+        memcpy(data + boff, src + done, chunk);
+
+        /* Reclaim blocks that are erased again so the backing stays sparse. */
+        erased = true;
+        for (i = 0; i < blk_size; i++) {
+            if (data[i] != 0xff) {
+                erased = false;
+                break;
+            }
+        }
+        if (erased) {
+            g_hash_table_remove(part->volatile_blocks, &block);
+        }
+        done += chunk;
+    }
+}
+
+static int sd_emmc_file_read_at(SDEmmcPartition *part, uint64_t abs_start,
+                                uint32_t len, int64_t file_len, void *buf)
+{
+    uint8_t *dst = buf;
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint64_t abs = abs_start + done;
+        uint32_t chunk = len - done;
+        int64_t pnum = 0;
+        int status;
+        int ret;
+
+        if (abs >= (uint64_t)file_len) {
+            memset(dst + done, 0xff, chunk);
+            done += chunk;
+            continue;
+        }
+        if (abs + chunk > (uint64_t)file_len) {
+            chunk = (uint32_t)((uint64_t)file_len - abs);
+        }
+
+        status = bdrv_block_status(blk_bs(part->blk), abs, chunk,
+                                   &pnum, NULL, NULL);
+        if (status < 0 || pnum <= 0) {
+            pnum = chunk;
+            status = 0;
+        } else if (pnum > chunk) {
+            pnum = chunk;
+        }
+
+        if (status & BDRV_BLOCK_ZERO) {
+            /* Holes are unallocated/erased flash and read as 0xFF. */
+            memset(dst + done, 0xff, pnum);
+        } else {
+            ret = blk_pread(part->blk, abs, pnum, dst + done, 0);
+            if (ret < 0) {
+                return ret;
+            }
+        }
+        done += pnum;
+    }
+    return 0;
+}
+
+static int sd_emmc_file_read(SDEmmcPartition *part, uint64_t addr,
+                             uint32_t len, void *buf)
+{
+    int64_t file_len;
+    uint64_t abs_start;
+
+    file_len = blk_getlength(part->blk);
+    if (file_len < 0) {
+        return file_len;
+    }
+    if (part->offset > UINT64_MAX - addr) {
+        return -EINVAL;
+    }
+    abs_start = part->offset + addr;
+    if (abs_start > UINT64_MAX - len) {
+        return -EINVAL;
+    }
+    return sd_emmc_file_read_at(part, abs_start, len, file_len, buf);
+}
+
+static int sd_emmc_file_write_block(SDEmmcPartition *part, uint64_t pos,
+                                    uint32_t gran, int64_t file_len,
+                                    uint64_t write_start, uint64_t write_end,
+                                    const uint8_t *data, uint8_t *block_buf)
+{
+    uint64_t blk_end;
+    uint64_t old_end;
+    uint64_t copy_start;
+    uint64_t copy_end;
+    int ret;
+
+    if (pos > (uint64_t)INT64_MAX - gran) {
+        return -EINVAL;
+    }
+    blk_end = pos + gran;
+    memset(block_buf, 0xff, gran);
+    old_end = MIN(blk_end, (uint64_t)file_len);
+    if (pos < old_end) {
+        ret = sd_emmc_file_read_at(part, pos, old_end - pos, file_len,
+                                   block_buf);
+        if (ret < 0) {
+            return ret;
+        }
+    }
+    copy_start = MAX(write_start, pos);
+    copy_end = MIN(write_end, blk_end);
+    if (copy_start < copy_end) {
+        memcpy(block_buf + (copy_start - pos),
+               data + (copy_start - write_start), copy_end - copy_start);
+    }
+    return blk_pwrite(part->blk, (int64_t)pos, gran, block_buf, 0);
+}
+
+static int sd_emmc_file_write(SDEmmcPartition *part, uint64_t addr,
+                              uint32_t len, const void *buf)
+{
+    uint64_t gran = qemu_real_host_page_size();
+    uint64_t abs_start;
+    uint64_t abs_end;
+    uint64_t start_block;
+    uint64_t end_block;
+    uint64_t pos;
+    int64_t file_len;
+    uint8_t *block_buf;
+    int ret = 0;
+
+    if (len == 0) {
+        return 0;
+    }
+    if (part->offset > UINT64_MAX - addr) {
+        return -EINVAL;
+    }
+    abs_start = part->offset + addr;
+    if (abs_start > UINT64_MAX - len) {
+        return -EINVAL;
+    }
+    abs_end = abs_start + len;
+    if (abs_end > (uint64_t)INT64_MAX) {
+        return -EINVAL;
+    }
+    file_len = blk_getlength(part->blk);
+    if (file_len < 0) {
+        return file_len;
+    }
+    start_block = abs_start & ~(gran - 1);
+    end_block = QEMU_ALIGN_UP(abs_end, gran);
+    if (end_block > (uint64_t)INT64_MAX) {
+        return -EINVAL;
+    }
+    block_buf = g_try_malloc(gran);
+    if (!block_buf) {
+        return -ENOMEM;
+    }
+
+    /*
+     * If a write extends past a pre-existing partial host block, fill the
+     * tail of that block with erased fill before it becomes visible.
+     */
+    if ((file_len & (gran - 1)) != 0 && abs_end > (uint64_t)file_len) {
+        uint64_t partial_block = (uint64_t)file_len & ~(gran - 1);
+
+        if (abs_start >= partial_block + gran) {
+            ret = sd_emmc_file_write_block(part, partial_block,
+                                           (uint32_t)gran, file_len,
+                                           0, 0, buf, block_buf);
+            if (ret < 0) {
+                goto out;
+            }
+        }
+    }
+
+    for (pos = start_block; pos < end_block; pos += gran) {
+        ret = sd_emmc_file_write_block(part, pos, (uint32_t)gran, file_len,
+                                       abs_start, abs_end, buf, block_buf);
+        if (ret < 0) {
+            break;
+        }
+    }
+out:
+    g_free(block_buf);
+    return ret;
+}
+
+static int sd_part_read(SDState *sd, unsigned int part, uint64_t addr,
+                        uint32_t len, void *buf)
+{
+    uint64_t offset;
+
+    if (part >= EMMC_PART_NUM) {
+        return -EINVAL;
+    }
+
+    if (sd->emmc_partitioned) {
+        SDEmmcPartition *p = &sd->partitions[part];
+
+        if (!p->present || addr > p->size || len > p->size - addr) {
+            return -EINVAL;
+        }
+        if (p->volatile_backing) {
+            sd_volatile_read(p, addr, len, buf);
+            return 0;
+        }
+        if (!p->blk) {
+            return -ENOMEDIUM;
+        }
+        return sd_emmc_file_read(p, addr, len, buf);
+    }
+
+    if (!sd->blk) {
+        return -ENOMEDIUM;
+    }
+    if (sd_is_emmc(sd)) {
+        offset = sd_legacy_part_offset(sd, part);
+    } else {
+        if (part != EMMC_PART_USER) {
+            return -EINVAL;
+        }
+        offset = 0;
+    }
+    return blk_pread(sd->blk, offset + addr, len, buf, 0);
+}
+
+static int sd_part_write(SDState *sd, unsigned int part, uint64_t addr,
+                         uint32_t len, const void *buf)
+{
+    uint64_t offset;
+
+    if (part >= EMMC_PART_NUM) {
+        return -EINVAL;
+    }
+
+    if (sd->emmc_partitioned) {
+        SDEmmcPartition *p = &sd->partitions[part];
+
+        if (!p->present || addr > p->size || len > p->size - addr) {
+            return -EINVAL;
+        }
+        if (p->volatile_backing) {
+            sd_volatile_write(p, addr, len, buf);
+            return 0;
+        }
+        if (!p->blk) {
+            return -ENOMEDIUM;
+        }
+        return sd_emmc_file_write(p, addr, len, buf);
+    }
+
+    if (!sd->blk) {
+        return -ENOMEDIUM;
+    }
+    if (sd_is_emmc(sd)) {
+        offset = sd_legacy_part_offset(sd, part);
+    } else {
+        if (part != EMMC_PART_USER) {
+            return -EINVAL;
+        }
+        offset = 0;
+    }
+    return blk_pwrite(sd->blk, offset + addr, len, buf, 0);
 }
 
 static uint64_t sd_req_get_address(SDState *sd, SDRequest req)
@@ -919,17 +1337,21 @@ static void sd_reset(DeviceState *dev)
     uint64_t sect;
 
     trace_sdcard_reset();
-    if (sd->blk) {
-        blk_get_geometry(sd->blk, &sect);
+    if (sd->emmc_partitioned) {
+        size = sd->partitions[EMMC_PART_USER].size;
     } else {
-        sect = 0;
-    }
-    size = sect << HWBLOCK_SHIFT;
-    if (sd_is_emmc(sd)) {
-        size -= sd->boot_part_size * 2 + sd->rpmb_part_size;
+        if (sd->blk) {
+            blk_get_geometry(sd->blk, &sect);
+        } else {
+            sect = 0;
+        }
+        size = sect << HWBLOCK_SHIFT;
+        if (sd_is_emmc(sd)) {
+            size -= sd->boot_part_size * 2 + sd->rpmb_part_size;
+        }
     }
 
-    sect = sd_addr_to_wpnum(size) + 1;
+    sect = sd_addr_to_wpnum(sd_wp_size_limit(sd, size)) + 1;
 
     sd->state = sd_idle_state;
 
@@ -944,7 +1366,11 @@ static void sd_reset(DeviceState *dev)
     sd_set_sdstatus(sd);
 
     g_free(sd->wp_group_bmap);
-    sd->wp_switch = sd->blk ? !blk_is_writable(sd->blk) : false;
+    if (sd->emmc_partitioned) {
+        sd->wp_switch = false;
+    } else {
+        sd->wp_switch = sd->blk ? !blk_is_writable(sd->blk) : false;
+    }
     sd->wp_group_bits = sect;
     sd->wp_group_bmap = bitmap_new(sd->wp_group_bits);
     memset(sd->function_group, 0, sizeof(sd->function_group));
@@ -958,9 +1384,17 @@ static void sd_reset(DeviceState *dev)
     sd->multi_blk_cnt = 0;
 }
 
+static bool sd_card_inserted(SDState *sd)
+{
+    if (sd->emmc_partitioned) {
+        return true;
+    }
+    return sd->blk && blk_is_inserted(sd->blk);
+}
+
 static bool sd_get_inserted(SDState *sd)
 {
-    return sd->blk && blk_is_inserted(sd->blk);
+    return sd_card_inserted(sd);
 }
 
 static bool sd_get_readonly(SDState *sd)
@@ -1131,18 +1565,20 @@ static const VMStateDescription sd_vmstate = {
 
 static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
+    unsigned int part = sd_is_emmc(sd) ? sd_part_access(sd) : EMMC_PART_USER;
+
     trace_sdcard_read_block(addr, len);
-    addr += sd_part_offset(sd);
-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+    if (sd_part_read(sd, part, addr, len, sd->data) < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
     }
 }
 
 static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
+    unsigned int part = sd_is_emmc(sd) ? sd_part_access(sd) : EMMC_PART_USER;
+
     trace_sdcard_write_block(addr, len);
-    addr += sd_part_offset(sd);
-    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+    if (sd_part_write(sd, part, addr, len, sd->data) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
     }
 }
@@ -1185,9 +1621,10 @@ static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,
                (uint8_t *)frame + offsetof(RPMBDataFrame, nonce),
                RPMB_HASH_LEN - RPMB_DATA_LEN);
 
-        offset = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
+        offset = lduw_be_p(&frame->address) * RPMB_DATA_LEN;
         do {
-            if (blk_pread(sd->blk, offset, RPMB_DATA_LEN, buf, 0) < 0) {
+            if (sd_part_read(sd, EMMC_PART_RPMB, offset, RPMB_DATA_LEN,
+                             buf) < 0) {
                 error_report("sd_blk_read: read error on host side");
                 success = false;
                 break;
@@ -1228,9 +1665,9 @@ static void emmc_rpmb_blk_read(SDState *sd, uint64_t addr, uint32_t len)
             curr_block += lduw_be_p(&sd->rpmb.result.block_count);
             curr_block -= sd->multi_blk_cnt;
         }
-        addr = curr_block * RPMB_DATA_LEN + sd_part_offset(sd);
-        if (blk_pread(sd->blk, addr, RPMB_DATA_LEN,
-                      sd->rpmb.result.data, 0) < 0) {
+        addr = curr_block * RPMB_DATA_LEN;
+        if (sd_part_read(sd, EMMC_PART_RPMB, addr, RPMB_DATA_LEN,
+                         sd->rpmb.result.data) < 0) {
             error_report("sd_blk_read: read error on host side");
             memset(sd->rpmb.result.data, 0, sizeof(sd->rpmb.result.data));
             stw_be_p(&sd->rpmb.result.result,
@@ -1307,8 +1744,9 @@ static void emmc_rpmb_blk_write(SDState *sd, uint64_t addr, uint32_t len)
             break;
         }
         sd->rpmb.result.address = frame->address;
-        addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
-        if (blk_pwrite(sd->blk, addr, RPMB_DATA_LEN, frame->data, 0) < 0) {
+        addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN;
+        if (sd_part_write(sd, EMMC_PART_RPMB, addr, RPMB_DATA_LEN,
+                          frame->data) < 0) {
             error_report("sd_blk_write: write error on host side");
             stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_WRITE_FAILURE);
         } else {
@@ -1339,6 +1777,7 @@ static void sd_erase(SDState *sd)
     bool sdsc = true;
     uint64_t wpnum;
     uint64_t erase_addr;
+    uint64_t limit;
     int erase_len = 1 << HWBLOCK_SHIFT;
 
     trace_sdcard_erase(sd->erase_start, sd->erase_end);
@@ -1357,7 +1796,8 @@ static void sd_erase(SDState *sd)
         sdsc = false;
     }
 
-    if (erase_start > sd->size || erase_end > sd->size) {
+    limit = sd_address_limit(sd);
+    if (erase_start >= limit || erase_end >= limit) {
         sd->card_status |= OUT_OF_RANGE;
         sd->erase_start = INVALID_ADDRESS;
         sd->erase_end = INVALID_ADDRESS;
@@ -1374,8 +1814,8 @@ static void sd_erase(SDState *sd)
         if (sdsc) {
             /* Only SDSC cards support write protect groups */
             wpnum = sd_addr_to_wpnum(erase_addr);
-            assert(wpnum < sd->wp_group_bits);
-            if (test_bit(wpnum, sd->wp_group_bmap)) {
+            if (wpnum < (uint64_t)sd->wp_group_bits &&
+                test_bit(wpnum, sd->wp_group_bmap)) {
                 sd->card_status |= WP_ERASE_SKIP;
                 continue;
             }
@@ -1386,20 +1826,20 @@ static void sd_erase(SDState *sd)
 
 static uint32_t sd_wpbits(SDState *sd, uint64_t addr)
 {
-    uint32_t i, wpnum;
-    uint32_t ret = 0;
+    uint32_t i, ret = 0;
+    uint64_t wpnum;
+    uint64_t limit = sd_address_limit(sd);
 
     wpnum = sd_addr_to_wpnum(addr);
 
     for (i = 0; i < 32; i++, wpnum++, addr += WPGROUP_SIZE) {
-        if (addr >= sd->size) {
+        if (addr >= limit || wpnum >= (uint64_t)sd->wp_group_bits) {
             /*
              * If the addresses of the last groups are outside the valid range,
              * then the corresponding write protection bits shall be set to 0.
              */
             continue;
         }
-        assert(wpnum < sd->wp_group_bits);
         if (test_bit(wpnum, sd->wp_group_bmap)) {
             ret |= (1 << i);
         }
@@ -1447,10 +1887,20 @@ static void emmc_function_switch(SDState *sd, uint32_t arg)
 
     if (index == EXT_CSD_PART_CONFIG) {
         uint8_t part = b & EXT_CSD_PART_CONFIG_ACC_MASK;
+        bool invalid = false;
 
-        if (((part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
-              part == EXT_CSD_PART_CONFIG_ACC_BOOT2) && !sd->boot_part_size) ||
-            (part == EXT_CSD_PART_CONFIG_ACC_RPMB && !sd->rpmb_part_size)) {
+        if ((part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
+             part == EXT_CSD_PART_CONFIG_ACC_BOOT2) && !sd->boot_part_size) {
+            invalid = true;
+        } else if (part == EXT_CSD_PART_CONFIG_ACC_RPMB &&
+                   !sd->rpmb_part_size) {
+            invalid = true;
+        } else if (part >= EMMC_PART_GPP1 &&
+                   (!sd->emmc_partitioned ||
+                    !sd->partitions[part].present)) {
+            invalid = true;
+        }
+        if (invalid) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "MMC switching to illegal partition\n");
             sd->card_status |= R_CSR_SWITCH_ERROR_MASK;
@@ -1494,7 +1944,27 @@ static void sd_function_switch(SDState *sd, uint32_t arg)
 
 static inline bool sd_wp_addr(SDState *sd, uint64_t addr)
 {
-    return test_bit(sd_addr_to_wpnum(addr), sd->wp_group_bmap);
+    uint64_t wpnum = sd_addr_to_wpnum(addr);
+
+    if (wpnum >= (uint64_t)sd->wp_group_bits) {
+        return false;
+    }
+    return test_bit(wpnum, sd->wp_group_bmap);
+}
+
+static bool sd_wp_set(SDState *sd, uint64_t addr, bool set)
+{
+    uint64_t wpnum = sd_addr_to_wpnum(addr);
+
+    if (wpnum >= (uint64_t)sd->wp_group_bits) {
+        return false;
+    }
+    if (set) {
+        set_bit(wpnum, sd->wp_group_bmap);
+    } else {
+        clear_bit(wpnum, sd->wp_group_bmap);
+    }
+    return true;
 }
 
 static void sd_lock_command(SDState *sd)
@@ -1572,10 +2042,12 @@ static void sd_lock_command(SDState *sd)
 static bool address_in_range(SDState *sd, const char *desc,
                              uint64_t addr, uint32_t length)
 {
-    if (addr + length > sd->size) {
+    uint64_t limit = sd_address_limit(sd);
+
+    if (addr + length > limit) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s offset %"PRIu64" > card %"PRIu64" [%%%u]\n",
-                      desc, addr, sd->size, length);
+                      desc, addr, limit, length);
         sd->card_status |= ADDRESS_ERROR;
         return false;
     }
@@ -2100,10 +2572,11 @@ static sd_rsp_type_t sd_cmd_SET_CLR_WRITE_PROT(SDState *sd, SDRequest req,
     }
 
     sd->state = sd_programming_state;
-    if (is_write) {
-        set_bit(sd_addr_to_wpnum(addr), sd->wp_group_bmap);
-    } else {
-        clear_bit(sd_addr_to_wpnum(addr), sd->wp_group_bmap);
+    if (!sd_wp_set(sd, addr, is_write)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "SD: write protect address out of range\n");
+        sd->state = sd_transfer_state;
+        return sd_r1;
     }
     /* Bzzzzzzztt .... Operation complete.  */
     sd->state = sd_transfer_state;
@@ -2514,7 +2987,7 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
     sd_rsp_type_t rtype;
     int rsplen;
 
-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
+    if (!sd_card_inserted(sd)) {
         return 0;
     }
 
@@ -2691,7 +3164,7 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
     int i;
     const uint8_t *value = buf;
 
-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
+    if (!sd_card_inserted(sd)) {
         return length;
     }
 
@@ -2842,7 +3315,7 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
     uint32_t blk_len;
     uint8_t *value = buf;
 
-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
+    if (!sd_card_inserted(sd)) {
         memset(buf, dummy_byte, length);
         return length;
     }
@@ -3097,10 +3570,42 @@ static void sd_instance_init(Object *obj)
     sd->ocr_power_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sd_ocr_powerup, sd);
 }
 
+static void sd_emmc_partition_cleanup(SDState *sd)
+{
+    unsigned int i;
+
+    if (sd->migration_blocker) {
+        migrate_del_blocker(&sd->migration_blocker);
+    }
+    for (i = 0; i < EMMC_PART_NUM; i++) {
+        if (sd->partitions[i].volatile_blocks) {
+            g_hash_table_destroy(sd->partitions[i].volatile_blocks);
+        }
+    }
+    memset(sd->partitions, 0, sizeof(sd->partitions));
+
+    for (i = 0; i < sd->emmc_file_count; i++) {
+        blk_unref(sd->emmc_files[i].blk);
+        g_free(sd->emmc_files[i].filename);
+    }
+    g_free(sd->emmc_files);
+    sd->emmc_files = NULL;
+    sd->emmc_file_count = 0;
+    sd->emmc_partitioned = false;
+}
+
+static void sd_unrealize(DeviceState *dev)
+{
+    SDState *sd = SDMMC_COMMON(dev);
+
+    sd_emmc_partition_cleanup(sd);
+}
+
 static void sd_instance_finalize(Object *obj)
 {
     SDState *sd = SDMMC_COMMON(obj);
 
+    sd_emmc_partition_cleanup(sd);
     timer_free(sd->ocr_power_timer);
 }
 
@@ -3126,9 +3631,288 @@ static void sd_blk_size_error(SDState *sd, int64_t blk_size,
     g_free(blk_size_str);
 }
 
+static bool sd_emmc_partition_props_present(SDState *sd)
+{
+    unsigned int i;
+
+    if (sd->user_file || sd->user_offset || sd->user_size ||
+        sd->boot1_file || sd->boot1_offset ||
+        sd->boot2_file || sd->boot2_offset ||
+        sd->rpmb_file || sd->rpmb_offset) {
+        return true;
+    }
+    for (i = 0; i < ARRAY_SIZE(sd->gpp_file); i++) {
+        if (sd->gpp_file[i] || sd->gpp_offset[i] || sd->gpp_size[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static BlockBackend *sd_emmc_get_blk(SDState *sd, const char *filename,
+                                     Error **errp)
+{
+    SDEmmcFile *entry;
+    BlockBackend *blk;
+    QDict *options;
+    unsigned int i;
+
+    for (i = 0; i < sd->emmc_file_count; i++) {
+        if (!strcmp(sd->emmc_files[i].filename, filename)) {
+            return sd->emmc_files[i].blk;
+        }
+    }
+
+    options = qdict_new();
+    qdict_put_str(options, "driver", "raw");
+    blk = blk_new_open(filename, NULL, options,
+                       BDRV_O_RDWR | BDRV_O_RESIZE | BDRV_O_UNMAP, errp);
+    if (!blk) {
+        return NULL;
+    }
+    if (!blk_supports_write_perm(blk)) {
+        error_setg(errp, "eMMC backing file '%s' is not writable", filename);
+        blk_unref(blk);
+        return NULL;
+    }
+    blk_set_allow_write_beyond_eof(blk, true);
+
+    sd->emmc_files = g_renew(SDEmmcFile, sd->emmc_files,
+                             sd->emmc_file_count + 1);
+    entry = &sd->emmc_files[sd->emmc_file_count++];
+    entry->filename = g_strdup(filename);
+    entry->blk = blk;
+    return blk;
+}
+
+static bool sd_emmc_attach_partition(SDState *sd, unsigned int part,
+                                     BlockBackend *blk, const char *desc,
+                                     uint64_t offset, uint64_t size,
+                                     bool derive_size, Error **errp)
+{
+    SDEmmcPartition *p = &sd->partitions[part];
+    const char *name = sd_partition_name(part);
+
+    if (blk) {
+        if (size == 0 && derive_size) {
+            int64_t len = blk_getlength(blk);
+
+            if (len < 0) {
+                error_setg_errno(errp, -len,
+                                 "Cannot get size of eMMC %s backing '%s'",
+                                 name, desc);
+                return false;
+            }
+            if (offset >= (uint64_t)len) {
+                error_setg(errp, "eMMC %s backing '%s' is shorter than its "
+                           "offset", name, desc);
+                return false;
+            }
+            size = (uint64_t)len - offset;
+        }
+    } else {
+        if (offset) {
+            error_setg(errp, "eMMC %s partition offset requires a backing "
+                       "file", name);
+            return false;
+        }
+        if (size == 0) {
+            error_setg(errp, "eMMC %s partition requires a backing file or "
+                       "a partition size", name);
+            return false;
+        }
+    }
+
+    if (offset > INT64_MAX || size > INT64_MAX ||
+        offset > (uint64_t)INT64_MAX - size) {
+        error_setg(errp, "eMMC %s backing offset and size exceed the "
+                   "supported 64-bit range", name);
+        return false;
+    }
+    if (size > EMMC_MAX_PART_SIZE) {
+        g_autofree char *size_str = size_to_str(size);
+
+        error_setg(errp, "eMMC %s partition size %s exceeds the EXT_CSD "
+                   "sector count limit", name, size_str);
+        return false;
+    }
+
+    if (blk) {
+        p->blk = blk;
+        p->volatile_backing = false;
+    } else {
+        p->volatile_backing = true;
+        p->volatile_blocks = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                                   g_free, g_free);
+        warn_report("eMMC %s partition has no backing file, using volatile "
+                    "in-memory storage", name);
+    }
+    p->offset = offset;
+    p->size = size;
+    p->present = true;
+    return true;
+}
+
+static bool sd_emmc_partition_setup(SDState *sd, Error **errp)
+{
+    BlockBackend *blk;
+    uint64_t size;
+    unsigned int i;
+
+    sd->emmc_partitioned = true;
+
+    if (sd->user_file && sd->blk) {
+        error_setg(errp, "Cannot use both 'drive' and 'user-file' on eMMC");
+        return false;
+    }
+    if (sd->user_file) {
+        blk = sd_emmc_get_blk(sd, sd->user_file, errp);
+        if (!blk) {
+            return false;
+        }
+    } else {
+        blk = sd->blk;
+    }
+    if (!sd_emmc_attach_partition(sd, EMMC_PART_USER, blk,
+                                  sd->user_file ?: "drive",
+                                  sd->user_offset, sd->user_size, true,
+                                  errp)) {
+        return false;
+    }
+    size = sd->partitions[EMMC_PART_USER].size;
+    if (size < 512 * KiB) {
+        g_autofree char *size_str = size_to_str(size);
+
+        error_setg(errp, "Invalid eMMC user partition size: %s", size_str);
+        error_append_hint(errp,
+                          "The user partition size must be at least 512K.\n");
+        return false;
+    }
+    if (size > SDSC_MAX_CAPACITY) {
+        if (!QEMU_IS_ALIGNED(size, 1 << HWBLOCK_SHIFT)) {
+            int64_t aligned = ((size >> HWBLOCK_SHIFT) + 1) << HWBLOCK_SHIFT;
+
+            sd_blk_size_error(sd, size, aligned, "multiples of 512", errp);
+            return false;
+        }
+    } else if (!is_power_of_2(size)) {
+        sd_blk_size_error(sd, size, pow2ceil(size), "a power of 2", errp);
+        return false;
+    }
+
+    if (sd->boot_part_size == 0) {
+        if (sd->boot1_file || sd->boot1_offset ||
+            sd->boot2_file || sd->boot2_offset) {
+            error_setg(errp, "eMMC boot partition backing requires "
+                       "boot-partition-size");
+            return false;
+        }
+    } else {
+        if (sd->boot1_file) {
+            blk = sd_emmc_get_blk(sd, sd->boot1_file, errp);
+            if (!blk) {
+                return false;
+            }
+        } else {
+            blk = NULL;
+        }
+        if (!sd_emmc_attach_partition(sd, EMMC_PART_BOOT1, blk,
+                                      sd->boot1_file ?: "boot1",
+                                      sd->boot1_offset, sd->boot_part_size,
+                                      false, errp)) {
+            return false;
+        }
+        if (sd->boot2_file) {
+            blk = sd_emmc_get_blk(sd, sd->boot2_file, errp);
+            if (!blk) {
+                return false;
+            }
+        } else {
+            blk = NULL;
+        }
+        if (!sd_emmc_attach_partition(sd, EMMC_PART_BOOT2, blk,
+                                      sd->boot2_file ?: "boot2",
+                                      sd->boot2_offset, sd->boot_part_size,
+                                      false, errp)) {
+            return false;
+        }
+    }
+
+    if (sd->rpmb_part_size == 0) {
+        if (sd->rpmb_file || sd->rpmb_offset) {
+            error_setg(errp, "eMMC RPMB partition backing requires "
+                       "rpmb-partition-size");
+            return false;
+        }
+    } else {
+        if (sd->rpmb_file) {
+            blk = sd_emmc_get_blk(sd, sd->rpmb_file, errp);
+            if (!blk) {
+                return false;
+            }
+        } else {
+            blk = NULL;
+        }
+        if (!sd_emmc_attach_partition(sd, EMMC_PART_RPMB, blk,
+                                      sd->rpmb_file ?: "rpmb",
+                                      sd->rpmb_offset, sd->rpmb_part_size,
+                                      false, errp)) {
+            return false;
+        }
+    }
+
+    for (i = 0; i < ARRAY_SIZE(sd->gpp_file); i++) {
+        unsigned int part = EMMC_PART_GPP1 + i;
+        uint64_t gpp_size = sd->gpp_size[i];
+
+        if (!sd->gpp_file[i] && !sd->gpp_offset[i] && !gpp_size) {
+            continue;
+        }
+        if (sd->gpp_file[i]) {
+            blk = sd_emmc_get_blk(sd, sd->gpp_file[i], errp);
+            if (!blk) {
+                return false;
+            }
+        } else {
+            blk = NULL;
+        }
+        if (!sd_emmc_attach_partition(sd, part, blk,
+                                      sd->gpp_file[i] ?: "gpp",
+                                      sd->gpp_offset[i], gpp_size, true,
+                                      errp)) {
+            return false;
+        }
+        gpp_size = sd->partitions[part].size;
+        if (!QEMU_IS_ALIGNED(gpp_size, EMMC_GPP_UNIT) ||
+            gpp_size / EMMC_GPP_UNIT > 0xffffff) {
+            error_setg(errp, "Invalid eMMC %s partition size: %" PRIu64,
+                       sd_partition_name(part), gpp_size);
+            error_append_hint(errp,
+                              "The GP partition size must be a multiple of "
+                              "512K and at most 8G.\n");
+            return false;
+        }
+    }
+
+    for (i = 0; i < EMMC_PART_NUM; i++) {
+        if (sd->partitions[i].present && sd->partitions[i].volatile_backing) {
+            error_setg(&sd->migration_blocker,
+                       "eMMC partition '%s' uses volatile in-memory backing; "
+                       "migration is not supported",
+                       sd_partition_name(i));
+            if (migrate_add_blocker(&sd->migration_blocker, errp) < 0) {
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
 static void sd_realize(DeviceState *dev, Error **errp)
 {
     SDState *sd = SDMMC_COMMON(dev);
+    bool partition_mode;
     int ret;
 
     switch (sd->spec_version) {
@@ -3140,44 +3924,59 @@ static void sd_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    partition_mode = sd_is_emmc(sd) && sd_emmc_partition_props_present(sd);
+
     if (sd->blk) {
+        int64_t blk_size;
+        uint64_t perm;
+
         if (!blk_supports_write_perm(sd->blk)) {
             error_setg(errp, "Cannot use read-only drive as SD card");
             return;
         }
 
-        int64_t blk_size = blk_getlength(sd->blk);
-        if (blk_size >= 0) {
-            blk_size -= sd->boot_part_size * 2 + sd->rpmb_part_size;
-            if (blk_size > SDSC_MAX_CAPACITY) {
-                if (sd_is_emmc(sd) &&
-                    !QEMU_IS_ALIGNED(blk_size, 1 << HWBLOCK_SHIFT)) {
-                    int64_t blk_size_aligned =
-                        ((blk_size >> HWBLOCK_SHIFT) + 1) << HWBLOCK_SHIFT;
-                    sd_blk_size_error(sd, blk_size, blk_size_aligned,
-                                      "multiples of 512", errp);
+        if (!partition_mode) {
+            blk_size = blk_getlength(sd->blk);
+            if (blk_size >= 0) {
+                blk_size -= sd->boot_part_size * 2 + sd->rpmb_part_size;
+                if (blk_size > SDSC_MAX_CAPACITY) {
+                    if (sd_is_emmc(sd) &&
+                        !QEMU_IS_ALIGNED(blk_size, 1 << HWBLOCK_SHIFT)) {
+                        int64_t blk_size_aligned =
+                            ((blk_size >> HWBLOCK_SHIFT) + 1) << HWBLOCK_SHIFT;
+                        sd_blk_size_error(sd, blk_size, blk_size_aligned,
+                                          "multiples of 512", errp);
+                        return;
+                    } else if (!sd_is_emmc(sd) &&
+                        !QEMU_IS_ALIGNED(blk_size, 512 * KiB)) {
+                        int64_t blk_size_aligned =
+                            ((blk_size >> 19) + 1) << 19;
+                        sd_blk_size_error(sd, blk_size, blk_size_aligned,
+                                          "multiples of 512K", errp);
+                        return;
+                    }
+                } else if (blk_size > 0 && !is_power_of_2(blk_size)) {
+                    sd_blk_size_error(sd, blk_size, pow2ceil(blk_size),
+                                      "a power of 2", errp);
                     return;
-                } else if (!sd_is_emmc(sd) &&
-                    !QEMU_IS_ALIGNED(blk_size, 512 * KiB)) {
-                    int64_t blk_size_aligned = ((blk_size >> 19) + 1) << 19;
-                    sd_blk_size_error(sd, blk_size, blk_size_aligned,
-                                      "multiples of 512K", errp);
+                } else if (blk_size < 0) {
+                    error_setg(errp,
+                               "eMMC image smaller than boot partitions");
                     return;
                 }
-            } else if (blk_size > 0 && !is_power_of_2(blk_size)) {
-                sd_blk_size_error(sd, blk_size, pow2ceil(blk_size),
-                                  "a power of 2", errp);
-                return;
-            } else if (blk_size < 0) {
-                error_setg(errp, "eMMC image smaller than boot partitions");
-                return;
             }
         }
 
-        ret = blk_set_perm(sd->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
-                           BLK_PERM_ALL, errp);
+        perm = BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE;
+        if (partition_mode) {
+            perm |= BLK_PERM_RESIZE;
+        }
+        ret = blk_set_perm(sd->blk, perm, BLK_PERM_ALL, errp);
         if (ret < 0) {
             return;
+        }
+        if (partition_mode) {
+            blk_set_allow_write_beyond_eof(sd->blk, true);
         }
         blk_set_dev_ops(sd->blk, &sd_block_ops, sd);
     }
@@ -3189,6 +3988,7 @@ static void sd_realize(DeviceState *dev, Error **errp)
         error_append_hint(errp,
                           "The boot partition size must be multiples of 128K"
                           "and not larger than 32640K.\n");
+        return;
     }
     if (!QEMU_IS_ALIGNED(sd->rpmb_part_size, 128 * KiB) ||
         sd->rpmb_part_size > 128 * 128 * KiB) {
@@ -3199,6 +3999,7 @@ static void sd_realize(DeviceState *dev, Error **errp)
         error_append_hint(errp,
                           "The RPMB partition size must be multiples of 128K"
                           "and not larger than 16384K.\n");
+        return;
     }
     if (sd_is_emmc(sd) && sd->preset_auth_key) {
         if (strlen(sd->preset_auth_key) != 64) {
@@ -3220,6 +4021,11 @@ static void sd_realize(DeviceState *dev, Error **errp)
             }
         }
         sd->rpmb.key_set = 1;
+    }
+    if (partition_mode) {
+        if (!sd_emmc_partition_setup(sd, errp)) {
+            sd_emmc_partition_cleanup(sd);
+        }
     }
 }
 
@@ -3246,6 +4052,27 @@ static const Property emmc_properties[] = {
     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
     DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
+    DEFINE_PROP_STRING("user-file", SDState, user_file),
+    DEFINE_PROP_UINT64("user-offset", SDState, user_offset, 0),
+    DEFINE_PROP_UINT64("user-size", SDState, user_size, 0),
+    DEFINE_PROP_STRING("boot1-file", SDState, boot1_file),
+    DEFINE_PROP_UINT64("boot1-offset", SDState, boot1_offset, 0),
+    DEFINE_PROP_STRING("boot2-file", SDState, boot2_file),
+    DEFINE_PROP_UINT64("boot2-offset", SDState, boot2_offset, 0),
+    DEFINE_PROP_STRING("rpmb-file", SDState, rpmb_file),
+    DEFINE_PROP_UINT64("rpmb-offset", SDState, rpmb_offset, 0),
+    DEFINE_PROP_STRING("gpp1-file", SDState, gpp_file[0]),
+    DEFINE_PROP_UINT64("gpp1-offset", SDState, gpp_offset[0], 0),
+    DEFINE_PROP_UINT64("gpp1-size", SDState, gpp_size[0], 0),
+    DEFINE_PROP_STRING("gpp2-file", SDState, gpp_file[1]),
+    DEFINE_PROP_UINT64("gpp2-offset", SDState, gpp_offset[1], 0),
+    DEFINE_PROP_UINT64("gpp2-size", SDState, gpp_size[1], 0),
+    DEFINE_PROP_STRING("gpp3-file", SDState, gpp_file[2]),
+    DEFINE_PROP_UINT64("gpp3-offset", SDState, gpp_offset[2], 0),
+    DEFINE_PROP_UINT64("gpp3-size", SDState, gpp_size[2], 0),
+    DEFINE_PROP_STRING("gpp4-file", SDState, gpp_file[3]),
+    DEFINE_PROP_UINT64("gpp4-offset", SDState, gpp_offset[3], 0),
+    DEFINE_PROP_UINT64("gpp4-size", SDState, gpp_size[3], 0),
 };
 
 static void sdmmc_common_class_init(ObjectClass *klass, const void *data)
@@ -3255,6 +4082,7 @@ static void sdmmc_common_class_init(ObjectClass *klass, const void *data)
 
     device_class_set_props(dc, sdmmc_common_properties);
     dc->vmsd = &sd_vmstate;
+    dc->unrealize = sd_unrealize;
     device_class_set_legacy_reset(dc, sd_reset);
     dc->bus_type = TYPE_SD_BUS;
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);

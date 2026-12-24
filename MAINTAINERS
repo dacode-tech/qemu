@@ -2465,6 +2465,7 @@ F: hw/sd/sd*
 F: hw/sd/ssi-sd.c
 F: hw/sd/stm32-sdmmc.c
 F: hw/arm/stm32mp1-sdmmc-test.c
+F: tests/qtest/emmc-partition-test.c
 F: tests/qtest/fuzz-sdcard-test.c
 F: tests/qtest/sdhci-test.c
 F: tests/qtest/stm32-sdmmc-test.c
