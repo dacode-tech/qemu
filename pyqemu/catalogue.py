@@ -105,8 +105,8 @@ earlier include directory that would now shadow a recorded dependency:
 after adding such a file, change the flags or delete the cache entry.
 A missing tool, a nonzero exit, a missing dependency file or an output
 without the FDT magic is a `DtsCompileError` carrying the tool's
-stderr.  Reading the DTB into IR is
-the FDT reader's work (U24), not this module's.
+stderr.  Reading the DTB into IR is the DTS/DTB importer's work
+(`pyqemu.dts`: its FDT reader and `import_dtb`), not this module's.
 """
 
 import dataclasses
@@ -935,6 +935,8 @@ class InputCache:
         input is resolved and verified (`resolve`).  A hit needs the same
         key and unchanged artifact and include-directory dependencies;
         otherwise the tools run.  Tool trouble is a `DtsCompileError`.
+        Reading the compiled DTB into IR is `pyqemu.dts.import_dtb`'s
+        work, not this method's.
         """
         entry = self._entry(entry)
         if entry.kind != 'dts':

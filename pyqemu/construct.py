@@ -436,9 +436,11 @@ def resolve_aliases(machine: MachineIR, aliases: Any = None, *,
     warning (OC9).  An entry sets ``impl``, ``qom_type``, ``python``,
     its literal ``props`` (the node's own win) and appends its hooks.
     Its mappers and its ``dts:``/``svd:`` property expressions bind DTS
-    cells, and no DTS importer exists yet: they are not applied, each
-    with an ``ALIAS-MAPPER-UNUSED`` warning.  A device that has an
-    ``impl`` is left alone.
+    cells.  The DTS/DTB importer (`pyqemu.dts.import_dtb`, returning a
+    `DtsImport`) applies those mappers and ``dts:`` props; this
+    function does not, leaving each unapplied with an
+    ``ALIAS-MAPPER-UNUSED`` warning.  A device that has an ``impl`` is
+    left alone.
     """
     table = _alias_table(aliases)
     diags = []
