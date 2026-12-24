@@ -1311,9 +1311,8 @@ RPMB/GPP may be separate files or volatile. SDMMC2: C qdev supporting
 FIFO, IDMA single-buffer and IDMA LLI as needed by Linux mmci-stm32,
 with correct STA/ICR/MASK semantics. svd_stub: block list RCC, PWR,
 TAMP, STGEN, DDRCTRL/PHY, SYSCFG, DBGMCU, RSTSCLRR; unlisted
-peripherals return SVD reset values (Renode ApplySVD-style), recorded
-as the interpretation of the user's "yes" and to confirm if wording is
-needed; D74 ready values/hooks are kept. I2C v2/STPMIC1: very minimal
+peripherals return SVD reset values (Renode ApplySVD-style;
+confirmed 2026-12-24); D74 ready values/hooks are kept. I2C v2/STPMIC1: very minimal
 behaviour driver like the reference Python stub (VERSION=0x21,
 MAIN_CONTROL, BUCK2, LDO3, reg 0x33, last-addressed-register read; C
 I2C slave on I2C4). Python models ported in W4: BSEC, HSEM, RNG, RTC,

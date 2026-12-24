@@ -645,8 +645,7 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   (`DDRCTRL` STAT=1, DBGCAM=`0x36000000`, SWSTAT=1, `DDRPHYC`
   PGSR.IDONE=1; RCC ON->RDY / SET-CLR / RDY bit 31; PWR OR; TZC gate
   keeper). Unlisted peripherals return SVD reset values (Renode
-  ApplySVD-style) — the interpretation of the user's "yes" on G7,
-  flagged as an assumption to confirm if wording is needed. RCC moves
+  ApplySVD-style; confirmed 2026-12-24). RCC moves
   to C once clocks must drive devices.
 - ETZPC and TZC-400: C gate plus config, near-real-world with actual
   faults and denies (G6): TZC-400 DDR region filters with violation
@@ -894,8 +893,7 @@ documentation commit.
    RM0436/TF-A. D65 note.
 7. **G7 svd_stub.** Block list RCC, PWR, TAMP, STGEN, DDRCTRL/PHY,
    SYSCFG, DBGMCU, RSTSCLRR; unlisted peripherals return SVD reset
-   values (Renode ApplySVD-style) — recorded as the interpretation of
-   "yes"; **assumption** to confirm if wording is needed; D74 ready
+   values (Renode ApplySVD-style; confirmed 2026-12-24); D74 ready
    values/hooks kept. D74 note.
 8. **G8 I2C v2/STPMIC1.** Very minimal behaviour driver like the
    reference Python stub (`VERSION=0x21`, `MAIN_CONTROL`, `BUCK2`,
