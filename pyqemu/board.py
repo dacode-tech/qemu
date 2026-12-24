@@ -215,7 +215,8 @@ __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
 _TARGET = re.compile(r'[a-z0-9_]+$')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
 _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
-_LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount')
+_LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount', 'cpus',
+               'tcg_thread')
 _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
                              'shutdown_timeout', 'sync', 'link', 'peer_id')
 # Seconds to let a child that failed the QMP connect or a QMP command
@@ -240,10 +241,12 @@ _UINT_TYPES = ('uint8', 'uint16', 'uint32', 'uint64', 'size', 'usize')
 _RAM_SIZE_ALIGN = 8192
 _REGION_ALIGN = 4096
 _UINT64 = (1 << 64) - 1
-# pyqemu-board's MachineClass has max_cpus = 1 (pyqemu/qemu/pyqemu-board.c);
-# a second CPU would make TCG register a second context and assert in
-# tcg_register_thread() (tcg/tcg.c).
-_MAX_CPUS = 1
+# D67: pyqemu-board's MachineClass has max_cpus = 512 and default_cpus = 1
+# (pyqemu/qemu/pyqemu-board.c).  cpus=N is emitted as -smp cpus=N,maxcpus=N
+# (no separate max_cpus option; CPU hotplug is deferred) and add_cpu()
+# checks against the machine's smp.max_cpus.
+_SMP_MAX_CPUS = 512
+_SMP_DEFAULT_CPUS = 1
 # D27: the machine QOM properties that props= may write, with their
 # Python type.  Each setter only stores a field (hw/core/machine.c) that
 # is read later for a madvise() hint, the FDT phandle numbering or the
@@ -338,8 +341,29 @@ def _validate_local(module: str, opts: Dict[str, Any],
             raise TypeError('icount must be a non-empty str (the -icount '
                             'argument)')
         args += ['-icount', icount]
+    # D67: cpus=N is -smp cpus=N,maxcpus=N (CPU hotplug is deferred, so
+    # there is no separate max_cpus option); tcg_thread selects the TCG
+    # threading mode, None leaves QEMU's auto default (MTTCG on for Arm
+    # when icount is off, RR when icount is on).
+    cpus = opts.get('cpus')
+    if cpus is not None:
+        if isinstance(cpus, bool) or not isinstance(cpus, int):
+            raise TypeError('cpus must be an int (-smp cpus=N)')
+        if not 1 <= cpus <= _SMP_MAX_CPUS:
+            raise ValueError(f'cpus must be in [1, {_SMP_MAX_CPUS}]')
+        args += ['-smp', f'cpus={cpus},maxcpus={cpus}']
+    tcg_thread = opts.get('tcg_thread')
+    if tcg_thread is not None:
+        if not isinstance(tcg_thread, str):
+            raise TypeError("tcg_thread must be 'single', 'multi' or None")
+        if tcg_thread not in ('single', 'multi'):
+            raise ValueError("tcg_thread must be 'single' or 'multi'")
+        if tcg_thread == 'multi' and icount is not None:
+            raise ValueError("tcg_thread='multi' (MTTCG) cannot be used "
+                             'with icount (icount disables MTTCG)')
+        args += ['-accel', f'tcg,thread={tcg_thread}']
     return {'datadir': datadir, 'args': args, 'props': props, 'rtc': rtc,
-            'icount': icount}
+            'icount': icount, 'cpus': cpus, 'tcg_thread': tcg_thread}
 
 
 def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> None:
@@ -467,6 +491,21 @@ class CPU(_Wrapper):
         else:
             handle = ext.qdev_get_gpio_in_named(self.handle, name, n)
         return IRQ(self._machine, handle)
+
+    def _connect_gpio_out(self, n: int, name: Optional[str],
+                          line: Optional[IRQ]) -> None:
+        """
+        Connect the CPU's output GPIO line n of the list name (None: the
+        unnamed list, e.g. the generic timer outputs) to line, None
+        disconnects (pyqemu.construct, D67).  IndexError if the CPU has
+        no such line.  Private until a public GPIO output surface is
+        decided.
+        """
+        if line is not None and not isinstance(line, IRQ):
+            raise TypeError('line must be an IRQ or None')
+        self._machine._check_thread('CPU._connect_gpio_out()')
+        self._machine._ext.qdev_connect_gpio_out_named(
+            self.handle, name, n, None if line is None else line.handle)
 
     def __repr__(self) -> str:
         if self.closed:
@@ -1510,6 +1549,8 @@ class Machine:
         self._wrappers: List['weakref.ref[_Wrapper]'] = []
         self._phase = 'new'
         self._ncpus = 0
+        # D67: the configured CPU count (smp.cpus = smp.max_cpus)
+        self._smp_cpus = _SMP_DEFAULT_CPUS
         self._ran = False
         self._thread = threading.get_ident()
         self._rtc: Optional[RTCPolicy] = None
@@ -1571,6 +1612,15 @@ class Machine:
           passed through unchecked; none by default.  Lockstep needs
           ``shift=N,sleep=off`` (`pyqemu.sync.check_icount`), which
           `spawn` checks
+        - cpus: the CPU count N in [1, 512], emitted as
+          ``-smp cpus=N,maxcpus=N`` (D67); `Machine._smp_cpus` is the
+          effective count (1 by default).  The hook must realize exactly
+          that many CPUs; CPU hotplug is deferred, so there is no
+          max_cpus option
+        - tcg_thread: ``'single'`` or ``'multi'``, emitted as
+          ``-accel tcg,thread=`` (D67); None leaves QEMU's auto default
+          (MTTCG on for Arm when icount is off, RR with icount).  An
+          explicit ``'multi'`` with icount is refused
 
         If build raises, or a component fails to be instantiated inside
         it (D26, even if build catches the error), the extension's
@@ -1593,6 +1643,8 @@ class Machine:
         # P0: the lazy extension import
         m = cls(_LOCAL_TOKEN)
         m._rtc = checked['rtc']
+        m._smp_cpus = (checked['cpus'] if checked['cpus'] is not None
+                       else _SMP_DEFAULT_CPUS)
         m._ext = importlib.import_module(module)
         m._construction = m._ext._Construction(
             m._hook, checked['datadir'],
@@ -1652,11 +1704,13 @@ class Machine:
         parented as /machine/cpu[n] and registered with the system
         reset.  KeyError for an unknown type, UnknownPropertyError (a
         KeyError) for an unknown property, TypeError for a type that is
-        not a CPU, and RuntimeError for a second CPU: the pyqemu-board
-        machine supports one (max_cpus = 1).  The count is of realized
-        CPUs; a failed realize does not consume the slot, and on Arm it
-        is before the vCPU thread registers a TCG context, so a retry
-        cannot trip the TCG assertion.
+        not a CPU, and RuntimeError once the machine's configured smp
+        max_cpus CPUs are realized (``cpus=N``, i.e. ``-smp
+        cpus=N,maxcpus=N``; D67).  The count is of realized CPUs; a
+        failed realize does not consume the slot, and on Arm it is
+        before the vCPU thread registers a TCG context, so a retry
+        cannot trip the TCG assertion.  The hook must realize exactly
+        smp.cpus CPUs; pyqemu_board_init fails the hook otherwise.
 
         A failed realize is a construction failure (D26): RealizeError
         is raised here, and the construction is poisoned whatever build
@@ -1674,9 +1728,11 @@ class Machine:
             raise KeyError(f'no QOM type {typename!r}')
         if ext.object_class_dynamic_cast(cls, 'cpu') is None:
             raise TypeError(f'{typename!r} is not a CPU type')
-        if self._ncpus >= _MAX_CPUS:
-            raise RuntimeError(f'add_cpu(): the pyqemu-board machine '
-                               f'supports at most {_MAX_CPUS} CPU')
+        max_cpus = ext._board_smp_max_cpus(self.handle)
+        if self._ncpus >= max_cpus:
+            raise RuntimeError(f'add_cpu(): the pyqemu-board machine is '
+                               f'configured for at most {max_cpus} CPUs '
+                               f'(-smp maxcpus)')
         handle = ext.object_new(typename)
         try:
             for name, value in props.items():
@@ -2527,7 +2583,10 @@ class Machine:
           the core clock the peer was declared with, else the
           reference frequency), attaches the virtual-clock hook before
           the VM starts, and stops its machine when its link goes DOWN.
-          Its ``rtc`` is the default rtc=; another rtc= is refused.
+          Lockstep runs under icount, which disables MTTCG: the child is
+          forced to RR (``tcg_thread='single'``) and an explicit
+          ``tcg_thread='multi'`` is refused.  Its ``rtc`` is the default
+          rtc=; another rtc= is refused.
           ``performance`` (U46) puts up no barrier: the child keeps its
           own pacing, the default host-paced virtual clock or the
           icount= it was given (checked by
@@ -2688,10 +2747,13 @@ class SpawnedMachine:
     def _check_sync(self, opts: Dict[str, Any],
                     local: Dict[str, Any]) -> Any:
         """
-        U47: check sync=, link= and peer_id= before anything is
+        U47, D67: check sync=, link= and peer_id= before anything is
         launched, apply the policy's defaults to ``local`` (rtc=, and in
-        lockstep icount=) and register the launch with the time master.
-        Returns the coordinator, or None.
+        lockstep ``tcg_thread='single'``: icount disables MTTCG, so RR
+        is forced and an explicit ``'multi'`` is refused), and check the
+        launch with the time master.  ``_launch_lockstep`` later sets
+        icount= and registers the launch.  Returns the coordinator, or
+        None.
         """
         sync = opts.get('sync')
         link = opts.get('link')
@@ -2737,6 +2799,14 @@ class SpawnedMachine:
         if link is None:
             raise ValueError('lockstep (clock_synchronized) needs link=, the '
                              'pyqemu.link.Coordinator that grants time')
+        # D67: lockstep runs under icount, which disables MTTCG; the
+        # child is forced to RR (single) and an explicit multi is refused.
+        thread = local.get('tcg_thread')
+        if thread == 'multi':
+            raise ValueError("lockstep: icount disables MTTCG; "
+                             "tcg_thread='multi' is refused (RR is forced)")
+        if thread is None:
+            local['tcg_thread'] = 'single'
         master = link._time  # pylint: disable=protected-access
         if master is None or not master.lockstep:
             raise ValueError('lockstep: the link coordinator has no '

@@ -239,6 +239,7 @@ cdef extern from "pyqemu-board.h":
                                  void *opaque, Error **errp)
     c_bool pyqemu_board_take_error(MachineState *ms, Error **errp)
     void pyqemu_board_error(Error **errp, const char *msg)
+    unsigned int pyqemu_board_smp_max_cpus(MachineState *ms)
     c_bool pyqemu_board_overlap(uint64_t base, uint64_t size,
                                 const char **name)
     memory.MemoryRegion *pyqemu_board_add_ram(MachineState *ms,
@@ -2293,6 +2294,16 @@ def _board_ram(ObjectHandle machine not None):
     _check_machine('_board_ram()')
     cdef memory.MemoryRegion *mr = pyqemu_board_ram(_get_board(machine))
     return None if mr == NULL else _region_path(mr)
+
+
+def _board_smp_max_cpus(ObjectHandle machine not None):
+    """
+    The maximum CPU count the pyqemu-board machine was configured with
+    (-smp maxcpus), the limit Machine.add_cpu() checks before realizing
+    a CPU (D67).
+    """
+    _check_machine('_board_smp_max_cpus()')
+    return pyqemu_board_smp_max_cpus(_get_board(machine))
 
 
 # --- The virtual-clock hook (U216) -----------------------------------------

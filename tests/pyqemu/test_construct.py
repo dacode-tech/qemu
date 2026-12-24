@@ -148,6 +148,7 @@ def test_plan():
     assert plan.memory.index('ext') < plan.memory.index('scratch')
     assert plan.aliases == ('sram_win', 'wdt_win')
     assert plan.overlapping == {'memory.sram', 'memory.sram_hi'}
+    assert plan.cpus == 1
     assert plan.machine_props == {'phandle-start': 0x100}
     # U283, qemu:D42 (D3: warn, not fail): REG-UNMODELLED are warnings
     codes = [(d.severity, d.code, d.at) for d in plan.diagnostics]
@@ -161,9 +162,14 @@ def test_plan():
     assert cfg.reset == cb.CFG_RESET
     # the plan is frozen
     raises(dataclasses.FrozenInstanceError, setattr, plan, 'devices', ())
-    # IRBuilder prepares at once and gives the props= option
+    # D67: ConstructionPlan.cpus counts the enabled role=cpu nodes
+    two = add(ir(), 'devices', dataclasses.replace(CPU, id='cpu1'))
+    plan2 = prepare(two)
+    assert plan2.cpus == 2
+    # IRBuilder prepares at once and gives the cpus= and props= options
     b = IRBuilder(cb.machine_ir(TMP), warn=None)
-    assert b.local_options() == {'props': {'phandle-start': 0x100}}
+    assert b.local_options() == {'cpus': 1,
+                                 'props': {'phandle-start': 0x100}}
     assert b.result is None
 
 
@@ -364,9 +370,20 @@ def test_device_rules():
            with_dev(m, 'timer0', qom_type=None))
     raises(SchemaError, validate_machine,
            with_dev(m, 'misc', qom_type='x'))
+    # D67: a second CPU node is valid; the count is the enabled role=cpu
+    # nodes: at least one (a 0-CPU IR is refused, not lowered with
+    # cpus=0 and not left as the low-level empty machine) and at most 512
+    validate_machine(add(m, 'devices', dataclasses.replace(CPU, id='cpu1')))
     raises(SchemaError, validate_machine,
-           add(m, 'devices', dataclasses.replace(CPU, id='cpu1')),
-           contains='supports 1')
+           add(m, 'devices', *(dataclasses.replace(CPU, id=f'cpu{i}')
+                               for i in range(1, 513))),
+           contains='supports at most 512')
+    no_cpu = dataclasses.replace(m, devices=tuple(
+        d for d in m.devices if d.role != 'cpu'))
+    raises(SchemaError, validate_machine, no_cpu, contains='CPU')
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'cpu0', enabled=False), contains='CPU')
+    raises(SchemaError, IRBuilder, no_cpu, warn=None)
     raises(SchemaError, validate_machine,
            with_dev(m, 'timer0', props={'x': 1.5}))
     raises(SchemaError, validate_machine,
@@ -1131,6 +1148,50 @@ def test_bad_clock_out():
 
 
 test_bad_clock_out.machine = True
+
+CPUS_MISMATCH = r'''
+import dataclasses, json, sys
+import construct_build as cb
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.ir import DeviceNode, IRQInput
+target, tmpdir, case = sys.argv[1], sys.argv[2], sys.argv[3]
+m = cb.machine_ir(tmpdir)
+if case != 'one-ir-two-option':
+    # a second CPU node, the IR's only source of its CPU count (D67)
+    devs = m.devices + (DeviceNode('cpu1', role='cpu', impl='qom',
+                                   qom_type=cb.CPU_TYPE,
+                                   irq_in=(IRQInput('irq', 0),)),)
+    m = dataclasses.replace(m, devices=devs)
+b = IRBuilder(m, warn=None)
+opts = b.local_options()
+if case == 'one-ir-two-option':
+    opts['cpus'] = 2
+elif case == 'two-ir-one-option':
+    opts['cpus'] = 1
+else:
+    opts.pop('cpus')
+try:
+    Machine.local(target, b, **opts)
+    out = ['built']
+except Exception as e:
+    out = [type(e).__name__, type(e.__cause__).__name__, str(e.__cause__)]
+print(json.dumps(out))
+'''
+
+
+def test_cpus_mismatch():
+    """D67: the IR's CPU count and the cpus= option must agree."""
+    for case, want in (('one-ir-two-option', 'has 1 CPU'),
+                       ('two-ir-one-option', 'has 2 CPU'),
+                       ('two-ir-no-option', 'has 2 CPU')):
+        out, _ = run_child(script=CPUS_MISMATCH, args=(case,))
+        assert out[:2] == ['ConstructionError', 'SchemaError'], (case, out)
+        assert want in out[2], (case, out)
+        assert 'cpus=plan.cpus' in out[2], (case, out)
+
+
+test_cpus_mismatch.machine = True
 
 BUS_ADDRESS = r'''
 import dataclasses, json, sys

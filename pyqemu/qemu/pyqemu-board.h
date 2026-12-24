@@ -50,6 +50,13 @@ bool pyqemu_board_take_error(MachineState *ms, Error **errp);
 void pyqemu_board_error(Error **errp, const char *msg);
 
 /*
+ * The maximum CPU count @ms was configured with (-smp maxcpus), the
+ * limit Machine.add_cpu() checks before realizing a CPU (D67).  Needs
+ * the BQL.
+ */
+unsigned pyqemu_board_smp_max_cpus(MachineState *ms);
+
+/*
  * Whether an enabled subregion of the system memory overlaps [@base,
  * @base + @size); if so, *@name is its name, borrowed from the region,
  * or NULL for a region without a name.  @size is not 0 and the range

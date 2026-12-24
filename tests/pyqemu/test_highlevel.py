@@ -317,10 +317,11 @@ print(json.dumps(out))
     }
 
 
-def test_add_cpu_twice():
-    # U133: the pyqemu-board machine has one CPU (max_cpus = 1).  A
-    # second add_cpu() is a typed error in the hook, not a
-    # tcg_register_thread() abort; the machine still builds with one CPU.
+def test_add_cpu_cpus_option():
+    # U133/D67: without cpus= the pyqemu-board has smp.maxcpus = 1, so a
+    # second add_cpu() is a typed RuntimeError in the hook before object
+    # creation (U133); with cpus=2 the hook realizes two CPUs and a third
+    # is refused against smp.maxcpus.
     out = run_child(r'''
 def build(m):
     out['first'] = m.add_cpu(hb.CPU_TYPE).index
@@ -342,6 +343,113 @@ print(json.dumps(out))
         'cpus': 1,
         'phase': 'closed',
     }
+    out = run_child(r'''
+def build(m):
+    out['cpus'] = [m.add_cpu(hb.CPU_TYPE).index,
+                   m.add_cpu(hb.CPU_TYPE).index]
+    out['third'] = outcome(m.add_cpu, hb.CPU_TYPE)
+
+m = Machine.local(target, build, cpus=2)
+out['count'] = len(m.cpus)
+out['paths'] = [c.path for c in m.cpus]
+out['argv'] = m._construction.argv
+m.close()
+print(json.dumps(out))
+''')
+    assert out['cpus'] == [0, 1]
+    assert out['third'] == 'RuntimeError'
+    assert out['count'] == 2
+    assert out['paths'] == ['/machine/cpu[0]', '/machine/cpu[1]']
+    i = out['argv'].index('-smp')
+    assert out['argv'][i + 1] == 'cpus=2,maxcpus=2', out['argv']
+
+
+def test_realized_cpu_count_mismatch():
+    # D67: pyqemu_board_init checks the realized CPUs against smp.cpus
+    # after the hook; a hook that realizes fewer CPUs fails the
+    # construction through the stored hook error.
+    out = run_child(r'''
+try:
+    Machine.local(target, hb.cpu_and_ram, cpus=2)
+    out['result'] = 'ok'
+except Exception as e:
+    ext = sys.modules['qemu._qemu_' + target]
+    out['result'] = [type(e).__name__, isinstance(e, ext.ConstructionError),
+                     e.__cause__, str(e)]
+print(json.dumps(out))
+''')
+    assert out['result'][:3] == ['ConstructionError', True, None], out
+    assert 'realized 1 CPUs' in out['result'][3], out
+    assert 'configured for 2' in out['result'][3], out
+
+
+def test_smp_options():
+    # D67: cpus= and tcg_thread= are validated before QEMU (typed
+    # errors, no extension load); argv is -smp cpus=N,maxcpus=N and
+    # -accel tcg,thread=; explicit MTTCG with icount is refused.
+    out = run_child(r'''
+for value in (0, -1, 513):
+    out['cpus=' + repr(value)] = outcome(
+        Machine.local, target, hb.cpu_and_ram, cpus=value)
+for value in (True, '2', 2.0):
+    out['cpus=' + repr(value)] = outcome(
+        Machine.local, target, hb.cpu_and_ram, cpus=value)
+out["tcg='rr'"] = outcome(Machine.local, target, hb.cpu_and_ram,
+                          tcg_thread='rr')
+out['tcg=1'] = outcome(Machine.local, target, hb.cpu_and_ram, tcg_thread=1)
+out['multi_icount'] = outcome(Machine.local, target, hb.cpu_and_ram,
+                              cpus=1, tcg_thread='multi',
+                              icount='shift=3,sleep=off')
+out['loaded'] = sorted(n for n in sys.modules
+                       if n.startswith('qemu._qemu_'))
+m = Machine.local(target, hb.cpu_and_ram, cpus=1, tcg_thread='single')
+out['argv'] = m._construction.argv
+m.close()
+print(json.dumps(out))
+''')
+    argv = out.pop('argv')
+    assert out == {
+        'cpus=0': 'ValueError',
+        'cpus=-1': 'ValueError',
+        'cpus=513': 'ValueError',
+        'cpus=True': 'TypeError',
+        "cpus='2'": 'TypeError',
+        'cpus=2.0': 'TypeError',
+        "tcg='rr'": 'ValueError',
+        'tcg=1': 'TypeError',
+        'multi_icount': 'ValueError',
+        'loaded': [],
+    }
+    assert argv[argv.index('-smp') + 1] == 'cpus=1,maxcpus=1'
+    assert argv[argv.index('-accel') + 1] == 'tcg,thread=single'
+
+
+def test_cpu_connect_gpio_out():
+    # D67: CPU._connect_gpio_out mirrors Device._connect_gpio_out so a
+    # CPU's output lines (e.g. the generic timer outputs) can be wired.
+    out = run_child(r'''
+from pyqemu.board import Device
+keep = {}
+
+
+def build(m):
+    cpu = m.add_cpu(hb.CPU_TYPE)
+    intc = Device('or-irq', **{'num-lines': 1})
+    m.attach(intc, name='intc')
+    line = intc.gpio_in(0)
+    keep.update(cpu=cpu, intc=intc, line=line)
+    out['connect'] = outcome(cpu._connect_gpio_out, 0, None, line)
+    out['type'] = outcome(cpu._connect_gpio_out, 0, None, 'x')
+    out['index'] = outcome(cpu._connect_gpio_out, 99, None, None)
+    out['disconnect'] = outcome(cpu._connect_gpio_out, 0, None, None)
+
+
+m = Machine.local(target, build)
+m.close()
+print(json.dumps(out))
+''')
+    assert out == {'connect': 'ok', 'type': 'TypeError',
+                   'index': 'IndexError', 'disconnect': 'ok'}
 
 
 def test_construction_error():

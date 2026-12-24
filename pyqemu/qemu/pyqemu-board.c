@@ -24,6 +24,7 @@
 #include "qemu/main-loop.h"
 #include "qom/object.h"
 #include "hw/core/boards.h"
+#include "hw/core/cpu.h"
 #include "hw/core/qdev.h"
 #include "migration/vmstate.h"
 #include "qemu/rcu.h"
@@ -69,6 +70,30 @@ struct PyqemuBoardState {
     GHashTable *regions;
 };
 
+/*
+ * D67: the hook has built the machine; its realized CPUs must be the
+ * count the machine was configured for (-smp cpus=N).  A low-level
+ * construction that never configured -smp (smp.cpus at default_cpus)
+ * and realized no CPU is the empty test machine and stays allowed.
+ */
+static void pyqemu_board_check_cpus(MachineState *ms, Error **errp)
+{
+    MachineClass *mc = MACHINE_GET_CLASS(ms);
+    CPUState *cpu;
+    unsigned count = 0;
+
+    CPU_FOREACH(cpu) {
+        count++;
+    }
+    if (count == ms->smp.cpus ||
+        (count == 0 && ms->smp.cpus == mc->default_cpus)) {
+        return;
+    }
+    error_setg(errp, "the construction hook realized %u CPUs; the machine "
+               "was configured for %u (-smp cpus=%u)", count,
+               ms->smp.cpus, ms->smp.cpus);
+}
+
 static void pyqemu_board_init(MachineState *ms)
 {
     PyqemuBoardState *s = PYQEMU_BOARD(ms);
@@ -89,6 +114,9 @@ static void pyqemu_board_init(MachineState *ms)
         s->hook_err = err;
     } else if (err) {
         /* success with an error set is a hook bug: keep the error */
+        s->hook_err = err;
+    } else {
+        pyqemu_board_check_cpus(ms, &err);
         s->hook_err = err;
     }
 }
@@ -161,6 +189,12 @@ bool pyqemu_board_take_error(MachineState *ms, Error **errp)
 void pyqemu_board_error(Error **errp, const char *msg)
 {
     error_setg(errp, "%s", msg);
+}
+
+unsigned pyqemu_board_smp_max_cpus(MachineState *ms)
+{
+    assert(bql_locked());
+    return ms->smp.max_cpus;
 }
 
 bool pyqemu_board_overlap_in(MemoryRegion *container, uint64_t base,
@@ -640,7 +674,8 @@ static void pyqemu_board_class_init(ObjectClass *oc, const void *data)
 
     mc->desc = "generic machine built by a Python construction hook";
     mc->init = pyqemu_board_init;
-    mc->max_cpus = 1;
+    /* D67: a generic limit, as virt's initial 512; default_cpus stays 1 */
+    mc->max_cpus = 512;
     mc->default_ram_size = 0;
     mc->default_ram_id = "ram";
     mc->no_serial = 1;

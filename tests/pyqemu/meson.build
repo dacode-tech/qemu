@@ -243,6 +243,21 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+# The multi-CPU pyqemu-board (D67): two Cortex-A7 CPUs, a15mpcore_priv
+# (num-cpu=2) and an A32 ELF; CPU1 writes MPIDR and acknowledges CPU0's
+# SGI, RAM is checked after shutdown, under MTTCG and under icount RR.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-smp-' + target, python,
+         args: [files('test_smp.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach
 # The RTC policy (U48, D5): pyqemu.rtc.RTCPolicy, its validation before
 # launch, and the guest PL031 of spawned and local pyqemu-board machines
 # under the emulated (non-zero epoch offset, reset, restart, shared

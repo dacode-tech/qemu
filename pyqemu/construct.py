@@ -83,8 +83,10 @@ and the dangling references a delete or a rename left are caught here:
   ``0 <= period_mul``, ``0 < period_div``, both 32-bit, no cycle.
 - devices: ``impl`` set (an unresolved node is `SchemaError`; resolve it
   through the alias table), ``qom`` with ``qom_type``, ``python`` with
-  ``python``, ``svd_stub`` with ``registers`` naming the node, one CPU
-  at most (the ``pyqemu-board`` limit); scalar ``props`` (none on a
+  ``python``, ``svd_stub`` with ``registers`` naming the node, at least
+  one and at most 512 enabled CPU nodes (the ``pyqemu-board`` limit;
+  D67: the CPU count is the number of enabled ``role="cpu"`` nodes);
+  scalar ``props`` (none on a
   ``python``, ``svd_stub`` or ``unimp`` node: their QOM properties are
   the lowering's), a ``bus_address`` that the device's bus can lower
   (below), a ``clock_out`` mapping names to names (``qemu:D42``: local
@@ -139,6 +141,9 @@ and the dangling references a delete or a rename left are caught here:
   their type, `SchemaError`.  They are set before the hook:
   `ConstructionPlan.machine_props` is the ``props=`` of
   `Machine.local`/``spawn``; `construct_from_ir` checks that they hold.
+  `ConstructionPlan.cpus` is the number of enabled ``role="cpu"``
+  nodes, passed as ``cpus=plan.cpus`` (D67); `Construction.build`
+  refuses a machine whose configured CPU count differs.
 
 Overrides keep the ``qemu:D42`` error split of `pyqemu.overrides`: a
 bad target, op or allowlist key, and a bad value of an OC8 device,
@@ -153,7 +158,8 @@ Lowering (`construct_from_ir`)
 In this order, inside ``build(m)``:
 
 1. the construction hooks' callables are imported;
-2. the CPU (``role="cpu"``): ``m.add_cpu(qom_type, **props)``;
+2. the CPUs (``role="cpu"`` nodes, in IR order): each
+   ``m.add_cpu(qom_type, **props)``;
 3. clocks: a source is ``m.clock(id, hz)``; a derived clock is a
    machine clock driven by its source with ``clock_set_mul_div`` on it,
    as ``stm32f405-soc``'s ``refclk``: QEMU applies the multiplier and
@@ -283,7 +289,7 @@ _UINT32 = (1 << 32) - 1
 _CLOCK_HZ_MAX = (1 << 32) - 1        # pyqemu/board.py _CLOCK_HZ_MAX
 _REGION_ALIGN = 4096                 # pyqemu/board.py _REGION_ALIGN
 _PRIO_MIN, _PRIO_MAX = -(1 << 31), (1 << 31) - 1
-_MAX_CPUS = 1                        # pyqemu/board.py _MAX_CPUS
+_SMP_MAX_CPUS = 512                  # pyqemu/board.py _SMP_MAX_CPUS
 _IMPLS = ('qom', 'python', 'svd_stub', 'unimp')
 _ROLES = ('device', 'cpu', 'soc')
 _SECTIONS = ('memory', 'buses', 'clocks', 'controllers', 'irq_links')
@@ -820,9 +826,15 @@ class _Validator:
 
     def check_devices(self) -> None:
         cpus = [d for d in self.enabled.values() if d.role == 'cpu']
-        if len(cpus) > _MAX_CPUS:
+        if not cpus:
+            raise SchemaError('devices: no enabled role="cpu" node; the CPU '
+                              'count is the number of enabled role=cpu '
+                              'nodes (at least one, at most '
+                              f'{_SMP_MAX_CPUS})', at='devices')
+        if len(cpus) > _SMP_MAX_CPUS:
             raise SchemaError(f'devices: {len(cpus)} CPUs; the pyqemu-board '
-                              f'machine supports {_MAX_CPUS}', at='devices')
+                              f'machine supports at most {_SMP_MAX_CPUS}',
+                              at='devices')
         for d in self.enabled.values():
             self._check_device(d)
 
@@ -1285,7 +1297,9 @@ class ConstructionPlan(FrozenValue):
     descriptors' ``REG-UNMODELLED``/``REG-HOOK-UNBOUND``), ``devices``
     the construction order of the enabled devices, ``clocks`` that of
     the clocks, ``memory`` that of the non-alias memory nodes and
-    ``aliases`` that of the aliases, ``overlapping`` the mappings that
+    ``aliases`` that of the aliases, ``cpus`` the number of enabled
+    ``role="cpu"`` devices (the ``cpus=`` option of
+    `Machine.local`/``spawn``, D67), ``overlapping`` the mappings that
     overlap another one (mapped with an explicit priority).
     """
 
@@ -1298,6 +1312,7 @@ class ConstructionPlan(FrozenValue):
     clocks: tuple[str, ...]
     memory: tuple[str, ...]
     aliases: tuple[str, ...]
+    cpus: int
     overlapping: frozenset = frozenset()
 
     @property
@@ -1509,7 +1524,7 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
     return ConstructionPlan(
         machine=final, report=result.report, hooks=bindings,
         descriptors=descs, diagnostics=tuple(diags), devices=order,
-        clocks=corder, memory=morder, aliases=aorder,
+        clocks=corder, memory=morder, aliases=aorder, cpus=len(cpus),
         overlapping=overlapping)
 
 
@@ -1672,6 +1687,10 @@ class Construction:
         _need(ir.target == m._target, SchemaError,
               f'the IR is for target {ir.target!r}, the machine is '
               f'{m._target!r}', 'target')
+        _need(self.plan.cpus == m._smp_cpus, SchemaError,
+              f'the IR has {self.plan.cpus} CPU(s) (enabled role=cpu '
+              f'nodes); the machine was configured for {m._smp_cpus} '
+              '(pass cpus=plan.cpus to Machine.local/spawn)', 'cpus')
         for k, v in ir.props.items():
             got = m.props[k]
             _need(got == v and type(got) is type(v), SchemaError,
@@ -1881,8 +1900,9 @@ class IRBuilder:
     A ``build`` callable for `pyqemu.board.Machine.local`: the plan is
     prepared (validated) when the builder is made, before QEMU; calling
     it inside the hook lowers it and keeps the `Construction` in
-    ``result``.  ``local_options()`` gives the ``props=`` the plan
-    needs.  One builder per machine: it holds that machine's result.
+    ``result``.  ``local_options()`` gives the ``cpus=`` and ``props=``
+    options the plan needs.  One builder per machine: it holds that
+    machine's result.
     """
 
     def __init__(self, machine: Any, aliases: Any = None, *,
@@ -1893,8 +1913,11 @@ class IRBuilder:
         self.result: Construction | None = None
 
     def local_options(self) -> dict:
+        opts = {'cpus': self.plan.cpus}
         props = self.plan.machine_props
-        return {'props': props} if props else {}
+        if props:
+            opts['props'] = props
+        return opts
 
     def __call__(self, m: Any) -> None:
         if self.result is not None:
