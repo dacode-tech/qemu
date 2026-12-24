@@ -1050,9 +1050,9 @@ silent defaults:
 | overlapping memory/MMIO mapping or register byte range at equal priority | `AddressOverlapError` / `RegisterConflictError` |
 | unknown `compatible`, unresolved alias, ambiguous alias match | `AliasLookupError` |
 | bad `Override` target/op, merge conflict, duplicate add, invalid delete, anonymous-link or empty-id misuse | `OverrideError` |
-| DTS/SVD/alias base, size, IRQ or name mismatch | `ImportMismatchError` |
+| DTS/SVD/alias base, size, IRQ or name mismatch | `ImportMismatchError` (`svd.cross_check`, and alias `IRQMapper.controller` vs decoded DTS); malformed/unsupported alias mapper expressions or missing DTS property for a mapper are `DtsCompileError` |
 | malformed/unsupported SVD structure or semantic feature | `SvdSchemaError` / `UnsupportedSvdFeature` |
-| malformed DTS input, `cpp`/`dtc` failure or invalid FDT | `DtsCompileError` |
+| malformed DTS input, `cpp`/`dtc` failure, invalid/too-deep FDT, malformed/unsupported alias mapper expression or missing `dts:` property | `DtsCompileError` |
 | unresolved `derived_from`, cycle, missing `dim_increment` | `NormalizeError` |
 | missing or mismatched input hash/licence metadata | `ProvenanceError` |
 | runtime hook on an `unimp`/unsupported target or mode | `UnsupportedHookError` (a Python `irq_out` is valid since `qemu:D45`) |
@@ -1212,7 +1212,7 @@ a mismatch is never resolved by silently picking one source:
 | SVD `<baseAddress>` vs DTS `reg` base | `ImportMismatchError`; an explicit L3 override/source choice is required |
 | SVD `addressBlock` size vs DTS `reg` size | error if a register lies outside the DTS window, warning for a smaller SVD block; both recorded |
 | SVD `<interrupt>` number/name vs DTS `interrupts` decoded through the alias table | error on number/controller mismatch; warning on name-only drift; needs alias mapper (R1) |
-| alias table expected base/size/MMIO index vs DTS/SVD | error; alias wins only with an explicit override |
+| alias table expected base/size/MMIO index vs DTS/SVD | error; base/size via `svd.cross_check` and alias `IRQMapper.controller` vs decoded DTS at import are `ImportMismatchError`; malformed/unsupported mapper expressions and missing DTS properties are `DtsCompileError`; alias wins only with an explicit override |
 | SVD peripheral with no DTS node | no silent device creation: diagnostic; OC9 decides whether an explicit `svd_only`/`--from-svd` import creates an `svd_stub` |
 | DTS node with no SVD | normal; the QOM model/alias handles it, or fallback `unimp` |
 | two SVD peripherals at the same base/overlapping blocks | `SvdSchemaError` / `ImportMismatchError` |
@@ -1284,6 +1284,39 @@ consumes only `MachineIR` (D18).
 - Users may keep the source DTS/includes and the compiled DTB cache in
   the current project (for check-in) or in the per-user state cache
   (e.g. `~/.local/state/qemu/...`), never in the QEMU tree (D22/OC10).
+
+**Implementation status (qemu:U352, E5 W2(b); D63 Option A, D73):** the
+compile/hash/cache stage is `pyqemu/catalogue.py` (`InputCache.compile_dtb
+-> DtbArtifact`), and the FDT reader plus partial importer is
+`pyqemu/dts.py` (`read_fdt`, `import_dtb(DtbArtifact, aliases) ->
+DtsImport`).  The compiled DTB is kept as a first-class cached output
+(`DtsImport.dtb`) and reused for direct boot; the importer consumes
+`DtbArtifact.data`/`provenance()` without re-reading DTS.  The FDT
+reader validates bounds, tokens, strings, phandles (0/0xffffffff
+rejected), duplicate siblings and nesting depth (cap 64,
+`MAX_FDT_DEPTH`); malformed/too-deep input raises `DtsCompileError`.
+Its output is partial `MachineIR`: cpus, memory, reserved-memory and
+`/memreserve/` (4096-aligned; unaligned reserved entries skipped with a
+warning), reg/ranges translation (zero-cell ranges rejected;
+address-only bus child reg ignored with `DTS-REG-ADDRESS-ONLY`),
+GICv2-family 3-cell SPI/PPI decoding, alias mappers (`IRQMapper` also
+declares `IRQOutput`; disabled controllers/clock providers skipped),
+clocks, `status`/`secure-status` filtering and `/chosen` -> `BootSpec`
+only when the caller passes `boot_kernel` (otherwise `machine.boot`
+stays None with `DTS-BOOT-KERNEL-MISSING`).  Error policy: only an
+alias `IRQMapper.controller` disagreement is `ImportMismatchError`;
+malformed/unsupported mapper expressions and missing properties are
+`DtsCompileError`; base/size cross-check stays in `svd.cross_check`
+(3.2).  Alias `dts:` property expressions: bare `dts:<prop>` decodes an
+empty property as `True` (bool), a single NUL-terminated printable-ASCII
+string as `str` before the 4-byte cell (so `"smc"` is a str and
+24000000 is a `u32`), else a 4-byte `u32`; explicit `dts:u32:<prop>`,
+`dts:str:<prop>` and `dts:bool:<prop>` prefixes disambiguate.  Register maps/blocks, impl without an alias, buses,
+views/secure-world placement, non-GIC controllers and actual boot
+lowering remain SVD/alias/L3/W5 work.  `tests/pyqemu/test_dts.py`
+(meson `pyqemu-dts`, 34 tests: 33 pass plus the system-dtc case skipped
+when dtc/cpp are absent) uses a synthetic stdlib DTB writer (meson
+`find_program('dtc', required: false)`; no gated subproject added).
 
 ## 4. Override precedence and fallback behaviour
 
@@ -3081,9 +3114,16 @@ and `qemu:U285` validation pass, following signed `qemu:D42` and
   of a device's MMIO region 0 is checked against the target's resolved
   region size (the mapping's size, else the descriptor/peripheral
   region size; unknown at `prepare` time is `SchemaError`).
-- **Residuals**: no DTS importer yet; alias table mappers
-  (`mmio`/`irq`/`clocks`) are not applied and raise a single
-  `ALIAS-MAPPER-UNUSED` warning per device; the construct hook protocol
+- **Residuals**: the DTS importer in `pyqemu/dts.py` landed as `qemu:U352`
+  (E5 W2(b); D63 Option A, D73): `read_fdt` and `import_dtb` consume a
+  cached `DtbArtifact` into partial `MachineIR` and apply alias
+  mappers at import time; `resolve_aliases` in `pyqemu/construct.py`
+  still does not apply mappers for hand-written IR and raises a single
+  `ALIAS-MAPPER-UNUSED` warning per such device; the imported IR
+  remains partial (no qom_type/impl without alias, register maps, buses
+  or views; GICv2 3-cell SPI/PPI only; address-only child reg ignored
+  with a warning; `/chosen` -> `DirectBoot` only when `boot_kernel` is
+  supplied, not lowering); the construct hook protocol
   is documented (section 2.5) rather than being an open choice; ELF
   validation is fail-closed for targets absent from `_ELF_TARGETS`;
   raw firmware written by `write_rom` is not restored on reset; a raw
@@ -3416,6 +3456,61 @@ Residuals:
 - Only arm-softmmu was built; the x86_64 tree (no `CONFIG_REGISTER`)
   was not.
 
+### U352 E5 W2(b) DTS importer and cached DTB reuse (2026-12-24)
+
+Implements D63 Option A and D73: `pyqemu/dts.py` (stdlib FDT reader
+`read_fdt` plus `import_dtb(DtbArtifact, aliases) -> DtsImport`) and
+`tests/pyqemu/test_dts.py` (new `pyqemu-dts` test).  The importer reads
+the cached `DtbArtifact` bytes and carries its base-DTS provenance into
+IR `sources`/element provenance; it never compiles or re-reads DTS.
+Partial `MachineIR` coverage: cpus, memory, reserved-memory and
+`/memreserve/` overlays (4096-alignment checked; unaligned reserved
+entries skipped with `DTS-RESERVED-UNALIGNED`), `reg` translation
+through ancestor `ranges` and `#address-cells`/`#size-cells` (zero-cell
+ranges rejected; address-only I2C/SPI/MDIO child `reg` ignored with
+`DTS-REG-ADDRESS-ONLY`), GICv2-family 3-cell SPI/PPI decoding
+(`DtsImport.interrupts`; alias `IRQMapper` -> `IRQLink` plus matching
+`IRQOutput`; disabled interrupt controllers skipped with
+`DTS-IRQ-CONTROLLER-DISABLED`), fixed clocks and clock phandles
+(`ClockNode`/`ClockRef`, alias `ClockMapper`; disabled providers skipped
+with `DTS-CLOCK-DISABLED`, never a live clock or dangling ref),
+`status`/`secure-status` filtering (disabled skipped, secure-only with
+`DTS-SECURE-ONLY`), alias `MMIOMapper` application and `/chosen` ->
+`BootSpec`/`DirectBoot` only when `boot_kernel` is supplied (else
+`DTS-BOOT-KERNEL-MISSING` and `machine.boot` is None; enabled `/psci`
+`smc`/`hvc`/`disabled` copied, unknown method warns
+`DTS-PSCI-METHOD`).  The FDT reader has an explicit 64-level depth cap
+(`MAX_FDT_DEPTH`, checked by `read_fdt` and `_visit`), rejects
+duplicate sibling nodes and phandle 0/0xffffffff, and raises
+`DtsCompileError` instead of RecursionError/ZeroDivisionError.  Error class policy: only alias `IRQMapper.controller`
+disagreement is `ImportMismatchError`; malformed/unsupported mapper
+expressions and missing properties are `DtsCompileError`; base/size
+disagreement is `svd.cross_check`'s `ImportMismatchError` (3.2).
+`DecodedInterrupt.number` stays in the binding/SVD SPACE (SPI index,
+STM32MP1 USART1 = 37) while `irq_id` is the architectural GIC id.
+`DtsImport` also exposes `node_map`, `regs`, `interrupts` and typed
+diagnostics.  The FDT reader accepts dtc/libfdt suffix-shared property
+name offsets; only duplicate sibling nodes are rejected.  Effective
+(ancestor-inclusive) status gates clock and interrupt references, and
+CPU `clocks` emits `DTS-CPU-CLOCK` without touching `clock_in`.
+Tests (34: 33 pass, 1 skipped without system dtc/cpp, D73) use a
+synthetic stdlib DTB writer, stub `cpp`/`dtc` for cached `compile_dtb`
+reuse, `validate_machine` regression, disabled-provider(cell validation)/ancestor, non-/cpus CPU, CPU
+clocks, GICv3/generic-GIC rejection, bus-child/depth(exact cap)/duplicate/
+zero-cell/alignment/phandle/suffix-nameoff regressions, bare numeric and
+string alias props and SVD cross-check wiring against
+`pyqemu/svd.py:cross_check`; the system-dtc compile case uses meson
+`find_program('dtc', required: false)` and skips when absent.  Verified
+by the worktree's build tree (`./run meson test pyqemu-dts
+pyqemu-catalogue pyqemu-ir`, 3/3 OK), direct `test_dts.py` (34 tests, 1
+skipped), and `git diff --cached --check` clean; checkpatch skipped
+(Python/doc-only).  Residuals for
+store findings: `pyqemu/construct.py`/`pyqemu/catalogue.py` docstrings
+still say no DTS importer / U24, production SVD cross-check expectation
+wiring and importer-to-construct lowering are later waves, and
+`_alias_table` is duplicated from `construct.py` (not imported to keep
+the importer independent).
+
 ### U349 E5 W2(a) STM32MP1 IR views, links, CPU source, boot and shared memory (2026-12-24)
 
 Implements the IR-schema and pure-Python parts of D65, D66, D68, D69 and
@@ -3579,9 +3674,13 @@ schema-only sections.
   (including the `cpp` + `dtc -@` pre-compile step with user flags):
   resolved in section 5 and tracked as store debt. The OC2 sink is
   delivered by `qemu:U259` and the SVD side of OC4 by U22; `qemu:U24`
-  lands the construction lowering. Residual: no DTS importer or DTS
-  preprocessing step yet; alias table mappers (`mmio`/`irq`/`clocks`)
-  are not applied and emit `ALIAS-MAPPER-UNUSED`.
+  lands the construction lowering. The DTS preprocessing/DTB cache
+  (`pyqemu/catalogue.py:compile_dtb`, U260) and the DTS importer
+  (`pyqemu/dts.py`, U352; D63 Option A, D73) landed; the importer
+  applies alias mappers (`mmio`/`irq`/`clocks`) to imported nodes.
+  Remaining: `resolve_aliases` still emits `ALIAS-MAPPER-UNUSED` for a
+  hand-written IR device whose mappers were not applied by an importer,
+  and the imported IR stays partial (see section 7, U352 note).
 - **Catalog hashes/licences and `U105` cross-check** remain U22 work
   (D22; D24 amendment `.agents/decisions.md:393-417`).
 - **U23 deferred C path and signed choices**: the C `svd_stub`

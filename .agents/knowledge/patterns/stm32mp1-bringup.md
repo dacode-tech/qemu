@@ -351,25 +351,92 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
 
 ## 5. DTS importer and cached prebuilt DTB (D63)
 
-### 5.1 What exists today (R)
+### 5.1 What exists today (R; updated 2026-12-24, E5 W2(b))
 
 - `cpp` + `dtc -@` + hash cache keyed by inputs, flags and tool
   identity: `pyqemu/catalogue.py:89-107`, `:918-1000`
   (`DtbArtifact` at `:558`).
 - Stub-tested: `tests/pyqemu/test_catalogue.py:9-12`, `:547-586`.
 - `AliasEntry` and mappers: `pyqemu/ir.py:755-808`.
-- `resolve_aliases` does not apply mappers yet; it warns
-  `ALIAS-MAPPER-UNUSED` (`pyqemu/construct.py:358-415`).
+- **Landed (U352, D63 Option A and D73; review fixes applied):
+  `pyqemu/dts.py`.** Stdlib FDT reader `read_fdt(data) -> FdtTree`
+  (v16/v17 header, big-endian structure/strings/memreserve blocks,
+  bounds, token, string, phandle (0/0xffffffff rejected),
+  duplicate-sibling and nesting-depth (cap 64, `MAX_FDT_DEPTH`)
+  validation; malformed/truncated/too-deep input raises
+  `DtsCompileError`; exposes paths, raw properties and typed helpers,
+  phandles, `/memreserve/` entries and `/__symbols__` labels).  Importer
+  `import_dtb(DtbArtifact, aliases, ...) -> DtsImport(machine (partial
+  MachineIR), dtb, node_map, diagnostics, regs, interrupts)` consumes
+  the cached `DtbArtifact` bytes/provenance without re-reading the DTS
+  and keeps the compiled DTB first-class for direct boot.
+- What the importer builds: `/cpus` (`role="cpu"`), root `memory` and
+  `reserved-memory` children plus `/memreserve/` (higher-priority RAM
+  overlays; unaligned reserved/memreserve entries are skipped with
+  `DTS-RESERVED-UNALIGNED`), `reg` translation through
+  `#address-cells`/`#size-cells` and ancestor `ranges` (zero-cell ranges
+  rejected; address-only bus child `reg` such as I2C/SPI/MDIO is
+  ignored with `DTS-REG-ADDRESS-ONLY`), device nodes (compatible, alias
+  `impl`/props/hooks), alias `MMIOMapper`/`IRQMapper`/`ClockMapper`
+  application (`IRQMapper` also declares the matching `IRQOutput`),
+  GICv2-family 3-cell SPI/PPI decoding (decoded in
+  `DtsImport.interrupts`; SPI target line = SPI index, PPI partial line
+  `1024 + number` with CPU mask; disabled or disabled-ancestor interrupt
+  controllers skipped with `DTS-IRQ-CONTROLLER-DISABLED`; GICv3/generic
+  `arm,gic` rejected), fixed-clock `ClockNode`s and device clock
+  phandles (`clock-output-names`, `clocks`/`clock-names`; a disabled or
+  disabled-ancestor provider still has `#clock-cells` validated and its
+  argument cells consumed, then is skipped with `DTS-CLOCK-DISABLED`;
+  CPU `clocks` ignored with `DTS-CPU-CLOCK`),
+  `status`/`secure-status` filtering (disabled skipped, secure-only kept
+  with `DTS-SECURE-ONLY` because no secure view yet), and `/chosen` into
+  `BootSpec(mode="direct")`/`DirectBoot` only when `boot_kernel` is
+  passed (`bootargs` -> `cmdline`, `SourceRef` of the base DTS id;
+  otherwise `DTS-BOOT-KERNEL-MISSING` and `machine.boot` stays None;
+  `/psci` method `smc`/`hvc`/`disabled` copied when enabled, unknown
+  method warns `DTS-PSCI-METHOD`).
+- Tests: new `pyqemu-dts` (`tests/pyqemu/test_dts.py`, 34 tests: 33 pass
+  plus the system-dtc compile case skipped when `dtc`/`cpp` are absent)
+  with a stdlib synthetic DTB writer, depth (including exact cap)/
+  duplicate/zero-cell/phandle/suffix-shared-nameoff regressions,
+  disabled provider/ancestor and bus-child cases, CPU-clocks case,
+  4096-alignment cases, `validate_machine` regression, bare numeric/
+  string alias props and mapper cases, GICv3/generic rejection, SVD
+  cross-check cases against `pyqemu/svd.py:cross_check`, stub-tool
+  cached `compile_dtb` reuse, and a system-`dtc` case (meson
+  `find_program('dtc', required: false)`, D73; no subproject option
+  added).
+- `pyqemu/construct.py:resolve_aliases` is unchanged: the importer
+  applies alias mappers at import time; construction still warns
+  `ALIAS-MAPPER-UNUSED` for a hand-written IR device that has mappers
+  left to apply (`pyqemu/construct.py:358-415`).
 
-### 5.2 What is missing
+### 5.2 What remains partial / missing (E5 W2(b) residuals)
 
-- FDT reader.
-- Mapper application: `reg` plus the `ranges`/`#cells` translation.
-- Interrupt-specifier decoding per controller (GIC 3-cell, SPI/PPI).
-- Clock phandles.
-- `cpus`, `memory` and `reserved-memory` nodes.
-- `status` vs `secure-status` (`hw/arm/virt.c:1553-1557`).
-- `chosen` goes to the boot schema.
+- The importer output is deliberately partial: `impl` without a
+  matching alias, `qom_type`, register maps/blocks, buses (I2C/SPI
+  `bus_address`; address-only child `reg` is ignored with
+  `DTS-REG-ADDRESS-ONLY`), DMA references, views/secure-world assignment
+  and secure-only device placement still come from SVD, aliases or L3
+  overrides.  Secure-only nodes are kept enabled with a warning (no
+  secure view mapping yet); `no-map` reserved regions and initrd
+  address properties have no IR representation and warn.
+- Interrupt decoding is limited to GICv2-family 3-cell controllers
+  (SPI/PPI; SGI, GICv3/GICv2M, other controllers and
+  interrupts-extended raise `DtsCompileError`).  PPI uses the
+  GICv2-specific documented partial-IR line encoding with CPU mask
+  preserved; lowering to QEMU per-CPU GPIO lines is W5.
+  `DecodedInterrupt.number` is the binding/SVD space (SPI index, e.g.
+  STM32MP1 USART1 = 37) while `irq_id` is the architectural GIC id.
+- `chosen` maps to `DirectBoot` only when `boot_kernel` is provided;
+  otherwise `machine.boot` stays None and `DTS-BOOT-KERNEL-MISSING`
+  warns for L3/overrides (W5).  The kernel/initrd host paths are not in
+  DT.
+- `pyqemu/construct.py`'s stale docstring still says no DTS importer
+  exists and `resolve_aliases` still does not apply mappers for
+  hand-written IR (out of this task's file set; report a finding).
+  `secure-status` per-view split and `/aliases` node use await the
+  views/links work.
 
 ### 5.3 dtc provisioning
 

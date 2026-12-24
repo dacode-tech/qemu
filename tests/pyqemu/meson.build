@@ -520,6 +520,23 @@ test('pyqemu-svd', python,
      suite: 'pyqemu',
      timeout: 60)
 
+# The DTS/DTB importer (E5 W2(b); D19, D63, D73): pyqemu.dts's stdlib
+# FDT reader and the partial MachineIR importer, with a synthetic DTB
+# writer, alias mapper and SVD cross-check cases.  Pure Python, no
+# extension, no emulator and no network; the system dtc is looked up
+# with find_program(..., required: false) and the dtc-dependent compile
+# case skips when it (or cpp) is absent (D73).
+pyqemu_dtc = find_program('dtc', required: false)
+pyqemu_dts_env = environment()
+if pyqemu_dtc.found()
+  pyqemu_dts_env.set('PYQEMU_DTC', pyqemu_dtc.full_path())
+endif
+test('pyqemu-dts', python,
+     args: [files('test_dts.py')],
+     env: pyqemu_dts_env,
+     suite: 'pyqemu',
+     timeout: 60)
+
 # The pure-Python half of the IR construction test (U24): alias
 # resolution, overrides, the validation pass and the plan, without the
 # extension; the machine scenarios are skipped there (no --pkgdir) and
