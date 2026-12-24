@@ -23,3 +23,19 @@ provenance = "cmsis-svd-data repository, commit c65f8551e57c770344d229dcaa0bf838
 reviewed_by = "user"
 reviewed_date = "2026-12-19"
 notes = "Fetched per user into a cache outside the QEMU tree; never committed."
+
+[[inputs]]
+id = "stm32mp157-svd"
+kind = "svd"
+url = "https://www.st.com/resource/en/svd/stm32mp1-svd.zip"
+revision = "ST stm32mp1-svd.zip (STM32MP1_svd_v1.1), STM32MP157x.svd v1.7"
+sha256 = "141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f"
+size = 5123859
+path = "STM32MP157x.svd"
+licence = "Apache-2.0 (the SPDX licence identifier in the file header comment)"
+licence_source = "STM32MP157x.svd header comment; https://www.apache.org/licenses/LICENSE-2.0"
+copyright = "Copyright (c) 2024 STMicroelectronics"
+provenance = "Official ST STM32MP1 SVD archive https://www.st.com/resource/en/svd/stm32mp1-svd.zip (zip sha256 f758a3f2f8c734812850086e0894035efdea39a9ff2266a6c8996d16970a6897, 1257897 bytes), member STM32MP1_svd/STM32MP1_svd_v1.1/STM32MP157x.svd (ST SVD version 1.7); this entry pins the extracted member (D76)"
+reviewed_by = "user"
+reviewed_date = "2026-12-24"
+notes = "Downloaded manually by the user (the ST URL is not fetchable from the build environment).  The url is the archive, while sha256/size pin the extracted member: pyqemu.catalogue does not extract archive members, so an automatic fetch of this url fails the hash check.  Seed the cache with the extracted file (<cache>/inputs/sha256/<sha256>/STM32MP157x.svd) or pass it as a local input outside the QEMU tree; never committed (D22, D76)."

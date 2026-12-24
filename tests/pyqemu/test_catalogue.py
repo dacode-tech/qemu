@@ -40,6 +40,10 @@ from pyqemu import catalogue as cat  # noqa: E402
 from pyqemu.ir import DtsCompileError, ProvenanceError  # noqa: E402
 
 STM32_SHA = '261c70ebbeb17bc982abc7d3c8e257b78e5a89457ddf2d9655bf2f2502f95134'
+STM32MP157_SHA = \
+    '141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f'
+STM32MP1_ZIP_SHA = \
+    'f758a3f2f8c734812850086e0894035efdea39a9ff2266a6c8996d16970a6897'
 
 RECORD = {
     'revision': 'v1', 'licence': 'Apache-2.0',
@@ -199,11 +203,53 @@ class CatalogueTest(Fixture):
                          Path(SRCDIR, 'pyqemu', 'machines',
                               'catalogue.toml'))
 
+    def test_committed_stm32mp157_svd(self):
+        # D76 (U368): the official ST archive is the source; the entry
+        # pins the extracted STM32MP157x.svd v1.7 member, and records
+        # the archive's own hash, size and member path
+        e = cat.load_catalogue().get('stm32mp157-svd')
+        self.assertEqual(e.kind, 'svd')
+        self.assertEqual(e.sha256, STM32MP157_SHA)
+        self.assertEqual(e.size, 5123859)
+        self.assertEqual(e.path, 'STM32MP157x.svd')
+        self.assertEqual(e.url,
+                         'https://www.st.com/resource/en/svd/stm32mp1-svd.zip')
+        self.assertIn('Apache-2.0', e.licence)
+        self.assertIn('2024 STMicroelectronics', e.copyright)
+        for text in (STM32MP1_ZIP_SHA, '1257897 bytes',
+                     'STM32MP1_svd/STM32MP1_svd_v1.1/STM32MP157x.svd'):
+            self.assertIn(text, e.provenance)
+        self.assertEqual((e.reviewed_by, e.reviewed_date),
+                         ('user', '2026-12-24'))
+        self.assertIn('does not extract archive members', e.notes)
+        # the pinned member resolves from a seeded cache without a fetch
+        data = b'not the SVD'
+        ic = cat.InputCache.project(self.tmp / 'mp1', allow_fetch=False)
+        with self.assertRaises(ProvenanceError) as cm:
+            ic.resolve('stm32mp157-svd')
+        self.assertIn('fetching is disabled', str(cm.exception))
+        slot = ic.input_path(e)
+        self.assertEqual(slot, self.tmp / 'mp1' / 'inputs' / 'sha256' /
+                         STM32MP157_SHA / 'STM32MP157x.svd')
+        slot.parent.mkdir(parents=True)
+        slot.write_bytes(data)
+        with self.assertRaises(ProvenanceError) as cm:
+            ic.resolve('stm32mp157-svd')
+        self.assertIn('the catalogue pins 5123859', str(cm.exception))
+
     def test_no_svd_vendored(self):
+        # metadata and Python machine files only: no input bytes (D22)
         mdir = Path(SRCDIR, 'pyqemu', 'machines')
-        self.assertEqual(sorted(p.name for p in mdir.iterdir()
-                                if p.name != '__pycache__'),
-                         ['catalogue.toml'])
+        names = sorted(p.name for p in mdir.iterdir()
+                       if p.name != '__pycache__')
+        self.assertIn('catalogue.toml', names)
+        self.assertEqual([n for n in names if n != 'catalogue.toml' and
+                          not n.endswith('.py')], [])
+        pins = {e.sha256 for e in cat.load_catalogue()}
+        for p in mdir.iterdir():
+            if p.is_file():
+                self.assertNotIn(hashlib.sha256(p.read_bytes()).hexdigest(),
+                                 pins, p)
 
     def test_valid(self):
         self.add('a-svd', 'svd', b'<device/>')
