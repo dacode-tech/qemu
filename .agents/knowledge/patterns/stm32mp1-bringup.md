@@ -2,8 +2,8 @@
 
 Store: qemu:U342/U344 · Epic: E11 · Decisions: D18-D22, D1, D4, D20,
 D27, D44, D59-D64, D65-D76 · Status: design analysis from heavy-explorer
-report, user-reviewed 2026-12-24; DX1-DX12 signed as qemu:D65-D76; no
-code.
+report, user-reviewed 2026-12-24; DX1-DX12 signed as qemu:D65-D76; W4/W5
+review outcomes (2026-12-24) in section 9; no code.
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -28,7 +28,8 @@ boot schema and firmware flow, the DTS importer with cached prebuilt
 DTB (D63), the STM32MP1 peripheral inventory (D62), and the waves in
 section 8. The layering rule in section 0 governs which change goes in
 which layer; the DX1-DX12 resolutions in section 9 are signed
-(qemu:D65-D76).
+(qemu:D65-D76), and the W4/W5 review outcomes (2026-12-24, user) are in
+section 9.
 
 ## 0. Layering rule (user direction)
 
@@ -234,6 +235,11 @@ for a `cpus`/IR mismatch.
 - Which peripherals are secure, and the ETZPC DECPROT/TZC-400
   programming, are set at runtime by TF-A (**U**). Static views alone
   cannot express this.
+- Static secure map (G11, 2026-12-24, approved): secure-only at reset
+  for ROM/SYSRAM/BKPSRAM/TAMP/BSEC etc., derived from DTS
+  `secure-status` plus ETZPC reset defaults, recorded in alias/L3
+  overrides or DTS `secure-status`; runtime ETZPC/TZC programming still
+  lives in the gate devices.
 - The per-access gate must be C (tz-ppc-like); the config registers
   may be Python. A Python peripheral cannot forward an access because
   callbacks cannot call QEMU (`pyqemu/board.py:1533-1547`). A
@@ -424,16 +430,33 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
 ### 4.4 (c) STM32MP1 full boot flow
 
 - Skip the boot ROM: load the TF-A BL2 STM32 image (header parsed by
-  the machine file, **U**) into SYSRAM and set CPU0's PC. CPU1 runs a
-  ROM stub at 0 that polls the TAMP backup registers (**U**).
-- BL2 loads the FIP (OP-TEE or SP_min, then U-Boot) from SDMMC
-  (**U**), so an SD model and image are needed.
+  the machine file, **U**) into SYSRAM and patch CPU0's entry. The CPU0
+  entry patch and BootAPIContext write are part of the machine
+  file/ROM stub handoff below.
+- Rewritten ROM stub (G2, 2026-12-24): a small A32 ROM stub sits at
+  address 0; its source is kept in the tree and a build rule emits the
+  machine-file blob. The machine file parses the STM32 v1 image
+  header and writes BootAPIContext at `0x2FFC0000` (cold
+  `boot_action`, `auth_status=0x7CFDD351`), passing its address in r0.
+  CPU1 runs the stub: GICC init, WFI, GICC_IAR/EOIR, then the TAMP
+  magic branch to BKP5 (not IFSR); SGI 8 is delivered. This keeps D74
+  2(a') and is needed so secondary cores boot through TF-A to Linux
+  entry.
+- Boot chain milestone (G13): bring up step by step from FSBL/TF-A
+  (BL2) into OP-TEE (BL32), U-Boot and Linux. BL2 loads the FIP
+  (OP-TEE or SP_min, then U-Boot) from SDMMC (**U**), so an SD/eMMC
+  model and image are needed. Do not use a direct-boot Linux smoke run
+  as the first milestone: TF-A/OP-TEE services are absent and newer
+  kernels hang.
+- Target board is MP157C-DK2; BL32 is OP-TEE; prebuilt ST images are
+  used (the exact OpenSTLinux/TF-A release and source are still to be
+  selected/pinned when the W5 image is chosen) (G1).
 - TF-A auth (`TRUSTED_BOARD_BOOT`) can be disabled at build time
   (**U**). The ROM header signature check is skipped because the ROM
   is not emulated.
 - DDR init and RCC polling need stubs that report ready.
 - Direct kernel/initrd/dtb boot remains an optional machine-definition
-  mode (D61).
+  mode (D61, D69), not the W5 gate.
 
 ## 5. DTS importer and cached prebuilt DTB (D63)
 
@@ -570,6 +593,12 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   controller id remains W4/W5 work.
   The `_alias_table` duplication is closed (U355, 5.1): both import and
   `resolve_aliases` call `pyqemu.ir._alias_table`.
+- SVD source (D76, 2026-12-24): the official ST zip with its hash is
+  now the chosen source; the user downloaded it, and the zip/internal
+  SVD hashes are recorded in section 6.3 (G10).
+- W4/W5 tasks are tracked in the todo-mcp store; they will be opened
+  after this documentation commit. The review outcomes are in
+  section 9.
 
 ### 5.3 dtc provisioning
 
@@ -611,32 +640,69 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
 
 ### 6.2 Missing, with recommended implementation
 
-- RCC, PWR, BSEC, TAMP, STGEN, IWDG, DDRCTRL/PHY: `svd_stub` with
-  hooks (regblock); RCC moves to C once clocks must drive devices.
-- ETZPC and TZC-400: C gate plus config.
-- SDMMC2-variant, ETH DWMAC4, I2C v2, SPI v2, DMA/MDMA: C qdev (hot
-  path).
-- IPCC, RNG, RTC: Python.
-- HSEM: one owner plus a synchronous path.
+- RCC, PWR, TAMP, STGEN, SYSCFG, DBGMCU, RSTSCLRR, DDRCTRL/PHY:
+  `svd_stub` with hooks (regblock) and the D74 ready values
+  (`DDRCTRL` STAT=1, DBGCAM=`0x36000000`, SWSTAT=1, `DDRPHYC`
+  PGSR.IDONE=1; RCC ON->RDY / SET-CLR / RDY bit 31; PWR OR; TZC gate
+  keeper). Unlisted peripherals return SVD reset values (Renode
+  ApplySVD-style) — the interpretation of the user's "yes" on G7,
+  flagged as an assumption to confirm if wording is needed. RCC moves
+  to C once clocks must drive devices.
+- ETZPC and TZC-400: C gate plus config, near-real-world with actual
+  faults and denies (G6): TZC-400 DDR region filters with violation
+  IRQ plus bus error (DECERR/SLVERR); ETZPC per-peripheral `DECPROT`
+  driving `pyqemu-attrs-gate` deny lines, with the U361 reset re-drive
+  (controller re-drives deny after reset); spec from RM0436/TF-A.
+- SDMMC2 C qdev: FIFO, IDMA single-buffer and IDMA LLI as needed by
+  Linux `mmci-stm32`, with correct `STA`/`ICR`/`MASK` semantics (G4).
+  ETH DWMAC4, I2C v2, SPI v2, DMA/MDMA: C qdev (hot path). C devices
+  go in upstreamable `hw/`, not fork-local `pyqemu/qemu/` (G5).
+- eMMC (D74): hardware partitions (boot1, boot2, user, RPMB, GPP
+  where present), each backed by `file(+offset)`; out-of-file/erased
+  reads return 0xFF (erased-flash fill); writes create sparse holes on
+  Linux and must not extend the file to 4 GiB; a partition with no
+  backing file uses a temporary/volatile in-memory backing and warns
+  the user that the hardware partition is volatile; RPMB/GPP may be
+  separate files or volatile (G3).
+- Python ports in W4: BSEC, HSEM (one owner plus a synchronous path),
+  RNG, RTC, IPCC, TAMP (G9). The M4 second instance runs after A7
+  boot, not in the W4/W5 first boot.
 - EXTI: per-core outputs over link `irq` ports.
-- STPMIC1 on I2C: C. Python cannot be an I2C slave.
+- STPMIC1 on I2C4: very minimal behaviour driver like the reference
+  Python stub (`VERSION=0x21`, `MAIN_CONTROL`, `BUCK2`, `LDO3`, reg
+  `0x33`, last-addressed-register read); C I2C slave because Python
+  cannot be an I2C slave (G8).
+- Static secure map (G11, approved): secure-only at reset for
+  ROM/SYSRAM/BKPSRAM/TAMP/BSEC etc., derived from DTS `secure-status`
+  and ETZPC reset defaults, recorded in alias/L3 overrides or DTS
+  `secure-status`.
 
 ### 6.3 SVD provenance (D76)
 
-ST STM32MP157 SVD v1.7 with `SPDX-License-Identifier: Apache-2.0` is
-pinned by metadata (D76, `qemu:D76`) from the third-party mirror
-`fullyautomated/st-svd` at commit
-`68cdcb4b913ad356422034f1965d9d287395f12a`, sha256
-`141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f`,
-because the ST zip cannot be downloaded directly from this environment.
-The SVD is not vendored; a local test copy is gitignored and recorded in
-`pyqemu/machines/catalogue.toml` (D22). The antmicro overlay file
-(`STM32MP157x.svd.gz`, see
-`renode/tools/dts2repl/dts2repl/overlay/st,stm32mp157.repl:1-9`; path
-not verified in this checkout) is ST v1.6 without a licence header,
-sha256
-`b92adf02c84a767a27ac1f7bbfe571ea970a291a289050095fe4a01bff18fdbb`,
-and is rejected in favour of v1.7. D62 covers the user's own models.
+- The official ST STM32MP157 SVD zip is the chosen source for now;
+  URL `https://www.st.com/resource/en/svd/stm32mp1-svd.zip` (G10,
+  2026-12-24; D76 note). The user downloaded it manually: zip sha256
+  `f758a3f2f8c734812850086e0894035efdea39a9ff2266a6c8996d16970a6897`,
+  size 1257897 bytes; inside,
+  `STM32MP1_svd/STM32MP1_svd_v1.1/STM32MP157x.svd` is ST v1.7 with
+  `SPDX-License-Identifier: Apache-2.0`, sha256
+  `141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f`,
+  size 5123859 bytes. Local gitignored copies:
+  `.cache/stm32mp1-svd.zip` and `.cache/STM32MP157x.svd`; the
+  extracted SVD is also seeded into the user state cache at
+  `~/.local/state/qemu/inputs/sha256/141e7a4f.../STM32MP157x.svd`. The
+  earlier mirror pin (`fullyautomated/st-svd` at
+  `68cdcb4b913ad356422034f1965d9d287395f12a`, same internal SVD hash)
+  is no longer the chosen source.
+- The SVD is not vendored; its metadata is recorded in
+  `pyqemu/machines/catalogue.toml` (D22, D76, W4). The licence is
+  Apache-2.0 (`SPDX-License-Identifier: Apache-2.0`).
+- The antmicro overlay file (`STM32MP157x.svd.gz`, see
+  `renode/tools/dts2repl/dts2repl/overlay/st,stm32mp157.repl:1-9`; path
+  not verified in this checkout) is ST v1.6 without a licence header,
+  sha256
+  `b92adf02c84a767a27ac1f7bbfe571ea970a291a289050095fe4a01bff18fdbb`,
+  and is rejected in favour of v1.7. D62 covers the user's own models.
 
 ### 6.4 Link mapping for the M4 second instance (D59/D60)
 
@@ -644,6 +710,8 @@ and is rejected in favour of v1.7. D62 covers the user's own models.
   SRAM/RETRAM through M1; M4 hold/reset over a gpio port.
 - Remoteproc writes M4 code into shared RAM, so the M4 instance needs
   a TB flush on release (**I**).
+- The M4 second instance starts after A7 boot, not in the W4/W5 first
+  boot (G9).
 
 ### 6.5 Risks
 
@@ -712,8 +780,8 @@ recorded here). Marks as elsewhere: **R**/**I**/**U**.
 - DTS: new `pyqemu-dts` plus cross-check cases against `pyqemu/svd.py`.
 - M1: new two-child shared-memfd test. M2: IPCC-like doorbell over
   link ports.
-- Boot: manual bring-up check that the boot log reaches BL2 and BL32,
-  then U-Boot.
+- Boot: manual bring-up check step by step — FSBL/TF-A (BL2), OP-TEE
+  (BL32), U-Boot, Linux; no direct-boot Linux smoke gate (G13).
 
 ## 8. Task decomposition (proposed waves W1-W5)
 
@@ -729,8 +797,8 @@ heavy implementer roles. Dependent work waits for the next wave.
 | W3 | E7/E8 | heavy | M1 `RAM_FD` plus spawn handoff (done, U356) | `pyqemu-shared-ram-<target>`, `pyqemu-shared-ram-linked-<target>` |
 | W3 | E8 | heavy | M2 sync proxy (hybrid) (done, U358) and per-port `Attrs` template plus initiator gate (D71, D72; D72 done U357) | — (covered by the two-child + doorbell tests); section 3.2 status |
 | W3 | E10 | default | Multi-core icount shift | — (SMP tests under icount RR) |
-| W4 | E6/E11 | — | STM32MP1 stubs, ETZPC/TZC gate, IPCC; then SDMMC, I2C/PMIC, UART | — (device tests as added) |
-| W5 | E11 | — | Boot (firmware view loader, Python direct boot, rewritten mask-ROM stub); then TF-A boot (D68, D69, D74) | manual: boot log reaches BL2 and BL32, then U-Boot |
+| W4 | E6/E11 | — | STM32MP1 `svd_stub` blocks (RCC, PWR, TAMP, STGEN, DDRCTRL/PHY, SYSCFG, DBGMCU, RSTSCLRR; unlisted -> SVD reset values) with D74 ready hooks; Python ports (BSEC/HSEM/RNG/RTC/IPCC/TAMP); eMMC hardware partitions, `file(+offset)`, 0xFF erased fill, sparse writes, volatile-backing warning; SDMMC2 C qdev (FIFO, IDMA single+LLI, `STA`/`ICR`/`MASK`); ETZPC/TZC-400 real faults (violation IRQ + bus error, DECPROT -> gate deny, U361 reset re-drive); minimal I2C v2/STPMIC1; static secure map; rewritten A32 ROM stub source/blob; C devices in `hw/` | — (device tests as added) |
+| W5 | E11 | — | Boot handoff from FSBL/TF-A -> OP-TEE -> U-Boot -> Linux step by step (D61, D68, D74); firmware view loader, pin exact prebuilt MP157C-DK2 image; ROM stub wiring; D69 direct boot optional, not the gate | manual: boot log reaches BL2/BL32, U-Boot, Linux step by step; no direct-boot smoke |
 
 W3 status, D72 part (`qemu:U357`, 2026-12-24, staged on `qemu/u357`):
 `LinkPort(attrs=Attrs(...))` serving-side template and the generic
@@ -742,6 +810,10 @@ controller re-drives them, as tz-ppc) are implemented and tested in
 `'mem.attrs'/1` still deferred (interconnect-protocol.md, U357
 record). The W4 ETZPC/TZC model can drive the gate's deny inputs or
 reuse the device per protected region (D65).
+
+W4/W5 review (2026-12-24): outcomes are in section 9. W4/W5 tasks are
+tracked in the todo-mcp store and will be opened after this
+documentation commit.
 
 ## 9. Resolved decisions (DX1-DX12)
 
@@ -775,22 +847,92 @@ All twelve are signed 2026-12-24 as qemu:D65-qemu:D76 and recorded in
 9. **DX9 — dtc provisioning.** System `dtc` with skip when absent,
    synthetic DTB tests, gated `subprojects/dtc` only if needed (D73,
    `qemu:D73`).
-10. **DX10 — boot media and ROM stub.** New SDMMC2 C model with official
-    ST STM32MP15x images, rewritten mask-ROM A32 stub at 0 preserving the
-    ST boot API/TAMP/SGI handoff, `svd_stub` hooks with fake DDR ready
-    values (D74, `qemu:D74`).
+10. **DX10 — boot media and ROM stub.** New SDMMC2 C model (FIFO, IDMA
+    single+LLI) with official ST STM32MP15x images, rewritten mask-ROM
+    A32 stub at 0 preserving the ST boot API/TAMP/SGI handoff and CPU1
+    SMP bring-up, `svd_stub` hooks with fake DDR ready values (D74,
+    `qemu:D74`; MP157C-DK2/OP-TEE in the D74 note).
 11. **DX11 — multi-core lockstep shift.** `declare(..., cores=N)` shift
     from the total rate `hz*N`; adaptive shift later (D75, `qemu:D75`).
 12. **DX12 — MP157 SVD provenance.** Official ST SVD v1.7 (Apache-2.0),
-    metadata-pinned from the mirror, local gitignored copy, no vendoring;
+    official ST zip with its hash as the chosen source (zip and internal
+    SVD hash pending; G10), local gitignored copy, no vendoring;
     antmicro file is ST v1.6 without a licence (D76, `qemu:D76`).
+
+### W4/W5 review outcomes (2026-12-24, user)
+
+User answers to the W4/W5 plan questions; recorded as dated notes on
+D61, D62, D65, D74 and D76 in `.agents/decisions.md`. W4/W5 tasks are
+tracked in the todo-mcp store and will be opened after this
+documentation commit.
+
+1. **G1 target.** Board MP157C-DK2; BL32 = OP-TEE; prebuilt ST images
+   (exact OpenSTLinux/TF-A release and source still to be
+   selected/pinned when the W5 image is chosen). D74 note.
+2. **G2 ROM stub.** Keep the small rewritten A32 ROM stub for secondary
+   CPU bring-up / SMP (source in tree, build rule emits the
+   machine-file blob); machine file parses the STM32 header, patches
+   CPU0 entry and writes BootAPIContext (cold `boot_action`,
+   `auth_status=0x7CFDD351`); CPU1 stub does GICC init + WFI +
+   GICC_IAR/EOIR + TAMP magic -> BKP5 (not IFSR), SGI 8 delivered.
+   Keeps D74 2(a') so secondary cores boot through TF-A to Linux entry.
+3. **G3 eMMC.** Hardware partitions (boot1, boot2, user, RPMB, GPP
+   where present) each backed by `file(+offset)`; out-of-file/erased
+   reads return 0xFF; writes create sparse holes (Linux) and must not
+   extend the file to 4 GiB; no backing file -> temporary/volatile
+   in-memory backing plus a volatility warning; RPMB/GPP may be
+   separate files or volatile. D74 note.
+4. **G4 SDMMC2.** C qdev supporting FIFO, IDMA single-buffer and LLI
+   as needed by Linux `mmci-stm32`; correct `STA`/`ICR`/`MASK`
+   semantics. D74 note.
+5. **G5 C device placement.** Upstreamable `hw/`, not fork-local
+   `pyqemu/qemu/`. D65 note.
+6. **G6 ETZPC/TZC-400.** Near-real-world with actual faults/denies:
+   TZC-400 DDR region filters with violation IRQ + bus error
+   (DECERR/SLVERR); ETZPC per-peripheral `DECPROT` driving
+   `pyqemu-attrs-gate` deny lines, U361 reset re-drive; spec from
+   RM0436/TF-A. D65 note.
+7. **G7 svd_stub.** Block list RCC, PWR, TAMP, STGEN, DDRCTRL/PHY,
+   SYSCFG, DBGMCU, RSTSCLRR; unlisted peripherals return SVD reset
+   values (Renode ApplySVD-style) — recorded as the interpretation of
+   "yes"; **assumption** to confirm if wording is needed; D74 ready
+   values/hooks kept. D74 note.
+8. **G8 I2C v2/STPMIC1.** Very minimal behaviour driver like the
+   reference Python stub (`VERSION=0x21`, `MAIN_CONTROL`, `BUCK2`,
+   `LDO3`, reg `0x33`, last-addressed-register read; C I2C slave,
+   I2C4). D74 note.
+9. **G9 Python models/M4.** Port BSEC/HSEM/RNG/RTC/IPCC/TAMP in W4;
+   M4 second instance after A7 boot, not in W4/W5 first boot. D74
+   note.
+10. **G10 SVD.** Take the official ST zip for now instead of the
+    mirror: `https://www.st.com/resource/en/svd/stm32mp1-svd.zip`.
+    Downloaded manually by the user; zip sha256
+    `f758a3f2...a6897` (1257897 bytes), internal `STM32MP157x.svd`
+    ST v1.7 sha256 `141e7a4f...ed14f` (5123859 bytes, same hash as the
+    mirror). Local gitignored copies under `.cache/` plus the seeded
+    user cache; metadata goes into `catalogue.toml` in W4. D76 note.
+11. **G11 static secure map.** Approved: secure-only at reset for
+    ROM/SYSRAM/BKPSRAM/TAMP/BSEC etc., derived from DTS
+    `secure-status` + ETZPC reset defaults, recorded in alias/L3
+    overrides or DTS `secure-status`. D74 note.
+12. **G12.** No recorded answer in this review.
+13. **G13 boot milestone.** No direct-boot Linux smoke run as the first
+    milestone (TF-A/OP-TEE services absent, newer kernels hang); step
+    by step from FSBL/TF-A -> OP-TEE -> U-Boot -> Linux. D69 direct
+    boot remains the optional machine-definition mode, not the W5
+    gate. D61 note.
+14. **G14 provenance wording.** Approved: behaviour from the user's
+    private models (D62); TF-A struct layouts as BSD-3 facts; upstream
+    Renode MIT models behaviour only, no code; no private names/paths
+    in tracked files. D62 note.
 
 ## References
 
 - `.agents/decisions.md` — D18-D22 (`pyqemu-adoption-plan.md:328-348`),
   D1, D4, D20, D27, D44; D59-D64 (commit `92dc355783`, signed
   2026-12-23); D65-D76 (signed 2026-12-24, the signed DX1-DX12
-  resolutions in store `qemu:D65`-`qemu:D76`)
+  resolutions in store `qemu:D65`-`qemu:D76`) plus the 2026-12-24
+  W4/W5 review notes on D61/D62/D65/D74/D76
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — layering
   (lines 208-263), signed D18-D22, risk register
 - [`machine-definition-schema.md`](machine-definition-schema.md) — IR

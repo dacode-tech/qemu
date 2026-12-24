@@ -68,7 +68,7 @@
 | [`synchronization-design`](patterns/synchronization-design.md) | U45 D5 sync modes, quantization, CPU-frequency pacing, RTC semantics, failure/lifecycle, U49 measurement plan |
 | [`virtual-clock-hook`](patterns/virtual-clock-hook.md) | U222 design of the U216/U47 C virtual-clock hook: grant horizon, main-loop park, core guard, icount rules and the `-icount` validation finding, invocation options, U47 tests, open choices |
 | [`synchronization-measurements`](patterns/synchronization-measurements.md) | U49 synchronization accuracy/overhead measurements: environment, quantization/pacing sweep, RTC, invariants, default recommendation; raw data in `measurements/u49-raw.json` |
-| [`stm32mp1-bringup`](patterns/stm32mp1-bringup.md) | U342/U344 STM32MP1 bring-up: layering rule, 2×A7 multi-CPU, TrustZone NS/S views, shared memory M1/M2, boot schema, DTS importer/cached DTB, peripheral inventory, waves W1-W5, open DX1-DX12 |
+| [`stm32mp1-bringup`](patterns/stm32mp1-bringup.md) | U342/U344 STM32MP1 bring-up: layering rule, 2×A7 multi-CPU, TrustZone NS/S views, shared memory M1/M2, boot schema, DTS importer/cached DTB, peripheral inventory, waves W1-W5, DX1-DX12 signed (D65-D76), W4/W5 review outcomes |
 
 ## Workflows
 
