@@ -308,14 +308,27 @@ def _percentile(values: List[int], frac: float) -> Optional[int]:
     return ordered[min(len(ordered) - 1, int(frac * len(ordered)))]
 
 
+# Omitted cores= in declare(): keep a previously declared count for an
+# existing peer, default 1 for a new one (D75).
+_CORES_UNSET = object()
+
+
+def _check_cores(value: Any, peer_id: str) -> int:
+    """A peer's core count: a positive int, bool rejected (D75)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f'cores {value!r} of {peer_id}')
+    return value
+
+
 class _Participant:  # pylint: disable=too-few-public-methods
     """A declared lockstep peer, as the time master sees it."""
 
     # pylint: disable=too-many-instance-attributes
 
-    def __init__(self, peer_id: str, cpu_hz: Optional[int]):
+    def __init__(self, peer_id: str, cpu_hz: Optional[int], cores: int = 1):
         self.peer_id = peer_id
         self.cpu_hz = cpu_hz
+        self.cores = cores
         self.shift: Optional[int] = None
         self.session: Optional['Session'] = None
         self.attached = False
@@ -335,6 +348,12 @@ class _Participant:  # pylint: disable=too-few-public-methods
         self.clock = (0, 0, 0)  # events_late, max_lateness_ns, dropped
         self.history: Deque[Tuple[int, int]] = collections.deque(
             maxlen=_HISTORY)
+
+    @property
+    def total_hz(self) -> Optional[int]:
+        """The declared total peer rate, ``cpu_hz * cores`` (D75), or
+        None when no core clock was declared."""
+        return None if self.cpu_hz is None else self.cpu_hz * self.cores
 
     @property
     def rounding(self) -> int:
@@ -427,29 +446,43 @@ class _TimeMaster:
 
     # -- composition ------------------------------------------------------
 
-    def declare(self, peer_id: str, cpu_hz: Optional[int]) -> None:
+    def declare(self, peer_id: str, cpu_hz: Optional[int],
+                cores: Any = _CORES_UNSET) -> None:
         if not isinstance(peer_id, str) or not peer_id:
             raise ValueError(f'peer id {peer_id!r}')
         if cpu_hz is not None and (isinstance(cpu_hz, bool) or
                                    not isinstance(cpu_hz, int) or
                                    cpu_hz <= 0):
             raise ValueError(f'cpu_hz {cpu_hz!r} of {peer_id}')
+        if cores is _CORES_UNSET:
+            requested = None
+        else:
+            requested = _check_cores(cores, peer_id)
         with self._lock:
             known = self.peers.get(peer_id)
-            if known is not None and (cpu_hz is None or
-                                      known.cpu_hz == cpu_hz):
+            if known is not None:
+                same_hz = cpu_hz is None or known.cpu_hz == cpu_hz
+                new_cores = known.cores if requested is None else requested
+                if same_hz and known.cores == new_cores:
+                    return
+                if self.applied is not None:
+                    raise LinkError(f'peer {peer_id}: the lockstep '
+                                    f'composition is frozen (a peer was '
+                                    f'launched or admitted)')
+                if cpu_hz is not None and known.cpu_hz is not None and \
+                   known.cpu_hz != cpu_hz:
+                    raise ValueError(f'peer {peer_id} declared at '
+                                     f'{known.cpu_hz} Hz already')
+                if cpu_hz is not None:
+                    known.cpu_hz = cpu_hz
+                known.cores = new_cores
                 return
             if self.applied is not None:
                 raise LinkError(f'peer {peer_id}: the lockstep composition '
                                 f'is frozen (a peer was launched or '
                                 f'admitted)')
-            if known is not None and known.cpu_hz is not None:
-                raise ValueError(f'peer {peer_id} declared at '
-                                 f'{known.cpu_hz} Hz already')
-            if known is None:
-                self.peers[peer_id] = _Participant(peer_id, cpu_hz)
-            else:
-                known.cpu_hz = cpu_hz
+            self.peers[peer_id] = _Participant(
+                peer_id, cpu_hz, 1 if requested is None else requested)
 
     def freeze(self) -> Dict[str, Any]:
         """Resolve the policy over the declarations, once."""
@@ -469,6 +502,41 @@ class _TimeMaster:
                                  f'declared (Coordinator.declare)')
             return part.cpu_hz
 
+    def default_shift(self, peer_id: str,
+                      cores: Optional[int] = None) -> int:
+        """
+        The default fixed icount shift of ``peer_id`` (virtual-clock-hook
+        section 4, D75): from its total peer rate ``cpu_hz * cores``,
+        else from the resolved reference frequency when it declared no
+        core clock.  ``cores`` overrides the declared count
+        (`Machine.spawn` passes the machine's effective CPU count); None
+        uses the declared count.
+
+        D75 approximation: a symmetric RR guest runs its N vCPUs at
+        about 1/N of the virtual time each, so the total instruction rate
+        is taken as ``cpu_hz * N``; one instruction on any vCPU advances
+        global virtual time by ``2^N`` ns, so each core averages
+        ``N * 2^N`` ns per instruction; before clamping to 0..10 the
+        power-of-two shift is rounded to the nearest integer, off the
+        total rate by up to a factor sqrt(2).
+        """
+        from ..sync import icount_shift_for
+        if cores is not None:
+            _check_cores(cores, peer_id)
+        with self._lock:
+            if peer_id not in self.peers:
+                raise ValueError(f'lockstep: peer {peer_id!r} is not '
+                                 f'declared (Coordinator.declare)')
+        applied = self.freeze()
+        with self._lock:
+            part = self.peers[peer_id]
+            if cores is None:
+                cores = part.cores
+            hz = part.cpu_hz
+        if hz is None:
+            return icount_shift_for(applied['reference_hz'])
+        return icount_shift_for(hz, cores)
+
     def check_launch(self, peer_id: str) -> None:
         """Would `launch` accept ``peer_id``?  Changes nothing."""
         with self._lock:
@@ -486,11 +554,20 @@ class _TimeMaster:
                              f'already')
         return part
 
-    def launch(self, peer_id: str, shift: int) -> Dict[str, Any]:
-        """`Machine.spawn` is about to launch ``peer_id`` with ``shift``."""
+    def launch(self, peer_id: str, shift: int,
+               cores: Optional[int] = None) -> Dict[str, Any]:
+        """`Machine.spawn` is about to launch ``peer_id`` with ``shift``.
+        ``cores``, when given, is the machine's effective CPU count; it
+        is recorded for the peer's total rate (D75) and supersedes the
+        declared count.  None keeps the declared count."""
+        if cores is not None:
+            _check_cores(cores, peer_id)
         applied = self.freeze()
         with self._lock:
-            self._check_launch(peer_id).shift = shift
+            part = self._check_launch(peer_id)
+            if cores is not None:
+                part.cores = cores
+            part.shift = shift
         return applied
 
     @staticmethod
@@ -1003,6 +1080,8 @@ class _TimeMaster:
                     'claimed': part.claimed,
                     'waiting': part.waiting,
                     'cpu_hz': part.cpu_hz,
+                    'cores': part.cores,
+                    'total_hz': part.total_hz,
                     'icount_shift': part.shift,
                     'grants': part.grants,
                     'last_grant_seq': part.grants,
@@ -1633,18 +1712,27 @@ class Coordinator:
             if found is not None:
                 found[0]._port_event(found[1], event, decl.dir in _SINK)
 
-    def declare(self, peer_id: str, cpu_hz: Optional[int] = None) -> None:
+    def declare(self, peer_id: str, cpu_hz: Optional[int] = None,
+                cores: Any = _CORES_UNSET) -> None:
         """
         Declare a lockstep participant (U47), with its core clock in Hz
         for the reference frequency (Q2) and its default icount shift.
-        The declared peers are the run's participant set: each must
-        attach with ``time.lockstep`` and is claimed.  Only before the
+        ``cores`` (D75; default 1 for a new peer, omitted keeps an
+        existing peer's count) is the peer's core count: the total peer
+        rate is ``cpu_hz * cores`` and the default fixed icount shift
+        derives from it (an approximation: symmetric RR splits the
+        virtual time across the cores; at launch `Machine.spawn` passes
+        the machine's effective CPU count, which supersedes this count).
+        ``cores`` must be a positive int (bool rejected); no core clock
+        gives no total rate and the reference-frequency fallback.  The
+        declared peers are the run's participant set: each must attach
+        with ``time.lockstep`` and is claimed.  Only before the
         composition freezes (the first admission or `Machine.spawn` with
         ``link=``): `LinkError` after.
         """
         if self._time is None or not self._time.lockstep:
             raise LinkError('declare() needs a clock_synchronized policy')
-        self._time.declare(peer_id, cpu_hz)
+        self._time.declare(peer_id, cpu_hz, cores)
 
     def run_until(self, target_ns: int,
                   timeout: Optional[float] = None) -> Dict[str, Any]:
@@ -1687,7 +1775,9 @@ class Coordinator:
         ``rtc`` (mode, start and the spread of the peers' emulated RTC
         seconds at their last WAITING) and per participant in ``peers``
         its claim, grants, ledger, base and last WAITING time, skew,
-        host time spent waiting for the others and counters;
+        host time spent waiting for the others and counters, its
+        ``cpu_hz``, ``cores`` and total peer rate ``total_hz`` (D75;
+        None without a declared core clock) and ``icount_shift``;
         ``history=True`` adds each participant's ``(grants, vtime)``
         WAITING log.
 

@@ -136,13 +136,17 @@ The same three-part split is used throughout sections 1-6 below.
 
 ### 1.6 Implicit one-CPU assumptions to revisit
 
-- `Coordinator.declare(peer_id, cpu_hz)` takes one frequency per peer
-  (`pyqemu/link/coordinator.py:430-446`).
-  `sync.icount_shift_for(hz)` assumes one core (`pyqemu/sync.py:110-122`).
+- `Coordinator.declare(peer_id, cpu_hz, cores=1)` takes the per-core
+  clock and the core count; the total peer rate `hz * cores` drives the
+  default icount shift (`pyqemu/link/coordinator.py`,
+  `pyqemu/sync.py` `icount_shift_for(hz, cores=1)`). `Machine.spawn`
+  passes the machine's effective CPU count (`cpus=`, default 1), which
+  supersedes a declared `cores=`.
 - icount is one global counter summed over all vCPUs
   (`accel/tcg/icount-common.c:80-90`). **I**: in RR, each of N cores
   advances about 1/N per virtual ns. Shift policy: D75 (`cores=N`,
-  total-rate shift).
+  total-rate shift); implemented in E10 W3,
+  with adaptive shift (D75 option 3) to be filed.
 - OK already: vclock iterates every CPU with `CPU_FOREACH`
   (`pyqemu/qemu/pyqemu-vclock.c:123-150`).
 - OK already: peripheral callback marking is per-thread TLS

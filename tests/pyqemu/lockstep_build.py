@@ -108,6 +108,14 @@ def count(m):
     _base(m, 'count')
 
 
+def count4(m):
+    """Four CPUs running the counting loop (D75: spawn passes cpus=4)."""
+    for _ in range(4):
+        m.add_cpu(CPU_TYPE)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, COUNT)
+
+
 def wfi(m):
     """The idle guest."""
     _base(m, 'wfi')

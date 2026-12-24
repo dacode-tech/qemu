@@ -210,7 +210,7 @@ from .regblock import RegisterHooks as _RegisterHooks
 from .regblock import descriptor as _regblock_descriptor
 from .rtc import RTCPolicy, struct_tm_to_datetime
 from .shared import PAGE_SIZE, SharedMemory, SharedWindow
-from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
+from .sync import SyncPolicy, check_icount, icount_pacing
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
@@ -2987,9 +2987,12 @@ class Machine:
           master of the same policy and a declared peer_id; the child
           runs under ``-icount shift=N,sleep=off`` (icount= overrides
           N, see `pyqemu.sync.check_icount`; the default N comes from
-          the core clock the peer was declared with, else the
-          reference frequency), attaches the virtual-clock hook before
-          the VM starts, and stops its machine when its link goes DOWN.
+          the peer's total rate, its declared core clock times the
+          machine's effective CPU count, ``cpus=`` or 1 (D75
+          approximation; the effective count supersedes a declared
+          ``cores=``), else the reference frequency), attaches the
+          virtual-clock hook before the VM starts, and stops its
+          machine when its link goes DOWN.
           Lockstep runs under icount, which disables MTTCG: the child is
           forced to RR (``tcg_thread='single'``) and an explicit
           ``tcg_thread='multi'`` is refused.  Its ``rtc`` is the default
@@ -3260,17 +3263,22 @@ class SpawnedMachine:
         on), derive the default ``-icount shift=N,sleep=off`` and record
         the peer's shift with the master.  Only here, so a spawn refused
         for an unrelated option freezes nothing.
+
+        D75: the machine's effective CPU count (``cpus=``, default 1)
+        is passed to the master as the peer's ``cores`` and supersedes
+        any count declared on the coordinator, so a multi-CPU peer takes
+        its default shift from the total rate ``cpu_hz * cores`` (an
+        approximation); an explicit ``icount=`` wins as before.
         """
         master = link._time  # pylint: disable=protected-access
-        hz = master.core_hz(self._peer_id)
-        applied = master.freeze()
+        cores = local.get('cpus') or _SMP_DEFAULT_CPUS
         icount = local.get('icount')
         if icount is None:
-            shift = icount_shift_for(hz or applied['reference_hz'])
+            shift = master.default_shift(self._peer_id, cores)
             local['icount'] = f'shift={shift},sleep=off'
         else:
             shift = check_icount(icount)
-        master.launch(self._peer_id, shift)
+        master.launch(self._peer_id, shift, cores=cores)
         self._icount = local['icount']
         self._shift = shift
 

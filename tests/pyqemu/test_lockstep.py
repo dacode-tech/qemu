@@ -241,6 +241,16 @@ def test_policy():
     assert [psync.icount_shift_for(h) for h in (
         None, 10 ** 9, 800_000_000, 125_000_000, 100_000_000, 1000)] == \
         [0, 0, 0, 3, 3, 10]
+    # D75: cores multiply the declared per-core clock (total peer rate)
+    assert psync.icount_shift_for(HZ_SHIFT3, 4) == \
+        psync.icount_shift_for(4 * HZ_SHIFT3) == 1
+    assert psync.icount_shift_for(HZ_SHIFT3, 2) == 2
+    assert psync.icount_shift_for(None, 4) == 0
+    raises(TypeError, psync.icount_shift_for, HZ_SHIFT3, True)
+    raises(TypeError, psync.icount_shift_for, HZ_SHIFT3, 1.5)
+    raises(ValueError, psync.icount_shift_for, HZ_SHIFT3, 0)
+    exc = raises(ValueError, psync.icount_shift_for, 10 ** 9, 10 ** 20)
+    assert 'too high' in str(exc), exc
 
 
 def test_check_icount():
@@ -421,6 +431,67 @@ def test_stub_lockstep():
         raises(link.LinkError, stub.coord.declare, 'z')
     finally:
         stub.close()
+
+
+@needs_link
+def test_declare_cores():
+    # D75: declare(cores=N) makes the total peer rate hz*cores the basis
+    # of the default shift; cores=1 is unchanged, cores without a clock
+    # falls back to the reference frequency, bad cores are refused
+    coord = link.Coordinator(sync=SyncPolicy(quantum_ns=10_000))
+    try:
+        master = coord._time  # pylint: disable=protected-access
+        coord.declare('one', cpu_hz=HZ_SHIFT3)
+        coord.declare('four', cpu_hz=HZ_SHIFT3, cores=4)
+        coord.declare('nohz', cores=4)
+        st = coord.time_status()['peers']
+        assert st['one']['cores'] == 1
+        assert st['one']['total_hz'] == HZ_SHIFT3
+        assert st['four']['cores'] == 4
+        assert st['four']['total_hz'] == 4 * HZ_SHIFT3
+        assert st['nohz']['cores'] == 4 and st['nohz']['total_hz'] is None
+        # omitting cores keeps a declared count; an explicit cores= can
+        # still change it before the freeze
+        coord.declare('four', cpu_hz=HZ_SHIFT3)
+        coord.declare('four')
+        assert coord.time_status()['peers']['four']['cores'] == 4
+        coord.declare('four', cpu_hz=HZ_SHIFT3, cores=2)
+        assert coord.time_status()['peers']['four']['total_hz'] == \
+            2 * HZ_SHIFT3
+        coord.declare('four', cpu_hz=HZ_SHIFT3, cores=4)
+        for bad in (0, -1, 1.5, '2', True, False, None):
+            raises(ValueError, coord.declare, 'bad', HZ_SHIFT3, bad)
+            raises(ValueError, coord.declare, 'bad', cores=bad)
+        raises(ValueError, master.default_shift, 'missing')
+        # cores=1 unchanged; cores=4 -> 500 MHz total -> shift 1;
+        # no clock -> reference_hz (the slowest declared core) -> shift 3
+        assert master.default_shift('one') == 3
+        assert master.default_shift('four') == 1
+        assert master.default_shift('four', cores=1) == 3
+        assert master.default_shift('four', cores=2) == 2
+        assert master.default_shift('nohz') == 3
+        raises(ValueError, master.default_shift, 'four', cores=True)
+        raises(ValueError, master.default_shift, 'four', cores=0)
+        # declarations are frozen now; an idempotent declare still works,
+        # including an omitted cores= on a peer declared with cores=4
+        coord.declare('one', cpu_hz=HZ_SHIFT3)
+        coord.declare('four')
+        coord.declare('four', cpu_hz=HZ_SHIFT3)
+        assert coord.time_status()['peers']['four']['cores'] == 4
+        raises(link.LinkError, coord.declare, 'new')
+        raises(link.LinkError, coord.declare, 'four', HZ_SHIFT3, 2)
+        raises(link.LinkError, coord.declare, 'one', HZ_SHIFT3 * 2)
+        # launch records the machine's CPU count (spawn's cpus=) with the
+        # shift it computed for that count
+        shift = master.default_shift('four', cores=2)
+        master.launch('four', shift, cores=2)
+        peer = coord.time_status()['peers']['four']
+        assert peer['cores'] == 2
+        assert peer['total_hz'] == 2 * HZ_SHIFT3
+        assert peer['icount_shift'] == 2
+        raises(ValueError, master.launch, 'one', 3, cores=True)
+    finally:
+        coord.close()
 
 
 @needs_link
@@ -875,6 +946,75 @@ def test_spawn_validation():
             bad.close()
         assert coord.session('a') is None
         no_extension()
+    finally:
+        coord.close()
+
+
+@machine
+def test_spawn_cores_shift():
+    # D75: Machine.spawn passes the machine's effective CPU count as the
+    # peer's cores, so a 4-core 125 MHz peer shifts from its 500 MHz
+    # total rate (shift 1) and runs one barrier under 4-vCPU RR; an
+    # explicit icount= still wins, and a spawn's effective count (1 by
+    # default) supersedes a declared cores=4
+    coord, fails = lockstep_coord()
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3)
+        with spawn(coord, 'a', 'count4', cpus=4) as a:
+            assert a.icount == 'shift=1,sleep=off'
+            peer = coord.time_status()['peers']['a']
+            assert peer['cores'] == 4
+            assert peer['total_hz'] == 4 * HZ_SHIFT3
+            assert peer['icount_shift'] == 1
+            st = coord.run_until(100_000, RUN_TIMEOUT)
+            peer = st['peers']['a']
+            assert st['state'] == 'held' and st['barriers'] == 1
+            assert peer['claimed'] and peer['grants'] == 1
+            assert 100_000 <= peer['elapsed_ns'] < 100_000 + 2
+            coord.close()
+        check_exit(a)
+        assert not fails
+    finally:
+        coord.close()
+    coord, fails = lockstep_coord()
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3, cores=4)
+        with spawn(coord, 'a', 'count4', cpus=4,
+                   icount='shift=2,sleep=off') as a:
+            assert a.icount == 'shift=2,sleep=off'
+            peer = coord.time_status()['peers']['a']
+            assert peer['cores'] == 4 and peer['icount_shift'] == 2
+            coord.close()
+        check_exit(a)
+        assert not fails
+    finally:
+        coord.close()
+    coord, fails = lockstep_coord()
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3, cores=4)
+        with spawn(coord, 'a', 'count4', cpus=4) as a:
+            assert a.icount == 'shift=1,sleep=off'
+            peer = coord.time_status()['peers']['a']
+            assert peer['cores'] == 4
+            assert peer['total_hz'] == 4 * HZ_SHIFT3
+            assert peer['icount_shift'] == 1
+            coord.close()
+        check_exit(a)
+        assert not fails
+    finally:
+        coord.close()
+    coord, fails = lockstep_coord()
+    try:
+        coord.declare('a', cpu_hz=HZ_SHIFT3, cores=4)
+        with spawn(coord, 'a') as a:
+            assert a.icount == 'shift=3,sleep=off'
+            peer = coord.time_status()['peers']['a']
+            assert peer['cores'] == 1
+            assert peer['total_hz'] == HZ_SHIFT3
+            assert peer['icount_shift'] == 3
+            coord.close()
+        check_exit(a)
+        assert not fails
     finally:
         coord.close()
 

@@ -44,7 +44,9 @@ run fails.
 ``sleep=off``; ``shift=auto`` (also with ``sleep=off``, which QEMU itself
 accepts, section 11), ``sleep=on``, ``align=on``, ``rr=`` and a missing
 argument are refused with a lockstep-specific ValueError.
-`icount_shift_for` is the default N for a declared core clock.
+`icount_shift_for` is the default N for a declared core clock and
+core count (D75: the total peer rate ``hz * cores``, default 1; an
+approximation for symmetric RR guests).
 `icount_pacing` validates the ``-icount`` argument of a performance-mode
 peer instead (prefix ``performance:``) and names its pacing source.
 
@@ -80,6 +82,9 @@ DEFAULT_CLAIM_TIMEOUT_MS = 5_000
 # accel/tcg/icount-common.c: MAX_ICOUNT_SHIFT
 MAX_ICOUNT_SHIFT = 10
 _NS_PER_S = 1_000_000_000
+# practical upper bound on a peer's total rate (hz * cores), well above
+# any CPU clock; also keeps 1e9 / total a finite positive float
+_MAX_PEER_RATE_HZ = 1 << 62
 # QEMU's boolean option words (qapi_bool_parse); read-only
 _BOOL_WORDS: Mapping[str, bool] = types.MappingProxyType({
     'on': True, 'yes': True, 'true': True, 'y': True,
@@ -107,18 +112,35 @@ def cycles_to_ns(cycles: int, reference_hz: int) -> int:
     return -(-cycles * _NS_PER_S // reference_hz)
 
 
-def icount_shift_for(hz: Optional[int]) -> int:
+def icount_shift_for(hz: Optional[int], cores: int = 1) -> int:
     """
-    The default fixed icount shift of a core declared at ``hz``
-    (virtual-clock-hook.md section 4): ``round(log2(1e9 / hz))`` clamped
-    to 0..`MAX_ICOUNT_SHIFT`, so one instruction takes ``2^N`` ns, the
-    power of two nearest the core's period.  None (no declared clock)
-    gives 0, one instruction per ns.
+    The default fixed icount shift of a peer declared at ``hz`` per core
+    across ``cores`` cores (virtual-clock-hook.md section 4, D75).  The
+    total peer rate is ``hz * cores`` and the shift is
+    ``round(log2(1e9 / (hz * cores)))`` clamped to 0..`MAX_ICOUNT_SHIFT`.
+    With icount one instruction on any vCPU advances global virtual time
+    by ``2^N`` ns, so each of N round-robin cores averages ``N * 2^N``
+    ns per instruction (about the core period ``1/hz``).  ``cores``
+    defaults to 1 (the single-core rule).  None (no declared clock)
+    gives 0, one instruction per ns; ``cores`` without ``hz`` has no
+    total rate and is ignored.  A total peer rate above
+    ``_MAX_PEER_RATE_HZ`` raises ValueError.
+
+    This is an approximation (D75): under round-robin each of N vCPUs
+    advances about 1/N of the virtual time, so their total instruction
+    rate is taken as the total peer rate; before clamping to 0..10 the
+    power of two is rounded to the nearest shift (off by up to a factor
+    sqrt(2)).
     """
+    _check_int('cores', cores)
     if hz is None:
         return 0
     _check_int('hz', hz)
-    shift = round(math.log2(_NS_PER_S / hz))
+    total = hz * cores
+    if total > _MAX_PEER_RATE_HZ:
+        raise ValueError(f'total peer rate {total} Hz is too high '
+                         f'(max {_MAX_PEER_RATE_HZ} Hz)')
+    shift = round(math.log2(_NS_PER_S / total))
     return max(0, min(MAX_ICOUNT_SHIFT, shift))
 
 

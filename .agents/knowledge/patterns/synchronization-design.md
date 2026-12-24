@@ -7,7 +7,8 @@ schema/codegen) · Input: `qemu:U36` link protocol · Status: design
 note for user review; Q1-Q10 resolved by the user 2026-12-17
 (section 11); U48 (RTC policy) implemented, recorded in section 12;
 U47 (clock-synchronized mode) implemented, recorded in section 13
-(D34-D36 signed 2026-12-18); U46 (performance mode) implemented,
+(D34-D36 signed 2026-12-18); D75 (multi-core icount shift) amended in
+section 13.6 (signed 2026-12-24); U46 (performance mode) implemented,
 recorded in section 14 (staged; its public spelling and observables,
 14.1, approved as D37 on 2026-12-19); no U49 measurement yet.
 
@@ -949,7 +950,8 @@ Module `pyqemu.sync` (new):
   `report()` (new) returning `{mode, quantum_ns, quantum_cycles,
   reference_hz, skew_policy, max_skew_ns, claim_timeout_ms, rtc}`
   (`rtc` is `RTCPolicy.report()`).
-- Functions `check_icount(value) -> int`, `icount_shift_for(hz) -> int`,
+- Functions `check_icount(value) -> int`,
+  `icount_shift_for(hz, cores=1) -> int` (D75 adds `cores`),
   `cycles_to_ns(cycles, reference_hz) -> int`; constants
   `SYNC_MODES`, `SKEW_POLICIES`, `DEFAULT_QUANTUM_NS`,
   `DEFAULT_REFERENCE_HZ`, `DEFAULT_CLAIM_TIMEOUT_MS`,
@@ -961,7 +963,8 @@ Module `pyqemu.sync` (new):
 
 - `Coordinator(..., sync=None, time_limit_ns=None, on_fail=None)`;
   `Coordinator.sync` (attribute), `Coordinator.declare(peer_id,
-  cpu_hz=None)`, `Coordinator.run_until(target_ns, timeout=None)`,
+  cpu_hz=None, cores=1)` (D75 adds `cores`),
+  `Coordinator.run_until(target_ns, timeout=None)`,
   `Coordinator.time_status(history=False)`.
 - `time_status()` keys (`host_ns` is section 6's
   `host_monotonic_ns`, measured from the first GRANT to the last
@@ -977,7 +980,8 @@ Module `pyqemu.sync` (new):
   `skew_ns` {`max`, `peer_spread_max`, `peer_spread_mean`},
   `events_late`, `max_lateness_ns`, `events_dropped`, `rtc` {`mode`,
   `start`, `spread_s`}, `peers` {peer id: {`claimed`, `waiting`,
-  `cpu_hz`, `icount_shift`, `grants`, `last_grant_seq`,
+  `cpu_hz`, `cores`, `total_hz` (D75), `icount_shift`, `grants`,
+  `last_grant_seq`,
   `grant_ledger_ns`, `base_vtime_ns`, `virtual_ns`, `elapsed_ns`,
   `skew_ns`, `max_skew_ns`, `mean_skew_ns`, `intermediate_waits`,
   `wait_host_ns`, `events_late`, `max_lateness_ns`, `events_dropped`,
@@ -1071,8 +1075,10 @@ with Machine.spawn('arm', 'boards:a', link=coord, peer_id='a') as a, \
   `sleep=on` or no `sleep=off`, `align=on`, `rr=`/`rrfile=`/
   `rrsnapshot=`, unknown or repeated suboptions and a shift outside
   0..10, each with a `lockstep:` ValueError.  The default N is
-  `round(log2(1e9 / hz))` clamped to 0..10 from the declared core clock,
-  else from the resolved reference frequency.
+  `round(log2(1e9 / (hz * cores)))` clamped to 0..10 from the peer's
+  total rate (`Coordinator.declare(..., cores=1)`; D75) when a core
+  clock was declared, else from the resolved reference frequency; an
+  approximation for multi-core peers (13.6).
 
 ### 13.3 Time master (sections 2.2, 6, 7, 9.1)
 
@@ -1113,8 +1119,9 @@ with Machine.spawn('arm', 'boards:a', link=coord, peer_id='a') as a, \
   (count, mean, p50, p95, max), skew (max past the ledger, inter-peer
   spread max/mean), CLOCK counters, RTC (mode, start, spread of the
   peers' emulated RTC second), per peer grants, ledger, base, last
-  WAITING, skew, host time WAITING for the others, counters, and an
-  optional WAITING history.
+  WAITING, skew, host time WAITING for the others, counters, `cpu_hz`,
+  `cores` and `total_hz` (D75: `hz * cores`, None without a declared
+  clock), `icount_shift`, and an optional WAITING history.
 
 ### 13.4 Divergences from sections 2-9
 
@@ -1167,6 +1174,40 @@ GPIO across the link (T2, quantum 100,000 ns): 244 events, receive
 minus send virtual time between -45,184 and +99,456 ns, all within one
 quantum.  Commands and the rest of T1-T8 are in virtual-clock-hook.md
 section 13.
+
+### 13.6 Multi-core icount shift (D75 amendment, 2026-12-24)
+
+D75 (signed) amends D5 and this section for SMP lockstep peers.  The
+change is Python only: no C, QAPI, CLI, QOM or `link.proto` change and
+no new dependency.  `Coordinator.declare(peer_id, cpu_hz, cores=1)`
+(and `_TimeMaster.declare`) accepts the peer's core count, a positive
+int (bool rejected); omitted `cores=` keeps an existing peer's count
+and defaults to 1 for a new peer; default 1 preserves single-core
+behaviour exactly.  The total peer rate is `cpu_hz * cores` and
+`_TimeMaster.default_shift` computes the default fixed shift with
+`icount_shift_for(hz, cores)`: `round(log2(1e9 / (hz * cores)))`
+clamped to 0..10.  With icount one instruction on any vCPU advances
+global virtual time by `2^N` ns, so each of N round-robin cores
+averages `N * 2^N` ns per instruction (about `1/hz`).  For example, a
+4-core 125 MHz peer shifts as 500 MHz: shift 1, 2 ns of global virtual
+time per instruction, each core averaging 8 ns per instruction.
+
+The shift is an **approximation**: icount is one global counter and RR
+gives each of N vCPUs about 1/N of the virtual time; the fixed shift
+assumes symmetric progress and picks the nearest power of two, off the
+total rate by up to a factor sqrt(2) before clamping to 0..10 (for
+example 4 x 800 MHz = 3.2 GHz clamps to shift 0).  A peer declaring
+`cores=N` without `cpu_hz` has no total rate and keeps the resolved
+`reference_hz` fallback; `cores` is then reported only.  `reference_hz`
+derivation is unchanged (per-core minimum of the declared clocks).
+`time_status` per-peer entries add `cores` and `total_hz`; existing
+keys keep their spelling.
+
+`Machine.spawn` passes the machine's effective CPU count (`cpus=`,
+default 1) as `cores` to `default_shift` and records it at `launch`;
+that effective count is authoritative for a spawned peer and supersedes
+its declared `cores=`.  An explicit `icount=` still wins.  Adaptive
+shift (D75 option 3) is not implemented here; to be filed.
 
 ## 14. U46 implementation record (performance mode)
 

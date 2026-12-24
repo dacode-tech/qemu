@@ -621,9 +621,19 @@ void pyqemu_vclock_detach(PyqemuVclock *vc);
   reported; an explicit per-peer override wins. For example, 100 MHz
   gives 10 ns per instruction and N = 3 (8 ns); 800 MHz gives N = 0
   (1 ns). The resulting instruction rate can be off from the declared
-  frequency by up to a factor of √2. N is independent of U45's
-  `reference_hz` (U45 section 4, Q2): grants are equal virtual ns for
-  every peer, and `reference_hz` only converts `quantum_cycles` to ns
+  frequency by up to a factor of √2 (before clamping to 0..10). D75
+  (signed 2026-12-24) extends this to multi-core peers:
+  `Coordinator.declare(..., cores=N)` (default 1) and
+  `Machine.spawn(cpus=N)` take the total peer rate `f_core * N` as the
+  basis (`icount_shift_for(hz, cores)`). With one global icount, one
+  instruction on any vCPU advances virtual time by `2^N` ns, so each of
+  N round-robin cores averages `N * 2^N` ns per instruction (about
+  `1/f_core`); it is an approximation because RR splits the virtual
+  time across the N vCPUs and the power of two is rounded. Adaptive
+  shift (D75 option 3) is to be filed, not in this slice. N is
+  independent of U45's `reference_hz` (U45 section 4, Q2): grants are
+  equal virtual ns for every peer, and `reference_hz` only converts
+  `quantum_cycles` to ns
   (`.agents/knowledge/patterns/synchronization-design.md:269-283`).
 - **P** `shift=auto` is rejected (U45 Q7). QEMU does *not* refuse
   `shift=auto,sleep=off` (2.4, section 11), so pyqemu rejects it
