@@ -1159,10 +1159,16 @@ section 3.1 mapping and OC5.
   `alternateRegister`/`alternateGroup` stay out of the normal-form
   `RegisterBlock.registers` and are listed in `SvdPeripheral.alternates`
   with warning `SVD-ALTERNATE-REGISTER` (an L3 override selects one).
-  An `alternateRegister` must resolve to a normal-form register of the
-  same cluster and overlap it; an `alternateGroup`-only register that
+  An `alternateRegister` must overlap the normal-form register of the
+  same cluster it names; an `alternateGroup`-only register that
   overlaps no normal-form register is `SvdSchemaError`. The pinned file
-  has 16 alternate views (23 with derived copies).
+  has 16 alternate views (23 with derived copies). Amended 2026-12-25
+  (user, `qemu:U368`): an `alternateRegister` naming no normal-form
+  register of its cluster is unresolved, not an error: the register
+  stays in the normal form at its document position with warning
+  `SVD-ALTERNATE-UNRESOLVED`, and the normal-form checks apply to it
+  (the pinned ST `STM32MP157x.svd` v1.7 has one, `ETH_DMA`
+  `ETH_DMAC0CARxDR` naming `DMAC1CATxDR`).
 - **Duplicate interrupts** (`qemu:U264`): an exact repeat (same name
   and value) is dropped with warning `SVD-DUPLICATE-INTERRUPT` (as
   STM32F405 lists `EXTI9_5` twice); the same name with a different

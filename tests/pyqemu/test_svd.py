@@ -808,9 +808,39 @@ class TestDim(unittest.TestCase):
         rr = parse(doc(cl)).peripheral('P').registers.registers
         self.assertEqual([(r.cluster_path, r.offset) for r in rr],
                          [(('C0',), 0), (('C1',), 4)])
-        bad_alt = reg('A', '0', '<alternateRegister>NOPE</alternateRegister>')
-        with self.assertRaises(ir.SvdSchemaError):
-            parse(doc(bad_alt))
+        # an unresolved alternateRegister is no alternate (U368): the
+        # register stays in the normal form, at its document position,
+        # with a warning, and the normal-form checks apply to it
+        dangling = '<alternateRegister>NOPE</alternateRegister>'
+        res = parse(doc(reg('A', '0') + reg('B', '8', dangling) +
+                        reg('C', '4') +
+                        reg('D', '4', '<alternateRegister>C'
+                                      '</alternateRegister>')))
+        p = res.peripheral('P')
+        self.assertEqual([r.name for r in p.registers.registers],
+                         ['A', 'B', 'C'])
+        self.assertEqual([a.name for a in p.alternates], ['D'])
+        unres = [d for d in res.diagnostics
+                 if d.code == 'SVD-ALTERNATE-UNRESOLVED']
+        self.assertEqual(len(unres), 1)
+        self.assertIn('register[B]', unres[0].at)
+        self.assertIn("'NOPE'", unres[0].message)
+        self.assertEqual(codes(res).count('SVD-ALTERNATE-REGISTER'), 1)
+        with self.assertRaises(ir.RegisterConflictError):
+            parse(doc(reg('A', '0') + reg('B', '0', dangling)))
+        with self.assertRaises(ir.SvdSchemaError) as cm:
+            parse(doc(reg('B', '0xFE', dangling)))
+        self.assertIn('outside the address blocks', str(cm.exception))
+        # an empty alternateRegister names nothing: an alternate view
+        # that must overlap a normal-form register, never unresolved
+        empty = '<alternateRegister></alternateRegister>'
+        res = parse(doc(reg('A', '0') + reg('E', '0', empty)))
+        self.assertEqual([a.name for a in res.peripheral('P').alternates],
+                         ['E'])
+        self.assertNotIn('SVD-ALTERNATE-UNRESOLVED', codes(res))
+        with self.assertRaises(ir.SvdSchemaError) as cm:
+            parse(doc(reg('A', '0') + reg('E', '8', '<alternateRegister/>')))
+        self.assertIn('overlaps no register', str(cm.exception))
 
 
 class TestDerive(unittest.TestCase):

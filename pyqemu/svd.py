@@ -168,11 +168,16 @@ Accepted dialect (OC5: the common CMSIS-SVD 1.3 subset)
   ``RegisterBlock.registers`` (which must not overlap) and listed in
   ``SvdPeripheral.alternates`` with warning ``SVD-ALTERNATE-REGISTER``;
   an L3 override selects one explicitly.  An ``alternateRegister``
-  naming no register of the same cluster, or not overlapping the
-  register it names, is `SvdSchemaError`; an ``alternateGroup``-only
-  register that overlaps no normal-form register is `SvdSchemaError`
-  too (it would describe a hole, which the importer does not fill
-  silently).
+  naming no normal-form register of the same cluster is unresolved (the
+  pinned ST STM32MP157x.svd v1.7 has one, in ``ETH_DMA``): the register
+  is no alternate view of anything, so it stays in the normal form, at
+  its document position, with warning ``SVD-ALTERNATE-UNRESOLVED``, and
+  the normal-form checks (overlap, address blocks) apply to it
+  (U368, user decision 2026-12-25, amending the U264 rule).  An
+  ``alternateRegister`` that does not overlap the register it names is
+  `SvdSchemaError`; an ``alternateGroup``-only register that overlaps
+  no normal-form register is `SvdSchemaError` too (it would describe a
+  hole, which the importer does not fill silently).
 - Addresses are unsigned 64-bit: a ``baseAddress`` above 2**64-1, an
   address block, cluster offset (concatenated, with dim strides) or
   register byte range that wraps past 2**64-1 is `SchemaError`
@@ -201,7 +206,8 @@ Diagnostic codes (stable; all severity ``warning`` - errors raise)
 Import: SVD-ENDIAN-CALLER, SVD-FIELD-WIDTH-DEFAULT,
 SVD-ACCESS-FROM-FIELDS, SVD-ACCESS-NEEDS-HOOK, SVD-ACTION-NEEDS-HOOK,
 SVD-WRITE-CONSTRAINT, SVD-WRITE-CONSTRAINT-DROPPED,
-SVD-DIM-NO-PLACEHOLDER, SVD-ALTERNATE-REGISTER, SVD-ALTERNATE-PERIPHERAL,
+SVD-DIM-NO-PLACEHOLDER, SVD-ALTERNATE-REGISTER, SVD-ALTERNATE-UNRESOLVED,
+SVD-ALTERNATE-PERIPHERAL,
 SVD-DUPLICATE-INTERRUPT, SVD-INTERRUPTS-NOT-INHERITED,
 SVD-IGNORED-ELEMENT, SVD-UNKNOWN-ELEMENT, SVD-UNKNOWN-ATTRIBUTE.
 Cross-check: XCHK-SIZE-SMALLER, XCHK-SIZE-LARGER, XCHK-NAME-DRIFT,
@@ -1173,6 +1179,7 @@ class _Importer:
             self.check(container, at)
             self.walk(container, (container, node), 0, (), (), pprops,
                       path + '/registers', regs, alts)
+        alts = self.resolve_alternates(regs, alts)
         self.check_registers(name, base, blocks, regs, alts, at)
         prov = self.prov(at)
         block = RegisterBlock(id=f'{name}-block', peripheral=name,
@@ -1279,12 +1286,10 @@ class _Importer:
                 array_index=aidx if pos is None else aidx + (pos,),
                 provenance=self.prov(at))
             if alternate:
-                target = node.text_of('alternateRegister')
-                self.warn('SVD-ALTERNATE-REGISTER', at,
-                          f'{ename} is an alternate view'
-                          f'{" of " + target if target else ""}; kept out '
-                          'of the normal-form block')
-                alts.append((reg, target, at))
+                # an empty <alternateRegister/> names nothing: like an
+                # alternateGroup-only view (the overlap rule applies)
+                target = node.text_of('alternateRegister') or None
+                alts.append((reg, target, at, len(regs)))
             else:
                 regs.append((reg, at))
 
@@ -1562,6 +1567,38 @@ class _Importer:
 
     # Peripheral-level checks
 
+    def resolve_alternates(self, regs: list, alts: list) -> list:
+        """
+        Sort the ``(reg, target, at, pos)`` alternates of one peripheral
+        (``pos`` the register's place among ``regs``): an
+        ``alternateRegister`` naming no register of the normal form in the
+        same cluster is unresolved, so the register is no alternate view
+        of anything: it joins ``regs`` at its document position with
+        warning ``SVD-ALTERNATE-UNRESOLVED`` (the normal-form checks then
+        apply to it).  Every other one stays an alternate, with warning
+        ``SVD-ALTERNATE-REGISTER``.  Returns the ``(reg, target, at)``
+        alternates left.
+        """
+        names = {(r.cluster_path, r.name) for r, _a in regs}
+        kept, moved = [], []
+        for reg, target, at, pos in alts:
+            if target is not None and \
+                    (reg.cluster_path, target) not in names:
+                self.warn('SVD-ALTERNATE-UNRESOLVED', at,
+                          f'alternateRegister {target!r} of {reg.name} '
+                          'names no register; it is kept in the '
+                          'normal-form block')
+                moved.append((pos, reg, at))
+                continue
+            self.warn('SVD-ALTERNATE-REGISTER', at,
+                      f'{reg.name} is an alternate view'
+                      f'{" of " + target if target else ""}; kept out '
+                      'of the normal-form block')
+            kept.append((reg, target, at))
+        for pos, reg, at in reversed(moved):
+            regs.insert(pos, (reg, at))
+        return kept
+
     @staticmethod
     def check_registers(name: str, base: int, blocks: list, regs: list,
                         alts: list, at: str) -> None:
@@ -1590,12 +1627,9 @@ class _Importer:
 
         for reg, target, rat in alts:
             if target is not None:
+                # resolve_alternates left only targets that exist
                 hits = [r for r, _a in regs if r.name == target and
                         r.cluster_path == reg.cluster_path]
-                if not hits:
-                    raise _err(SvdSchemaError, rat,
-                               f'alternateRegister {target!r} of '
-                               f'{reg.name} not found')
                 if not overlaps(reg, hits[0]):
                     raise _err(SvdSchemaError, rat,
                                f'alternate {reg.name} at {reg.offset:#x} '
