@@ -34,7 +34,8 @@ sys.path[:0] = [SRCDIR, os.path.join(SRCDIR, 'python'),
 from pyqemu import ir  # noqa: E402
 
 VALUE_TYPES = (
-    'Provenance', 'SourceRef', 'FirmwareImage', 'MachineIR', 'MemoryNode',
+    'Provenance', 'SourceRef', 'FirmwareImage', 'DirectBoot', 'BootSpec',
+    'MachineIR', 'ViewNode', 'SharedRAM', 'MemoryNode', 'LinkRef',
     'BusNode', 'MMIOMapping', 'DeviceNode', 'ClockNode', 'ClockRef',
     'InterruptController', 'IRQRef', 'IRQLink', 'IRQOutput', 'IRQInput',
     'PortDecl', 'AddressBlock', 'EnumValue', 'EnumSet', 'WriteConstraint',
@@ -60,6 +61,10 @@ REQUIRED = {
     'MemoryNode': ('id', 'kind', 'base', 'size'),
     'MachineIR': ('name', 'target'),
     'FirmwareImage': ('path', 'format', 'provenance'),
+    'DirectBoot': ('kernel',),
+    'BootSpec': ('mode',),
+    'ViewNode': ('id', 'base'),
+    'SharedRAM': ('id', 'size'),
     'Diagnostic': ('severity', 'code', 'at', 'message'),
     'SourceSelection': ('attribute', 'source'),
     'SourceMismatch': ('target', 'attribute', 'candidates'),
@@ -80,14 +85,20 @@ FIELDS = {
                    'provenance'),
     'DeviceNode': ('id', 'role', 'compatible', 'impl', 'qom_type', 'props',
                    'bus', 'bus_address', 'mmio', 'registers', 'python',
-                   'clock_in', 'clock_out', 'irq_out', 'irq_in', 'hooks',
-                   'enabled', 'provenance'),
+                   'clock_in', 'clock_out', 'links', 'irq_out', 'irq_in',
+                   'hooks', 'enabled', 'provenance'),
     'MachineIR': ('name', 'target', 'compatible', 'description', 'props',
-                  'sources', 'memory', 'buses', 'clocks', 'controllers',
-                  'devices', 'irq_links', 'firmware', 'overrides', 'hooks',
-                  'ports'),
+                  'sources', 'memory', 'views', 'shared_memory', 'buses',
+                  'clocks', 'controllers', 'devices', 'irq_links',
+                  'firmware', 'boot', 'overrides', 'hooks', 'ports'),
     'FirmwareImage': ('path', 'format', 'cpu', 'load_address',
-                      'provenance'),
+                      'provenance', 'view', 'offset', 'load_address_offset'),
+    'ViewNode': ('id', 'base', 'base_priority', 'provenance'),
+    'SharedRAM': ('id', 'size', 'provenance'),
+    'LinkRef': ('view', 'memory', 'device'),
+    'DirectBoot': ('kernel', 'initrd', 'dtb', 'cmdline', 'secure_boot',
+                   'psci_conduit'),
+    'BootSpec': ('mode', 'entry_cpu', 'images', 'direct', 'provenance'),
     'SourceSelection': ('attribute', 'source', 'value'),
     'SourceMismatch': ('target', 'attribute', 'candidates', 'at'),
 }
@@ -289,6 +300,46 @@ class TestValues(unittest.TestCase):
             node.container = None  # type: ignore[misc]
         with self.assertRaises(dataclasses.FrozenInstanceError):
             node.priority = 0  # type: ignore[misc]
+
+    def test_views_links_boot_shared(self):
+        # D65/D66/D68/D69/D70: schema values are frozen and default cleanly
+        view = ir.ViewNode('ns', 'system')
+        self.assertEqual((view.base, view.base_priority, view.provenance),
+                         ('system', -1, None))
+        self.assertEqual(ir.ViewNode('iso', None).base, None)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            view.base_priority = 0  # type: ignore[misc]
+        ref = ir.LinkRef(view='ns')
+        self.assertEqual((ref.view, ref.memory, ref.device),
+                         ('ns', None, None))
+        self.assertEqual(ir.LinkRef(memory='ram').memory, 'ram')
+        self.assertEqual(ir.LinkRef(device='dma0').device, 'dma0')
+        links = {'memory': ref}
+        dev = ir.DeviceNode('cpu0', role='cpu', links=links)
+        links['memory'] = ir.LinkRef(device='x')
+        self.assertEqual(dev.links['memory'], ref)
+        with self.assertRaises(TypeError):
+            dev.links['other'] = ref  # type: ignore[index]
+        fw = ir.FirmwareImage('fw.elf', 'elf', PROV, view='ns',
+                              load_address_offset=0x1000)
+        self.assertEqual((fw.view, fw.offset, fw.load_address_offset),
+                         ('ns', 0, 0x1000))
+        db = ir.DirectBoot('kernel.bin', 'initrd.bin', dtb='board.dtb',
+                           cmdline='console=ttyS0', secure_boot=True,
+                           psci_conduit='hvc')
+        boot = ir.BootSpec('direct', 'cpu0', (fw,), db)
+        self.assertEqual((boot.mode, boot.entry_cpu), ('direct', 'cpu0'))
+        self.assertEqual(boot.images, (fw,))
+        self.assertEqual(boot.direct, db)
+        shared = ir.SharedRAM('ipc', 0x10000)
+        self.assertEqual((shared.id, shared.size), ('ipc', 0x10000))
+        m = ir.MachineIR('m', 'arm', views=(view,), shared_memory=(shared,),
+                         boot=boot)
+        self.assertEqual(m.views, (view,))
+        self.assertEqual(m.shared_memory, (shared,))
+        self.assertEqual(m.boot, boot)
+        self.assertEqual(pickle.loads(pickle.dumps(m)), m)
+        hash(m)
 
     def test_source_selection(self):
         # D40 B: an IR value type of section 2.5

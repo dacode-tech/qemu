@@ -58,14 +58,15 @@ from pyqemu.construct import (  # noqa: E402
     validate_machine,
 )
 from pyqemu.ir import (  # noqa: E402
-    AddressOverlapError, AliasEntry, AliasLookupError, ClockNode, ClockRef,
-    DeviceNode, DuplicateNameError, Field, FirmwareImage, Hook,
-    InterruptController, IRQInput, IRQLink, IRQOutput, IRQRef, MachineIR,
-    MemoryNode,
+    AddressOverlapError, AliasEntry, AliasLookupError, BootSpec, ClockNode,
+    ClockRef, DeviceNode, DirectBoot, DuplicateNameError, Field,
+    FirmwareImage, Hook, InterruptController, IRQInput, IRQLink, IRQOutput,
+    IRQRef, LinkRef, MachineIR, MemoryNode,
     MMIOMapping, NormalizeError, Override, OverrideError, PropExpr,
     PythonImpl, Register, RegisterBlock, RegisterConflictError,
-    RegisterSchemaError, SchemaError, UnknownReferenceError,
-    UnsupportedHookError, Access, BusNode, MMIOMapper,
+    RegisterSchemaError, SchemaError, SharedRAM, SourceRef,
+    UnknownReferenceError,
+    UnsupportedHookError, Access, BusNode, MMIOMapper, ViewNode,
 )
 
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
@@ -1336,6 +1337,568 @@ def test_python_irq_machine():
 
 
 test_python_irq_machine.machine = True
+
+
+# --- E5 W2: views, links, CPU-source IRQ, boot, shared memory, D68 -------
+
+def test_views():
+    m = ir()
+    m1 = dataclasses.replace(m, views=(ViewNode('s', 'system'),
+                                       ViewNode('iso', None)))
+    validate_machine(m1)
+    # a memory node or MMIO mapping may name a view as its container
+    validate_machine(dataclasses.replace(m1, memory=m1.memory + (
+        MemoryNode('vram', 'ram', 0x7000_0000, 0x1000, container='s'),)))
+    # moving the raw firmware's RAM into a base-less view invalidates it
+    view_only = dataclasses.replace(
+        with_mem(m1, 'sram', container='s'),
+        views=(ViewNode('s', None), ViewNode('iso', None)))
+    raises(SchemaError, validate_machine, view_only,
+           contains='system memory')
+    validate_machine(dataclasses.replace(view_only, firmware=(
+        dataclasses.replace(view_only.firmware[1], view='s'),)))
+    validate_machine(with_dev(m1, 'misc', mmio=(
+        MMIOMapping(0, cb.MISC, 0x1000, container='s'),)))
+    # same address in a view and in the system memory: no overlap
+    validate_machine(dataclasses.replace(m1, memory=m1.memory + (
+        MemoryNode('v_only', 'ram', 0x7000_0000, 0x1000, container='s'),
+        MemoryNode('sys_only', 'ram', 0x7000_0000, 0x1000))))
+    # equal priority inside one view overlaps
+    raises(AddressOverlapError, validate_machine,
+           dataclasses.replace(m1, memory=m1.memory + (
+               MemoryNode('va', 'ram', 0, 0x1000, container='s'),
+               MemoryNode('vb', 'ram', 0, 0x1000, container='s'))))
+    raises(UnknownReferenceError, validate_machine,
+           with_mem(m, 'sram', container='nope'))
+    raises(UnknownReferenceError, validate_machine,
+           with_dev(m, 'misc', mmio=(MMIOMapping(
+               0, cb.MISC, 0x1000, container='nope'),)))
+    raises(SchemaError, validate_machine,
+           dataclasses.replace(m1, views=(ViewNode('s', 'secure'),)))
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        m1, views=(ViewNode('s', 'system', base_priority=1.5),)))
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        m1, views=(ViewNode('s', 'system', base_priority=True),)))
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        m1, views=(ViewNode('s#', 'system'),)))
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        m1, views=(ViewNode('a b', 'system'),)))
+    raises(DuplicateNameError, validate_machine,
+           dataclasses.replace(m1, views=(ViewNode('sram', 'system'),)))
+    raises(DuplicateNameError, validate_machine,
+           add(m1, 'devices', DeviceNode('s', impl='unimp', mmio=(
+               MMIOMapping(0, 0x7000_0000, 0x10),))))
+
+
+def test_links_and_cpu_irq():
+    m = ir()
+    views = (ViewNode('s', None), ViewNode('ns', 'system'))
+    m = dataclasses.replace(m, views=views)
+    # 'view:<id>' sugar and explicit LinkRefs validate and normalize
+    m2 = with_dev(m, 'cpu0', links={
+        'memory': 'view:ns', 'secure-memory': LinkRef(view='s')})
+    validate_machine(m2)
+    plan = prepare(m2)
+    cpu = next(d for d in plan.machine.devices if d.id == 'cpu0')
+    assert dict(cpu.links) == {
+        'memory': LinkRef(view='ns'),
+        'secure-memory': LinkRef(view='s')}, dict(cpu.links)
+    # a link to RAM (memory target) and a device target exist
+    validate_machine(with_dev(m, 'cpu0', links={
+        'memory': LinkRef(memory='sram')}))
+    validate_machine(with_dev(m, 'cpu0', links={
+        'memory': 'view:ns', 'other': LinkRef(device='ssys')}))
+    # bad shape / missing targets
+    for ref in (LinkRef(), LinkRef(view='s', memory='sram'),
+                LinkRef(device='ssys', view='s'), LinkRef(view=''),
+                LinkRef(memory=''), LinkRef(device='')):
+        raises(SchemaError, validate_machine,
+               with_dev(m, 'cpu0', links={'memory': ref}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'cpu0', links={'memory': 'memory:sram'}))
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'cpu0', links={'memory': 1}))
+    for ref in (LinkRef(view='nope'), LinkRef(memory='nope'),
+                LinkRef(device='nope')):
+        raises(UnknownReferenceError, validate_machine,
+               with_dev(m, 'cpu0', links={'memory': ref}))
+    # disabled target devices are not built
+    raises(UnknownReferenceError, validate_machine,
+           with_dev(with_dev(m, 'timer0', enabled=False), 'cpu0',
+                    links={'memory': LinkRef(device='timer0')}))
+    # links are QOM link properties: qom devices and CPUs only
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'counter0', links={'memory': 'view:ns'}),
+           contains='no link properties')
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'uart0', links={'migrate-clk': LinkRef(view='ns')}),
+           contains='both props and links')
+    raises(SchemaError, validate_machine,
+           with_dev(m, 'ssys', links={'self': LinkRef(device='ssys')}),
+           contains='cannot target itself')
+    # a CPU is not a Device wrapper: LinkRef.device cannot target one
+    cpu1 = dataclasses.replace(cpu, id='cpu1')
+    two_cpus = add(m, 'devices', cpu1)
+    raises(SchemaError, validate_machine,
+           with_dev(two_cpus, 'cpu0',
+                    links={'other': LinkRef(device='cpu1')}),
+           contains='cannot target CPU')
+    raises(SchemaError, validate_machine,
+           with_dev(two_cpus, 'timer0',
+                    links={'cpu': LinkRef(device='cpu0')}),
+           contains='cannot target CPU')
+    # topological construction creates link targets first
+    late = with_dev(m, 'uart0', links={'peer': LinkRef(device='intc')})
+    plan = prepare(late)
+    assert plan.devices.index('intc') < plan.devices.index('uart0')
+    # a CPU is an IRQ source only for gpio lines, by number or NAME[N]
+    ok = add(m2, 'irq_links', IRQLink(
+        'cpu_timer', IRQRef('cpu0', 0, kind='gpio'),
+        IRQRef('intc', 'timer')))
+    validate_machine(ok)
+    ok_named = add(m2, 'irq_links', IRQLink(
+        'cpu_pmu', IRQRef('cpu0', 'pmu-interrupt[0]', kind='gpio'),
+        IRQRef('intc', 'uart')))
+    validate_machine(ok_named)
+    raises(SchemaError, validate_machine, add(m2, 'irq_links', IRQLink(
+        'cpu_bad_kind', IRQRef('cpu0', 0), IRQRef('intc', 'timer'))),
+        contains='kind "gpio"')
+    raises(SchemaError, validate_machine, add(m2, 'irq_links', IRQLink(
+        'bad_name', IRQRef('cpu0', 'pmu', kind='gpio'),
+        IRQRef('intc', 'timer'))), contains='NAME[N]')
+    raises(SchemaError, validate_machine, add(ok, 'irq_links', IRQLink(
+        'again', IRQRef('cpu0', 0, kind='gpio'), IRQRef('intc', 'uart'))),
+        contains='splitter')
+    # an out-of-int32 CPU line is SchemaError before the Cython conversion
+    big = 1 << 31
+    raises(SchemaError, validate_machine, add(m2, 'irq_links', IRQLink(
+        'cpu_big', IRQRef('cpu0', big, kind='gpio'),
+        IRQRef('intc', 'timer'))), contains='out of range')
+    raises(SchemaError, validate_machine, add(m2, 'irq_links', IRQLink(
+        'cpu_big_name', IRQRef('cpu0', f'pmu[{big}]', kind='gpio'),
+        IRQRef('intc', 'timer'))), contains='out of range')
+
+
+def test_firmware_view_and_boot_schema():
+    m = ir()
+    elf, raw = m.firmware
+    m = dataclasses.replace(m, views=(ViewNode('s', 'system'),))
+
+    def fw(*f):
+        return dataclasses.replace(m, firmware=f)
+    validate_machine(fw(dataclasses.replace(elf, view='s')))
+    validate_machine(fw(dataclasses.replace(elf, load_address_offset=0x1000)))
+    validate_machine(fw(dataclasses.replace(raw, view='s', offset=1)))
+    raises(UnknownReferenceError, validate_machine,
+           fw(dataclasses.replace(elf, view='nope')))
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(elf, view='')), contains='view')
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(elf, offset=1)), contains='file offset')
+    raises(SchemaError, validate_machine,
+           fw(dataclasses.replace(raw, load_address_offset=1)),
+           contains='load_address_offset')
+    for bad in (-1, True, 4, 5):
+        raises(SchemaError, validate_machine,
+               fw(dataclasses.replace(raw, offset=bad)))
+    # BootSpec / DirectBoot (D69): schema and validation only
+    good_db = DirectBoot('kernel.bin', 'initrd.bin',
+                         dtb=SourceRef('dtb0', 'dts'),
+                         cmdline='console=ttyS0', secure_boot=True,
+                         psci_conduit='hvc')
+    good = BootSpec('firmware', entry_cpu='cpu0',
+                    images=(dataclasses.replace(elf, view='s'),))
+    plan = prepare(dataclasses.replace(m, boot=good))
+    assert plan.machine.boot == good
+
+    def boot(b):
+        return dataclasses.replace(m, boot=b)
+    validate_machine(boot(BootSpec('direct', entry_cpu='cpu0',
+                                   direct=good_db)))
+    validate_machine(boot(BootSpec(
+        'direct', entry_cpu='cpu0', direct=DirectBoot('kernel.bin'))))
+    raises(SchemaError, validate_machine, boot(BootSpec('junk')))
+    raises(UnknownReferenceError, validate_machine,
+           boot(BootSpec('firmware', entry_cpu='nope')))
+    raises(SchemaError, validate_machine,
+           boot(BootSpec('firmware', entry_cpu='timer0')))
+    raises(SchemaError, validate_machine,
+           boot(BootSpec('direct', entry_cpu='cpu0')))
+    raises(SchemaError, validate_machine, boot(BootSpec('direct',
+                                                        direct=good_db)))
+    raises(SchemaError, validate_machine,
+           boot(BootSpec('firmware', direct=good_db)))
+    raises(SchemaError, validate_machine, boot(BootSpec(
+        'direct', entry_cpu='cpu0', direct=DirectBoot(''))))
+    for field, value in (('initrd', 1), ('dtb', 1), ('cmdline', 1),
+                         ('secure_boot', 1), ('psci_conduit', 'none')):
+        raises(SchemaError, validate_machine, boot(BootSpec(
+            'direct', entry_cpu='cpu0',
+            direct=dataclasses.replace(good_db, **{field: value}))))
+    raises(SchemaError, validate_machine, boot(BootSpec(
+        'firmware', images=(dataclasses.replace(elf, path='/nonexistent'),))))
+
+
+def test_firmware_view_address_space():
+    """Firmware range is checked against the target QEMU flatview."""
+    base = ir()
+    raw = base.firmware[1]
+    elf = base.firmware[0]
+    m = dataclasses.replace(
+        base, views=(ViewNode('s', 'system'),),
+        memory=base.memory + (
+            MemoryNode('vram', 'ram', 0x1000_0000, 0x1000, container='s'),
+            MemoryNode('sysram', 'ram', 0x1200_0000, 0x1000),
+            MemoryNode('under', 'ram', 0x1400_0000, 0x1000, container='s',
+                       priority=-2),
+            MemoryNode('hole', 'container', 0x1600_0000, 0x1000,
+                       container='s'),
+            MemoryNode('sysshadow', 'ram', 0x1600_0000, 0x1000),
+            MemoryNode('c', 'container', 0x1700_0000, 0x2000,
+                       container='s'),
+            MemoryNode('inner', 'ram', 0x1000, 0x1000, container='c'),
+            MemoryNode('valias', 'alias', 0x1800_0000, 0x1000,
+                       alias_of='vram', container='s'),
+            MemoryNode('sysalias', 'alias', 0x1900_0000, 0x1000,
+                       alias_of='sysram', container='s'),
+            MemoryNode('partial', 'container', 0x1a00_0000, 0x2000,
+                       container='s'),
+            MemoryNode('pram', 'ram', 0, 0x1000, container='partial'),
+            MemoryNode('partialsys', 'ram', 0x1a00_0000, 0x2000),
+            MemoryNode('bigram', 'ram', 0x1b00_0000, 0x10000),
+            MemoryNode('overlay', 'ram', 0x1b00_0000, 0x1000,
+                       container='s', priority=1),
+            MemoryNode('devram', 'ram', 0x1c00_0000, 0x2000),
+            MemoryNode('vmem', 'ram', 0x1d00_0000, 0x2000, container='s'),
+            MemoryNode('pc', 'container', 0x1e00_0000, 0x2000,
+                       container='s'),
+            MemoryNode('pbase', 'ram', 0, 0x2000, container='pc'),
+            MemoryNode('pover', 'ram', 0, 0x1000, container='pc',
+                       priority=1),
+            MemoryNode('ncont', 'container', 0x1f00_0000, 0x3000),
+            MemoryNode('nram_lo', 'ram', 0, 0x1000, container='ncont'),
+            MemoryNode('nram_mid', 'ram', 0x1000, 0x1000,
+                       container='ncont'),
+            MemoryNode('nb_pos', 'alias', 0x1f10_0000, 0x1000,
+                       alias_of='ncont', alias_offset=0x1000),
+            MemoryNode('na_pos', 'alias', 0x1f11_0000, 0x1000,
+                       alias_of='nb_pos', alias_offset=0),
+            MemoryNode('nb_hole', 'alias', 0x1f20_0000, 0x1000,
+                       alias_of='ncont', alias_offset=0x2000),
+            MemoryNode('na_hole', 'alias', 0x1f21_0000, 0x1000,
+                       alias_of='nb_hole', alias_offset=0),
+        ),
+        devices=base.devices + (
+            DeviceNode('sysshadowdev', impl='unimp', mmio=(
+                MMIOMapping(0, 0x1c00_0000, 0x1000, priority=1),)),
+            DeviceNode('viewshadowdev', impl='unimp', mmio=(
+                MMIOMapping(0, 0x1d00_0000, 0x1000, priority=1,
+                            container='s'),)),
+        ))
+
+    def fw(**kw):
+        return dataclasses.replace(
+            m, firmware=(dataclasses.replace(raw, **kw),))
+    no_base = dataclasses.replace(m, views=(ViewNode('s', None),))
+
+    # a view-only RAM node is not system memory
+    raises(SchemaError, validate_machine,
+           fw(view=None, load_address=0x1000_0000), contains='system memory')
+    validate_machine(fw(view='s', load_address=0x1000_0000))
+    # a system node is visible through a view whose base is system
+    validate_machine(fw(view=None, load_address=0x1200_0000))
+    validate_machine(fw(view='s', load_address=0x1200_0000))
+    validate_machine(fw(view='s', load_address=0x1900_0000))
+    # (a) a lower-priority view child is visible in a system-memory hole
+    validate_machine(fw(view='s', load_address=0x1400_0000))
+    validate_machine(dataclasses.replace(
+        no_base, firmware=(dataclasses.replace(
+            raw, view='s', load_address=0x1400_0000),)))
+    # (b) an empty or partial container does not shadow the base;
+    # only its leaf children fill their ranges
+    validate_machine(fw(view='s', load_address=0x1600_0000))
+    validate_machine(fw(view='s', load_address=0x1a00_0000))
+    validate_machine(fw(view='s', load_address=0x1a00_1000))
+    # (c) a small high-priority overlay shadows only its own range
+    validate_machine(fw(view='s', load_address=0x1b00_0000))
+    validate_machine(fw(view='s', load_address=0x1b00_1000))
+    raises(SchemaError, validate_machine,
+           fw(view='s', load_address=0x1b00_0ffe))
+    # higher-priority siblings inside a container work the same way
+    validate_machine(fw(view='s', load_address=0x1e00_0000))
+    validate_machine(fw(view='s', load_address=0x1e00_1000))
+    raises(SchemaError, validate_machine,
+           fw(view='s', load_address=0x1e00_0ffe))
+    # (d) a device MMIO leaf shadows RAM in the system or view
+    raises(SchemaError, validate_machine,
+           fw(view=None, load_address=0x1c00_0000))
+    validate_machine(fw(view=None, load_address=0x1c00_1000))
+    raises(SchemaError, validate_machine,
+           fw(view='s', load_address=0x1c00_0000))
+    validate_machine(fw(view='s', load_address=0x1c00_1000))
+    raises(SchemaError, validate_machine,
+           fw(view='s', load_address=0x1d00_0000))
+    validate_machine(fw(view='s', load_address=0x1d00_1000))
+    # container and alias ancestry resolve view-relative addresses
+    validate_machine(fw(view='s', load_address=0x1700_1000))
+    raises(SchemaError, validate_machine,
+           fw(view=None, load_address=0x1700_1000))
+    validate_machine(fw(view='s', load_address=0x1800_0000))
+    raises(SchemaError, validate_machine,
+           fw(view=None, load_address=0x1800_0000))
+    # alias chains accumulate each alias_offset; a nested alias maps the
+    # intermediate alias window, including holes
+    validate_machine(fw(view=None, load_address=0x1f10_0000))
+    validate_machine(fw(view=None, load_address=0x1f11_0000))
+    raises(SchemaError, validate_machine,
+           fw(view=None, load_address=0x1f20_0000))
+    raises(SchemaError, validate_machine,
+           fw(view=None, load_address=0x1f21_0000))
+    # an ELF image's view is validated the same way
+    validate_machine(dataclasses.replace(
+        m, firmware=(dataclasses.replace(elf, view='s'),)))
+    raises(UnknownReferenceError, validate_machine, dataclasses.replace(
+        m, firmware=(dataclasses.replace(elf, view='nope'),)))
+    # BootSpec images use the same address-space check
+    good = BootSpec('firmware', entry_cpu='cpu0', images=(
+        dataclasses.replace(raw, view='s', load_address=0x1000_0000),))
+    validate_machine(dataclasses.replace(m, boot=good))
+    bad = BootSpec('firmware', entry_cpu='cpu0', images=(
+        dataclasses.replace(raw, view=None, load_address=0x1000_0000),))
+    raises(SchemaError, validate_machine, dataclasses.replace(m, boot=bad),
+           contains='system memory')
+
+
+def test_prepare_resolved_mmio_shadowing():
+    """Prepare re-checks raw firmware once resolved device sizes exist."""
+    base = ir()
+    raw = base.firmware[1]
+    block = dataclasses.replace(cb.GHOST_BLOCK, peripheral='shadow')
+    m = dataclasses.replace(
+        base,
+        memory=base.memory + (
+            MemoryNode('shadowram', 'ram', 0x7000_0000, 0x1000),),
+        devices=base.devices + (
+            DeviceNode('shadow', impl='svd_stub', registers=block,
+                       mmio=(MMIOMapping(0, 0x7000_0000, priority=1),)),),
+        firmware=(dataclasses.replace(raw, load_address=0x7000_0000),))
+    # the pure validation pass skips the unknown-size MMIO and accepts
+    validate_machine(m)
+    # prepare resolves the svd_stub size and re-checks the firmware range
+    raises(SchemaError, prepare, m, check_classes=False)
+    # outside the resolved 4-byte MMIO leaf, RAM is still visible
+    ok = dataclasses.replace(m, firmware=(
+        dataclasses.replace(raw, load_address=0x7000_0100),))
+    validate_machine(ok)
+    prepare(ok, check_classes=False)
+    # a BootSpec raw image is re-checked too
+    bad_boot = dataclasses.replace(
+        m, firmware=(), boot=BootSpec('firmware', entry_cpu='cpu0',
+                                      images=(dataclasses.replace(
+                                          raw, load_address=0x7000_0000),)))
+    validate_machine(bad_boot)
+    raises(SchemaError, prepare, bad_boot, check_classes=False)
+
+
+def test_shared_memory_schema():
+    m = dataclasses.replace(ir(), shared_memory=(SharedRAM('ipc', 0x10000),))
+    m = add(m, 'memory', MemoryNode(
+        'ipc_win', 'alias', 0x7000_0000, 0x4000, alias_of='ipc',
+        alias_offset=0x1000))
+    validate_machine(m)
+    plan = prepare(m)
+    assert plan.machine.shared_memory == (SharedRAM('ipc', 0x10000),)
+    # a raw firmware image inside an alias of shared RAM is RAM to _in_ram
+    raw = m.firmware[1]
+    validate_machine(dataclasses.replace(
+        m, firmware=(dataclasses.replace(raw, load_address=0x7000_0000),)))
+    # a link memory target may name shared memory at the schema level
+    validate_machine(with_dev(m, 'ssys', links={
+        'dma': LinkRef(memory='ipc')}))
+    # alias window, read_only and reference rules
+    raises(SchemaError, validate_machine, dataclasses.replace(m, memory=(
+        dataclasses.replace(m.memory[-1], alias_offset=0xf000),) + m.memory[
+            :-1]), contains='outside shared')
+    raises(SchemaError, validate_machine, dataclasses.replace(m, memory=(
+        dataclasses.replace(m.memory[-1], read_only=True),) + m.memory[:-1]))
+    raises(UnknownReferenceError, validate_machine, dataclasses.replace(
+        m, memory=(dataclasses.replace(m.memory[-1], alias_of='nope'),) +
+        m.memory[:-1]))
+    # SharedRAM shape, id and duplicate rules
+    for bad in (0, -1, 0x800, 1.5, True, 1 << 64):
+        raises(SchemaError, validate_machine, dataclasses.replace(
+            m, shared_memory=(SharedRAM('ipc', bad),)))
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        m, shared_memory=(SharedRAM('ip#c', 0x1000),)))
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        m, shared_memory=(SharedRAM('a b', 0x1000),)))
+    raises(DuplicateNameError, validate_machine, dataclasses.replace(
+        m, shared_memory=(SharedRAM('sram', 0x1000),)))
+    raises(DuplicateNameError, validate_machine, add(
+        m, 'devices', DeviceNode('ipc', impl='unimp', mmio=(
+            MMIOMapping(0, 0x7000_1000, 0x10),))))
+
+
+def test_schema_only_lowering_unsupported():
+    """D65-D70: schema-only items fail clearly in build, before QEMU."""
+    class _Fake:
+        _target = 'arm'
+        _smp_cpus = 1
+        props = {'phandle-start': 0x100}
+
+    def build_error(machine, contains):
+        plan = prepare(machine)
+        try:
+            construct.Construction(_Fake(), plan).build()
+        except NotImplementedError as e:
+            assert contains in str(e), str(e)
+            return
+        raise AssertionError(f'NotImplementedError not raised ({contains})')
+
+    m = dataclasses.replace(ir(), shared_memory=(SharedRAM('ipc', 0x1000),))
+    build_error(m, 'shared memory')
+    build_error(dataclasses.replace(
+        ir(), boot=BootSpec('firmware', entry_cpu='cpu0')), 'boot')
+    m = dataclasses.replace(ir(), views=(ViewNode('s', None),),
+                            firmware=(dataclasses.replace(
+                                ir().firmware[0], view='s'),))
+    build_error(m, 'D68')
+    m = dataclasses.replace(ir(), firmware=(dataclasses.replace(
+        ir().firmware[1], offset=1),))
+    build_error(m, 'offset')
+    m = dataclasses.replace(ir(), firmware=(dataclasses.replace(
+        ir().firmware[0], load_address_offset=0x1000),))
+    build_error(m, 'load_address_offset')
+    m = dataclasses.replace(ir(), views=(
+        ViewNode('s', None, base_priority=0),))
+    build_error(m, 'base_priority')
+
+
+VIEWS_LINKS = r'''
+import json, os, sys
+from pyqemu import board
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.ir import (
+    DeviceNode, FirmwareImage, InterruptController, IRQLink, IRQRef,
+    LinkRef, MachineIR, MemoryNode, MMIOMapping, Provenance, ViewNode,
+)
+target, tmpdir, case = sys.argv[1], sys.argv[2], sys.argv[3]
+CPU = 'cortex-a15-arm-cpu'
+line = 99 if case == 'bad-line' else 0
+raw = os.path.join(tmpdir, 'views-links-raw.bin')
+with open(raw, 'wb') as fh:
+    fh.write(b'\x78\x56\x34\x12')
+prov = Provenance('ir', 'views-links-test', 'test_construct.py')
+ir = MachineIR(
+    name='views-links-test', target=target,
+    memory=(MemoryNode('ram', 'ram', 0, 0x10000),
+            MemoryNode('ramwin', 'alias', 0x2000_0000, 0x2000,
+                       alias_of='ram'),
+            MemoryNode('tgt_win', 'alias', 0x3000_0000, 0x100,
+                       alias_of='tgt'),
+            MemoryNode('secram', 'ram', 0x1000_0000, 0x1000,
+                       container='s')),
+    views=(ViewNode('s', None), ViewNode('ns', 'system')),
+    devices=(
+        DeviceNode('cpu0', role='cpu', impl='qom', qom_type=CPU,
+                   props={'has_el3': True},
+                   links={'memory': 'view:ns',
+                          'secure-memory': LinkRef(view='s')}),
+        # device-valued link, target serial is built first by topology
+        DeviceNode('gcr', impl='qom', qom_type='max78000-gcr',
+                   links={'sram': LinkRef(memory='ram'),
+                          'uart0': LinkRef(device='serial')}),
+        DeviceNode('serial', impl='qom', qom_type='max78000-uart'),
+        DeviceNode('dma0', impl='qom', qom_type='pl080',
+                   links={'downstream': LinkRef(memory='ramwin')}),
+        # alias of a device region: tgt must be built before dma1
+        DeviceNode('dma1', impl='qom', qom_type='pl080',
+                   links={'downstream': LinkRef(memory='tgt_win')}),
+        DeviceNode('tgt', impl='qom', qom_type='stellaris-sys',
+                   mmio=(MMIOMapping(0, 0x4000_0000, 0x1000),)),
+        # an MMIO mapping into a view
+        DeviceNode('viewdev', impl='qom', qom_type='stellaris-sys',
+                   mmio=(MMIOMapping(0, 0x1000_1000, 0x1000,
+                                     container='s'),)),
+        DeviceNode('intc', impl='qom', qom_type='or-irq',
+                   props={'num-lines': 2}),
+    ),
+    controllers=(InterruptController('intc', 'intc', 2,
+                                     line_names=('timer', 'uart')),),
+    irq_links=(
+        IRQLink('cpu_timer', IRQRef('cpu0', line, kind='gpio'),
+                IRQRef('intc', 'timer')),
+        IRQLink('cpu_pmu', IRQRef('cpu0', 'pmu-interrupt[0]', kind='gpio'),
+                IRQRef('intc', 'uart')),
+    ),
+    firmware=(FirmwareImage(raw, 'raw', prov, load_address=0),),
+)
+b = IRBuilder(ir, warn=None)
+try:
+    m = Machine.local(target, b, **b.local_options())
+except Exception as e:
+    cause = e.__cause__ or e
+    out = [type(e).__name__,
+           type(e.__cause__).__name__ if e.__cause__ else None, str(cause)]
+    print(json.dumps(out))
+    sys.exit(0)
+c = b.result
+ext = m._ext
+out = {
+    'cpu_links': [board._get_prop(ext, c.devices['cpu0'].handle, 'memory'),
+                  board._get_prop(ext, c.devices['cpu0'].handle,
+                                  'secure-memory')],
+    'view_paths': [c.views['ns'].path, c.views['s'].path],
+    'dma': c.devices['dma0'].props['downstream'],
+    'ramwin_path': c.regions['ramwin'].path,
+    'dma1': c.devices['dma1'].props['downstream'],
+    'tgt_win_path': c.regions['tgt_win'].path,
+    'tgt_win_alias': c.regions['tgt_win'].alias_of,
+    'tgt_region': ext.sysbus_mmio_info(c.devices['tgt'].handle,
+                                       0)['path'],
+    'gcr_links': [
+        board._get_prop(ext, c.devices['gcr'].handle, 'sram'),
+        board._get_prop(ext, c.devices['gcr'].handle, 'uart0')],
+    'ram_path': c.regions['ram'].path,
+    'serial_path': c.devices['serial'].path,
+    'viewdev_container': c.devices['viewdev'].mmio[0].container,
+    'intc': ext._gpio_in_refs(c.devices['intc'].handle),
+    'secram_container': c.regions['secram'].container,
+    'fw': m.memory.read(0, 4).hex(),
+    'order_ok': (b.plan.devices.index('tgt') <
+                 b.plan.devices.index('dma1') and
+                 b.plan.devices.index('serial') <
+                 b.plan.devices.index('gcr')),
+}
+m.close()
+print(json.dumps(out))
+'''
+
+
+def test_views_links_cpu_irq_machine():
+    """D65/D66/D67: view/link lowering and CPU-sourced gpio IRQ."""
+    out, stderr = run_child(script=VIEWS_LINKS, args=('ok',))
+    assert out['cpu_links'] == out['view_paths'], out
+    assert out['view_paths'][0] == '/machine/ns[0]', out
+    assert out['view_paths'][1] == '/machine/s[0]', out
+    assert out['secram_container'] == out['view_paths'][1], out
+    assert out['dma'] == out['ramwin_path'], out
+    assert out['dma1'] == out['tgt_win_path'], out
+    assert out['tgt_win_alias'] == out['tgt_region'], out
+    assert out['gcr_links'] == [out['ram_path'], out['serial_path']], out
+    assert out['viewdev_container'] == out['view_paths'][1], out
+    assert out['intc'] == {'(unnamed)[0]': 1, '(unnamed)[1]': 1}, out
+    assert out['fw'] == '78563412', out
+    assert out['order_ok'], out
+    assert 'Traceback' not in stderr, stderr
+    # a CPU output line that does not exist is checked at build time
+    out, _ = run_child(script=VIEWS_LINKS, args=('bad-line',))
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert 'no GPIO output line' in out[2], out
+
+
+test_views_links_cpu_irq_machine.machine = True
 
 
 def main():

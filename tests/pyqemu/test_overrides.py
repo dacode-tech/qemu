@@ -35,10 +35,10 @@ sys.path[:0] = [SRCDIR, os.path.join(SRCDIR, 'python'), WHEEL]
 # pylint: disable=wrong-import-position,missing-function-docstring
 from pyqemu import ir, overrides, svd  # noqa: E402
 from pyqemu.ir import (  # noqa: E402
-    Access, BusNode, ClockNode, DeviceNode, Field, Hook,
-    InterruptController, IRQLink, IRQRef, MachineIR, MemoryNode,
-    MMIOMapping, Override, Provenance, Register, SourceMismatch,
-    SourceSelection,
+    Access, BootSpec, BusNode, ClockNode, DeviceNode, DirectBoot, Field,
+    Hook, InterruptController, IRQLink, IRQRef, LinkRef, MachineIR,
+    MemoryNode, MMIOMapping, Override, Provenance, Register, SharedRAM,
+    SourceMismatch, SourceSelection, ViewNode,
 )
 from pyqemu.overrides import (  # noqa: E402
     RegisterDispatcher, apply_overrides, validate_hooks,
@@ -1252,6 +1252,256 @@ class TestMachineTargets(unittest.TestCase):
             ov('memory.ccm', 'add', MemoryNode('ccm', 'ram', 0, 0x1000)),
             ov('memory.flash', 'delete')))
         self.assertEqual(again, res)
+
+
+class TestNewTargets(unittest.TestCase):
+    """D66/D68/D69/D70: views, shared memory, boot and device links."""
+
+    def test_views_and_shared_memory_targets(self):
+        m = wired(views=(ViewNode('s', 'system'), ViewNode('iso', None)),
+                  shared_memory=(SharedRAM('ipc', 0x10000),))
+        res = apply_overrides(m, (
+            ov('views.s', 'merge', {'base': None, 'base_priority': 0}),
+            ov('shared_memory.ipc', 'merge', {'size': 0x20000}),
+        ))
+        got = [(e.kind, e.path, e.op, e.keys) for e in res.report.entries]
+        self.assertEqual(got, [
+            ('view', 'views.s', 'merge', ('base', 'base_priority')),
+            ('shared_ram', 'shared_memory.ipc', 'merge', ('size',))])
+        v = by_id(res.machine, 'views', 's')
+        self.assertEqual((v.base, v.base_priority, v.provenance),
+                         (None, 0, OVR))
+        r = by_id(res.machine, 'shared_memory', 'ipc')
+        self.assertEqual((r.size, r.provenance), (0x20000, OVR))
+        # add, replace, delete
+        res = apply_overrides(m, (
+            ov('views.ns', 'add', ViewNode('ns', 'system')),
+            ov('shared_memory.ddr', 'add', SharedRAM('ddr', 0x1000)),
+            ov('views.iso', 'replace', ViewNode('iso', 'system')),
+            ov('shared_memory.ipc', 'delete'),
+        ))
+        self.assertEqual([x.id for x in res.machine.views],
+                         ['s', 'iso', 'ns'])
+        self.assertEqual([x.id for x in res.machine.shared_memory],
+                         ['ddr'])
+        self.assertEqual([(e.op, e.kind, e.path) for e in
+                          res.report.entries],
+                         [('add', 'view', 'views.ns'),
+                          ('add', 'shared_ram', 'shared_memory.ddr'),
+                          ('replace', 'view', 'views.iso'),
+                          ('delete', 'shared_ram', 'shared_memory.ipc')])
+        # identifiers, allowlists and schema rules
+        for target, value in (
+                ('views.s', {'id': 'x'}), ('views.s', {'kind': 'x'}),
+                ('views.s', {'provenance': OVR}),
+                ('shared_memory.ipc', {'id': 'x'}),
+                ('shared_memory.ipc', {'size': 0}),
+                ('shared_memory.ipc', {'size': 0x800}),
+                ('shared_memory.ipc', {'size': True}),
+                ('views.s', {'base': 'secure'}),
+                ('views.s', {'base_priority': 1.5})):
+            with self.subTest(target=target, value=value), \
+                    self.assertRaises((ir.OverrideError, ir.SchemaError)):
+                apply_overrides(m, (ov(target, 'merge', value),))
+        with self.assertRaises(ir.SchemaError):
+            apply_overrides(m, (ov('views.a#b', 'add',
+                                   ViewNode('a#b', 'system')),))
+        with self.assertRaises(ir.SchemaError):
+            apply_overrides(m, (ov('shared_memory.a#b', 'add',
+                                   SharedRAM('a#b', 0x1000)),))
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(m, (ov('views.s', 'add',
+                                   ViewNode('s', 'system')),))
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(m, (ov('shared_memory.ipc', 'add',
+                                   SharedRAM('ipc', 0x1000)),))
+        # memory containers may name a view; aliases may name shared RAM
+        mm = wired(views=(ViewNode('s', 'system'),),
+                   shared_memory=(SharedRAM('ipc', 0x10000),))
+        res = apply_overrides(mm, (
+            ov('memory.sram', 'merge', {'container': 's'}),
+            ov('memory.boot', 'merge', {'alias_of': 'ipc'}),
+        ))
+        self.assertEqual(by_id(res.machine, 'memory', 'sram').container,
+                         's')
+        self.assertEqual(by_id(res.machine, 'memory', 'boot').alias_of,
+                         'ipc')
+        with self.assertRaises(ir.UnknownReferenceError):
+            apply_overrides(mm, (ov('memory.sram', 'merge',
+                                    {'container': 'nope'}),))
+        with self.assertRaises(ir.UnknownReferenceError):
+            apply_overrides(mm, (ov('memory.boot', 'merge',
+                                    {'alias_of': 'nope'}),))
+
+    def test_device_links_override(self):
+        m = wired(devices=(device('TIMER0', 'timer0'),),
+                  views=(ViewNode('s', 'system'),),
+                  shared_memory=(SharedRAM('ipc', 0x10000),))
+        res = apply_overrides(m, (
+            ov('timer0', 'merge', {'links': {
+                'memory': 'view:s', 'dma': LinkRef(memory='ipc')}}),
+        ))
+        d = res.machine.devices[0]
+        self.assertEqual(dict(d.links), {
+            'memory': LinkRef(view='s'), 'dma': LinkRef(memory='ipc')})
+        self.assertIsInstance(d.links, ir.FrozenMap)
+        (e,) = res.report.entries
+        self.assertEqual((e.kind, e.keys), ('device', ('links',)))
+        self.assertEqual(d.provenance, OVR)
+        # a None value deletes one link; a missing one is OverrideError
+        res = apply_overrides(res.machine, (
+            ov('timer0', 'merge', {'links': {'dma': None}}),))
+        self.assertEqual(dict(res.machine.devices[0].links),
+                         {'memory': LinkRef(view='s')})
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(m, (ov('timer0', 'merge', {
+                'links': {'missing': None}}),))
+        # order-independent references: the view is added afterwards
+        res = apply_overrides(m, (
+            ov('timer0', 'merge', {'links': {'memory': LinkRef(view='s2')}}),
+            ov('views.s2', 'add', ViewNode('s2', 'system')),
+        ))
+        self.assertEqual(res.machine.devices[0].links['memory'],
+                         LinkRef(view='s2'))
+        # bad values and missing targets
+        for value in (
+                {'memory': LinkRef()},
+                {'memory': LinkRef(view='s', memory='sram')},
+                {'memory': LinkRef(view='')},
+                {'memory': 'memory:sram'},
+                {'memory': 1},
+                'x',
+                {1: LinkRef(view='s')}):
+            with self.subTest(value=value), \
+                    self.assertRaises((ir.SchemaError, ir.OverrideError)):
+                apply_overrides(m, (ov('timer0', 'merge',
+                                        {'links': value}),))
+        for ref in (LinkRef(view='nope'), LinkRef(memory='nope'),
+                    LinkRef(device='nope')):
+            with self.assertRaises(ir.UnknownReferenceError) as cm:
+                apply_overrides(m, (ov('timer0', 'merge', {
+                    'links': {'x': ref}}),))
+            self.assertTrue(cm.exception.at.startswith('overrides[0]'))
+        # add and replace normalize the sugar and check the one-field rule
+        res = apply_overrides(m, (
+            ov('d2', 'add', DeviceNode('d2', links={'v': 'view:s'})),
+            ov('timer0', 'replace', dataclasses.replace(
+                m.devices[0], links={'v': 'view:s'})),
+        ))
+        self.assertEqual(res.machine.devices[0].links['v'],
+                         LinkRef(view='s'))
+        self.assertEqual(res.machine.devices[1].links['v'],
+                         LinkRef(view='s'))
+        with self.assertRaises(ir.SchemaError):
+            apply_overrides(m, (ov('d2', 'add', DeviceNode(
+                'd2', links={'v': LinkRef()})),))
+        # a CPU is not a Device link target (the board takes Device/Region)
+        cpu = DeviceNode('cpu0', role='cpu', impl='qom',
+                         qom_type='cortex-a7-arm-cpu')
+        mc = wired(devices=(device('TIMER0', 'timer0'), cpu))
+        with self.assertRaises(ir.SchemaError) as cm:
+            apply_overrides(mc, (ov('timer0', 'merge', {
+                'links': {'c': LinkRef(device='cpu0')}}),))
+        self.assertIn('cannot target CPU', str(cm.exception))
+
+    def test_boot_singleton_override(self):
+        cpu = DeviceNode('cpu0', role='cpu', impl='qom',
+                         qom_type='cortex-a7-arm-cpu')
+        m = wired(devices=(device('TIMER0', 'timer0'), cpu),
+                  views=(ViewNode('s', 'system'),))
+        b = BootSpec('firmware', entry_cpu='cpu0')
+        res = apply_overrides(m, (ov('boot', 'add', b),))
+        (e,) = res.report.entries
+        self.assertEqual((e.op, e.kind, e.path, e.target, e.result),
+                         ('add', 'boot', 'boot', 'boot',
+                          dataclasses.replace(b, provenance=OVR)))
+        self.assertEqual(res.machine.boot.provenance, OVR)
+        # merge, replace and delete
+        res = apply_overrides(res.machine, (
+            ov('boot', 'merge', {'mode': 'direct', 'direct':
+                                 DirectBoot('kernel.bin')}),
+        ))
+        self.assertEqual(res.machine.boot.mode, 'direct')
+        self.assertEqual(res.machine.boot.direct,
+                         DirectBoot('kernel.bin'))
+        (e,) = res.report.entries
+        self.assertEqual((e.op, e.kind, e.keys),
+                         ('merge', 'boot', ('mode', 'direct')))
+        b2 = BootSpec('direct', entry_cpu='cpu0',
+                      direct=DirectBoot('k', 'i', cmdline='console=ttyS0',
+                                        secure_boot=True,
+                                        psci_conduit='smc'))
+        res = apply_overrides(m, (ov('boot', 'add', b2),
+                                  ov('boot', 'replace', b2)))
+        self.assertEqual([e.op for e in res.report.entries],
+                         ['add', 'replace'])
+        res = apply_overrides(res.machine, (ov('boot', 'delete'),))
+        self.assertIsNone(res.machine.boot)
+        self.assertEqual(res.report.entries[0].result, None)
+        # add only when absent; replace/merge/delete need it
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(res.machine, (ov('boot', 'delete'),))
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(m, (ov('boot', 'merge', {'mode': 'direct'}),))
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(dataclasses.replace(m, boot=b), (
+                ov('boot', 'add', b),))
+        with self.assertRaises(ir.OverrideError):
+            apply_overrides(dataclasses.replace(m, boot=b), (
+                ov('boot', 'add', ViewNode('x', 'system')),))
+        # allowlist and boot schema rules
+        for value in ({'cmdline': 'x'}, {'id': 'x'}, {}):
+            with self.assertRaises(ir.OverrideError):
+                apply_overrides(dataclasses.replace(m, boot=b), (
+                    ov('boot', 'merge', value),))
+        for bad in (
+                BootSpec('junk'),
+                BootSpec('direct', entry_cpu='cpu0'),
+                BootSpec('direct', direct=DirectBoot('k')),
+                BootSpec('direct', entry_cpu='cpu0',
+                         direct=DirectBoot('k', initrd='')),
+                BootSpec('direct', entry_cpu='cpu0',
+                         direct=DirectBoot('k', dtb='')),
+                BootSpec('direct', entry_cpu='cpu0',
+                         direct=DirectBoot('k', cmdline=1)),
+                BootSpec('firmware', direct=DirectBoot('k')),
+                BootSpec('firmware', entry_cpu=''),
+                BootSpec('firmware', entry_cpu='timer0'),
+                BootSpec('firmware', entry_cpu='cpu0', images=(
+                    ir.FirmwareImage('x', 'raw', OVR),)),
+                BootSpec('firmware', entry_cpu='cpu0', images=(
+                    ir.FirmwareImage('x', 'elf', OVR, load_address=0),)),
+                BootSpec('firmware', entry_cpu='cpu0', images=(
+                    ir.FirmwareImage('x', 'elf', OVR, cpu='timer0'),))):
+            with self.assertRaises((ir.SchemaError, ir.UnknownReferenceError)):
+                apply_overrides(m, (ov('boot', 'add', bad),))
+        # add, replace and merge stamp the BootSpec and its images alike
+        img = ir.FirmwareImage('k.elf', 'elf', OVR2)
+        bimg = BootSpec('firmware', entry_cpu='cpu0', images=(img,))
+        res_i = apply_overrides(m, (ov('boot', 'add', bimg),))
+        self.assertEqual((res_i.machine.boot.provenance,
+                          res_i.machine.boot.images[0].provenance),
+                         (OVR, OVR))
+        res_m = apply_overrides(res_i.machine, (
+            ov('boot', 'merge', {'images': (img,)}),))
+        self.assertEqual(res_m.machine.boot.images[0].provenance, OVR)
+        res_r = apply_overrides(res_i.machine, (
+            ov('boot', 'replace', bimg),))
+        self.assertEqual(res_r.machine.boot.images[0].provenance, OVR)
+        # references of a touched boot are checked after the last override
+        with self.assertRaises(ir.UnknownReferenceError):
+            apply_overrides(m, (ov('boot', 'add', BootSpec(
+                'firmware', entry_cpu='nope')),))
+        with self.assertRaises(ir.UnknownReferenceError):
+            apply_overrides(m, (ov('boot', 'add', BootSpec(
+                'firmware', entry_cpu='cpu0', images=(
+                    ir.FirmwareImage('x', 'elf', OVR, view='nope'),))),))
+        # a device named boot makes the target ambiguous
+        amb = wired(devices=(DeviceNode('boot', impl='unimp'),))
+        with self.assertRaises(ir.OverrideError) as cm:
+            apply_overrides(dataclasses.replace(amb, boot=b), (
+                ov('boot', 'merge', {'mode': 'firmware'}),))
+        self.assertIn('ambiguous', str(cm.exception))
 
 
 class TestSourceSelection(unittest.TestCase):

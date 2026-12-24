@@ -46,8 +46,9 @@ and the dangling references a delete or a rename left are caught here:
 - names: ``MachineIR.name``, device, memory and clock ids are QOM-safe
   (``[A-Za-z0-9_.-]+``), every other id a non-empty string; no element
   id anywhere holds ``#`` (devices, registers and their cluster path,
-  fields, register blocks, hooks, memory, buses, clocks, controllers,
-  IRQ links), all `SchemaError`, and an IRQ link without an id is
+  fields, register blocks, hooks, memory, views, shared memory, buses,
+  clocks, controllers, IRQ links), all `SchemaError`, and an IRQ link
+  without an id is
   `SchemaError`: ``qemu:D42`` makes every element addressable.
 - duplicates (`DuplicateNameError`): an id twice in one section, a
   device id that is also a memory id (``alias_of`` would be ambiguous)
@@ -56,23 +57,32 @@ and the dangling references a delete or a rename left are caught here:
   than a CPU's, clock ids and the firmware loaders ``firmware.N``), MMIO
   region indices of one device, register and field names, IRQ input and
   output names of one device, port names.
-- references (`UnknownReferenceError`): memory ``container`` and
-  ``alias_of``, a derived clock's ``source``, a bus ``provider``, a
-  controller ``device``, a device ``bus``, ``clock_in`` (a clock node,
-  or an enabled device and its output), ``mmio.container``, IRQ link
-  devices and named lines, firmware ``cpu``.  A disabled device is not
-  built, so a reference to it does not resolve either.
+- references (`UnknownReferenceError`): memory ``container`` (a
+  container memory node or a view) and ``alias_of`` (a memory node, a
+  shared memory id or a device), a derived clock's ``source``, a bus
+  ``provider``, a controller ``device``, a device ``bus``, ``clock_in``
+  (a clock node, or an enabled device and its output),
+  ``mmio.container`` (a container memory node or a view), IRQ link
+  devices and named lines, firmware ``cpu`` and ``view``, device
+  ``links`` targets (view, memory/shared memory id or enabled device),
+  and boot ``entry_cpu``/image ``cpu``/image ``view``.  A disabled
+  device is not built, so a reference to it does not resolve either.
 - memory (`SchemaError`): kinds, ranges without a 64-bit wrap, int32
   priorities, ``owner`` None (v0), ``alias_of`` iff ``alias``, 4 KiB
   RAM/ROM ``base``/``size`` alignment (``base`` is the offset in its
-  container), a ``container`` of kind ``container``, no containment
-  cycle, the fit in the container, an alias of itself, an ``alias_of``
+  container), a ``container`` of kind ``container`` (a view has no upper
+  chain or fit check), no containment cycle, the fit in the container,
+  an alias of itself, an ``alias_of``
   cycle, an alias window inside its target (for a device target, its
   MMIO region 0 mapping, whose size is the IR's or the one `prepare`
   resolves; an unknown size is refused there), any cycle of the
   render graph (container to content, alias to target) such as an
   alias that reaches its own container through other aliases,
-  ``read_only`` only where the target is ROM.
+  ``read_only`` only where the target is ROM; an alias of shared memory
+  fits its ``size`` and is not ``read_only``.  Views are validated by
+  ``base`` (``"system"`` or None) and int32 ``base_priority``;
+  ``SharedRAM`` by id and size (multiple of 4096); ``BootSpec``/
+  ``DirectBoot`` by mode, direct presence, entry CPU and types.
 - buses: a provided bus names its ``local_name`` (the provider's child
   bus, ``dev.bus(local_name)``); the schema defines no default.
 - overlaps (`AddressOverlapError`): two mappings (memory nodes and the
@@ -114,8 +124,9 @@ and the dangling references a delete or a rename left are caught here:
   overlapping registers or fields.
 - IRQ links: devices that have the line kind (an IRQ source is a QOM
   device or, with kind ``irq`` only, a Python peripheral (``qemu:D45``;
-  a ``gpio`` source on one is `SchemaError`); a target is a QOM device
-  or a CPU); a numbered line must be a
+  a ``gpio`` source on one is `SchemaError`); a CPU source is
+  ``kind="gpio"`` only, its line an int or ``NAME[N]`` checked at build
+  time; a target is a QOM device or a CPU); a numbered line must be a
   line the device declares in ``irq_out`` (source) or ``irq_in``
   (target), or below a controller's ``num_lines``: an undeclared line
   is out of range, `SchemaError` (the IR knows no other range).  A named
@@ -131,9 +142,17 @@ and the dangling references a delete or a rename left are caught here:
 - firmware: an existing file, ``elf`` (ELF magic, and an ``EI_CLASS``
   and ``e_machine`` the target runs, per ``_ELF_TARGETS``; a target
   that table does not list accepts no ELF image, fail-closed; no
-  ``load_address``)
-  or ``raw`` (``load_address`` set, the image inside one RAM or ROM
-  node, or an alias of one), ``cpu`` an enabled CPU; a raw image with a
+  ``load_address``; ``offset`` 0; ``load_address_offset`` >= 0)
+  or ``raw`` (``load_address`` set, ``offset`` < file size, the loaded
+  range inside one RAM or ROM leaf of the target flatview or an alias
+  of one, ``load_address_offset`` 0), ``cpu`` an enabled CPU, ``view``
+  a view id (D68).  The flatview model renders leaves in priority order
+  with transparent containers/aliases (chained aliases accumulate their
+  offsets), the view base alias at its priority and device MMIO leaves;
+  a range straddling leaves or covered by a non-RAM leaf is
+  `SchemaError`.  `prepare` re-checks raw ranges after Python peripheral
+  and `svd_stub` sizes are resolved; a `qom` MMIO size omitted from the
+  IR stays skipped.  A raw image with a
   ``cpu`` at address 0 is `SchemaError` (the ``loader`` device that
   sets the PC cannot express it; leave ``cpu`` None when the CPU resets
   there).
@@ -157,10 +176,11 @@ Lowering (`construct_from_ir`)
 
 In this order, inside ``build(m)``:
 
-1. the construction hooks' callables are imported;
-2. the CPUs (``role="cpu"`` nodes, in IR order): each
-   ``m.add_cpu(qom_type, **props)``;
-3. clocks: a source is ``m.clock(id, hz)``; a derived clock is a
+1. the construction hooks' callables are imported; schema-only inputs
+   that cannot be lowered yet raise `NotImplementedError` before QEMU
+   is touched (``shared_memory``, ``boot``, a firmware ``view``/
+   non-zero offset, a view ``base_priority`` other than -1);
+2. clocks: a source is ``m.clock(id, hz)``; a derived clock is a
    machine clock driven by its source with ``clock_set_mul_div`` on it,
    as ``stm32f405-soc``'s ``refclk``: QEMU applies the multiplier and
    divider to the *period* of the clock's children (period * mul /
@@ -168,33 +188,46 @@ In this order, inside ``build(m)``:
    period_div / period_mul``, while the derived clock object itself
    (``Construction.clocks[id].hz``) reports its source's frequency,
    exactly as the C board's ``refclk`` does;
+3. views (``m.add_view``), before memory because memory nodes and MMIO
+   mappings may name a view as their container;
 4. memory other than aliases, containers before their contents:
    ``add_ram``/``add_rom``/``add_container`` with ``container=`` the
-   region built for that node and ``priority``: 0 is passed as None
-   (an overlap is refused) unless the plan found the mapping overlapping
-   another one, then explicitly;
-5. devices in dependency order (a clock output's or a bus provider's
-   device first), each after its construction hooks (below): ``qom``
-   as ``Device(qom_type, **props)`` (or the device a hook constructed),
-   its ``clock_in`` connected, its ``bus_address`` set as the bus
-   kind's property (``Device.props``, which checks that the device has
-   it and that the value is in its range, before realize: no
+   region built for that node or the view (``_container`` resolves
+   both) and ``priority``: 0 is passed as None (an overlap is refused)
+   unless the plan found the mapping overlapping another one, then
+   explicitly;
+5. aliases whose target is already built (memory-node ancestry) are
+   created before devices, so a device link may name one; devices then
+   follow in dependency order (``plan.devices``): a CPU is a
+   ``role="cpu"`` node in this same order, not a separate pass, and a
+   clock output's, a link target's (a device, or the device an alias
+   chain ends at), or a bus provider's device comes first.  A device
+   linking to an alias of another device's MMIO region builds that
+   alias on demand once its target device exists.  Each device is built
+   after its construction hooks (below): ``qom`` as
+   ``Device(qom_type, **props)`` (or the device a hook constructed),
+   its ``clock_in`` connected, its ``links`` resolved and passed to
+   ``Device``/``add_cpu`` before realize, its ``bus_address`` set as
+   the bus kind's property (``Device.props``, which checks that the
+   device has it and that the value is in its range, before realize: no
    ``error_abort``), attached as ``/machine/<id>`` on its bus (a
    provided bus is ``provider.bus(local_name)``), ``clock_out`` resolved
-   with
-   ``dev.clock_out(name)``; ``python`` as an instance of
-   ``python.class_ref`` (its declared ``irq_out`` lines checked against
-   the class's ``IRQ_OUTPUTS`` first) with ``python.init`` through
+   with ``dev.clock_out(name)``; a CPU is ``m.add_cpu(qom_type,
+   **props)``; ``python`` as an instance of ``python.class_ref`` (its
+   declared ``irq_out`` lines checked against the class's
+   ``IRQ_OUTPUTS`` first) with ``python.init`` through
    ``m.add_peripheral``; ``svd_stub`` through ``m.add_register_block``
    with the plan's descriptor; ``unimp`` as an ``unimplemented-device``
    through the error-returning ``Device``/``attach`` wrapper (never
    ``create_unimplemented_device``'s ``error_fatal``); then the MMIO
-   mappings, a declared ``size`` checked against the region;
-6. aliases (of memory nodes, or of a device's MMIO region 0);
+   mappings, a declared ``size`` checked against the region and
+   ``container=`` resolved from the memory region or view;
+6. the remaining aliases (those of a device's MMIO region 0);
 7. IRQ links: an ``irq`` source line is a sysbus IRQ output
    (``Device.irq_out[n]``, a Python peripheral's ``IRQ_OUTPUTS`` too), a
-   ``gpio`` one a qdev GPIO output (unnamed, or ``NAME[N]``); the target
-   is the device's (or CPU's) input GPIO line;
+   ``gpio`` one a qdev GPIO output (unnamed, or ``NAME[N]``); a CPU
+   source is a gpio line; the target is the device's (or CPU's) input
+   GPIO line;
 8. firmware: an ``elf`` image through QEMU's ``loader`` device (loaded
    into its ROM blobs, reloaded at every reset; with ``cpu`` the PC is
    set to the entry at every reset); a ``raw`` image written once with
@@ -260,14 +293,14 @@ from typing import Any
 
 from .board import WRITABLE_PROPS
 from .ir import (
-    AliasEntry, AliasLookupError, BusNode, ClockNode, ClockRef, DeviceNode,
-    AddressOverlapError, Diagnostic, DuplicateNameError, FirmwareImage,
-    FrozenMap, FrozenValue, InterruptController, IRQInput, IRQLink,
-    IRQOutput, IRQRef, MachineIR, MemoryNode, MMIOMapping, NormalizeError,
-    PortDecl,
+    AliasEntry, AliasLookupError, BootSpec, BusNode, ClockNode, ClockRef,
+    DeviceNode, AddressOverlapError, Diagnostic, DirectBoot,
+    DuplicateNameError, FirmwareImage, FrozenMap, FrozenValue,
+    InterruptController, IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef,
+    MachineIR, MemoryNode, MMIOMapping, NormalizeError, PortDecl,
     Provenance, PythonImpl, RegisterBlock, RegisterConflictError,
-    RegisterSchemaError, SchemaError, SourceRef, UnknownReferenceError,
-    UnsupportedHookError,
+    RegisterSchemaError, SchemaError, SharedRAM, SourceRef,
+    UnknownReferenceError, UnsupportedHookError, ViewNode, _link_ref,
 )
 from .overrides import (
     HookBinding, MergeReport, _element_ids, apply_overrides,
@@ -292,7 +325,8 @@ _PRIO_MIN, _PRIO_MAX = -(1 << 31), (1 << 31) - 1
 _SMP_MAX_CPUS = 512                  # pyqemu/board.py _SMP_MAX_CPUS
 _IMPLS = ('qom', 'python', 'svd_stub', 'unimp')
 _ROLES = ('device', 'cpu', 'soc')
-_SECTIONS = ('memory', 'buses', 'clocks', 'controllers', 'irq_links')
+_SECTIONS = ('memory', 'views', 'shared_memory', 'buses', 'clocks',
+             'controllers', 'irq_links')
 _UNIMP_TYPE = 'unimplemented-device'
 _LOADER_TYPE = 'loader'
 _ELF_MAGIC = b'\x7fELF'
@@ -336,6 +370,29 @@ def _need(ok: bool, err: type, msg: str, at: str) -> None:
 
 def _firmware_name(i: int) -> str:
     return f'firmware.{i}'
+
+
+def _unsupported(at: str, msg: str) -> 'None':
+    """A schema-only item this construction cannot lower yet."""
+    raise NotImplementedError(f'{at}: {msg}')
+
+
+def _normalize_links(machine: MachineIR) -> MachineIR:
+    """Turn the ``"view:<id>"`` link sugar into `LinkRef` values."""
+    changed = False
+    devices = []
+    for d in machine.devices:
+        if d.links:
+            links = {k: _link_ref(v) for k, v in d.links.items()}
+            if any(a is not b for a, b in zip(links.values(),
+                                              d.links.values())):
+                changed = True
+            devices.append(dataclasses.replace(d, links=links))
+        else:
+            devices.append(d)
+    if not changed:
+        return machine
+    return dataclasses.replace(machine, devices=tuple(devices))
 
 
 # Alias resolution (section 2.6, OC9)
@@ -426,13 +483,16 @@ def resolve_aliases(machine: MachineIR, aliases: Any = None, *,
 class _Memory:
     """The memory nodes by id, with containment and absolute addresses."""
 
-    def __init__(self, nodes: tuple):
+    def __init__(self, nodes: tuple, views: Any = None):
         self.by_id = {n.id: n for n in nodes}
+        self.views = frozenset(views or ())
 
     def chain(self, node: MemoryNode) -> list:
         """The containers of ``node``, innermost first (no cycle)."""
         out, cur = [], node
         while cur.container is not None:
+            if cur.container in self.views:
+                break
             cur = self.by_id[cur.container]
             out.append(cur)
         return out
@@ -502,6 +562,10 @@ class _Validator:
         self.diags = []
         self.devs = {d.id: d for d in machine.devices}
         self.enabled = {d.id: d for d in machine.devices if d.enabled}
+        self.view_ids = set()
+        self.view_by_id = {}
+        self.shared_ids = set()
+        self.shared_sizes = {}
 
     def warn(self, code: str, at: str, msg: str) -> None:
         self.diags.append(Diagnostic('warning', code, at, f'{at}: {msg}'))
@@ -533,7 +597,7 @@ class _Validator:
                 _need('#' not in ident, SchemaError,
                       f'id {ident!r} must not contain "#" (reserved for hook '
                       'paths)', at)
-                if sec in ('memory', 'clocks'):
+                if sec in ('memory', 'clocks', 'views', 'shared_memory'):
                     _need(bool(_NAME.match(ident)), SchemaError,
                           f'id {ident!r} is not [A-Za-z0-9_.-]+', at)
                 if ident in seen:
@@ -561,11 +625,32 @@ class _Validator:
                       SchemaError, f'hook {ident!r} must not contain "#"',
                       'hooks')
         mem = {e.id for e in m.memory}
+        views = {e.id for e in m.views}
+        shared = {e.id for e in m.shared_memory}
+        for what, ids in (('a view id', views), ('a shared memory id',
+                                                 shared)):
+            both = mem & ids
+            if both:
+                raise DuplicateNameError(
+                    f'memory.{sorted(both)[0]}: also {what} (ambiguous '
+                    'reference)', at=f'memory.{sorted(both)[0]}')
+        both = views & shared
+        if both:
+            raise DuplicateNameError(
+                f'views.{sorted(both)[0]}: also a shared memory id',
+                at=f'views.{sorted(both)[0]}')
         for d in m.devices:
             if d.id in mem:
                 raise DuplicateNameError(
                     f'devices.{d.id}: also a memory id (alias_of would be '
                     'ambiguous)', at=f'devices.{d.id}')
+            if d.id in shared:
+                raise DuplicateNameError(
+                    f'devices.{d.id}: also a shared memory id (alias_of '
+                    'would be ambiguous)', at=f'devices.{d.id}')
+            if d.id in views:
+                raise DuplicateNameError(
+                    f'devices.{d.id}: also a view id', at=f'devices.{d.id}')
             sec, dot, rest = d.id.partition('.')
             if dot and sec in _SECTIONS and any(
                     getattr(e, 'id', None) == rest for e in getattr(m, sec)):
@@ -573,12 +658,13 @@ class _Validator:
                     f'devices.{d.id}: reads as the override target of '
                     f'{sec}.{rest} too (qemu:D38: ambiguous)',
                     at=f'devices.{d.id}')
-        # the /machine children: devices (not the CPU: cpu[n]), clocks
-        # and the firmware loaders
+        # the /machine children: devices (not the CPU: cpu[n]), clocks,
+        # views and the firmware loaders
         names = {}
         kids = [(d.id, f'devices.{d.id}') for d in self.enabled.values()
                 if d.role != 'cpu']
         kids += [(c.id, f'clocks.{c.id}') for c in m.clocks]
+        kids += [(v.id, f'views.{v.id}') for v in m.views]
         kids += [(_firmware_name(i), f'firmware[{i}]')
                  for i in range(len(m.firmware))]
         for name, at in kids:
@@ -622,11 +708,37 @@ class _Validator:
                   'a source is a SourceRef(catalog_id, dts|svd|overlay)',
                   f'sources[{i}]')
 
+    # views and shared memory
+
+    def check_views(self) -> None:
+        for v in self.m.views:
+            at = f'views.{v.id}'
+            _need(isinstance(v, ViewNode), SchemaError, 'not a ViewNode', at)
+            _need(v.base in ('system', None), SchemaError,
+                  f'base must be "system" or None, got {v.base!r}', at)
+            _need(_is_int(v.base_priority) and
+                  _PRIO_MIN <= v.base_priority <= _PRIO_MAX, SchemaError,
+                  'base_priority must be a 32-bit int', at)
+            self.view_ids.add(v.id)
+            self.view_by_id[v.id] = v
+
+    def check_shared(self) -> None:
+        for r in self.m.shared_memory:
+            at = f'shared_memory.{r.id}'
+            _need(isinstance(r, SharedRAM), SchemaError, 'not a SharedRAM',
+                  at)
+            _need(_is_int(r.size) and r.size > 0 and r.size <= _UINT64,
+                  SchemaError, 'size must be an int in (0, 2**64)', at)
+            _need(r.size % _REGION_ALIGN == 0, SchemaError,
+                  f'size must be a multiple of {_REGION_ALIGN:#x}', at)
+            self.shared_ids.add(r.id)
+            self.shared_sizes[r.id] = r.size
+
     # memory
 
     def check_memory(self) -> None:
         m = self.m
-        self.mem = _Memory(m.memory)
+        self.mem = _Memory(m.memory, self.view_ids)
         for n in m.memory:
             at = f'memory.{n.id}'
             _need(isinstance(n, MemoryNode), SchemaError,
@@ -659,6 +771,8 @@ class _Validator:
         for n in m.memory:
             at = f'memory.{n.id}'
             if n.container is not None:
+                if n.container in self.view_ids:
+                    continue
                 c = self.mem.by_id.get(n.container)
                 _need(c is not None, UnknownReferenceError,
                       f'container {n.container!r} does not resolve', at)
@@ -686,7 +800,7 @@ class _Validator:
         """
         edges = {i: [] for i in self.mem.by_id}
         for n in self.mem.by_id.values():
-            if n.container is not None:
+            if n.container is not None and n.container in edges:
                 edges[n.container].append(n.id)
             if n.kind == 'alias' and n.alias_of in self.mem.by_id:
                 edges[n.id].append(n.alias_of)
@@ -732,6 +846,14 @@ class _Validator:
     def _check_alias(self, n: MemoryNode) -> None:
         at = f'memory.{n.id}'
         _need(n.alias_of != n.id, SchemaError, 'an alias of itself', at)
+        if n.alias_of in self.shared_ids:
+            _need(not n.read_only, SchemaError,
+                  'read_only is lowered for an alias of ROM only', at)
+            size = self.shared_sizes[n.alias_of]
+            _need(n.alias_offset + n.size <= size, SchemaError,
+                  f'window {n.alias_offset:#x}+{n.size:#x} is outside shared '
+                  f'memory {n.alias_of!r} (size {size:#x})', at)
+            return
         target = self.mem.by_id.get(n.alias_of)
         if target is None:
             _need(n.alias_of in self.enabled, UnknownReferenceError,
@@ -857,6 +979,10 @@ class _Validator:
                   not d.clock_out and not d.irq_out, SchemaError,
                   'a CPU has no MMIO mapping, bus, clock or IRQ output in v0',
                   at)
+        if d.links:
+            _need(d.impl == 'qom', SchemaError,
+                  f'impl {d.impl!r} has no link properties', at)
+        self._check_links(d, at)
         for k, v in d.props.items():
             _need(_sid(k) and isinstance(v, (int, bool, str)), SchemaError,
                   f'prop {k!r}: a value is an int, bool or str', at)
@@ -946,6 +1072,39 @@ class _Validator:
         if d.registers is not None:
             _check_registers(d.registers, at)
 
+    def _check_links(self, d: DeviceNode, at: str) -> None:
+        for name, ref in d.links.items():
+            where = f'{at}.links.{name}'
+            _need(_sid(name), SchemaError,
+                  'links map names to LinkRefs', at)
+            _need(name not in d.props, SchemaError,
+                  f'{name!r} is set by both props and links', at)
+            _need(isinstance(ref, LinkRef), SchemaError,
+                  'links map names to LinkRefs', where)
+            fields = [f for f in ('view', 'memory', 'device')
+                      if getattr(ref, f) is not None]
+            _need(len(fields) == 1, SchemaError,
+                  'a LinkRef names exactly one of view, memory or device',
+                  where)
+            val = getattr(ref, fields[0])
+            _need(_sid(val), SchemaError,
+                  f'LinkRef.{fields[0]} must be a non-empty id', where)
+            if fields[0] == 'view':
+                _need(val in self.view_ids, UnknownReferenceError,
+                      f'view {val!r} does not resolve', where)
+            elif fields[0] == 'memory':
+                _need(val in self.mem.by_id or val in self.shared_ids,
+                      UnknownReferenceError,
+                      f'memory {val!r} does not resolve', where)
+            else:
+                _need(val in self.enabled, UnknownReferenceError,
+                      f'device {val!r} is no enabled device', where)
+                _need(val != d.id, SchemaError,
+                      'a device link cannot target itself', where)
+                _need(self.enabled[val].role != 'cpu', SchemaError,
+                      f'a device link cannot target CPU {val!r}: QOM link '
+                      'properties take a Region, View or Device', where)
+
     def _check_clock_ref(self, d: DeviceNode, name: str, ref: Any,
                          at: str) -> None:
         where = f'{at}.clock_in.{name}'
@@ -985,6 +1144,8 @@ class _Validator:
         _need(_is_int(x.priority) and _PRIO_MIN <= x.priority <= _PRIO_MAX,
               SchemaError, 'priority must be a 32-bit int', where)
         if x.container is not None:
+            if x.container in self.view_ids:
+                return
             c = self.mem.by_id.get(x.container)
             _need(c is not None, UnknownReferenceError,
                   f'container {x.container!r} does not resolve', where)
@@ -1035,46 +1196,242 @@ class _Validator:
 
     def check_firmware(self) -> None:
         for i, f in enumerate(self.m.firmware):
-            at = f'firmware[{i}]'
-            _need(isinstance(f, FirmwareImage), SchemaError,
-                  'not a FirmwareImage', at)
-            _need(isinstance(f.provenance, Provenance), SchemaError,
-                  'provenance must be a Provenance', at)
-            _need(isinstance(f.path, str) and os.path.isfile(f.path),
-                  SchemaError, f'{f.path!r} is not a file', at)
-            _need(f.format in ('elf', 'raw'), SchemaError,
-                  f'unknown format {f.format!r}', at)
-            if f.cpu is not None:
-                _need(f.cpu in self.enabled, UnknownReferenceError,
-                      f'cpu {f.cpu!r} is no enabled device', at)
-                _need(self.enabled[f.cpu].role == 'cpu', SchemaError,
-                      f'{f.cpu!r} is not a CPU', at)
-            if f.format == 'elf':
-                _need(f.load_address is None, SchemaError,
-                      'an ELF image has no load_address', at)
-                _check_elf(f.path, self.m.target, at)
-                continue
-            _need(_is_int(f.load_address) and
-                  0 <= f.load_address <= _UINT64, SchemaError,
-                  'a raw image needs a load_address', at)
-            _need(f.cpu is None or f.load_address != 0, SchemaError,
-                  'a raw image at 0 with a cpu: the loader device cannot set '
-                  'the PC to 0; leave cpu None if the CPU resets there', at)
-            size = os.path.getsize(f.path)
-            _need(size > 0, SchemaError, 'the image is empty', at)
-            self._in_ram(f.load_address, size, at)
+            self._check_firmware_image(f, f'firmware[{i}]')
 
-    def _in_ram(self, base: int, size: int, at: str) -> None:
+    def _check_firmware_image(self, f: Any, at: str) -> None:
+        _need(isinstance(f, FirmwareImage), SchemaError,
+              'not a FirmwareImage', at)
+        _need(isinstance(f.provenance, Provenance), SchemaError,
+              'provenance must be a Provenance', at)
+        _need(isinstance(f.path, str) and os.path.isfile(f.path),
+              SchemaError, f'{f.path!r} is not a file', at)
+        _need(f.format in ('elf', 'raw'), SchemaError,
+              f'unknown format {f.format!r}', at)
+        if f.view is not None:
+            _need(_sid(f.view), SchemaError, 'view must be a view id', at)
+            _need(f.view in self.view_ids, UnknownReferenceError,
+                  f'view {f.view!r} does not resolve', at)
+        _need(_is_int(f.offset) and 0 <= f.offset <= _UINT64, SchemaError,
+              'offset must be an int >= 0', at)
+        _need(_is_int(f.load_address_offset) and
+              0 <= f.load_address_offset <= _UINT64, SchemaError,
+              'load_address_offset must be an int >= 0', at)
+        if f.cpu is not None:
+            _need(f.cpu in self.enabled, UnknownReferenceError,
+                  f'cpu {f.cpu!r} is no enabled device', at)
+            _need(self.enabled[f.cpu].role == 'cpu', SchemaError,
+                  f'{f.cpu!r} is not a CPU', at)
+        if f.format == 'elf':
+            _need(f.load_address is None, SchemaError,
+                  'an ELF image has no load_address', at)
+            _need(f.offset == 0, SchemaError,
+                  'an ELF image has no file offset (use '
+                  'load_address_offset)', at)
+            _check_elf(f.path, self.m.target, at)
+            return
+        _need(_is_int(f.load_address) and
+              0 <= f.load_address <= _UINT64, SchemaError,
+              'a raw image needs a load_address', at)
+        _need(f.load_address_offset == 0, SchemaError,
+              'a raw image has no load_address_offset (use load_address)',
+              at)
+        _need(f.cpu is None or f.load_address != 0, SchemaError,
+              'a raw image at 0 with a cpu: the loader device cannot set '
+              'the PC to 0; leave cpu None if the CPU resets there', at)
+        full = os.path.getsize(f.path)
+        _need(full > 0, SchemaError, 'the image is empty', at)
+        _need(f.offset < full, SchemaError,
+              'offset is at or past the end of the image', at)
+        self._in_ram(f.load_address, full - f.offset, at, f.view)
+
+    def _in_ram(self, base: int, size: int, at: str,
+                view_id: str | None = None) -> None:
+        """
+        `SchemaError` unless [base, base+size) resolves to one RAM/ROM
+        leaf in the QEMU flatview of the target address space: leaves
+        are rendered in priority order (containers and aliases are
+        transparent, view base and device MMIO mappings are leaves).
+        """
+        lo, hi = base, base + size
+        view = None if view_id is None else self.view_by_id[view_id]
+        mem = self.mem.by_id
+        mem_order = {n.id: i for i, n in enumerate(self.m.memory)}
+        children: dict = {}
         for n in self.m.memory:
-            end = self.mem.alias_target(n)
-            if not isinstance(end, MemoryNode) or \
-                    end.kind not in ('ram', 'rom'):
+            children.setdefault(n.container, []).append(n)
+        mmios: dict = {}
+        order = len(self.m.memory)
+        for d in self.m.devices:
+            if not d.enabled:
                 continue
-            start = self.mem.absolute(n)
-            if start <= base and base + size <= start + n.size:
+            for x in d.mmio:
+                mmios.setdefault(x.container, []).append((d, x, order))
+                order += 1
+        segments: list = []     # sorted disjoint (start, end, ram id|None)
+
+        def clip_range(start, end, clip):
+            a, b = max(start, clip[0]), min(end, clip[1])
+            return (a, b) if a < b else None
+
+        def fill(start, end, leaf):
+            nonlocal segments
+            if start >= end:
                 return
+            out, cur = [], start
+            for s, e, old in segments:
+                if e <= cur:
+                    out.append((s, e, old))
+                    continue
+                if s >= end:
+                    if cur < end:
+                        out.append((cur, end, leaf))
+                        cur = end
+                    out.append((s, e, old))
+                    continue
+                if s > cur:
+                    out.append((cur, min(s, end), leaf))
+                out.append((s, e, old))
+                cur = max(cur, e)
+            if cur < end:
+                out.append((cur, end, leaf))
+            segments = out
+
+        def render_mmio(d, x, origin, clip):
+            start = origin + x.base
+            size = x.size if x.size is not None else self.sizes.get(
+                (d.id, x.region))
+            if size is None:
+                # skipped in this pass, as by _overlaps; prepare re-runs
+                # the firmware range check after Python peripheral and
+                # svd_stub sizes are resolved (qom sizes unknown to the
+                # IR stay skipped)
+                return
+            end = start + size
+            cl = clip_range(start, end, clip)
+            if cl is not None:
+                fill(cl[0], cl[1], None)
+
+        def render_node(node_id, origin, clip):
+            n = mem[node_id]
+            cl = clip_range(origin, origin + n.size, clip)
+            if cl is None:
+                return
+            if n.kind == 'alias':
+                # follow one alias step: each alias maps target offset
+                # alias_offset at its own address; the target origin is
+                # shifted by it (chained aliases keep their own shifts)
+                end = n.alias_of
+                if end in mem:
+                    render_node(end, origin - n.alias_offset, cl)
+                elif end in self.shared_ids:
+                    fill(cl[0], cl[1], f'shared:{n.id}')
+                else:
+                    fill(cl[0], cl[1], None)
+                return
+            if n.kind == 'container':
+                render_children(node_id, origin, cl)
+                return
+            fill(cl[0], cl[1], n.id)
+
+        def render_children(container, origin, clip):
+            items = [(n.priority, mem_order[n.id], n)
+                     for n in children.get(container, ())]
+            items += [(x.priority, ins, (d, x))
+                      for d, x, ins in mmios.get(container, ())]
+            items.sort(key=lambda it: (-it[0], -it[1]))
+            for _, _ins, obj in items:
+                if isinstance(obj, MemoryNode):
+                    render_node(obj.id, origin + obj.base, clip)
+                else:
+                    render_mmio(obj[0], obj[1], origin, clip)
+
+        def render_system(clip):
+            render_children(None, 0, clip)
+
+        def render_view(view, clip):
+            items = [(n.priority, mem_order[n.id], n)
+                     for n in children.get(view.id, ())]
+            items += [(x.priority, ins, (d, x))
+                      for d, x, ins in mmios.get(view.id, ())]
+            if view.base == 'system':
+                items.append((view.base_priority, -1, None))
+            items.sort(key=lambda it: (-it[0], -it[1]))
+            for _, _ins, obj in items:
+                if obj is None:
+                    render_system(clip)
+                elif isinstance(obj, MemoryNode):
+                    render_node(obj.id, obj.base, clip)
+                else:
+                    render_mmio(obj[0], obj[1], 0, clip)
+
+        if view is None:
+            render_system((lo, hi))
+        else:
+            render_view(view, (lo, hi))
+        segments.sort()
+        cur, ram_id = lo, None
+        for s, e, leaf in segments:
+            if s != cur or leaf is None:
+                cur = -1
+                break
+            if ram_id is None:
+                ram_id = leaf
+            elif leaf != ram_id:
+                cur = -1
+                break
+            cur = e
+        if cur == hi and ram_id is not None:
+            return
+        where = ('the system memory' if view is None
+                 else f'view {view.id!r}')
         raise SchemaError(f'{at}: {base:#x}+{size:#x} is not inside one RAM '
-                          'or ROM node (or an alias of one)', at=at)
+                          f'or ROM node (or an alias of one) in {where}',
+                          at=at)
+
+    def check_boot(self) -> None:
+        b = self.m.boot
+        if b is None:
+            return
+        at = 'boot'
+        _need(isinstance(b, BootSpec), SchemaError, 'not a BootSpec', at)
+        _need(b.mode in ('firmware', 'direct'), SchemaError,
+              f'unknown boot mode {b.mode!r}', at)
+        _need(b.entry_cpu is None or _sid(b.entry_cpu), SchemaError,
+              'entry_cpu must be None or a CPU id', at)
+        if b.entry_cpu is not None:
+            _need(b.entry_cpu in self.enabled, UnknownReferenceError,
+                  f'entry_cpu {b.entry_cpu!r} is no enabled device', at)
+            _need(self.enabled[b.entry_cpu].role == 'cpu', SchemaError,
+                  f'{b.entry_cpu!r} is not a CPU', at)
+        for i, im in enumerate(b.images):
+            self._check_firmware_image(im, f'boot.images[{i}]')
+        if b.mode == 'firmware':
+            _need(b.direct is None, SchemaError,
+                  'a firmware boot has no direct block', at)
+        else:
+            _need(b.direct is not None, SchemaError,
+                  'a direct boot needs its direct block', at)
+            _need(b.entry_cpu is not None, SchemaError,
+                  'a direct boot needs entry_cpu', at)
+        if b.direct is not None:
+            d = b.direct
+            _need(isinstance(d, DirectBoot), SchemaError,
+                  'direct must be a DirectBoot', at)
+            _need(_sid(d.kernel), SchemaError,
+                  'direct.kernel must be a non-empty str', at)
+            _need(d.initrd is None or _sid(d.initrd), SchemaError,
+                  'direct.initrd must be None or a non-empty str', at)
+            _need(d.dtb is None or _sid(d.dtb) or
+                  isinstance(d.dtb, SourceRef), SchemaError,
+                  'direct.dtb must be None, a non-empty str or a SourceRef',
+                  at)
+            _need(d.cmdline is None or isinstance(d.cmdline, str),
+                  SchemaError, 'direct.cmdline must be None or a str', at)
+            _need(isinstance(d.secure_boot, bool), SchemaError,
+                  'direct.secure_boot must be a bool', at)
+            _need(d.psci_conduit in ('disabled', 'smc', 'hvc', None),
+                  SchemaError, f'unknown psci_conduit {d.psci_conduit!r}',
+                  at)
 
 
 def _check_bus_address(d: DeviceNode, b: BusNode, at: str) -> str:
@@ -1107,8 +1464,26 @@ def _irq_line(dev: DeviceNode, ref: IRQRef, what: str, ctrls: Any,
     qdev GPIO line of the unnamed or a named list.
     """
     if what == 'source':
-        _need(dev.impl in ('qom', 'python') and dev.role != 'cpu',
-              SchemaError, f'{dev.id!r} (impl {dev.impl!r}, role '
+        if dev.role == 'cpu':
+            _need(dev.impl == 'qom' and ref.kind == 'gpio', SchemaError,
+                  f'{dev.id!r} is a CPU: its output lines are gpio lines '
+                  f'(kind "gpio"), not {ref.kind!r}', at)
+            line = ref.line
+            if isinstance(line, str):
+                mt = _GPIO_LINE.match(line)
+                _need(mt is not None, SchemaError,
+                      f'line {line!r} of CPU {dev.id!r} is not NAME[N]', at)
+                num = int(mt.group(2))
+                _need(num <= _PRIO_MAX, SchemaError,
+                      f'line {line!r} of CPU {dev.id!r} is out of range '
+                      f'(0..{_PRIO_MAX})', at)
+                return (mt.group(1), num)
+            _need(line <= _PRIO_MAX, SchemaError,
+                  f'line {line} of CPU {dev.id!r} is out of range '
+                  f'(0..{_PRIO_MAX})', at)
+            return (None, line)
+        _need(dev.impl in ('qom', 'python'), SchemaError,
+              f'{dev.id!r} (impl {dev.impl!r}, role '
               f'{dev.role!r}) has no wired output', at)
         _need(dev.impl != 'python' or ref.kind == 'irq', SchemaError,
               f'{dev.id!r} is a Python peripheral: its outputs are sysbus '
@@ -1270,9 +1645,12 @@ def validate_machine(machine: MachineIR, *,
     """
     if not isinstance(machine, MachineIR):
         raise TypeError(f'not a MachineIR: {type(machine).__name__}')
-    v = _Validator(machine, sizes or {})
+    m = _normalize_links(machine)
+    v = _Validator(m, sizes or {})
     v.check_ids()
     v.check_top()
+    v.check_views()
+    v.check_shared()
     v.check_memory()
     v.check_clocks()
     v.check_buses()
@@ -1280,8 +1658,34 @@ def validate_machine(machine: MachineIR, *,
     v.check_devices()
     v.check_irq_links()
     v.check_firmware()
-    _overlaps(machine, sizes or {})
+    v.check_boot()
+    _overlaps(m, sizes or {})
     return tuple(v.diags)
+
+
+def _check_firmware_shadow(machine: MachineIR, sizes: Mapping) -> None:
+    """
+    Re-run the raw firmware range check with the region sizes `prepare`
+    resolved (Python peripheral REGIONS and svd_stub descriptors).  The
+    pure validation pass skipped device MMIO mappings whose IR size is
+    None; here those known sizes take part in flatview shadowing.
+    """
+    v = _Validator(machine, sizes)
+    v.check_views()
+    v.check_shared()
+    v.mem = _Memory(machine.memory, v.view_ids)
+
+    def check(f, at):
+        if not isinstance(f, FirmwareImage) or f.format != 'raw' or \
+                not isinstance(f.path, str) or not os.path.isfile(f.path):
+            return
+        v._in_ram(f.load_address, os.path.getsize(f.path) - f.offset, at,
+                  f.view)
+    for i, f in enumerate(machine.firmware):
+        check(f, f'firmware[{i}]')
+    if machine.boot is not None:
+        for i, im in enumerate(machine.boot.images):
+            check(im, f'boot.images[{i}]')
 
 
 # The plan
@@ -1443,11 +1847,12 @@ def _descriptor(machine: MachineIR, d: DeviceNode) -> RegBlockDescriptor:
         x = d.mmio[0]
         size = x.size
         if size is None:
-            mem = _Memory(machine.memory)
+            mem = _Memory(machine.memory, {v.id for v in machine.views})
             origin = x.base
             if x.container is not None:
-                c = mem.by_id[x.container]
-                origin += mem.absolute(c)
+                c = mem.by_id.get(x.container)
+                if c is not None:
+                    origin += mem.absolute(c)
     return descriptor(d, size=size, origin=origin)
 
 
@@ -1465,11 +1870,13 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
     """
     if not isinstance(machine, MachineIR):
         raise TypeError(f'not a MachineIR: {type(machine).__name__}')
+    machine = _normalize_links(machine)
     machine, diags = resolve_aliases(machine, aliases,
                                      allow_fallback=allow_fallback)
     result = apply_overrides(machine, extra, mismatches=mismatches)
     final, more = resolve_aliases(result.machine, aliases,
                                   allow_fallback=allow_fallback)
+    final = _normalize_links(final)
     diags += more
     diags += validate_machine(final)
     bindings = validate_hooks(final)
@@ -1487,6 +1894,7 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
                       f'mmio size {d.mmio[0].size!r} is not the block\'s '
                       f'{desc.size:#x}', f'devices.{d.id}')
                 sizes[(d.id, 0)] = desc.size
+    _check_firmware_shadow(final, sizes)
     overlapping = _overlaps(final, sizes)
     enabled_all = {d.id: d for d in final.devices if d.enabled}
     for n in final.memory:
@@ -1494,10 +1902,34 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
             _device_alias_window(n, enabled_all[n.alias_of], sizes, True)
     enabled = {d.id: d for d in final.devices if d.enabled}
     buses = {b.id: b for b in final.buses}
+    mem = {n.id: n for n in final.memory}
+
+    def alias_device(mid: str) -> str | None:
+        """The device an alias chain ends at, if any."""
+        seen = set()
+        while mid in mem and mem[mid].kind == 'alias':
+            if mid in seen:
+                return None
+            seen.add(mid)
+            nxt = mem[mid].alias_of
+            if nxt in mem:
+                mid = nxt
+                continue
+            return nxt if nxt in enabled else None
+        return None
 
     def dev_deps(i):
         d = enabled[i]
         out = [r.device for r in d.clock_in.values() if r.device is not None]
+        for r in d.links.values():
+            if not isinstance(r, LinkRef):
+                continue
+            if r.device is not None:
+                out.append(r.device)
+            elif r.memory is not None:
+                tgt = alias_device(r.memory)
+                if tgt is not None:
+                    out.append(tgt)
         if d.bus is not None and buses[d.bus].provider is not None:
             out.append(buses[d.bus].provider)
         return out
@@ -1507,14 +1939,13 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
     clocks = {c.id: c for c in final.clocks}
     corder = _topo(list(clocks), lambda i: [clocks[i].source]
                    if clocks[i].source else [], 'clocks')
-    mem = {n.id: n for n in final.memory}
     plain = [i for i, n in mem.items() if n.kind != 'alias']
     morder = _topo(plain, lambda i: [mem[i].container]
-                   if mem[i].container else [], 'memory')
+                   if mem[i].container in mem else [], 'memory')
 
     def alias_deps(i):
         n = mem[i]
-        out = [n.container] if n.container else []
+        out = [n.container] if n.container in mem else []
         if n.alias_of in mem and mem[n.alias_of].kind == 'alias':
             out.append(n.alias_of)
         return out
@@ -1606,8 +2037,9 @@ class Construction:
     One machine built from a plan, owned by the build that made it
     (no global): ``plan``, ``machine``, ``devices`` (IR device id: the
     `Device` or, for the CPU, `CPU`), ``regions`` (memory id: `Region`),
-    ``clocks`` (clock id: `Clock`), ``clock_outputs`` ((device id, local
-    output name): `Clock`), ``loaders`` (the firmware loader devices),
+    ``views`` (view id: `View`), ``clocks`` (clock id: `Clock`),
+    ``clock_outputs`` ((device id, local output name): `Clock`),
+    ``loaders`` (the firmware loader devices),
     ``hook_results`` (hook id: what its ``construct(ctx)`` call
     returned) and ``diagnostics`` (the plan's warnings).
     """
@@ -1617,12 +2049,14 @@ class Construction:
         self.plan = plan
         self.devices: dict = {}
         self.regions: dict = {}
+        self.views: dict = {}
         self.clocks: dict = {}
         self.clock_outputs: dict = {}
         self.loaders: list = []
         self.hook_results: dict = {}
         self.diagnostics = plan.diagnostics
         self._nodes = {d.id: d for d in plan.machine.devices if d.enabled}
+        self._mem = {n.id: n for n in plan.machine.memory}
         self._hooks: dict = {}
 
     # helpers
@@ -1633,7 +2067,41 @@ class Construction:
         return priority
 
     def _container(self, cid: Any) -> Any:
-        return None if cid is None else self.regions[cid]
+        if cid is None:
+            return None
+        if cid in self.regions:
+            return self.regions[cid]
+        return self.views[cid]
+
+    def _link_value(self, node: DeviceNode, name: str,
+                    ref: LinkRef) -> Any:
+        if ref.view is not None:
+            if ref.view not in self.views:
+                raise SchemaError(
+                    f'devices.{node.id}.links.{name}: view {ref.view!r} is '
+                    'not built', at=f'devices.{node.id}')
+            return self.views[ref.view]
+        if ref.memory is not None:
+            if ref.memory not in self.regions:
+                n = self._mem.get(ref.memory)
+                if n is not None and n.kind == 'alias':
+                    self._ensure_alias(ref.memory)
+            if ref.memory not in self.regions:
+                raise SchemaError(
+                    f'devices.{node.id}.links.{name}: memory '
+                    f'{ref.memory!r} is not built before the device',
+                    at=f'devices.{node.id}')
+            return self.regions[ref.memory]
+        if ref.device not in self.devices:
+            raise SchemaError(
+                f'devices.{node.id}.links.{name}: device {ref.device!r} is '
+                'not built yet (link targets come first)',
+                at=f'devices.{node.id}')
+        return self.devices[ref.device]
+
+    def _links(self, node: DeviceNode) -> dict:
+        return {name: self._link_value(node, name, ref)
+                for name, ref in node.links.items()}
 
     def _clock(self, owner: str, ref: ClockRef) -> Any:
         if ref.clock is not None:
@@ -1697,6 +2165,31 @@ class Construction:
                   f'machine property {k} is {got!r}, not {v!r}: pass '
                   'props=plan.machine_props to Machine.local/spawn (set '
                   'before the hook, D27)', f'props.{k}')
+        for v in ir.views:
+            if v.base_priority != -1:
+                _unsupported(f'views.{v.id}',
+                             f'base_priority {v.base_priority} is not '
+                             'lowered: Machine.add_view maps the system '
+                             'memory at -1 (D65)')
+        if ir.shared_memory:
+            _unsupported('shared_memory',
+                         'shared memory is schema-only here; the C '
+                         'RAM_FD/shared_ram runtime is W3 (D60, D70)')
+        if ir.boot is not None:
+            _unsupported('boot',
+                         'boot is schema-only here; firmware view loading '
+                         'and Python direct boot are W5 (D68, D69)')
+        for k, f in enumerate(ir.firmware):
+            at = f'firmware[{k}]'
+            if f.view is not None:
+                _unsupported(at, 'loading firmware into a view needs the '
+                             'D68 C loader helper (W5)')
+            if f.offset:
+                _unsupported(at, 'raw firmware offset needs the D68 C '
+                             'loader helper (W5)')
+            if f.load_address_offset:
+                _unsupported(at, 'ELF load_address_offset needs the D68 C '
+                             'loader helper (W5)')
         for b in self.plan.hooks:
             if b.hook.phase == 'construct' and b.device in self._nodes:
                 self._hooks.setdefault(b.device, []).append(
@@ -1708,6 +2201,8 @@ class Construction:
             else:
                 self.clocks[i] = m._derived_clock(
                     i, self.clocks[c.source], c.period_mul, c.period_div)
+        for v in ir.views:
+            self.views[v.id] = m.add_view(v.id, base=v.base)
         mem = {n.id: n for n in ir.memory}
         for i in self.plan.memory:
             n = mem[i]
@@ -1717,28 +2212,53 @@ class Construction:
             fn = {'ram': m.add_ram, 'rom': m.add_rom,
                   'container': m.add_container}[n.kind]
             self.regions[i] = fn(*args, **kw)
-        for i in self.plan.devices:
-            self._device(self._nodes[i])
+        # aliases of memory nodes are built before devices: a device
+        # link may name one (link targets exist first)
+        waiting = []
         for i in self.plan.aliases:
             n = mem[i]
             if n.alias_of in self.regions:
-                target = self.regions[n.alias_of]
+                self._alias(i, n)
             else:
-                target = self._device_region(n.alias_of)
-            self.regions[i] = m.add_alias(
-                i, n.base, target, offset=n.alias_offset, size=n.size,
-                priority=self._prio(f'memory.{i}', n.priority),
-                container=self._container(n.container))
+                waiting.append(i)
+        for i in self.plan.devices:
+            self._device(self._nodes[i])
+        for i in waiting:
+            if i not in self.regions:
+                self._alias(i, mem[i])
         for link in ir.irq_links:
             self._link(link)
         for k, f in enumerate(ir.firmware):
             self._firmware(k, f)
         return self
 
-    def _device_region(self, dev_id: str) -> Any:
+    def _ensure_alias(self, i: str) -> None:
+        if i in self.regions:
+            return
+        n = self._mem.get(i)
+        if n is None or n.kind != 'alias':
+            raise SchemaError(f'memory.{i}: not an alias', at=f'memory.{i}')
+        if n.alias_of in self._mem and self._mem[n.alias_of].kind == 'alias':
+            self._ensure_alias(n.alias_of)
+        self._alias(i, n)
+
+    def _alias(self, i: str, n: MemoryNode) -> None:
+        if n.alias_of in self.regions:
+            target = self.regions[n.alias_of]
+        else:
+            target = self._device_region(n.alias_of, i)
+        self.regions[i] = self.machine.add_alias(
+            i, n.base, target, offset=n.alias_offset, size=n.size,
+            priority=self._prio(f'memory.{i}', n.priority),
+            container=self._container(n.container))
+
+    def _device_region(self, dev_id: str, alias_id: str) -> Any:
         # pylint: disable=import-outside-toplevel
         from .board import Region
-        dev = self.devices[dev_id]
+        dev = self.devices.get(dev_id)
+        _need(dev is not None, SchemaError,
+              f'device {dev_id!r} is not built yet: an alias of its region '
+              'must follow the device', f'memory.{alias_id}')
         path = self.machine._ext.sysbus_mmio_info(dev.handle, 0)['path']
         _need(path is not None, SchemaError,
               f'device {dev_id!r}: its MMIO region 0 has no QOM path',
@@ -1751,12 +2271,17 @@ class Construction:
         m = self.machine
         at = f'devices.{node.id}'
         node, hooked = self._construct_hooks(node)
+        links = self._links(node)
         if node.role == 'cpu':
-            self.devices[node.id] = m.add_cpu(node.qom_type, **node.props)
+            self.devices[node.id] = m.add_cpu(node.qom_type,
+                                              **{**node.props, **links})
         elif node.impl == 'qom':
             dev = hooked
             if dev is None:
-                dev = Device(node.qom_type, **node.props)
+                dev = Device(node.qom_type, **{**node.props, **links})
+            else:
+                for name, value in links.items():
+                    dev.props[name] = value
             for name, ref in node.clock_in.items():
                 dev.clock_in(name).connect(self._clock(at, ref))
             bus = None
@@ -1849,7 +2374,12 @@ class Construction:
         if sname == 'sysbus':
             sdev.irq_out[sn].connect(line)
         else:
-            sdev._connect_gpio_out(sn, sname, line)
+            try:
+                sdev._connect_gpio_out(sn, sname, line)
+            except (IndexError, OverflowError) as e:
+                raise SchemaError(
+                    f'{at}: {src_node.id!r} has no GPIO output line '
+                    f'{link.source.line!r}: {e}', at=at) from e
 
     def _firmware(self, k: int, f: FirmwareImage) -> None:
         # pylint: disable=import-outside-toplevel

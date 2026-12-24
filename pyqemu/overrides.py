@@ -46,22 +46,27 @@ also its report path.  A hook path is a target of ``delete`` only
 (``add`` targets the owning device, below).
 
 A machine-level element is ``SECTION.ID``: ``SECTION`` is the
-`MachineIR` tuple that holds it - ``memory`` (`MemoryNode`), ``buses``
+`MachineIR` tuple that holds it - ``memory`` (`MemoryNode`),
+``views`` (`ViewNode`), ``shared_memory`` (`SharedRAM`), ``buses``
 (`BusNode`), ``clocks`` (`ClockNode`), ``controllers``
 (`InterruptController`) or ``irq_links`` (`IRQLink`) - and ``ID`` its
 whole ``id`` (which may contain dots); that is also its report path and
-the report ``kind`` is ``memory``, ``bus``, ``clock``, ``controller``
-or ``irq_link``.  An IRQ link whose ``id`` is None is anonymous: no
-target names it, and an ``add`` or ``replace`` must give the link an id
+the report ``kind`` is ``memory``, ``view``, ``shared_ram``, ``bus``,
+``clock``, ``controller`` or ``irq_link``.  The ``boot`` singleton
+target is written ``boot``: ``add`` creates it when absent, and its
+report path and kind are ``boot`` (D69).  An IRQ link whose ``id`` is
+None is anonymous: no target names it, and an ``add`` or ``replace``
+must give the link an id
 (`OverrideError`), so an anonymous imported link is changed through its
 source (or a device ``irq_out``/``irq_in`` merge), not by an override.
 Device ids and machine sections share one namespace of targets: every
 reading of a target (device, register, field, machine element) is
 tried, and a target with two readings (a device ``clocks`` with a
 register ``X`` and a clock ``X``) is ambiguous, `OverrideError`; there
-is no precedence.  A device's ``clock_out``, ``bus`` and
-``bus_address`` are device ``merge`` keys (or part of a device
-``replace``), not sub-targets: ``#`` stays the hook separator.
+is no precedence.  A device's ``clock_out``, ``bus``,
+``bus_address`` and ``links`` are device ``merge`` keys (or part of a
+device ``replace``), not sub-targets: ``#`` stays the hook separator.
+A ``links`` mapping value ``None`` deletes a declared link.
 ``#`` is reserved for hook paths: a machine-level element that an
 ``add``, ``replace`` or ``merge`` produces with a ``#`` in its ``id``
 is `SchemaError`, since no target could name it (every non-``add``
@@ -88,7 +93,9 @@ such an id anywhere in the machine.
   values; None for the system bus or no address), and per machine kind
   (plain attribute updates): a memory node's ``base``, ``size``,
   ``priority``, ``container``, ``alias_of``, ``alias_offset`` and
-  ``read_only``; a clock's ``hz``, ``source``, ``period_mul`` and
+  ``read_only``; a view's ``base`` and ``base_priority``; a shared
+  RAM's ``size``; a boot's ``mode``, ``entry_cpu``, ``images`` and
+  ``direct``; a clock's ``hz``, ``source``, ``period_mul`` and
   ``period_div``; a bus's ``provider`` and ``local_name``; a
   controller's ``device``, ``num_lines`` and ``line_names``; an IRQ
   link's ``source`` and ``target`` (`IRQRef`s).  An identity attribute
@@ -146,7 +153,8 @@ non-allowlisted merge key, a duplicate add and a missing delete are
 `OverrideError`.  The OC8 device, register and field keys keep their
 U23 checks (a bad merge value is `OverrideError`, as ``qemu:D42``
 keeps it); a bad value of a ``qemu:D38`` target (below, including a
-device's ``clock_out``, ``bus`` and ``bus_address``) is `SchemaError`.
+device's ``clock_out``, ``bus``, ``bus_address`` and ``links``) is
+`SchemaError`.
 Nothing else of those elements is validated here: their cross
 references, overlaps and field ranges, and register blocks
 (`RegisterSchemaError`, raised by the SVD importer and
@@ -175,10 +183,12 @@ targets are validated when applied:
   `SchemaError`, raised at once.
 - after the last override, the references of every such element that
   still exists (its last override's locator in ``at``): a memory
-  ``container`` (a memory node), ``alias_of`` (a memory node or a
-  device), a derived clock's ``source`` (a clock), a bus's
-  ``provider``, a controller's ``device``, an IRQ link's source and
-  target devices (device ids) and a device's ``bus`` (a bus).  An
+  ``container`` (a memory node or a view), ``alias_of`` (a memory
+  node, shared memory or a device), a derived clock's ``source`` (a
+  clock), a bus's ``provider``, a controller's ``device``, an IRQ
+  link's source and target devices (device ids), a device's ``bus``
+  and ``links`` targets, and a boot's ``entry_cpu`` and image
+  ``cpu``/``view`` references.  An
   unresolved one is `UnknownReferenceError`; a ``container`` that is
   not of kind ``container``, a ``container`` or clock ``source``
   cycle and a device with a ``bus_address`` on a ``sysbus`` are
@@ -342,13 +352,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from .ir import (
-    Access, BusNode, ClockNode, ClockRef, Diagnostic, DeviceNode,
-    DuplicateNameError, Field, FrozenMap, FrozenValue, Hook,
-    ImportMismatchError, InterruptController, IRQInput, IRQLink, IRQOutput,
-    IRQRef, MachineIR, MemoryNode, MMIOMapping, Override, OverrideError,
-    Provenance, ReadAction, Register, RegisterBlock, RegisterConflictError,
-    SchemaError, SourceMismatch, SourceSelection, UnknownReferenceError,
-    UnsupportedHookError, WriteAction,
+    Access, BootSpec, BusNode, ClockNode, ClockRef, Diagnostic, DeviceNode,
+    DirectBoot, DuplicateNameError, Field, FirmwareImage, FrozenMap,
+    FrozenValue, Hook, ImportMismatchError, InterruptController, IRQInput,
+    IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode, MMIOMapping,
+    Override, OverrideError, Provenance, ReadAction, Register, RegisterBlock,
+    RegisterConflictError, SchemaError, SharedRAM, SourceMismatch,
+    SourceRef, SourceSelection, UnknownReferenceError, UnsupportedHookError,
+    ViewNode, WriteAction, _link_ref,
 )
 from .peripheral import (
     MEMTX_ACCESS_ERROR, MEMTX_ERROR, MEMTX_OK, PeripheralAccessError,
@@ -373,7 +384,7 @@ _METHODS = ('read', 'write', 'reset', 'realize', 'unrealize')
 _C_IMPLS = ('qom', 'svd_stub')
 _REGS = 'registers.'
 
-_WIRING = frozenset({'clock_out', 'bus', 'bus_address'})
+_WIRING = frozenset({'clock_out', 'bus', 'bus_address', 'links'})
 _MERGE_KEYS = FrozenMap({
     'device': frozenset({'props', 'clock_in', 'mmio', 'irq_out',
                          'irq_in'}) | _WIRING,
@@ -381,6 +392,9 @@ _MERGE_KEYS = FrozenMap({
     'field': frozenset({'access'}),
     'memory': frozenset({'base', 'size', 'priority', 'container',
                          'alias_of', 'alias_offset', 'read_only'}),
+    'view': frozenset({'base', 'base_priority'}),
+    'shared_ram': frozenset({'size'}),
+    'boot': frozenset({'mode', 'entry_cpu', 'images', 'direct'}),
     'clock': frozenset({'hz', 'source', 'period_mul', 'period_div'}),
     'bus': frozenset({'provider', 'local_name'}),
     'controller': frozenset({'device', 'num_lines', 'line_names'}),
@@ -391,15 +405,20 @@ _IDENTITY = FrozenMap({
     'register': frozenset({'name', 'cluster_path', 'array_index'}),
     'field': frozenset({'name'}),
     'memory': frozenset({'id'}),
+    'view': frozenset({'id'}),
+    'shared_ram': frozenset({'id'}),
+    'boot': frozenset(),
     'clock': frozenset({'id'}),
     'bus': frozenset({'id'}),
     'controller': frozenset({'id'}),
     'irq_link': frozenset({'id'}),
 })
 # (MachineIR tuple = path section, merge-report kind, element type), in
-# MachineIR field order (qemu:D38 option B)
+# MachineIR field order (qemu:D38 option B, D66)
 _SECTIONS = (
     ('memory', 'memory', MemoryNode),
+    ('views', 'view', ViewNode),
+    ('shared_memory', 'shared_ram', SharedRAM),
     ('buses', 'bus', BusNode),
     ('clocks', 'clock', ClockNode),
     ('controllers', 'controller', InterruptController),
@@ -408,6 +427,7 @@ _SECTIONS = (
 _UINT64 = (1 << 64) - 1
 _UINT32 = (1 << 32) - 1
 _CLOCK_HZ_MAX = (1 << 32) - 1   # pyqemu/board.py _CLOCK_HZ_MAX
+_REGION_ALIGN = 4096            # pyqemu/board.py _REGION_ALIGN
 _CALLABLE = re.compile(r'[A-Za-z_]\w*(\.[A-Za-z_]\w*)*'
                        r':[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$')
 
@@ -431,10 +451,12 @@ class MergeEntry(FrozenValue):
 
     ``index`` is its position in the applied tuple; ``path`` the
     canonical path of the element; ``kind`` ``device``, ``register``,
-    ``field``, ``hook``, ``selection`` or (``qemu:D38`` option B) a
-    machine-level ``memory``, ``bus``, ``clock``, ``controller`` or
-    ``irq_link`` (path ``SECTION.ID``).  ``prior`` is the element
-    before the operation (None for ``add``), ``prior_source`` and
+    ``field``, ``hook``, ``selection`` or (``qemu:D38`` option B,
+    ``qemu:D66``, ``qemu:D69``) a machine-level ``memory``,
+    ``view``, ``shared_ram``, ``boot``, ``bus``, ``clock``,
+    ``controller`` or ``irq_link`` (path ``SECTION.ID`` or ``boot``).
+    ``prior`` is the element before the operation (None for ``add``),
+    ``prior_source`` and
     ``prior_provenance`` its provenance (None when it had none);
     the provenance falls back to the nearest enclosing element's when
     the element records none (an imported field, a hook: its owning
@@ -642,6 +664,11 @@ class _MLoc:
     idx: int
 
 
+@dataclass(frozen=True)
+class _BootLoc:
+    """The singleton ``boot`` machine element (section 2.5, D38 B)."""
+
+
 def _mlocate(secs: Mapping, target: str) -> list:
     """
     Every machine-level element ``target`` names: ``SECTION.ID`` with
@@ -686,15 +713,102 @@ def _check_irq_ref(ref: Any, what: str, ident: Any, at: str) -> None:
             f'{what}.kind must be "irq" or "gpio"', at)
 
 
+def _check_firmware_shape(e: Any, at: str) -> None:
+    """The `FirmwareImage` shape fields an override checks (D68)."""
+    _schema(isinstance(e, FirmwareImage), 'boot', 'boot',
+            'images must hold FirmwareImage values', at)
+    _schema(isinstance(e.provenance, Provenance), 'boot', 'boot',
+            'firmware provenance must be a Provenance', at)
+    _schema(_sid(e.path), 'boot', 'boot',
+            'firmware path must be a non-empty str', at)
+    _schema(e.format in ('elf', 'raw'), 'boot', 'boot',
+            f'unknown firmware format {e.format!r}', at)
+    _schema(e.cpu is None or _sid(e.cpu), 'boot', 'boot',
+            'firmware cpu must be None or a CPU id', at)
+    _schema(e.view is None or _sid(e.view), 'boot', 'boot',
+            'firmware view must be None or a view id', at)
+    _schema(_is_int(e.offset) and 0 <= e.offset <= _UINT64, 'boot', 'boot',
+            'firmware offset must be an int >= 0', at)
+    _schema(_is_int(e.load_address_offset) and
+            0 <= e.load_address_offset <= _UINT64, 'boot', 'boot',
+            'load_address_offset must be an int >= 0', at)
+    if e.format == 'elf':
+        _schema(e.load_address is None, 'boot', 'boot',
+                'an ELF image has no load_address', at)
+        _schema(e.offset == 0, 'boot', 'boot',
+                'an ELF image has no file offset (use '
+                'load_address_offset)', at)
+    else:
+        _schema(_is_int(e.load_address) and
+                0 <= e.load_address <= _UINT64, 'boot', 'boot',
+                'a raw image needs a load_address', at)
+        _schema(e.load_address_offset == 0, 'boot', 'boot',
+                'a raw image has no load_address_offset', at)
+        _schema(e.cpu is None or e.load_address != 0, 'boot', 'boot',
+                'a raw image at 0 with a cpu cannot set the PC to 0', at)
+
+
+def _check_boot_shape(e: Any, at: str) -> None:
+    """The `BootSpec` shape rules an override checks (D69)."""
+    _schema(isinstance(e, BootSpec), 'boot', 'boot',
+            'boot must be a BootSpec', at)
+    _schema(e.mode in ('firmware', 'direct'), 'boot', 'boot',
+            f'unknown boot mode {e.mode!r}', at)
+    _schema(e.entry_cpu is None or _sid(e.entry_cpu), 'boot', 'boot',
+            'entry_cpu must be None or a CPU id', at)
+    for im in e.images:
+        _check_firmware_shape(im, at)
+    if e.direct is not None:
+        d = e.direct
+        _schema(isinstance(d, DirectBoot), 'boot', 'boot',
+                'direct must be a DirectBoot', at)
+        _schema(_sid(d.kernel), 'boot', 'boot',
+                'direct.kernel must be a non-empty str', at)
+        _schema(d.initrd is None or _sid(d.initrd), 'boot', 'boot',
+                'direct.initrd must be None or a non-empty str', at)
+        _schema(d.dtb is None or _sid(d.dtb) or
+                isinstance(d.dtb, SourceRef), 'boot', 'boot',
+                'direct.dtb must be None, a non-empty path or a SourceRef',
+                at)
+        _schema(d.cmdline is None or isinstance(d.cmdline, str), 'boot',
+                'boot', 'direct.cmdline must be None or a str', at)
+        _schema(isinstance(d.secure_boot, bool), 'boot', 'boot',
+                'direct.secure_boot must be a bool', at)
+        _schema(d.psci_conduit in ('disabled', 'smc', 'hvc', None), 'boot',
+                'boot', f'unknown psci_conduit {d.psci_conduit!r}', at)
+    if e.mode == 'firmware':
+        _schema(e.direct is None, 'boot', 'boot',
+                'a firmware boot has no direct block', at)
+    else:
+        _schema(e.direct is not None, 'boot', 'boot',
+                'a direct boot needs its direct block', at)
+        _schema(_sid(e.entry_cpu), 'boot', 'boot',
+                'a direct boot needs entry_cpu', at)
+
+
 def _check_element(kind: str, e: Any, at: str) -> None:
     """
     The section 2.2/2.3 shape and range rules of one machine-level
     element, as `SchemaError`; references are `_check_refs`'.
     """
-    i = e.id
-    _schema(not isinstance(i, str) or '#' not in i, kind, i,
-            'id must not contain "#" (reserved for hook paths)', at)
-    if kind == 'memory':
+    i = 'boot' if kind == 'boot' else e.id
+    _schema(kind == 'boot' or not isinstance(i, str) or '#' not in i, kind,
+            i, 'id must not contain "#" (reserved for hook paths)', at)
+    if kind == 'view':
+        _schema(_sid(e.id), kind, i, 'id must be a non-empty str', at)
+        _schema(e.base in ('system', None), kind, i,
+                'base must be "system" or None', at)
+        _schema(_is_int(e.base_priority), kind, i,
+                'base_priority must be an int', at)
+    elif kind == 'shared_ram':
+        _schema(_sid(e.id), kind, i, 'id must be a non-empty str', at)
+        _schema(_is_int(e.size) and e.size > 0 and e.size <= _UINT64, kind,
+                i, 'size must be an int in (0, 2**64)', at)
+        _schema(e.size % _REGION_ALIGN == 0, kind, i,
+                f'size must be a multiple of {_REGION_ALIGN:#x}', at)
+    elif kind == 'boot':
+        _check_boot_shape(e, at)
+    elif kind == 'memory':
         _schema(e.kind in ('ram', 'rom', 'alias', 'container'), kind, i,
                 f'unknown kind {e.kind!r}', at)
         _schema(_is_int(e.base) and e.base >= 0, kind, i,
@@ -796,7 +910,7 @@ def _check_no_hash(elem: Any, at: str) -> None:
 
 
 def _check_wiring(dev: DeviceNode, at: str) -> None:
-    """A device's ``clock_out``, ``bus`` and ``bus_address``."""
+    """A device's ``clock_out``, ``bus``, ``bus_address`` and ``links``."""
     i = dev.id
     _schema(all(_sid(k) and _sid(v) for k, v in dev.clock_out.items()),
             'device', i, 'clock_out must map names to names', at)
@@ -808,6 +922,18 @@ def _check_wiring(dev: DeviceNode, at: str) -> None:
             '[0, 0xffffffff]', at)
     _schema(dev.bus_address is None or dev.bus is not None, 'device', i,
             'bus_address needs a bus (the device\'s address on it)', at)
+    for name, ref in dev.links.items():
+        _schema(_sid(name), 'device', i,
+                'links must map names to LinkRefs', at)
+        _schema(isinstance(ref, LinkRef), 'device', i,
+                f'links.{name} must be a LinkRef', at)
+        fields = [f for f in ('view', 'memory', 'device')
+                  if getattr(ref, f) is not None]
+        _schema(len(fields) == 1, 'device', i,
+                f'links.{name}: a LinkRef names exactly one of view, '
+                'memory or device', at)
+        _schema(_sid(getattr(ref, fields[0])), 'device', i,
+                f'links.{name}.{fields[0]} must be a non-empty id', at)
 
 
 def _chain(nodes: Mapping, start: Any, link: str, kind: str,
@@ -829,7 +955,8 @@ def _chain(nodes: Mapping, start: Any, link: str, kind: str,
         cur = nxt
 
 
-def _check_refs(secs: Mapping, devices: list, touched: Mapping) -> None:
+def _check_refs(secs: Mapping, devices: list, touched: Mapping,
+                boot: Any) -> None:
     """
     The references of every element an override added, replaced or
     merged that still exists, against the final machine
@@ -842,6 +969,8 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping) -> None:
         return out
     mem, clk = by_id(secs['memory']), by_id(secs['clocks'])
     buses = by_id(secs['buses'])
+    views = by_id(secs['views'])
+    shared = by_id(secs['shared_memory'])
     devs = {d.id for d in devices}
 
     def ref(ok, kind, ident, what, name, at):
@@ -856,14 +985,20 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping) -> None:
             if kind == 'memory':
                 if e.container is not None:
                     c = mem.get(e.container)
-                    ref(c is not None, kind, e.id, 'container',
-                        e.container, at)
-                    _schema(c.kind == 'container', kind, e.id,
-                            f'container {c.id!r} is a {c.kind!r} node', at)
-                    _chain(mem, e, 'container', kind, at)
+                    v = views.get(e.container)
+                    ref(c is not None or v is not None, kind, e.id,
+                        'container', e.container, at)
+                    if c is not None:
+                        _schema(c.kind == 'container', kind, e.id,
+                                f'container {c.id!r} is a {c.kind!r} node',
+                                at)
+                        _chain(mem, e, 'container', kind, at)
                 if e.alias_of is not None:
-                    ref(e.alias_of in mem or e.alias_of in devs, kind, e.id,
-                        'alias_of', e.alias_of, at)
+                    ref(e.alias_of in mem or e.alias_of in devs or
+                        e.alias_of in shared, kind, e.id, 'alias_of',
+                        e.alias_of, at)
+            elif kind in ('view', 'shared_ram'):
+                continue
             elif kind == 'clock':
                 if e.source is not None:
                     ref(e.source in clk, kind, e.id, 'source', e.source, at)
@@ -880,11 +1015,52 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping) -> None:
                     ref(d in devs, kind, e.id, f'{what}.device', d, at)
     for d in devices:
         at = touched.get(('device', d.id))
-        if at is not None and d.bus is not None:
+        if at is None:
+            continue
+        if d.bus is not None:
             ref(d.bus in buses, 'device', d.id, 'bus', d.bus, at)
             _schema(d.bus_address is None or buses[d.bus].kind != 'sysbus',
                     'device', d.id, f'bus_address on the sysbus {d.bus!r}: '
                     'a sysbus device is placed by its mmio mappings', at)
+        for lname, lref in d.links.items():
+            what = f'links.{lname}'
+            lref = _link_ref(lref)
+            if not isinstance(lref, LinkRef):
+                continue
+            if lref.view is not None:
+                ref(lref.view in views, 'device', d.id, what, lref.view, at)
+            elif lref.memory is not None:
+                ref(lref.memory in mem or lref.memory in shared, 'device',
+                    d.id, what, lref.memory, at)
+            elif lref.device is not None:
+                ref(lref.device in devs, 'device', d.id, what, lref.device,
+                    at)
+                tgt = next((x for x in devices
+                            if x.id == lref.device), None)
+                if tgt is not None:
+                    _schema(tgt.role != 'cpu', 'device', d.id,
+                            f'{what}: a device link cannot target CPU '
+                            f'{lref.device!r}', at)
+    b_at = touched.get(('boot', 'boot'))
+    if b_at is not None and boot is not None:
+        if boot.entry_cpu is not None:
+            ref(boot.entry_cpu in devs, 'boot', 'boot', 'entry_cpu',
+                boot.entry_cpu, b_at)
+            tgt = next((x for x in devices if x.id == boot.entry_cpu), None)
+            if tgt is not None:
+                _schema(tgt.role == 'cpu', 'boot', 'boot',
+                        f'entry_cpu {boot.entry_cpu!r} is not a CPU', b_at)
+        for i, im in enumerate(boot.images):
+            if im.view is not None:
+                ref(im.view in views, 'boot', f'images[{i}]', 'view',
+                    im.view, b_at)
+            if im.cpu is not None:
+                ref(im.cpu in devs, 'boot', f'images[{i}]', 'cpu', im.cpu,
+                    b_at)
+                tgt = next((x for x in devices if x.id == im.cpu), None)
+                if tgt is not None:
+                    _schema(tgt.role == 'cpu', 'boot', f'images[{i}]',
+                            f'cpu {im.cpu!r} is not a CPU', b_at)
 
 
 def _merge_machine(kind: str, elem: Any, value: Any, at: str,
@@ -902,7 +1078,7 @@ def _merge_machine(kind: str, elem: Any, value: Any, at: str,
             raise OverrideError(f'{k!r} is not mergeable on a {kind} '
                                 f'(allowed: {sorted(_MERGE_KEYS[kind])})',
                                 at=at)
-    new = dataclasses.replace(elem, **value, provenance=prov)
+    new = _stamp(dataclasses.replace(elem, **value), prov)
     _check_element(kind, new, at)
     return new, keys
 
@@ -946,6 +1122,35 @@ def _apply_machine(secs: Mapping, loc: _MLoc, o: Override, index: int,
         items[loc.idx] = result
         touched[(kind, result.id)] = at
     return [_entry(index, o, path, kind, prior, prov, result, keys)]
+
+
+def _apply_boot(boot_box: list, o: Override, index: int, at: str,
+                touched: dict) -> list:
+    """``replace``, ``merge`` or ``delete`` of the ``boot`` singleton."""
+    prior = boot_box[0]
+    kind, keys = 'boot', ()
+    prov = prior.provenance if isinstance(prior.provenance,
+                                          Provenance) else None
+    touched.pop(('boot', 'boot'), None)
+    if o.op == 'delete':
+        if o.value is not None:
+            raise OverrideError('delete takes no value', at=at)
+        boot_box[0] = None
+        result = None
+    elif o.op == 'replace':
+        if not isinstance(o.value, BootSpec):
+            raise OverrideError(f'replace of a boot needs a BootSpec, got '
+                                f'{type(o.value).__name__}', at=at)
+        result = _stamp(o.value, o.provenance)
+        _check_element('boot', result, at)
+        boot_box[0] = result
+        touched[('boot', 'boot')] = at
+    else:
+        result, keys = _merge_machine('boot', prior, o.value, at,
+                                      o.provenance)
+        boot_box[0] = result
+        touched[('boot', 'boot')] = at
+    return [_entry(index, o, 'boot', kind, prior, prov, result, keys)]
 
 
 # Overrides
@@ -1056,6 +1261,29 @@ def _merge(kind: str, elem: Any, value: Any, at: str,
                 raise SchemaError(f'device {elem.id!r}: clock_out must map '
                                   'names to names', at=at)
             changes[k] = FrozenMap({**old, **v})
+        elif k == 'links':
+            if not isinstance(v, Mapping):
+                raise SchemaError(f'device {elem.id!r}: links must map '
+                                  'names to LinkRefs', at=at)
+            links = {lk: _link_ref(lv) for lk, lv in old.items()}
+            for lk, lv in v.items():
+                if not _sid(lk):
+                    raise SchemaError(f'device {elem.id!r}: a link name '
+                                      'must be a non-empty str', at=at)
+                if lv is None:
+                    if lk not in links:
+                        raise OverrideError(
+                            f'links: {lk!r} is not declared on device '
+                            f'{elem.id!r} (cannot delete it)', at=at)
+                    del links[lk]
+                    continue
+                lv = _link_ref(lv)
+                if not isinstance(lv, LinkRef):
+                    raise SchemaError(
+                        f'device {elem.id!r}: links[{lk!r}] must be a '
+                        'LinkRef or "view:<id>"', at=at)
+                links[lk] = lv
+            changes[k] = FrozenMap(links)
         elif k in ('bus', 'bus_address'):
             changes[k] = v      # checked by _check_wiring
         elif k == 'fields':
@@ -1098,8 +1326,15 @@ def _stamp(elem: Any, prov: Provenance) -> Any:
     if isinstance(elem, DeviceNode):
         changes['mmio'] = tuple(_stamp(m, prov) for m in elem.mmio)
         changes['hooks'] = tuple(_stamp(h, prov) for h in elem.hooks)
+        changes['links'] = FrozenMap({k: _link_ref(v)
+                                      for k, v in elem.links.items()})
         if elem.registers is not None:
             changes['registers'] = _stamp(elem.registers, prov)
+    elif isinstance(elem, BootSpec):
+        changes['images'] = tuple(
+            dataclasses.replace(im, provenance=prov)
+            if isinstance(im, FirmwareImage) else im
+            for im in elem.images)
     elif isinstance(elem, RegisterBlock):
         changes['registers'] = tuple(_stamp(r, prov)
                                      for r in elem.registers)
@@ -1108,10 +1343,20 @@ def _stamp(elem: Any, prov: Provenance) -> Any:
     return dataclasses.replace(elem, **changes)
 
 
-def _add(devices: list, machine_hooks: tuple, secs: Mapping, o: Override,
-         at: str) -> tuple:
+def _add(devices: list, machine_hooks: tuple, secs: Mapping,
+         boot_box: list, o: Override, at: str) -> tuple:
     """Apply an ``add``; returns (kind, path, result)."""
     v, t = o.value, o.target
+    if isinstance(v, BootSpec):
+        if t != 'boot':
+            raise OverrideError(f'add of a boot must target "boot", got '
+                                f'{t!r}', at=at)
+        if boot_box[0] is not None:
+            raise OverrideError('boot already exists', at=at)
+        new = _stamp(v, o.provenance)
+        _check_element('boot', new, at)
+        boot_box[0] = new
+        return 'boot', 'boot', new
     sec = _section(v)
     if sec is not None:
         name, kind, _ = sec
@@ -1209,9 +1454,9 @@ def _add(devices: list, machine_hooks: tuple, secs: Mapping, o: Override,
         dev = devices[loc.dev]
         return 'field', f'{dev.id}.{_qname(reg)}.{v.name}', new
     raise OverrideError(f'add needs a DeviceNode, Register, Field, Hook, '
-                        f'MemoryNode, BusNode, ClockNode, '
-                        f'InterruptController or IRQLink, got '
-                        f'{type(v).__name__}', at=at)
+                        f'ViewNode, SharedRAM, BootSpec, MemoryNode, '
+                        f'BusNode, ClockNode, InterruptController or '
+                        f'IRQLink, got {type(v).__name__}', at=at)
 
 
 def _hook_path(devices: list, owner: int | None, hook: Any) -> str:
@@ -1316,18 +1561,21 @@ def _entry(index: int, o: Override, path: str, kind: str, prior: Any,
                       cascade=cascade)
 
 
-def _resolve_any(devices: list, secs: Mapping, target: str,
-                 at: str) -> _Loc | _MLoc:
+def _resolve_any(devices: list, secs: Mapping, boot: Any, target: str,
+                 at: str) -> _Loc | _MLoc | _BootLoc:
     """
     The one device, register, field or machine-level element ``target``
     names; `OverrideError` when it names none or several.
     """
     locs = _mlocate(secs, target) + _locate(devices, target)
+    if target == 'boot' and boot is not None:
+        locs.append(_BootLoc())
     if not locs:
         raise OverrideError(f'target {target!r} does not resolve', at=at)
     if len(locs) > 1:
-        paths = [f'{x.section}.{target.partition(".")[2]}'
-                 if isinstance(x, _MLoc) else _path(devices, x)
+        paths = [('boot' if isinstance(x, _BootLoc) else
+                  f'{x.section}.{target.partition(".")[2]}'
+                  if isinstance(x, _MLoc) else _path(devices, x))
                  for x in locs]
         raise OverrideError(f'target {target!r} is ambiguous: {paths}',
                             at=at)
@@ -1335,7 +1583,8 @@ def _resolve_any(devices: list, secs: Mapping, target: str,
 
 
 def _apply_one(devices: list, machine_hooks: list, secs: Mapping,
-               touched: dict, o: Override, index: int, at: str) -> list:
+               boot_box: list, touched: dict, o: Override, index: int,
+               at: str) -> list:
     """Apply one override; returns its `MergeEntry`s (module doc)."""
     keys = ()
     cascaded = []
@@ -1352,14 +1601,19 @@ def _apply_one(devices: list, machine_hooks: list, secs: Mapping,
         _drop_hooks(machine_hooks, devices, [(owner, k, hook)])
         return [_entry(index, o, path, 'hook', hook, prov, None)]
     if o.op == 'add':
-        kind, path, result = _add(devices, machine_hooks, secs, o, at)
+        kind, path, result = _add(devices, machine_hooks, secs, boot_box, o,
+                                  at)
         prior = prov = None
-        if kind not in ('register', 'field', 'hook'):
+        if kind == 'boot':
+            touched[('boot', 'boot')] = at
+        elif kind not in ('register', 'field', 'hook'):
             touched[(kind, result.id)] = at
     else:
-        loc = _resolve_any(devices, secs, o.target, at)
+        loc = _resolve_any(devices, secs, boot_box[0], o.target, at)
         if isinstance(loc, _MLoc):
             return _apply_machine(secs, loc, o, index, at, touched)
+        if isinstance(loc, _BootLoc):
+            return _apply_boot(boot_box, o, index, at, touched)
         kind, path = loc.kind, _path(devices, loc)
         prior = _element(devices, loc)
         prov = _origin(devices, loc)
@@ -1391,6 +1645,8 @@ def _apply_one(devices: list, machine_hooks: list, secs: Mapping,
             result = dataclasses.replace(o.value, provenance=o.provenance)
             _check_no_hash(result, at)
             if kind == 'device':
+                result = dataclasses.replace(result, links=FrozenMap({
+                    k: _link_ref(v) for k, v in result.links.items()}))
                 _check_wiring(result, at)
         else:
             result, keys = _merge(kind, prior, o.value, at, o.provenance)
@@ -1403,7 +1659,8 @@ def _apply_one(devices: list, machine_hooks: list, secs: Mapping,
             # a device's bus reference is checked when an override set it
             if o.op != 'merge':
                 touched.pop(('device', prior.id), None)
-            if o.op == 'replace' or 'bus' in keys:
+            if (o.op == 'replace' or 'bus' in keys or
+                    'links' in keys):
                 touched[('device', result.id)] = at
         _store(devices, loc, result)
     return [_entry(index, o, path, kind, prior, prov, result, keys)] + \
@@ -1496,11 +1753,16 @@ def apply_overrides(machine: MachineIR, extra: tuple = (), *,
             provenance=o.provenance)]
     machine_hooks = list(machine.hooks)
     secs = {name: list(getattr(machine, name)) for name, _, _ in _SECTIONS}
+    boot_box = [machine.boot]
     touched = {}
     for n, o, at in plain:
-        entries[n] = _apply_one(devices, machine_hooks, secs, touched, o, n,
-                                at)
-    _check_refs(secs, devices, touched)
+        entries[n] = _apply_one(devices, machine_hooks, secs, boot_box,
+                                touched, o, n, at)
+    _check_refs(secs, devices, touched, boot_box[0])
+    devices = [dataclasses.replace(
+        d, links=FrozenMap({k: _link_ref(v)
+                            for k, v in d.links.items()}))
+        if d.links else d for d in devices]
     ordered = [e for n in sorted(entries) for e in entries[n]]
     final = []
     for i, e in enumerate(ordered):
@@ -1510,7 +1772,8 @@ def apply_overrides(machine: MachineIR, extra: tuple = (), *,
         final.append(dataclasses.replace(e, superseded=later))
     out = dataclasses.replace(
         machine, devices=tuple(devices), hooks=tuple(machine_hooks),
-        overrides=(), **{name: tuple(items) for name, items in secs.items()})
+        boot=boot_box[0], overrides=(),
+        **{name: tuple(items) for name, items in secs.items()})
     return OverrideResult(out, MergeReport(
         tuple(final), tuple(winners)))
 

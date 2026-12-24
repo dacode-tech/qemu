@@ -73,9 +73,11 @@ __all__ = (
     # helpers
     'FrozenMap', 'FrozenValue', 'Diagnostic',
     # 2.1
-    'Provenance', 'SourceRef', 'FirmwareImage', 'MachineIR',
+    'Provenance', 'SourceRef', 'FirmwareImage', 'DirectBoot',
+    'BootSpec', 'MachineIR',
     # 2.2
-    'MemoryNode', 'BusNode', 'MMIOMapping', 'DeviceNode',
+    'ViewNode', 'SharedRAM', 'MemoryNode', 'LinkRef', 'BusNode',
+    'MMIOMapping', 'DeviceNode',
     # 2.3
     'ClockNode', 'ClockRef', 'InterruptController', 'IRQRef', 'IRQLink',
     'IRQOutput', 'IRQInput', 'PortDecl',
@@ -334,9 +336,14 @@ class FirmwareImage(_Frozen):
 
     ``path`` is a host path checked before construction; ``cpu`` an
     optional CPU id.  ``load_address`` is required for ``raw`` and
-    forbidden for ``elf`` (checked by the validation pass).  The
-    optional fields are keyword-only, so the positional fields are the
-    required ones in section 2.1 order: path, format, provenance.
+    forbidden for ``elf`` (checked by the validation pass).  ``view``
+    names the view the image is loaded into (D68); ``None`` is the
+    machine's default address space.  For a ``raw`` image ``offset`` is
+    the byte offset in the file to load from (default 0); for an
+    ``elf`` image ``load_address_offset`` is added to every ELF load
+    address (D68).  The optional fields are keyword-only, so the
+    positional fields are the required ones in section 2.1 order:
+    path, format, provenance.
     """
 
     path: str
@@ -344,6 +351,38 @@ class FirmwareImage(_Frozen):
     cpu: str | None = field(default=None, kw_only=True)
     load_address: int | None = field(default=None, kw_only=True)
     provenance: Provenance
+    view: str | None = field(default=None, kw_only=True)
+    offset: int = field(default=0, kw_only=True)
+    load_address_offset: int = field(default=0, kw_only=True)
+
+
+@dataclass(frozen=True)
+class DirectBoot(_Frozen):
+    """Direct boot inputs (D69; section 2.1)."""
+
+    kernel: str
+    initrd: str | None = None
+    dtb: str | SourceRef | None = None
+    cmdline: str | None = None
+    secure_boot: bool = False
+    psci_conduit: Literal['disabled', 'smc', 'hvc'] | None = None
+
+
+@dataclass(frozen=True)
+class BootSpec(_Frozen):
+    """
+    The machine boot specification (section 2.1; D69).
+
+    ``mode`` is ``firmware`` (load ``images`` and start) or ``direct``
+    (load ``direct``'s kernel/initrd/dtb and set the entry CPU's reset
+    registers).  The schema is pure Python; lowering is W5.
+    """
+
+    mode: Literal['firmware', 'direct']
+    entry_cpu: str | None = None
+    images: tuple[FirmwareImage, ...] = ()
+    direct: DirectBoot | None = None
+    provenance: Provenance | None = None
 
 
 # 2.4 Register blocks, registers and fields
@@ -662,11 +701,57 @@ class PortDecl(_Frozen):
 # 2.2 Memory map, buses and devices
 
 @dataclass(frozen=True)
+class ViewNode(_Frozen):
+    """
+    An address-space view (D65, section 2.2).
+
+    ``base`` is ``"system"`` (show the system memory at priority
+    ``base_priority``, -1 by default) or ``None`` (start empty).  A view
+    is a container wherever memory nodes and device MMIO mappings take
+    one, and a link target.
+    """
+
+    id: str
+    base: Literal['system'] | None
+    base_priority: int = -1
+    provenance: Provenance | None = None
+
+
+@dataclass(frozen=True)
+class SharedRAM(_Frozen):
+    """
+    A shared-memory backing region of ``size`` bytes (D60, D70; section
+    2.2).  Each instance maps windows of it with aliases (``alias_of``
+    naming this id); the runtime support is W3.
+    """
+
+    id: str
+    size: int
+    provenance: Provenance | None = None
+
+
+@dataclass(frozen=True)
+class LinkRef(_Frozen):
+    """A link property target: a view, memory or device id, exactly one."""
+
+    view: str | None = None
+    memory: str | None = None
+    device: str | None = None
+
+
+def _link_ref(value: Any) -> Any:
+    """Normalize a `LinkRef` or the ``"view:<id>"`` sugar; else unchanged."""
+    if isinstance(value, str) and value.startswith('view:'):
+        return LinkRef(view=value[len('view:'):])
+    return value
+
+
+@dataclass(frozen=True)
 class MemoryNode(_Frozen):
     """
     A RAM, ROM, alias or container memory region, mapped at base in the
-    system memory or, when container names another (container) node, at
-    offset base in it.  owner is None in v0 (machine-owned).
+    system memory or, when container names another (container) node or
+    a view, at offset base in it.  owner is None in v0 (machine-owned).
     """
 
     id: str
@@ -722,6 +807,7 @@ class DeviceNode(_Frozen):
     python: PythonImpl | None = None
     clock_in: Mapping[str, ClockRef] = _map()
     clock_out: Mapping[str, str] = _map()
+    links: Mapping[str, LinkRef] = _map()
     irq_out: tuple[IRQOutput, ...] = ()
     irq_in: tuple[IRQInput, ...] = ()
     hooks: tuple[Hook, ...] = ()
@@ -740,12 +826,15 @@ class MachineIR(_Frozen):
     props: Mapping[str, Scalar] = _map()
     sources: tuple[SourceRef, ...] = ()
     memory: tuple[MemoryNode, ...] = ()
+    views: tuple[ViewNode, ...] = ()
+    shared_memory: tuple[SharedRAM, ...] = ()
     buses: tuple[BusNode, ...] = ()
     clocks: tuple[ClockNode, ...] = ()
     controllers: tuple[InterruptController, ...] = ()
     devices: tuple[DeviceNode, ...] = ()
     irq_links: tuple[IRQLink, ...] = ()
     firmware: tuple[FirmwareImage, ...] = ()
+    boot: BootSpec | None = None
     overrides: tuple[Override, ...] = ()
     hooks: tuple[Hook, ...] = ()
     ports: tuple[PortDecl, ...] = ()

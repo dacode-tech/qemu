@@ -176,6 +176,26 @@ class FirmwareImage:
     provenance: Provenance
     cpu: str | None = None         # keyword-only; optional CPU id
     load_address: int | None = None  # keyword-only; required for raw, not elf
+    view: str | None = None        # keyword-only; view id (D68)
+    offset: int = 0                # keyword-only; raw file offset (D68)
+    load_address_offset: int = 0   # keyword-only; ELF address offset (D68)
+
+@dataclass(frozen=True)
+class DirectBoot:
+    kernel: str
+    initrd: str | None = None
+    dtb: str | SourceRef | None = None
+    cmdline: str | None = None
+    secure_boot: bool = False
+    psci_conduit: Literal["disabled", "smc", "hvc"] | None = None
+
+@dataclass(frozen=True)
+class BootSpec:
+    mode: Literal["firmware", "direct"]
+    entry_cpu: str | None = None
+    images: tuple[FirmwareImage, ...] = ()
+    direct: DirectBoot | None = None
+    provenance: Provenance | None = None
 
 @dataclass(frozen=True)
 class MachineIR:
@@ -186,12 +206,15 @@ class MachineIR:
     props: Mapping[str, int | bool | str] = field(default_factory=dict)
     sources: tuple[SourceRef, ...] = ()
     memory: tuple[MemoryNode, ...] = ()
+    views: tuple[ViewNode, ...] = ()              # D65
+    shared_memory: tuple[SharedRAM, ...] = ()     # D60/D70
     buses: tuple[BusNode, ...] = ()
     clocks: tuple[ClockNode, ...] = ()
     controllers: tuple[InterruptController, ...] = ()
     devices: tuple[DeviceNode, ...] = ()
     irq_links: tuple[IRQLink, ...] = ()
     firmware: tuple[FirmwareImage, ...] = ()
+    boot: BootSpec | None = None                  # D69
     overrides: tuple[Override, ...] = ()
     hooks: tuple[Hook, ...] = ()
     ports: tuple[PortDecl, ...] = ()
@@ -204,8 +227,9 @@ class MachineIR:
 | `compatible` | `tuple[str, ...]` | no | exact match keys for the alias table |
 | `props` | mapping scalar | no | only names in `WRITABLE_PROPS` (D27; `pyqemu/board.py:206-218`); unknown name `UnknownPropertyError`/`ValueError`; file-loading properties forbidden |
 | `sources` | `tuple[SourceRef]` | no | every DTS/SVD input used; resolved through the catalogue |
-| `memory`, `buses`, `clocks`, `controllers`, `devices`, `irq_links` | tuples | no | cross-references validated as below |
+| `memory`, `views`, `shared_memory`, `buses`, `clocks`, `controllers`, `devices`, `irq_links` | tuples | no | cross-references validated as below; the id namespaces of `memory`, `views`, `shared_memory` and `devices` are disjoint (`DuplicateNameError`) |
 | `firmware` | `tuple[FirmwareImage]` | no | construction-time file load, never a D27 machine property |
+| `boot` | `BootSpec \| None` | no | boot schema (D69): `mode` is `firmware` or `direct`; `direct` is required iff `mode == "direct"`, `entry_cpu` names an enabled CPU (required for `direct`), and `images` follow the firmware rules. Schema-only in W2; lowering is W5 |
 | `overrides` | `tuple[Override]` | no | applied in tuple order; see section 4 |
 | `hooks` | `tuple[Hook]` | no | construction-time only at machine level |
 | `ports` | `tuple[PortDecl]` | no | opaque D6/E8 endpoint metadata (section 4.6) |
@@ -213,11 +237,44 @@ class MachineIR:
 `FirmwareImage` fields: `path: str` (required, host path validated
 before construction), `format: Literal["elf", "raw"]` (required),
 `cpu: str | None` (optional CPU id), `load_address: int | None`
-(required for `raw`, forbidden for `elf`), `provenance: Provenance`.
+(required for `raw`, forbidden for `elf`), `provenance: Provenance`,
+`view: str | None` (optional view id, D68), `offset: int` (raw file
+offset, default 0, ELF requires 0) and `load_address_offset: int` (ELF
+load-address offset, default 0, raw requires 0; D68). The W2 construct
+layer accepts these fields and rejects non-default `view`/`offset`/
+`load_address_offset` at build with `NotImplementedError` (the D68 C
+loader is W5).
+
+`DirectBoot` fields: `kernel: str` (non-empty host path), `initrd:
+str | None`, `dtb: str | SourceRef | None`, `cmdline: str | None`,
+`secure_boot: bool` (default False), `psci_conduit:
+Literal["disabled", "smc", "hvc"] | None`. `BootSpec.images` are
+validated like `MachineIR.firmware`; `BootSpec` is schema-only here
+and `construct.build` raises `NotImplementedError` for a machine with
+a `boot` block (D69, W5).
 
 ### 2.2 Memory map, buses and devices
 
 ```python
+@dataclass(frozen=True)
+class ViewNode:
+    id: str
+    base: Literal["system"] | None   # "system" shows sysmem at base_priority
+    base_priority: int = -1
+    provenance: Provenance | None = None
+
+@dataclass(frozen=True)
+class SharedRAM:
+    id: str
+    size: int                        # > 0, multiple of 4096
+    provenance: Provenance | None = None
+
+@dataclass(frozen=True)
+class LinkRef:
+    view: str | None = None
+    memory: str | None = None
+    device: str | None = None        # exactly one set
+
 @dataclass(frozen=True)
 class MemoryNode:
     id: str
@@ -264,6 +321,7 @@ class DeviceNode:
     python: PythonImpl | None = None
     clock_in: Mapping[str, ClockRef] = field(default_factory=dict)
     clock_out: Mapping[str, str] = field(default_factory=dict)
+    links: Mapping[str, LinkRef] = field(default_factory=dict)
     irq_out: tuple[IRQOutput, ...] = ()
     irq_in: tuple[IRQInput, ...] = ()
     hooks: tuple[Hook, ...] = ()
@@ -277,6 +335,9 @@ class DeviceNode:
 | `MemoryNode.kind` | yes | `ram`/`rom` use `Machine.add_ram`/`add_rom`; both take `priority=` and `container=` (U269); base and size multiples of 4096 (`_REGION_ALIGN`, `pyqemu/board.py` `add_ram`/`add_rom`); with `container`, the check is on `base` as the offset in the container, and the container's own address is not checked again, so a container at an unaligned address can place RAM/ROM at an unaligned guest address (pre-existing); `alias` requires `alias_of` resolving to memory/MMIO (an MMIO target holds its device, U268); `container` can hold children and must be machine-owned (a device region container is refused, U268) |
 | `MemoryNode.container` | no (None) | the id of another `MemoryNode` of kind `container` in the same `memory` tuple, lowered to the helpers' `container=` (U269); `base` is then the offset inside that container and `base + size` must fit in it. An unknown id is `UnknownReferenceError`; a node of another kind, a self/cyclic containment, or an alias that would contain its own container is `SchemaError`. The lowering creates a container before the nodes inside it. Device MMIO goes into a container through `MMIOMapping.container` |
 | `MemoryNode.owner` | no (None) | must be None in v0: every helper-created region is machine-owned (U256), and no helper takes an owner. A device id is a `SchemaError` (U24 validation) until device-owned memory regions exist |
+| `views` | no | `ViewNode.id` is a QOM-safe name unique among memory, views, shared memory and device ids; `base` is `"system"` or `None`; `base_priority` is an int32 (D65). The construct lowering calls `Machine.add_view(id, base=base)` before memory and devices; `base_priority` other than -1 is `NotImplementedError` (the W1 board fixes -1). A view is accepted as a `MemoryNode.container`, a `MMIOMapping.container` and a device `LinkRef.view` target |
+| `shared_memory` | no | `SharedRAM(id, size)` (D60/D70): QOM-safe id, `size > 0` and a multiple of 4096. Aliases (`MemoryNode.kind == "alias"`) may name it in `alias_of`; the alias window must fit `size` and `read_only` is refused (it is RAM, not ROM). A raw firmware image in an alias of shared memory counts as RAM. Schema-only in W2: `construct.build` raises `NotImplementedError` when `shared_memory` is non-empty (the C `RAM_FD` runtime is W3) |
+| `DeviceNode.links` | no | mapping from a QOM link property name to `LinkRef(view=|memory=|device=)` (D66): exactly one field set, a non-empty id, and the target must exist (view, memory/shared memory id, or enabled non-CPU device); a device link cannot target itself or a CPU (`SchemaError`, since the board link value is a `Region`, `View` or `Device`, not a `CPU`), a link name cannot also be in `props`, and only `impl == "qom"` (including CPUs) has link properties. The `"view:<id>"` string is normalized to `LinkRef(view=id)` in the normalization pass (`validate_machine`/`prepare`/overrides). Lowering passes the target wrapper (`View`/`Region`/`Device`) to `Device(...)`/`Machine.add_cpu(...)` before realize; the device topological order creates link target devices first, and the target device of an alias chain ending at a device region is ordered before the linking device (the alias is built on demand before the link) |
 | `priority` | no (0) | signed int; overlapping mappings in the same container with equal priority are a `SchemaError` (QEMU's memory core accepts overlap with distinct priorities, `docs/devel/memory.rst:200-219`; the high-level `MMIO.map` rejects an unprioritized overlap, `pyqemu/board.py:790-798`) |
 | `BusNode.kind/provider/local_name` | yes | `sysbus` has no provider; any other kind names a QOM bus type and a provider device id, and requires `local_name` (the provider's child bus, `dev.bus(local_name)`; the schema defines no default — missing `local_name` is `SchemaError`, `qemu:D43`). `local_name` on a `sysbus` bus is None or a name |
 | `DeviceNode.id/role` | yes | `role=="cpu"` constructs through `m.add_cpu`; `role=="device"`/`"soc"` through `Device` + `m.attach` |
@@ -313,7 +374,33 @@ the table does not list accepts no ELF image (`SchemaError`); this is a
 documented limitation until the table is extended. A raw image needs
 `load_address`, must lie in one RAM/ROM node (or an alias of one), and
 is refused with a `cpu` at address 0 (the `loader` device cannot set
-the PC to 0; leave `cpu` None when the CPU resets there).
+the PC to 0; leave `cpu` None when the CPU resets there). A `raw` image
+may set `offset` (file offset, less than the file size; the loaded size
+is `size - offset`), not `load_address_offset`; an `elf` image may set
+`load_address_offset`, not `offset`; both offsets are non-negative
+64-bit ints. `view`, when set, must name a `ViewNode` (D68); loading
+into it is W5. Raw range validation resolves the firmware image's
+actual address range against the QEMU flatview of the target address
+space (`view=None` is system memory; a named view is its root with the
+system-memory base alias at `base_priority` when `base` is `"system"`).
+Leaves are rendered in priority order (higher priority first; equal
+priority later insertion first) and fill only the gaps left by earlier
+leaves: non-terminating containers and aliases are transparent (their
+holes do not shadow lower-priority regions), a higher-priority sibling
+shadows only its own range (a small overlay does not hide the rest of a
+large RAM node), and device `MMIOMapping` regions are leaf regions next
+to memory nodes in their container (a device MMIO leaf shadows RAM it
+covers at higher or equal precedence). The effective mapping over the
+whole firmware range must be one RAM/ROM leaf (or an alias of one);
+a range straddling two leaves or covered by a non-RAM leaf is
+`SchemaError`. Alias chains accumulate each alias's `alias_offset` and
+clip to each alias window while resolving the target container or leaf.
+Conservatism: a device MMIO mapping whose size the IR does not state is
+skipped in the pure `validate_machine` pass, as by `_overlaps`;
+`prepare` re-runs the raw firmware range check after Python peripheral
+`REGIONS` and `svd_stub` descriptor sizes are known, but a `qom` MMIO
+mapping whose size the IR omits stays skipped. `BootSpec.images` use
+the same check (including the `prepare` re-check).
 
 ### 2.3 Clocks, interrupts and ports
 
@@ -392,6 +479,13 @@ controller's `num_lines`; `kind=="gpio"` is used for auxiliary GPIO
 lines (for example EXTI/SYSCFG in STM32F405); a missing link is an error
 when the device model requires it, otherwise a warning. Wiring maps to
 `IRQOut.connect(device.gpio_in(...))` (`pyqemu/board.py:686-701,857-875`).
+A CPU may be an IRQ source only with `kind="gpio"`, `line` an int or a
+`NAME[N]` string (for example `0` for a generic timer output, or
+`"pmu-interrupt[0]"`); the CPU declares no `irq_out` list, so the line
+is validated at build time by `CPU._connect_gpio_out` and a missing
+line is `SchemaError` (D67). The line index must fit the C `int` range
+(`0 .. 2**31 - 1`, `SchemaError` otherwise, before the Cython call);
+lowering calls `CPU._connect_gpio_out(n, name, line)`.
 A Python peripheral's declared `irq_out` (signed `qemu:D45`, U303,
 superseding the IR side of U230 option B) is a `kind=="irq"` source:
 the line is its sysbus IRQ index, below the class's `IRQ_OUTPUTS`
@@ -598,11 +692,16 @@ docstring):
 
 - **Machine-level targets.** `SECTION.ID`, where `SECTION` is the
   `MachineIR` tuple holding the element — `memory` (`MemoryNode`),
-  `buses` (`BusNode`), `clocks` (`ClockNode`), `controllers`
+  `views` (`ViewNode`), `shared_memory` (`SharedRAM`), `buses`
+  (`BusNode`), `clocks` (`ClockNode`), `controllers`
   (`InterruptController`), `irq_links` (`IRQLink`) — and `ID` its whole
   `id` (dots allowed: `memory.bank.0`). The same string is the
-  merge-report path; the report `kind` is `memory`, `bus`, `clock`,
-  `controller` or `irq_link`. Machine `props`, `firmware`, `ports`,
+  merge-report path; the report `kind` is `memory`, `view`,
+  `shared_ram`, `bus`, `clock`, `controller` or `irq_link`. The
+  `boot` singleton target is written `boot` (no `.ID`): `add` creates
+  it when absent, `replace`/`merge`/`delete` need it, and its report
+  path and kind are `boot`; a device named `boot` makes the target
+  ambiguous (`OverrideError`). Machine `props`, `firmware`, `ports`,
   `hooks` (except a machine hook `delete`) and a device's `enabled`
   are not targets.
 - **Anonymous IRQ links.** An `IRQLink` with `id=None` is transient
@@ -622,11 +721,15 @@ docstring):
   `OverrideError`, as is a section that repeats an id. An `add` is
   checked only within its own namespace (the value's type selects it);
   a collision it creates surfaces when a later target reads both ways.
-- **Device wiring.** A device's `clock_out` (mapping update), `bus` and
-  `bus_address` (plain values; None means the system bus or no
-  address; `bus_address` follows the D43 bus-kind lowering of section
-  2.2) are device `merge` keys, or part of a device `replace`/`add`;
-  there is no sub-target (`#` stays the hook separator).
+- **Device wiring.** A device's `clock_out` (mapping update), `links`
+  (mapping update: a value `LinkRef` or `"view:<id>"` sets/replaces a
+  link; `None` deletes a declared link, and deleting a missing link is
+  `OverrideError`), `bus` and `bus_address` (plain values; None means
+  the system bus or no address; `bus_address` follows the D43 bus-kind
+  lowering of section 2.2) are device `merge` keys, or part of a device
+  `replace`/`add`; there is no sub-target (`#` stays the hook
+  separator). `add`/`replace` normalize link sugar and check the
+  `LinkRef` one-field rule.
 - **`#` is reserved.** `#` is rejected in every element id — device,
   register, field and machine-level ids — so every element is
   addressable; importers sanitize any `#` at import and record
@@ -651,10 +754,12 @@ docstring):
   changed only by `replace` or `delete`+`add`; any other key, including
   a node's `kind`, a memory node's `owner` and `provenance`, is
   `OverrideError`): memory `base`, `size`, `priority`, `container`,
-  `alias_of`, `alias_offset`, `read_only`; clock `hz`, `source`,
-  `period_mul`, `period_div`; bus `provider`, `local_name`; controller
-  `device`, `num_lines`, `line_names`; IRQ link `source`, `target`;
-  device, in addition to the OC8 keys, `clock_out`, `bus`,
+  `alias_of`, `alias_offset`, `read_only`; view `base`,
+  `base_priority`; shared RAM `size`; boot `mode`, `entry_cpu`,
+  `images`, `direct`; clock `hz`, `source`, `period_mul`,
+  `period_div`; bus `provider`, `local_name`; controller `device`,
+  `num_lines`, `line_names`; IRQ link `source`, `target`; device, in
+  addition to the OC8 keys, `clock_out`, `links`, `bus`,
   `bus_address`. The OC8 device, register and field keys are
   unchanged.
 - **Provenance and report.** Every changed or added element gets the
@@ -685,21 +790,26 @@ docstring):
   and other buses with a provider; `num_lines > 0`, names in
   `line_names`; `IRQRef` device id, line `>= 0` or a name,
   `irq`/`gpio`; `clock_out` local output names to QOM output clock names
-  (section 2.2), `bus` an id or None,
-  `bus_address` None or uint64): a violation is `SchemaError`. After
+  (section 2.2), `bus` an id or None, `bus_address` None or uint64; a
+  view's `base` `"system"` or None and int `base_priority`; shared RAM
+  `size > 0`, multiple of 4096; `BootSpec`/`DirectBoot` shape; and a
+  `LinkRef` one-field rule with a non-empty id): a violation is
+  `SchemaError`. After
   the last override, the references of each such element that still
   exists are resolved against the final machine (so the order of the
-  adds does not matter): memory `container` (a memory node) and
-  `alias_of` (a memory node or a device), a derived clock's `source`, a
-  bus's `provider`, a controller's `device`, an IRQ link's source and
-  target devices, a device's `bus`. An unresolved one is
+  adds does not matter): memory `container` (a memory node or a view)
+  and `alias_of` (a memory node, shared memory or a device), a derived
+  clock's `source`, a bus's `provider`, a controller's `device`, an IRQ
+  link's source and target devices, a device's `bus` and link targets
+  (view, memory/shared memory or device), and a boot's `entry_cpu` and
+  image `cpu`/`view`. An unresolved one is
   `UnknownReferenceError`, including a touched element that names one
   a `delete` or rename removed (locator: the last override that touched
   the *referring* element, not the one that removed or renamed the
   target: after a device rename, a touched bus, controller or IRQ link
   still naming the old id is reported at its own override); a
-  `container` that is not of kind `container`, and a container or
-  clock-source cycle, are `SchemaError`.
+  `container` that is not of kind `container` (a view is accepted), and
+  a container or clock-source cycle, are `SchemaError`.
 - **Validation pass (`qemu:U24`, implemented by `qemu:U285`).**
   References from elements no override touched (including the dangling
   references a `delete` or rename leaves in such untouched elements);
@@ -714,10 +824,16 @@ docstring):
   and field ids (importers sanitize at import); the resolution of
   `DeviceNode.clock_out` values (defined in section 2.2; resolved with
   `dev.clock_out(value)` at construction); `DeviceNode.bus_address`
-  lowering and provider bus `local_name` (section 2.2, `qemu:D43`); and
-  the ELF `EI_CLASS`/`e_machine` fail-closed target table (section 2.2;
-  unlisted targets reject ELF firmware with `SchemaError`). These rules
-  are signed in `qemu:D42`/`qemu:D43` and implemented by `qemu:U24`.
+  lowering and provider bus `local_name` (section 2.2, `qemu:D43`); the
+  ELF `EI_CLASS`/`e_machine` fail-closed target table (section 2.2;
+  unlisted targets reject ELF firmware with `SchemaError`); the
+  `ViewNode`, `SharedRAM`, `DeviceNode.links` (`LinkRef` one-field
+  invariant and target ids) and `BootSpec`/`DirectBoot` rules of
+  sections 2.1/2.2 (D65, D66, D69, D70); the CPU-source `kind="gpio"`
+  rule (section 2.3; its line index is checked at build); and the
+  normalization of `"view:<id>"` link sugar. These rules are signed in
+  `qemu:D42`/`qemu:D43`/`qemu:D65`/`qemu:D66`/`qemu:D69`/`qemu:D70`
+  and implemented by `qemu:U24`/`qemu:U349`.
 - **`RegisterSchemaError`.** No D38 target carries a register block, so
   none raises it: a wiring merge leaves `registers` untouched and
   unvalidated, and a bad block (for example a 12-bit register) is still
@@ -3299,6 +3415,63 @@ Residuals:
   a hook mid-access cannot be captured (`hook_cur` is NULL then).
 - Only arm-softmmu was built; the x86_64 tree (no `CONFIG_REGISTER`)
   was not.
+
+### U349 E5 W2(a) STM32MP1 IR views, links, CPU source, boot and shared memory (2026-12-24)
+
+Implements the IR-schema and pure-Python parts of D65, D66, D68, D69 and
+D70 (W2 default). No C, no `pyqemu/board.py` and no runtime lowering for
+schema-only sections.
+
+- **Code** (`pyqemu/ir.py`): `ViewNode`, `SharedRAM`, `LinkRef`,
+  `DirectBoot`, `BootSpec`; `MachineIR.views`, `.shared_memory`, `.boot`;
+  `DeviceNode.links`; `FirmwareImage.view`/`.offset`/
+  `.load_address_offset`; `_link_ref` sugar helper.
+- **Construct** (`pyqemu/construct.py`): `_normalize_links`; view and
+  shared-memory validation; containers may name views; aliases may name
+  shared memory; device link validation (one-field `LinkRef`, target
+  existence, non-CPU device target, qom-only, no self/props conflict);
+  link target devices and alias-of-device chains in the topological
+  order (an alias of a device region is built on demand before a link
+  that names it); flatview-based firmware range validation (per-range
+  priority rendering with transparent containers/aliases, view base and
+  device MMIO leaves, view/base ancestry); CPU-source `kind="gpio"`
+  lines bounded to int32 and lowered through `CPU._connect_gpio_out`
+  with build-time `IndexError`/`OverflowError` -> `SchemaError`;
+  `FirmwareImage` view/D68 field validation; `BootSpec`/`DirectBoot`
+  validation; views lowered with `Machine.add_view`; link props passed
+  to `Device(...)`/`Machine.add_cpu(...)`; explicit
+  `NotImplementedError` for schema-only lowering (`shared_memory`,
+  `boot`, firmware `view`/`offset`/`load_address_offset`, view
+  `base_priority != -1`).
+- **Overrides** (`pyqemu/overrides.py`): `views`/`shared_memory`
+  machine targets and `boot` singleton target (add/replace/merge/delete
+  and report entries), `DeviceNode.links` merge/delete-by-None and
+  reference checks (including non-CPU device targets), new allowlists,
+  container-view and alias-shared references, boot shape/reference
+  checks matching `construct.check_boot` (direct `entry_cpu`, non-empty
+  `initrd`/`dtb`, firmware image raw/elf constraints, CPU roles), boot
+  and image provenance stamped on add/replace/merge, link sugar
+  normalization.
+- **Tests** (`tests/pyqemu/test_ir.py`, `test_construct.py`,
+  `test_overrides.py`): new value types/fields; views containers and
+  overlaps; link sugar, one-field/target/order tests; CPU-source gpio
+  numeric and named lowering and bad-line child; CPU device-link
+  rejection; out-of-range CPU gpio line; flatview firmware range tests
+  (lower-priority view child in a system hole, empty/partial container
+  transparency, small overlay over large RAM, container sibling
+  priority, device MMIO shadowing in system and view, positive
+  unshadowed cases, container/alias ancestry, nested alias chain
+  offsets and holes) and raw system loading child; prepare re-check of
+  firmware shadowing with resolved Python/svd_stub MMIO sizes;
+  device-alias link build ordering child;
+  device-link and MMIOMapping-in-view lowering child; boot and
+  shared-memory schema validation; boot override shape and provenance
+  tests; unsupported build checks; override merge/delete/validation for
+  the new sections, `boot` and `links`.
+- **Verified** in `/media/2TB/mouse/qemu/qemu-wt-u349-build` (ASan+UBSan
+  arm-softmmu recipe): `ninja pyqemu-arm-softmmu` OK; `./run meson test
+  pyqemu-ir pyqemu-construct pyqemu-overrides pyqemu-construct-arm-softmmu`
+  4/4 OK.
 
 ## Pitfalls
 
