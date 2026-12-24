@@ -809,6 +809,15 @@ def test_port_attrs_and_gate_local():
     #   it.  The deny inputs, driven by a Python peripheral's IRQ
     #   output, block a world at run time and release it again; a
     #   system reset clears them (the driver must re-drive the line);
+    # - U376: the per-direction deny inputs (named "deny-secure-read",
+    #   "deny-secure-write", "deny-nonsecure-read",
+    #   "deny-nonsecure-write") of another gate: a non-secure write
+    #   denied while non-secure reads pass (a "read non-secure, write
+    #   secure only" firewall configuration), both directions, the
+    #   secure ones, or-ed with the world-only input, and a reset that
+    #   clears them until re-driven (the same rules without the link,
+    #   plus raz-wi with a direction denied and a migration, are
+    #   test_tz_gates.py's test_gate_directions/test_gate_migration);
     # - the teardown (Device.destroy of a gate, Machine.close); the
     #   realize refusals are test_gate_refused.
     out = run_child(r'''
@@ -824,6 +833,11 @@ S, NS = Attrs(secure=True), Attrs(secure=False)
 TMPL = Attrs(secure=True, requester_id=0x42)
 NS_TMPL = Attrs(user=True, requester_id=7)
 GW, GR, GD = lb.BASE + 0x1000, lb.BASE + 0x2000, lb.BASE + 0x3000
+GP = lb.BASE + 0x5000
+# rec's IRQ outputs 2..5 drive gp's per-direction inputs, 6 its
+# world-only deny-nonsecure (unnamed input 1)
+DIR_INPUTS = ('deny-secure-read', 'deny-secure-write',
+              'deny-nonsecure-read', 'deny-nonsecure-write')
 
 
 def bits(a):
@@ -837,6 +851,7 @@ class Recorder(lb.IrqRegs):
                   LinkPort('sec', 'mmio', 'in', region=0, attrs=TMPL),
                   LinkPort('nsu', 'mmio', 'inout', region=0,
                            attrs=NS_TMPL))
+    IRQ_OUTPUTS = 7
 
     def __init__(self):
         super().__init__()
@@ -888,7 +903,14 @@ def build(m):
     gd.mmio[0].map(GD)
     st['rec'].irq_out[0].connect(gd.gpio_in(0))     # deny secure
     st['rec'].irq_out[1].connect(gd.gpio_in(1))     # deny non-secure
-    st['gates'] = (gw, gr, gd)
+    # U376: per-direction inputs, by name (one line each)
+    gp = Device(lb.GATE, downstream=view, size=0x100)
+    m.attach(gp, name='gp')
+    gp.mmio[0].map(GP)
+    for n, name in enumerate(DIR_INPUTS, 2):
+        st['rec'].irq_out[n].connect(gp.gpio_in(0, name))
+    st['rec'].irq_out[6].connect(gp.gpio_in(1))     # deny non-secure
+    st['gates'] = (gw, gr, gd, gp)
     extra = Device(lb.GATE, downstream=view, size=0x10)
     m.attach(extra, name='extra')
     extra.mmio[0].map(lb.BASE + 0x4000)
@@ -897,7 +919,7 @@ def build(m):
 
 m = Machine.local(target, build)
 ext = m._ext
-gw, gr, gd = st.pop('gates')
+gw, gr, gd, gp = st.pop('gates')
 
 
 def rd(addr, attrs):
@@ -965,6 +987,57 @@ rec.handle.set_irq(1, False)
 m.memory.read(lb.BASE + 0xc, 4)
 g['released'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS), gd.props['blocked']]
 out['gate'] = g
+
+
+def drive(n, level):
+    # rec's IRQ output n, committed after rec's next callback
+    rec.handle.set_irq(n, level)
+    m.memory.read(lb.BASE + 0xc, 4)
+
+
+def acc(base):
+    # [S read, S write, NS read, NS write] of the window's RADDR
+    return ['ok' if r != 'err' else r for r in
+            (rd(base + 0x10, S), wr(base + 0x10, 0x31, S),
+             rd(base + 0x10, NS), wr(base + 0x10, 0x32, NS))]
+
+
+d = {}
+d['idle'] = acc(GP) + [gp.props['blocked']]
+drive(5, True)                                  # deny-nonsecure-write
+d['ns_w'] = acc(GP) + [gp.props['blocked'], win.raddr]
+drive(4, True)                                  # deny-nonsecure-read
+d['ns_rw'] = acc(GP) + [gp.props['blocked']]
+drive(5, False)
+d['ns_r'] = acc(GP) + [gp.props['blocked']]
+drive(4, False)
+drive(3, True)                                  # deny-secure-write
+d['s_w'] = acc(GP) + [gp.props['blocked']]
+drive(3, False)
+drive(2, True)                                  # deny-secure-read
+d['s_r'] = acc(GP) + [gp.props['blocked']]
+drive(2, False)
+# the world-only input or-ed with a per-direction one: releasing the
+# direction leaves the world denied, releasing the world leaves it
+drive(6, True)
+drive(5, True)
+d['or_both'] = acc(GP)
+drive(5, False)
+d['or_world'] = acc(GP)
+drive(5, True)
+drive(6, False)
+d['or_dir'] = acc(GP)
+# a reset clears the per-direction levels too; the driver's committed
+# level stays high until it re-drives the line
+m.reset()
+d['after_reset'] = acc(GP) + [
+    ext._peripheral_irq_level(st['rec'].handle, 5)]
+drive(5, False)
+drive(5, True)
+d['redriven'] = acc(GP)
+drive(5, False)
+d['released'] = acc(GP) + [gp.props['blocked'], gp.props['forwarded']]
+out['dir'] = d
 win.handle._service = None
 svc.release()
 rec.seen.clear()
@@ -992,7 +1065,7 @@ m.run()
 t.join()
 out['served'] = list(rec.seen)
 served.release()
-del gw, gr, gd, ports, served
+del gw, gr, gd, gp, ports, served
 m.close()
 print(json.dumps(out))
 ''')
@@ -1014,6 +1087,22 @@ print(json.dumps(out))
     assert g['redriven'] == ['err', 0, 2], g
     assert g['deny_ns'] == [0, 'err', 3], g
     assert g['released'] == [0, 0, 3], g
+    d = out['dir']
+    ok, err = 'ok', 'err'
+    assert d['idle'] == [ok, ok, ok, ok, 0], d
+    # non-secure reads pass, the non-secure write never reaches the
+    # window (RADDR keeps the secure write's value)
+    assert d['ns_w'] == [ok, ok, ok, err, 1, 0x31], d
+    assert d['ns_rw'] == [ok, ok, err, err, 3], d
+    assert d['ns_r'] == [ok, ok, err, ok, 4], d
+    assert d['s_w'] == [ok, err, ok, ok, 5], d
+    assert d['s_r'] == [err, ok, ok, ok, 6], d
+    assert d['or_both'] == [ok, ok, err, err], d
+    assert d['or_world'] == [ok, ok, err, err], d
+    assert d['or_dir'] == [ok, ok, ok, err], d
+    assert d['after_reset'] == [ok, ok, ok, ok, True], d
+    assert d['redriven'] == [ok, ok, ok, err], d
+    assert d['released'] == [ok, ok, ok, ok, 12, 36], d
     # the port's template reaches the callbacks; no template: unspecified
     # ([secure, user, unspecified, requester_id])
     assert out['served'] == [

@@ -23,14 +23,25 @@
 #   errors), DECPROT and its lock, the three deny lists of one
 #   peripheral on GPIO inputs of a Python peripheral, and a
 #   pyqemu-attrs-gate (the fork's generic firewall) driven by the
-#   ETZPC for I2C4 (DECPROT0[11:10], secure at reset);
+#   ETZPC for I2C4 (DECPROT0[11:10], secure at reset), with the exact
+#   per-direction mapping (U376): DECPROT 0b01 passes non-secure reads
+#   and refuses non-secure writes;
 # - U361: a system reset with the gate's line high before and after it.
 #   The gate clears its deny inputs in its reset hold phase, the ETZPC
 #   re-drives them in its exit phase, so non-secure accesses stay
 #   blocked; a reset also restores the DECPROT reset value and releases
 #   the locks, and re-drives a line that the reset changes.
 # - the unrealize of a mapped TZC and ETZPC (Device.destroy during the
-#   construction), under the sanitizers of an ASan/UBSan build.
+#   construction), under the sanitizers of an ASan/UBSan build;
+# - U376, test_gate_directions: the per-direction deny inputs of
+#   pyqemu-attrs-gate driven by a Python peripheral (each direction and
+#   world, or-ed with a world-only input, raz-wi with a direction
+#   denied, a reset that clears them until re-driven);
+# - U376, test_gate_migration: an ETZPC with an exact (per-direction)
+#   and a world-only (strict) gate, migrated over QMP to a file and into
+#   a destination whose reset drove the deny lines high: the gates'
+#   levels are the source's after the load, with and without the
+#   per-direction subsection in the stream.
 #
 # Why a pyqemu test and not a qtest: the behaviour under test depends on
 # the transaction attributes (secure, NSAID in requester_id, user,
@@ -58,8 +69,11 @@
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 import traceback
 
 PKGDIR = os.environ.get('PYQEMU_PKGDIR')
@@ -212,8 +226,12 @@ def build(m):
     gate = Device('pyqemu-attrs-gate', downstream=perbus, size=0x100)
     m.attach(gate, name='i2c4_gate')
     gate.mmio[0].map(GATE)
+    # U376: the exact mapping, deny-secure on the gate's world-only
+    # input 0 (both directions), the non-secure lists on its named
+    # per-direction inputs
     etzpc._connect_gpio_out(I2C4, 'deny-secure', gate.gpio_in(0))
-    etzpc._connect_gpio_out(I2C4, 'deny-nonsecure-write', gate.gpio_in(1))
+    for name in ('deny-nonsecure-read', 'deny-nonsecure-write'):
+        etzpc._connect_gpio_out(I2C4, name, gate.gpio_in(0, name))
     for n, name in enumerate(('deny-secure', 'deny-nonsecure-read',
                               'deny-nonsecure-write'), 1):
         etzpc._connect_gpio_out(TIM2, name, ldev.gpio_in(n))
@@ -397,8 +415,8 @@ t['lock'] = [ereg(0x030, 1 << I2C4), ereg(0x010, 0xffffffff), ereg(0x010),
 t['writes'] = list(probe.writes)
 
 # --- U361: a reset with the deny line high before and after ---
-# (I2C4 secure: the gate's deny-nonsecure input is high; TIM2 MCU
-# isolated: its lines are high and the reset brings them low)
+# (I2C4 secure: the gate's deny-nonsecure-read/-write inputs are high;
+# TIM2 MCU isolated: its lines are high and the reset brings them low)
 ereg(0x014, 0xfffffffe)
 t['pre_reset'] = [rd(GATE + 4, NS), lines.levels()[1:],
                   gate.props['blocked']]
@@ -497,8 +515,9 @@ def check(t):
     assert t['etzpc_ns'] == [0, ERR, ERR, 0], t
     assert t['i2c4_reset'] == [0x5a04, ERR, ERR, 2], t
     assert t['i2c4_ns_rw'] == [0x5a04, 'ok', 3 << 10], t
-    # write-secure, gate on the write list: non-secure reads refused too
-    assert t['i2c4_ns_r_s_w'] == [ERR, ERR, 'ok'], t
+    # DECPROT 0b01 (read non-secure, write secure): non-secure reads
+    # pass, non-secure writes are refused, secure writes pass
+    assert t['i2c4_ns_r_s_w'] == [0x5a04, ERR, 'ok'], t
     assert t['i2c4_mcu'] == [ERR, ERR], t
     assert t['i2c4_s_rw'] == [0x5a04, ERR], t
     # [deny-secure, deny-nonsecure-read, deny-nonsecure-write]
@@ -507,11 +526,11 @@ def check(t):
     assert t['lock'] == ['ok', 'ok', 0xfffff3ff, 'ok', 'ok', 0x80000010,
                          'ok', 1 << 5, ERR], t
     assert t['writes'] == [[0, 2, False], [0, 4, True]], t
-    assert t['pre_reset'] == [ERR, [1, 1, 1], 9], t
+    assert t['pre_reset'] == [ERR, [1, 1, 1], 8], t
     # U361: still blocked after the reset (re-driven), secure allowed;
     # DECPROT0, the lock and TZMA0 back to their reset values; TIM2's
     # lines re-driven low; tzcint low
-    assert t['post_reset'] == [ERR, 0x5a04, ERR, 11, 0, 0, 0x3ff,
+    assert t['post_reset'] == [ERR, 0x5a04, ERR, 10, 0, 0, 0x3ff,
                                [0, 0, 0, 0]], t
     # the TZC back to reset: gate keeper closed, the DDR kept
     assert t['tzc_post_reset'] == [0, 0, 0, 3, 0, DECERR, 0x11223344], t
@@ -527,6 +546,430 @@ def test_tz_gates():
 
 
 test_tz_gates.machine = True
+
+
+# --- U376: per-direction deny inputs, driven by a Python peripheral ------
+
+DIR_CHILD = r'''
+import json, sys
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+
+GATE = 'pyqemu-attrs-gate'
+GP, GR, DRV = 0x4000_0000, 0x4000_1000, 0x4800_0000
+S, NS = Attrs(secure=True), Attrs(secure=False)
+# the driver's IRQ outputs 0..3 drive gp's named per-direction inputs,
+# 4 gp's world-only deny-nonsecure (unnamed 1), 5 gr's
+# deny-nonsecure-write
+DIR_INPUTS = ('deny-secure-read', 'deny-secure-write',
+              'deny-nonsecure-read', 'deny-nonsecure-write')
+
+
+class Driver(Peripheral):
+    """IRQ outputs only; holds them across a reset."""
+
+    REGIONS = (MMIORegion('regs', 0x4, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    IRQ_OUTPUTS = 6
+
+    def realize(self):
+        pass
+
+    def reset(self, kind):
+        pass
+
+    def unrealize(self):
+        pass
+
+    def read(self, region, offset, size, attrs):
+        return 0
+
+    def write(self, region, offset, value, size, attrs):
+        pass
+
+
+drv = Driver()
+keep = {}
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu', has_el3=True,
+              **{'start-powered-off': True})
+    m.add_ram('sram', 0, 0x1_0000)
+    bus = m.add_view('bus', base=None)
+    m.add_ram('ram', 0, 0x1000, container=bus)
+    d = m.add_peripheral(drv, name='drv', base=DRV)
+    gp = Device(GATE, downstream=bus, size=0x100)
+    m.attach(gp, name='gp')
+    gp.mmio[0].map(GP)
+    gr = Device(GATE, downstream=bus, size=0x100, **{'raz-wi': True})
+    m.attach(gr, name='gr')
+    gr.mmio[0].map(GR)
+    for n, name in enumerate(DIR_INPUTS):
+        d.irq_out[n].connect(gp.gpio_in(0, name))
+    d.irq_out[4].connect(gp.gpio_in(1))
+    d.irq_out[5].connect(gr.gpio_in(0, 'deny-nonsecure-write'))
+    keep.update(d=d, gp=gp, gr=gr)
+
+
+m = Machine.local(target, build)
+ext = m._ext
+gp, gr = keep['gp'], keep['gr']
+
+
+def rd(addr, attrs):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError:
+        return 'err'
+
+
+def wr(addr, value, attrs):
+    try:
+        m.memory.write(addr, value.to_bytes(4, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError:
+        return 'err'
+
+
+def drive(n, level):
+    # committed after the driver's next callback
+    drv.handle.set_irq(n, level)
+    m.memory.read(DRV, 4)
+
+
+def acc(base):
+    # [S read, S write, NS read, NS write]
+    return ['ok' if r != 'err' else r for r in
+            (rd(base + 0x10, S), wr(base + 0x10, 0x31, S),
+             rd(base + 0x10, NS), wr(base + 0x10, 0x32, NS))]
+
+
+d = {}
+d['idle'] = acc(GP) + [gp.props['blocked']]
+drive(3, True)                                  # deny-nonsecure-write
+d['ns_w'] = acc(GP) + [gp.props['blocked'], rd(GP + 0x10, S)]
+drive(2, True)                                  # deny-nonsecure-read
+d['ns_rw'] = acc(GP) + [gp.props['blocked']]
+drive(3, False)
+d['ns_r'] = acc(GP) + [gp.props['blocked']]
+drive(2, False)
+drive(1, True)                                  # deny-secure-write
+d['s_w'] = acc(GP) + [gp.props['blocked']]
+drive(1, False)
+drive(0, True)                                  # deny-secure-read
+d['s_r'] = acc(GP) + [gp.props['blocked']]
+drive(0, False)
+# the world-only input or-ed with a per-direction one
+drive(4, True)
+drive(3, True)
+d['or_both'] = acc(GP)
+drive(3, False)
+d['or_world'] = acc(GP)
+drive(3, True)
+drive(4, False)
+d['or_dir'] = acc(GP)
+# raz-wi with only the non-secure write denied: the write is ignored
+# with OK, the non-secure read passes
+drive(5, True)
+d['raz_wi'] = [wr(GR + 0x20, 0x77, S), wr(GR + 0x20, 0x99, NS),
+               rd(GR + 0x20, NS), gr.props['blocked']]
+drive(5, False)
+# a reset clears the levels; the driver's committed level stays high
+# until it re-drives the line
+m.reset()
+d['after_reset'] = acc(GP) + [
+    ext._peripheral_irq_level(keep['d'].handle, 3)]
+drive(3, False)
+drive(3, True)
+d['redriven'] = acc(GP)
+drive(3, False)
+d['released'] = acc(GP) + [gp.props['blocked'], gp.props['forwarded']]
+out['d'] = d
+keep.clear()
+del gp, gr
+m.close()
+print(json.dumps(out))
+'''
+
+
+def test_gate_directions():
+    """U376: the per-direction deny inputs of pyqemu-attrs-gate."""
+    d = run_child(script=DIR_CHILD)['d']
+    ok, err = 'ok', 'err'
+    assert d['idle'] == [ok, ok, ok, ok, 0], d
+    # non-secure reads pass, the non-secure write never reaches the
+    # downstream (it keeps the secure write's value)
+    assert d['ns_w'] == [ok, ok, ok, err, 1, 0x31], d
+    assert d['ns_rw'] == [ok, ok, err, err, 3], d
+    assert d['ns_r'] == [ok, ok, err, ok, 4], d
+    assert d['s_w'] == [ok, err, ok, ok, 5], d
+    assert d['s_r'] == [err, ok, ok, ok, 6], d
+    assert d['or_both'] == [ok, ok, err, err], d
+    assert d['or_world'] == [ok, ok, err, err], d
+    assert d['or_dir'] == [ok, ok, ok, err], d
+    assert d['raz_wi'] == [ok, ok, 0x77, 1], d
+    assert d['after_reset'] == [ok, ok, ok, ok, True], d
+    assert d['redriven'] == [ok, ok, ok, err], d
+    assert d['released'] == [ok, ok, ok, ok, 12, 37], d
+
+
+test_gate_directions.machine = True
+
+
+# --- U376: the gates' deny levels over a migration -----------------------
+
+MIG_CHILD = r'''
+import json, sys
+from pyqemu.board import *
+target, variant, qmp, decprot = sys.argv[1:5]
+
+GATE = 'pyqemu-attrs-gate'
+ETZPC = 0x5c00_7000
+GE, GL = 0x4000_0000, 0x4000_1000
+I2C4, OTHER = 5, 6          # DECPROT0[11:10], [13:12]; secure at reset
+S, NS = Attrs(secure=True), Attrs(secure=False)
+
+
+def build(m):
+    # a CPU that never runs guest code
+    m.add_cpu('cortex-a15-arm-cpu', has_el3=True,
+              **{'start-powered-off': True})
+    m.add_ram('sram', 0, 0x1_0000)
+    etzpc = Device('stm32mp1-etzpc')
+    m.attach(etzpc, name='etzpc')
+    etzpc.mmio[0].map(ETZPC)
+    bus = m.add_view('bus', base=None)
+    m.add_ram('ram', 0, 0x1000, container=bus)
+    ge = Device(GATE, downstream=bus, size=0x100)
+    m.attach(ge, name='ge')
+    ge.mmio[0].map(GE)
+    gl = Device(GATE, downstream=bus, size=0x100)
+    m.attach(gl, name='gl')
+    gl.mmio[0].map(GL)
+    # ge: the exact per-direction mapping; gl: the world-only inputs
+    # only (the strict wiring of a user of the first version)
+    etzpc._connect_gpio_out(I2C4, 'deny-secure', ge.gpio_in(0))
+    for name in ('deny-nonsecure-read', 'deny-nonsecure-write'):
+        etzpc._connect_gpio_out(I2C4, name, ge.gpio_in(0, name))
+    etzpc._connect_gpio_out(OTHER, 'deny-secure', gl.gpio_in(0))
+    etzpc._connect_gpio_out(OTHER, 'deny-nonsecure-write', gl.gpio_in(1))
+
+
+args = ['-qmp', f'unix:{qmp},server=on,wait=off']
+if variant != 'source':
+    args += ['-incoming', 'defer']
+m = Machine._local(target, build, {}, args)
+
+
+def ok(fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+        return 'ok'
+    except m._ext.MemoryAccessError:
+        return 'err'
+
+
+def acc(base):
+    # [S read, NS read, NS write]
+    return [ok(m.memory.read, base, 4, attrs=S),
+            ok(m.memory.read, base, 4, attrs=NS),
+            ok(m.memory.write, base, bytes(4), attrs=NS)]
+
+
+def state():
+    return [acc(GE), acc(GL),
+            int.from_bytes(m.memory.read(ETZPC + 0x10, 4, attrs=S),
+                           'little')]
+
+
+if variant == 'source':
+    m.memory.write(ETZPC + 0x10, int(decprot, 0).to_bytes(4, 'little'),
+                   attrs=S)
+print(json.dumps({'phase': 'ready', 'state': state()}), flush=True)
+# the main loop serves QMP: migrate (source) or migrate-incoming, quit
+m.run()
+after = state()
+m.close()
+print(json.dumps({'phase': 'done', 'state': after}), flush=True)
+'''
+
+
+class QMP:
+    """A minimal QMP client over a unix socket (no extra dependency)."""
+
+    def __init__(self, path, timeout=120):
+        deadline = time.monotonic() + timeout
+        while True:
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(timeout)
+            try:
+                self.sock.connect(path)
+                break
+            except OSError:
+                self.sock.close()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        self.f = self.sock.makefile('rw')
+        assert 'QMP' in json.loads(self.f.readline())
+        self.cmd('qmp_capabilities')
+
+    def cmd(self, name, **args):
+        self.f.write(json.dumps({'execute': name, 'arguments': args}) +
+                     '\n')
+        self.f.flush()
+        while True:
+            line = self.f.readline()
+            if not line:
+                raise EOFError(f'QMP closed during {name}')
+            msg = json.loads(line)
+            if 'return' in msg:
+                return msg['return']
+            if 'error' in msg:
+                raise RuntimeError(f"{name}: {msg['error']['desc']}")
+
+    def wait_migration(self, timeout=120):
+        deadline = time.monotonic() + timeout
+        while True:
+            info = self.cmd('query-migrate')
+            if info.get('status') in ('completed', 'failed'):
+                return info
+            assert time.monotonic() < deadline, info
+            time.sleep(0.05)
+
+    def quit(self):
+        try:
+            self.cmd('quit')
+        except (EOFError, OSError):
+            pass
+        self.sock.close()
+
+
+class MigChild:
+    """One machine of the migration test in a child process; stdout and
+    stderr go to files (a long sanitizer report cannot block it)."""
+
+    def __init__(self, variant, tmp, decprot='0', timeout=120):
+        self.qmp = None
+        self.qmp_path = os.path.join(tmp, f'{variant}.qmp')
+        self.out_path = os.path.join(tmp, f'{variant}.out')
+        self.err_path = os.path.join(tmp, f'{variant}.err')
+        env = dict(os.environ)
+        env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        with open(self.out_path, 'w', encoding='utf-8') as out, \
+                open(self.err_path, 'w', encoding='utf-8') as err:
+            # pylint: disable-next=consider-using-with
+            self.proc = subprocess.Popen(
+                [sys.executable, '-c', MIG_CHILD, _target(), variant,
+                 self.qmp_path, decprot], env=env, cwd=PKGDIR,
+                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        deadline = time.monotonic() + timeout
+        while True:
+            with open(self.out_path, encoding='utf-8') as f:
+                text = f.read()
+            if '\n' in text:
+                break
+            if self.proc.poll() is not None:
+                raise AssertionError(f'child exited with '
+                                     f'{self.proc.returncode}:\n'
+                                     f'{self._stderr()}')
+            assert time.monotonic() < deadline, 'no ready report'
+            time.sleep(0.05)
+        self.ready = json.loads(text.split('\n', 1)[0])
+        self.qmp = QMP(self.qmp_path, timeout)
+
+    def _stderr(self):
+        with open(self.err_path, encoding='utf-8') as f:
+            return f.read()
+
+    def finish(self, timeout=120):
+        """Quit, reap, check; the 'done' report."""
+        qmp, self.qmp = self.qmp, None
+        qmp.quit()
+        self.proc.wait(timeout=timeout)
+        err = self._stderr()
+        assert self.proc.returncode == 0, (
+            f'child exited with {self.proc.returncode}:\n{err}')
+        assert not any(r in err for r in SANITIZER_REPORTS), (
+            f'a sanitizer reported an error:\n{err}')
+        with open(self.out_path, encoding='utf-8') as f:
+            return json.loads(f.read().splitlines()[-1])
+
+    def kill(self):
+        """Cleanup: close QMP and kill the child if it still runs."""
+        if self.qmp is not None:
+            self.qmp.sock.close()
+            self.qmp = None
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def migrate(tmp, decprot):
+    """A source with DECPROT0 = decprot migrated to a file and into a
+    fresh destination: (source ready, destination ready, destination
+    done, the stream)."""
+    stream = os.path.join(tmp, f'{decprot}.mig')
+    children = []
+    try:
+        src = MigChild('source', tmp, decprot)
+        children.append(src)
+        src.qmp.cmd('migrate', uri=f'file:{stream}')
+        info = src.qmp.wait_migration()
+        assert info['status'] == 'completed', info
+        src.finish()
+        dst = MigChild('dest', tmp)
+        children.append(dst)
+        dst.qmp.cmd('migrate-incoming', uri=f'file:{stream}',
+                    **{'exit-on-error': False})
+        info = dst.qmp.wait_migration()
+        assert info['status'] == 'completed', info
+        done = dst.finish()
+    finally:
+        for c in children:
+            c.kill()
+    with open(stream, 'rb') as f:
+        data = f.read()
+    return src.ready['state'], dst.ready['state'], done['state'], data
+
+
+def test_gate_migration():
+    """U376: the deny levels migrate; a stream without the per-direction
+    subsection clears the destination's per-direction levels."""
+    ok, err = 'ok', 'err'
+    sub = b'pyqemu-attrs-gate/direction'
+    # the destination after its reset: both peripherals secure, the
+    # ETZPC drove the non-secure lines of both gates high
+    reset = [[ok, err, err], [ok, err, err], 0]
+    with tempfile.TemporaryDirectory(prefix='pyqemu-u376-') as tmp:
+        _check_migration(tmp, ok, err, sub, reset)
+
+
+def _check_migration(tmp, ok, err, sub, reset):
+    # both non-secure: every level low, no subsection (the stream of a
+    # gate with only world-only levels is the first version's); the
+    # load must clear the destination's per-direction levels
+    v = (3 << 10) | (3 << 12)
+    src, dst, done, data = migrate(tmp, hex(v))
+    assert src == [[ok, ok, ok], [ok, ok, ok], v], src
+    assert dst == reset, dst
+    assert sub not in data, data.count(sub)
+    assert done == [[ok, ok, ok], [ok, ok, ok], v], done
+    # I2C4 read non-secure/write secure (0b01), the other one MCU
+    # isolated (0b10): the subsection is sent and loaded, the world-only
+    # levels of the strict gate too
+    v = (1 << 10) | (2 << 12)
+    src, dst, done, data = migrate(tmp, hex(v))
+    assert src == [[ok, ok, err], [err, err, err], v], src
+    assert dst == reset, dst
+    assert data.count(sub) >= 1, data.count(sub)
+    assert done == [[ok, ok, err], [err, err, err], v], done
+
+
+test_gate_migration.machine = True
 
 
 def main():

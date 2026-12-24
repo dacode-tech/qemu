@@ -19,10 +19,11 @@
  * because the RCU callback of the destruction may run after the device
  * is freed.  The downstream link is strong (DEFINE_PROP_LINK), released
  * by the property's release at finalize.  Every access runs with the
- * BQL held (lockless I/O is not enabled); the memory core's re-entrancy
- * guard turns a gate that reaches itself through its downstream into
- * MEMTX_ACCESS_ERROR instead of a recursion.  All state is per
- * instance.
+ * BQL held (lockless I/O is not enabled), and the deny inputs are
+ * driven by devices under the BQL as well; the memory core's
+ * re-entrancy guard turns a gate that reaches itself through its
+ * downstream into MEMTX_ACCESS_ERROR instead of a recursion.  All state
+ * is per instance.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -40,6 +41,15 @@
 
 OBJECT_DECLARE_SIMPLE_TYPE(PyqemuAttrsGate, PYQEMU_ATTRS_GATE)
 
+/* The levels of the named (per-direction) inputs, in deny_dir[]. */
+enum {
+    PAG_SECURE_READ,
+    PAG_SECURE_WRITE,
+    PAG_NONSECURE_READ,
+    PAG_NONSECURE_WRITE,
+    PAG_NUM_DIR_INPUTS
+};
+
 struct PyqemuAttrsGate {
     SysBusDevice parent_obj;
 
@@ -52,6 +62,7 @@ struct PyqemuAttrsGate {
 
     /* the levels of the deny inputs (migrated, cleared by reset) */
     bool deny[PYQEMU_ATTRS_GATE_NUM_INPUTS];
+    bool deny_dir[PAG_NUM_DIR_INPUTS];
 
     /* realize */
     MemoryRegion upstream;
@@ -63,13 +74,16 @@ struct PyqemuAttrsGate {
     uint64_t forwarded;
 };
 
-/* Whether the access with @attrs may reach the downstream. */
-static bool pag_allowed(PyqemuAttrsGate *s, MemTxAttrs attrs)
+/* Whether the access with @attrs (a write if @is_write) may pass. */
+static bool pag_allowed(const PyqemuAttrsGate *s, MemTxAttrs attrs,
+                        bool is_write)
 {
     if (attrs.secure) {
-        return s->allow_secure && !s->deny[PYQEMU_ATTRS_GATE_DENY_SECURE];
+        return s->allow_secure && !s->deny[PYQEMU_ATTRS_GATE_DENY_SECURE] &&
+               !s->deny_dir[is_write ? PAG_SECURE_WRITE : PAG_SECURE_READ];
     }
-    return s->allow_nonsecure && !s->deny[PYQEMU_ATTRS_GATE_DENY_NONSECURE];
+    return s->allow_nonsecure && !s->deny[PYQEMU_ATTRS_GATE_DENY_NONSECURE] &&
+           !s->deny_dir[is_write ? PAG_NONSECURE_WRITE : PAG_NONSECURE_READ];
 }
 
 static MemTxResult pag_read(void *opaque, hwaddr addr, uint64_t *data,
@@ -83,7 +97,7 @@ static MemTxResult pag_read(void *opaque, hwaddr addr, uint64_t *data,
         /* a stale flat view after the unrealize */
         return MEMTX_DECODE_ERROR;
     }
-    if (!pag_allowed(s, attrs)) {
+    if (!pag_allowed(s, attrs, false)) {
         s->blocked++;
         return s->raz_wi ? MEMTX_OK : MEMTX_ERROR;
     }
@@ -116,7 +130,7 @@ static MemTxResult pag_write(void *opaque, hwaddr addr, uint64_t data,
     if (!s->as) {
         return MEMTX_DECODE_ERROR;
     }
-    if (!pag_allowed(s, attrs)) {
+    if (!pag_allowed(s, attrs, true)) {
         s->blocked++;
         return s->raz_wi ? MEMTX_OK : MEMTX_ERROR;
     }
@@ -159,6 +173,35 @@ static void pag_deny_in(void *opaque, int n, int level)
     }
 }
 
+/* The named inputs: one list of one line each, one handler per list. */
+static void pag_deny_secure_read_in(void *opaque, int n, int level)
+{
+    PyqemuAttrsGate *s = opaque;
+
+    s->deny_dir[PAG_SECURE_READ] = level != 0;
+}
+
+static void pag_deny_secure_write_in(void *opaque, int n, int level)
+{
+    PyqemuAttrsGate *s = opaque;
+
+    s->deny_dir[PAG_SECURE_WRITE] = level != 0;
+}
+
+static void pag_deny_nonsecure_read_in(void *opaque, int n, int level)
+{
+    PyqemuAttrsGate *s = opaque;
+
+    s->deny_dir[PAG_NONSECURE_READ] = level != 0;
+}
+
+static void pag_deny_nonsecure_write_in(void *opaque, int n, int level)
+{
+    PyqemuAttrsGate *s = opaque;
+
+    s->deny_dir[PAG_NONSECURE_WRITE] = level != 0;
+}
+
 /*
  * Reset clears the runtime policy (the tz-ppc precedent); the static
  * properties and the inspection counters are kept.
@@ -168,6 +211,7 @@ static void pag_reset_hold(Object *obj, ResetType type)
     PyqemuAttrsGate *s = PYQEMU_ATTRS_GATE(obj);
 
     memset(s->deny, 0, sizeof(s->deny));
+    memset(s->deny_dir, 0, sizeof(s->deny_dir));
 }
 
 static void pag_init(Object *obj)
@@ -176,6 +220,14 @@ static void pag_init(Object *obj)
 
     qdev_init_gpio_in(DEVICE(obj), pag_deny_in,
                       PYQEMU_ATTRS_GATE_NUM_INPUTS);
+    qdev_init_gpio_in_named(DEVICE(obj), pag_deny_secure_read_in,
+                            PYQEMU_ATTRS_GATE_DENY_SECURE_READ, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), pag_deny_secure_write_in,
+                            PYQEMU_ATTRS_GATE_DENY_SECURE_WRITE, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), pag_deny_nonsecure_read_in,
+                            PYQEMU_ATTRS_GATE_DENY_NONSECURE_READ, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), pag_deny_nonsecure_write_in,
+                            PYQEMU_ATTRS_GATE_DENY_NONSECURE_WRITE, 1);
     object_property_add_uint64_ptr(obj, "blocked", &s->blocked,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "forwarded", &s->forwarded,
@@ -228,14 +280,59 @@ static void pag_unrealize(DeviceState *dev)
     }
 }
 
+/*
+ * The per-direction levels: a subsection sent only while one is high, so
+ * the stream of a gate that uses only the world inputs is unchanged.  A
+ * destination has been reset before the load (a fresh one at startup,
+ * loadvm by its own reset), and a controller may have driven its lines
+ * high in that reset: pag_pre_load() clears the levels, so a stream
+ * without the subsection loads them as all low, like the source's.
+ */
+static bool pag_pre_load(void *opaque, Error **errp)
+{
+    PyqemuAttrsGate *s = opaque;
+
+    memset(s->deny_dir, 0, sizeof(s->deny_dir));
+    return true;
+}
+
+static bool pag_dir_needed(void *opaque)
+{
+    const PyqemuAttrsGate *s = opaque;
+    int i;
+
+    for (i = 0; i < PAG_NUM_DIR_INPUTS; i++) {
+        if (s->deny_dir[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription pag_vmstate_dir = {
+    .name = TYPE_PYQEMU_ATTRS_GATE "/direction",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = pag_dir_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL_ARRAY(deny_dir, PyqemuAttrsGate, PAG_NUM_DIR_INPUTS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription pag_vmstate = {
     .name = TYPE_PYQEMU_ATTRS_GATE,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load_errp = pag_pre_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL_ARRAY(deny, PyqemuAttrsGate,
                            PYQEMU_ATTRS_GATE_NUM_INPUTS),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &pag_vmstate_dir,
+        NULL
     }
 };
 
