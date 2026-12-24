@@ -1,14 +1,15 @@
 # STM32MP1 bring-up: multi-CPU, TrustZone views, shared memory, boot, DTS/DTB, devices
 
 Store: qemu:U342/U344 · Epic: E11 · Decisions: D18-D22, D1, D4, D20,
-D27, D44, D59-D64 · Status: design analysis from heavy-explorer report
-(user review pending); no code.
+D27, D44, D59-D64, D65-D76 · Status: design analysis from heavy-explorer
+report, user-reviewed 2026-12-24; DX1-DX12 signed as qemu:D65-D76; no
+code.
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
-contains no production code and records no sign-off beyond the cited
-decisions. D59-D64 are recorded in `.agents/decisions.md` (commit
-`92dc355783`, signed 2026-12-23); they are cited by id.
+contains no production code; D59-D64 (commit `92dc355783`, signed
+2026-12-23) and D65-D76 (signed 2026-12-24) are recorded in
+`.agents/decisions.md` and cited by id.
 
 Legend carried over from the report: **R** = read in the tree,
 **I** = inference, **U** = unverified (from memory or external spec).
@@ -26,8 +27,8 @@ NS/S memory views and execution (D61), shared memory M1/M2 (D60), the
 boot schema and firmware flow, the DTS importer with cached prebuilt
 DTB (D63), the STM32MP1 peripheral inventory (D62), and the waves in
 section 8. The layering rule in section 0 governs which change goes in
-which layer; the open choices in section 9 must be reviewed by the
-user before the corresponding code is written.
+which layer; the DX1-DX12 resolutions in section 9 are signed
+(qemu:D65-D76).
 
 ## 0. Layering rule (user direction)
 
@@ -69,7 +70,7 @@ The same three-part split is used throughout sections 1-6 below.
 
 ### 1.2 (a) Generic pyqemu-board primitives
 
-- Raise `max_cpus` to a generic limit (choice open, DX3). Keep
+- Raise `max_cpus` to a generic limit (D67). Keep
   `default_cpus=1`. After the hook returns, `pyqemu_board_init` checks
   that realized CPUs == `smp.cpus` and stores a hook error otherwise.
 - `board.py`: add local/spawn options `cpus=N` (and optionally
@@ -140,8 +141,8 @@ The same three-part split is used throughout sections 1-6 below.
   `sync.icount_shift_for(hz)` assumes one core (`pyqemu/sync.py:110-122`).
 - icount is one global counter summed over all vCPUs
   (`accel/tcg/icount-common.c:80-90`). **I**: in RR, each of N cores
-  advances about 1/N per virtual ns. Shift policy needs a decision
-  (DX11).
+  advances about 1/N per virtual ns. Shift policy: D75 (`cores=N`,
+  total-rate shift).
 - OK already: vclock iterates every CPU with `CPU_FOREACH`
   (`pyqemu/qemu/pyqemu-vclock.c:123-150`).
 - OK already: peripheral callback marking is per-thread TLS
@@ -210,7 +211,7 @@ for a `cpus`/IR mismatch.
   `Device` values, set before realize with `object_property_set_link`,
   keeping the strong-link lifetime.
 - `Memory(view).read/write(..., attrs=Attrs(...))`. Firmware load into
-  a view (open decision DX4).
+  a view (D68).
 - Nothing here is named secure or non-secure. The same primitives serve
   x86 SMM and M-profile.
 
@@ -288,7 +289,7 @@ for a `cpus`/IR mismatch.
   not invalidate local TBs, so code must not execute from shared
   memory unless the TB cache is flushed at a release point.
 - Caveat (I): icount is per process. Migration would copy shared RAM;
-  mark it unmigrated (decision, DX6).
+  mark it unmigrated and refuse migration/snapshot (D70).
 
 ### 3.2 M2 — link MMIO windows and the synchronous proxy question
 
@@ -296,10 +297,10 @@ for a `cpus`/IR mismatch.
   Initiator operations are asynchronous (`pyqemu/peripheral.py:99`,
   `:565-582`), so a guest load cannot be forwarded synchronously by
   that path.
-- Options: an event-mirrored state device, or a synchronous blocking
-  proxy following the mpqemu precedent
-  (`hw/remote/mpqemu-link.c:36-79` drops the BQL and waits). Decision
-  DX7.
+- Hybrid (D71): event-mirrored state by default, plus a synchronous
+  blocking proxy following the mpqemu precedent
+  (`hw/remote/mpqemu-link.c:36-79` drops the BQL and waits) for
+  HSEM-like devices.
 
 ### 3.3 Tests
 
@@ -376,7 +377,7 @@ The report ran `which dtc` and found none installed. Options: a system
 `dtc`, or a gated option that builds `subprojects/dtc` with
 `tools=true`. Its `meson_options.txt:1` defaults `tools` to true, but
 QEMU forces `tools=false` (`meson.build:2073`). Precedent:
-`pc-bios/dtb/meson.build:10-24`. Decision DX9, under D63/D19.
+`pc-bios/dtb/meson.build:10-24`. D73, under D63/D19.
 
 ### 5.4 Proposed importer API and tests
 
@@ -419,14 +420,22 @@ clock index cells, `chosen`/aliases, DMA references.
 - EXTI: per-core outputs over link `irq` ports.
 - STPMIC1 on I2C: C. Python cannot be an I2C slave.
 
-### 6.3 SVD provenance open question
+### 6.3 SVD provenance (D76)
 
-STM32MP157 SVD source not pinned. The Renode overlay references
-antmicro's `STM32MP157x.svd.gz` with unknown provenance
-(`renode/tools/dts2repl/dts2repl/overlay/st,stm32mp157.repl:1-9`;
-Apache-2.0 tool, idea only) — **U** here: the `renode/` tree was not
-found in this checkout, so the path is not verified. Record per D22.
-D62 covers the user's own models. Open decision DX12.
+ST STM32MP157 SVD v1.7 with `SPDX-License-Identifier: Apache-2.0` is
+pinned by metadata (D76, `qemu:D76`) from the third-party mirror
+`fullyautomated/st-svd` at commit
+`68cdcb4b913ad356422034f1965d9d287395f12a`, sha256
+`141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f`,
+because the ST zip cannot be downloaded directly from this environment.
+The SVD is not vendored; a local test copy is gitignored and recorded in
+`pyqemu/machines/catalogue.toml` (D22). The antmicro overlay file
+(`STM32MP157x.svd.gz`, see
+`renode/tools/dts2repl/dts2repl/overlay/st,stm32mp157.repl:1-9`; path
+not verified in this checkout) is ST v1.6 without a licence header,
+sha256
+`b92adf02c84a767a27ac1f7bbfe571ea970a291a289050095fe4a01bff18fdbb`,
+and is rejected in favour of v1.7. D62 covers the user's own models.
 
 ### 6.4 Link mapping for the M4 second instance (D59/D60)
 
@@ -440,6 +449,47 @@ D62 covers the user's own models. Open decision DX12.
 TF-A DDR/clock polling, PMIC absence, SD boot media, OTP contents,
 CNTFRQ vs STGEN (`cntfrq` prop, `target/arm/cpu.c:1318`), secure
 assignment.
+
+### 6.6 Private Renode reference: verified boot handoff and stubs (D62)
+
+Survey of the user's private Renode models (D62; no project names are
+recorded here). Marks as elsewhere: **R**/**I**/**U**.
+
+- **Reference status (R/I):** the reference verifies the CPU0 chain
+  TF-A -> SP_MIN or OP-TEE -> U-Boot -> Linux; SMP (CPU1 wake) is not
+  verified.
+- **Mocked boot handoff (R/I):** the emulator hook intercepts CPU0 at
+  PC=0: parses the STM32 v1 image header, loads the payload at
+  `load_address - sizeof(header)`, writes the `BootAPIContext`
+  (`boot_api_context_t` layout) at `0x2FFC0000`, sets `r0=0x2FFC0000`
+  and `PC=image_entry_point`. Mask ROM contract to preserve (D74): TAMP
+  BKP4 magic `0xCA7FACE1`, BKP5=entry, SGI 8 from TF-A, CPU1 WFI loop.
+- **Reference stub caveats (R/I):** the private ROM stub is not usable
+  unmodified in QEMU (reads IFSR instead of `GICC_IAR`; no GICC
+  group/PMR init on CPU1; primary `bx lr` depended on the emulator PC
+  hook) and CPU1 never woke in the reference; the rewritten QEMU stub
+  must be tested.
+- **Boot stubs the reference needed (R):** DDR fake controller ready
+  values (`DDRCTRL` STAT=1, DBGCAM=`0x36000000`, SWSTAT=1, `DDRPHYC`
+  PGSR.IDONE=1), DDR size aliasing check, RCC ON->RDY / SET-CLR / RDY
+  bit 31, PWR OR, TZC gate keeper request->status; BSEC/HSEM/STPMIC1
+  Python models (IronPython 2 syntax; porting needs `//`, `bytes`) with
+  HSEM one-owner sync path and STPMIC1 as a C I2C slave.
+- **SDMMC/eMMC reference (R/I):** user-authored SDMMC model with sector
+  addressing (`BlockSize * arg`), EXT_CSD without boot partitions, FIFO
+  and IDMA single buffer (LLI declared but not enabled), `ICR` does not
+  clear flags (fix in QEMU); reference eMMC image is user-area only with
+  FSBL passed as a file, while official ST STM32MP15x images put FSBL in
+  BOOT1/BOOT2 (QEMU `emmc` supports `boot-partition-size`,
+  `docs/system/devices/emmc.rst`). Emulator-side hacks in that fork
+  (TrustZone/EL3, GIC SGI->IRQ, CSD STRUCTURE=2, IWDG /1024, I2C target)
+  are either already in QEMU or not needed; C qdev SDMMC, I2C v2 + PMIC,
+  IWDG are the missing pieces.
+- **Licensing note (D62):** the Python models and ROM stub sources are
+  user-authored (D62), reusable with renaming; upstream Renode model
+  behaviour is MIT (rewrite, do not copy code); the SVD is per D76.
+  Official ST STM32MP15x firmware images are the intended boot images
+  (not the private-project images).
 
 ## 7. Tests and verification approach
 
@@ -476,57 +526,59 @@ heavy implementer roles. Dependent work waits for the next wave.
 | W2 | E5 | default | IR views/links/CPU-source/boot/shared_memory: `pyqemu/ir.py`, `pyqemu/construct.py`, `pyqemu/overrides.py` | `pyqemu-ir`, `pyqemu-construct`, `pyqemu-overrides` |
 | W2 | E5 | default | DTS reader: `pyqemu/dts.py` | new `pyqemu-dts` |
 | W3 | E7/E8 | heavy | M1 `RAM_FD` plus spawn handoff | a new two-child test |
-| W3 | E8 | heavy | M2 sync proxy and `link.proto` attrs | — (covered by the two-child + doorbell tests) |
+| W3 | E8 | heavy | M2 sync proxy (hybrid) and per-port `Attrs` template plus initiator gate (D71, D72) | — (covered by the two-child + doorbell tests) |
 | W3 | E10 | default | Multi-core icount shift | — (SMP tests under icount RR) |
 | W4 | E6/E11 | — | STM32MP1 stubs, ETZPC/TZC gate, IPCC; then SDMMC, I2C/PMIC, UART | — (device tests as added) |
-| W5 | E11 | — | Boot (firmware view loader, direct-boot helper); then TF-A boot | manual: boot log reaches BL2 and BL32, then U-Boot |
+| W5 | E11 | — | Boot (firmware view loader, Python direct boot, rewritten mask-ROM stub); then TF-A boot (D68, D69, D74) | manual: boot log reaches BL2 and BL32, then U-Boot |
 
-## 9. Open decisions (DX1-DX12)
+## 9. Resolved decisions (DX1-DX12)
 
-These are open choices from the report; they are not resolved here and
-no sign-off is implied.
+All twelve are signed 2026-12-24 as qemu:D65-qemu:D76 and recorded in
+`.agents/decisions.md`.
 
-1. **DX1 — view model vs gate devices.** Add machine-owned views and
-   link-valued props as generic primitives, or model secure/NS access
-   with gate devices alone. STM32MP1's runtime TF-A programming of
-   ETZPC/TZC means views are not sufficient by themselves.
-2. **DX2 — IR link-prop shape.** `DeviceNode.links: Mapping[str, ref]`
-   with `'view:<id>'`/`'memory:<id>'` references, or another encoding
-   for CPU `memory`/`secure-memory` and device link props.
-3. **DX3 — `-smp`/accel spelling, `max_cpus`, MTTCG default.** How
-   `cpus=N`/`max_cpus` and `tcg_thread` map to `-smp` and
-   `-accel tcg,thread=`; the generic `max_cpus` limit; whether MTTCG is
-   the default.
-4. **DX4 — firmware-into-view mechanism.** How a `FirmwareImage` loads
-   into a chosen view (new loader path vs per-view address space in the
-   board primitive).
-5. **DX5 — direct boot via `arm_load_kernel` vs Python.** Use a target
-   C helper that fills `arm_boot_info`, or perform direct boot from
-   Python.
+1. **DX1 — view model vs gate devices.** Hybrid: generic views
+   (`Machine.add_view`) and link props plus C gate devices for STM32MP1
+   runtime filtering (D65, `qemu:D65`).
+2. **DX2 — IR link-prop shape.** `DeviceNode.links: Mapping[str, LinkRef]`
+   with `LinkRef(view=|memory=|device=)`, modelled on `ClockRef`; string
+   `'view:<id>'` accepted as sugar (D66, `qemu:D66`).
+3. **DX3 — `-smp`/accel spelling, `max_cpus`, MTTCG default.** Typed
+   `cpus=N` -> `-smp cpus=N,maxcpus=N` and `tcg_thread` ->
+   `-accel tcg,thread=`, generic `max_cpus`, MTTCG auto, hotplug deferred
+   (D67, `qemu:D67`).
+4. **DX4 — firmware-into-view mechanism.** C loader helper on the chosen
+   view address space, raw blob addr/offset and ELF load-address offset
+   (D68, `qemu:D68`).
+5. **DX5 — direct boot via `arm_load_kernel` vs Python.** Python
+   `write_rom`, DTB fixups, reset registers and secondary-CPU bring-up
+   (D69, `qemu:D69`).
 6. **DX6 — fd vs path handoff and the migration/exec policy for M1.**
-   memfd handoff vs shared file path; migration marking; executable
-   shared memory policy; TB flush rules.
-7. **DX7 — M2 sync semantics.** Event-mirrored state device vs a
-   synchronous blocking proxy following the mpqemu precedent.
-8. **DX8 — attrs in `link.proto` (a D6 change).** Whether to add an
-   attrs field to link MMIO messages or fix one world per port.
-9. **DX9 — dtc provisioning.** System `dtc` vs a gated build-time
-   `subprojects/dtc` with `tools=true` (D63/D19; none installed).
-10. **DX10 — boot media and ROM stub.** SD model/image for the FIP, the
-    CPU1 ROM stub address/behaviour (TAMP polling), and DDR/RCC
-    ready-stub details.
-11. **DX11 — multi-core lockstep shift.** `Coordinator.declare` and
-    `icount_shift_for` currently assume one core; decide per-peer
-    frequency and RR shift semantics for 2×A7.
-12. **DX12 — MP157 SVD provenance.** Which SVD source is pinned under
-    D22/D62 (ST source not pinned; the Renode overlay reference is
-    unverified in this checkout).
+   `fd|path` API (memfd now), migration/snapshot refused, execution only
+   with an explicit `flush_code` at release (D70, `qemu:D70`).
+7. **DX7 — M2 sync semantics.** Event-mirrored state by default plus a
+   synchronous blocking proxy for HSEM-like devices (D71, `qemu:D71`).
+8. **DX8 — attrs in `link.proto` (a D6 change).** Per-port `Attrs`
+   template plus an initiator-side C gate; wire attrs deferred as
+   capability `'mem.attrs'/1` (D72, `qemu:D72`).
+9. **DX9 — dtc provisioning.** System `dtc` with skip when absent,
+   synthetic DTB tests, gated `subprojects/dtc` only if needed (D73,
+   `qemu:D73`).
+10. **DX10 — boot media and ROM stub.** New SDMMC2 C model with official
+    ST STM32MP15x images, rewritten mask-ROM A32 stub at 0 preserving the
+    ST boot API/TAMP/SGI handoff, `svd_stub` hooks with fake DDR ready
+    values (D74, `qemu:D74`).
+11. **DX11 — multi-core lockstep shift.** `declare(..., cores=N)` shift
+    from the total rate `hz*N`; adaptive shift later (D75, `qemu:D75`).
+12. **DX12 — MP157 SVD provenance.** Official ST SVD v1.7 (Apache-2.0),
+    metadata-pinned from the mirror, local gitignored copy, no vendoring;
+    antmicro file is ST v1.6 without a licence (D76, `qemu:D76`).
 
 ## References
 
 - `.agents/decisions.md` — D18-D22 (`pyqemu-adoption-plan.md:328-348`),
-  D1, D4, D20, D27, D44; D59-D64 recorded in commit `92dc355783`
-  (not in this worktree's base)
+  D1, D4, D20, D27, D44; D59-D64 (commit `92dc355783`, signed
+  2026-12-23); D65-D76 (signed 2026-12-24, the signed DX1-DX12
+  resolutions in store `qemu:D65`-`qemu:D76`)
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — layering
   (lines 208-263), signed D18-D22, risk register
 - [`machine-definition-schema.md`](machine-definition-schema.md) — IR
