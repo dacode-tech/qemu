@@ -1168,7 +1168,10 @@ section 3.1 mapping and OC5.
   stays in the normal form at its document position with warning
   `SVD-ALTERNATE-UNRESOLVED`, and the normal-form checks apply to it
   (the pinned ST `STM32MP157x.svd` v1.7 has one, `ETH_DMA`
-  `ETH_DMAC0CARxDR` naming `DMAC1CATxDR`).
+  `ETH_DMAC0CARxDR` naming `DMAC1CATxDR`). An empty
+  `<alternateRegister/>` names nothing and remains an alternate view
+  (it must overlap a normal-form register, else `SvdSchemaError`);
+  `tests/pyqemu/test_svd.py` covers both cases.
 - **Duplicate interrupts** (`qemu:U264`): an exact repeat (same name
   and value) is dropped with warning `SVD-DUPLICATE-INTERRUPT` (as
   STM32F405 lists `EXTI9_5` twice); the same name with a different

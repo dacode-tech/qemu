@@ -1815,13 +1815,16 @@ the behaviour is the one before.
   peripheral is mapped only into a view, the gate's mmio 0 is where
   the initiator sees it, `downstream=` the view. Static policy
   `allow-secure`/`allow-nonsecure`, blocked response `MEMTX_ERROR` or
-  `raz-wi`; GPIO input 0/1 high denies secure/non-secure at run time
-  (the D65 firewall-controller hook, e.g. an ETZPC model in W4); the
-  gate's reset clears them (tz-ppc precedent, user decision
-  2026-12-24) and the controller re-drives them after a reset. A
-  blocked access never reaches the window's Python callback, so nothing
-  is queued on its `out` port. Unspecified attributes count as
-  non-secure.
+  `raz-wi`; GPIO input 0/1 high denies secure/non-secure in both
+  directions, and the named inputs `deny-{secure,nonsecure}-{read,write}`
+  deny one direction (U376). This is the D65 firewall-controller hook;
+  the ETZPC maps its `deny-nonsecure-read`/`-write` lists one to one.
+  The gate's reset clears all levels (tz-ppc precedent, user decision
+  2026-12-24), and the controller re-drives them after a reset. An
+  incoming migration restores them without a re-drive; `pre_load`
+  clears the per-direction levels before the load. A blocked access
+  never reaches the window's Python callback, so nothing is queued on
+  its `out` port. Unspecified attributes count as non-secure.
 - **Tests:** `tests/pyqemu/test_link_port.py`
   `test_served_attrs_through_gate` (two spawned children: B's `regs`
   port with the template, A's `Bridge` behind a secure-only gate, A's
@@ -1830,6 +1833,9 @@ the behaviour is the one before.
   monitor read is blocked and counted), `test_port_attrs_and_gate_local`,
   `test_gate_refused`, `test_link_port_attrs`. Guests and
   `target_attrs`/`initiator_gated` builds: `tests/pyqemu/link_build.py`.
+  The U376 per-direction inputs and their migration are covered by
+  `tests/pyqemu/test_tz_gates.py` (`test_gate_directions`,
+  `test_gate_migration`).
 
 ## Open choices / unverified
 
