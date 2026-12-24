@@ -26,11 +26,16 @@
 #include "hw/core/boards.h"
 #include "hw/core/cpu.h"
 #include "hw/core/qdev.h"
+#include "migration/blocker.h"
 #include "migration/vmstate.h"
 #include "qemu/rcu.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
+#include "system/tcg.h"
+#ifdef CONFIG_TCG
+#include "exec/translation-block.h"
+#endif
 #include "pyqemu-board.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(PyqemuBoardState, PYQEMU_BOARD)
@@ -92,6 +97,11 @@ struct PyqemuBoardState {
     GHashTable *regions;
     /* the views of pyqemu_board_add_view(), PyqemuBoardView * */
     GPtrArray *views;
+    /*
+     * D70: the migration blocker of the machine's shared RAM, added
+     * with the first RAM_FD region and removed by the finalize
+     */
+    Error *shared_blocker;
 };
 
 /*
@@ -281,6 +291,7 @@ static const char *const pyqemu_board_region_kinds[] = {
     [PYQEMU_BOARD_ROM] = "ROM",
     [PYQEMU_BOARD_CONTAINER] = "container",
     [PYQEMU_BOARD_ALIAS] = "alias",
+    [PYQEMU_BOARD_RAM_FD] = "shared RAM",
 };
 
 /*
@@ -346,21 +357,63 @@ static bool pyqemu_board_region_reaches(MemoryRegion *from, MemoryRegion *to)
     return false;
 }
 
+/*
+ * The checks of a RAM_FD region's file before anything is allocated:
+ * page-aligned @size and @offset (mmap()), and a file that already
+ * holds [@offset, @offset + @size).  qemu_ram_alloc_from_fd() would
+ * grow an empty file, which would change the shared object under the
+ * other processes; it is refused here instead.
+ */
+static bool pyqemu_board_check_fd(const char *name, int fd, uint64_t offset,
+                                  uint64_t size, Error **errp)
+{
+    uint64_t page = qemu_real_host_page_size();
+    struct stat st;
+
+    if (size % page || offset % page) {
+        error_setg(errp, "shared RAM %s: size 0x%" PRIx64 " and offset 0x%"
+                   PRIx64 " must be multiples of the host page size 0x%"
+                   PRIx64, name, size, offset, page);
+        return false;
+    }
+    if (fstat(fd, &st) < 0) {
+        error_setg_errno(errp, errno, "shared RAM %s: file descriptor %d",
+                         name, fd);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        error_setg(errp, "shared RAM %s: file descriptor %d is not a "
+                   "regular file or memfd", name, fd);
+        return false;
+    }
+    if (offset + size < offset || offset + size > (uint64_t)st.st_size) {
+        error_setg(errp, "shared RAM %s: window 0x%" PRIx64 "+0x%" PRIx64
+                   " is outside the file of 0x%" PRIx64 " bytes", name,
+                   offset, size, (uint64_t)st.st_size);
+        return false;
+    }
+    return true;
+}
+
 MemoryRegion *pyqemu_board_add_region(MachineState *ms,
                                       PyqemuBoardRegionKind kind,
                                       const char *name, uint64_t size,
                                       MemoryRegion *alias_of,
                                       uint64_t alias_offset,
-                                      MemoryRegion *container, uint64_t base,
-                                      bool overlap, int priority,
-                                      Error **errp)
+                                      int fd, uint64_t fd_offset,
+                                      bool map, MemoryRegion *container,
+                                      uint64_t base, bool overlap,
+                                      int priority, Error **errp)
 {
+    PyqemuBoardState *s;
     const char *what;
     MemoryRegion *mr;
     const char *other;
     bool exists;
     Object *holder = NULL;
     bool machine_owned;
+    int dup_fd = -1;
+    bool new_blocker = false;
 
     assert(bql_locked());
     assert((unsigned)kind < ARRAY_SIZE(pyqemu_board_region_kinds));
@@ -373,12 +426,28 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
                    "construction hook only", what);
         return NULL;
     }
+    s = PYQEMU_BOARD(ms);
     if (!name) {
         error_setg(errp, "a %s needs a name", what);
         return NULL;
     }
     if (!size || base + size - 1 < base) {
         error_setg(errp, "%s %s: empty or wrapping range", what, name);
+        return NULL;
+    }
+    if (!map && (container || base || overlap)) {
+        error_setg(errp, "%s %s: an unmapped region has no container, "
+                   "base or priority", what, name);
+        return NULL;
+    }
+    if (kind == PYQEMU_BOARD_RAM_FD ? fd < 0 :
+        (fd != -1 || fd_offset)) {
+        error_setg(errp, "%s %s: a shared RAM region, and only one, has a "
+                   "file descriptor and an offset in it", what, name);
+        return NULL;
+    }
+    if (kind == PYQEMU_BOARD_RAM_FD &&
+        !pyqemu_board_check_fd(name, fd, fd_offset, size, errp)) {
         return NULL;
     }
     if (!container) {
@@ -444,19 +513,21 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
                        alias_offset, size, memory_region_name(alias_of));
             return NULL;
         }
-        if (pyqemu_board_region_reaches(alias_of, container)) {
+        if (map && pyqemu_board_region_reaches(alias_of, container)) {
             error_setg(errp, "alias %s: the target %s contains the "
                        "container %s", name, memory_region_name(alias_of),
                        memory_region_name(container));
             return NULL;
         }
     }
-    if (!overlap && pyqemu_board_overlap_in(container, base, size, &other)) {
+    if (map && !overlap &&
+        pyqemu_board_overlap_in(container, base, size, &other)) {
         error_setg(errp, "%s %s overlaps the region %s", what, name,
                    other ? other : "(unnamed)");
         return NULL;
     }
-    if (kind == PYQEMU_BOARD_RAM || kind == PYQEMU_BOARD_ROM) {
+    if (kind == PYQEMU_BOARD_RAM || kind == PYQEMU_BOARD_ROM ||
+        kind == PYQEMU_BOARD_RAM_FD) {
         /* qemu_ram_set_idstr() aborts on a duplicate RAM block name */
         WITH_RCU_READ_LOCK_GUARD() {
             exists = qemu_ram_block_by_name(name) != NULL;
@@ -464,6 +535,31 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
         if (exists) {
             error_setg(errp, "a RAM block %s exists", name);
             return NULL;
+        }
+    }
+    if (kind == PYQEMU_BOARD_RAM_FD) {
+        /*
+         * The region maps a duplicate, which its RAM block owns from a
+         * successful init on (reclaim_ramblock() closes it); @fd stays
+         * the caller's.
+         */
+        dup_fd = qemu_dup_flags(fd, O_CLOEXEC);
+        if (dup_fd < 0) {
+            error_setg_errno(errp, errno, "shared RAM %s: cannot duplicate "
+                             "the file descriptor %d", name, fd);
+            return NULL;
+        }
+        /* migrate and savevm refuse a machine with shared RAM (D70) */
+        if (!s->shared_blocker) {
+            error_setg(&s->shared_blocker, "the pyqemu-board machine has "
+                       "shared RAM (%s), which another process maps; it is "
+                       "neither migrated nor snapshotted (D70)", name);
+            if (migrate_add_blocker(&s->shared_blocker, errp) < 0) {
+                /* migrate_add_blocker() freed the reason */
+                close(dup_fd);
+                return NULL;
+            }
+            new_blocker = true;
         }
     }
 
@@ -512,10 +608,32 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
             QTAILQ_INSERT_TAIL(&PYQEMU_BOARD(ms)->alias_refs, ref, next);
         }
         break;
+    case PYQEMU_BOARD_RAM_FD:
+        if (!memory_region_init_ram_from_fd(mr, OBJECT(ms), name, size,
+                                            RAM_SHARED, dup_fd, fd_offset,
+                                            errp)) {
+            /* the RAM block did not take the duplicate */
+            close(dup_fd);
+            if (new_blocker) {
+                migrate_del_blocker(&s->shared_blocker);
+            }
+            g_free(mr);
+            return NULL;
+        }
+        /*
+         * The RAM block's name, for "info ramblock" and the duplicate
+         * check above, without vmstate_register_ram(): the region is
+         * not migratable (qemu_ram_is_migratable() stays false).
+         */
+        qemu_ram_set_idstr(mr->ram_block, name, NULL);
+        break;
     default:
         g_assert_not_reached();
     }
-    g_hash_table_add(PYQEMU_BOARD(ms)->regions, mr);
+    g_hash_table_add(s->regions, mr);
+    if (!map) {
+        return mr;
+    }
     if (overlap) {
         memory_region_add_subregion_overlap(container, base, mr, priority);
     } else {
@@ -529,7 +647,7 @@ MemoryRegion *pyqemu_board_add_ram(MachineState *ms, const char *name,
                                    Error **errp)
 {
     return pyqemu_board_add_region(ms, PYQEMU_BOARD_RAM, name, size, NULL, 0,
-                                   NULL, base, false, 0, errp);
+                                   -1, 0, true, NULL, base, false, 0, errp);
 }
 
 MemoryRegion *pyqemu_board_ram(MachineState *ms)
@@ -782,6 +900,49 @@ bool pyqemu_board_remove_region(MachineState *ms, MemoryRegion *mr,
     return true;
 }
 
+bool pyqemu_board_flush_code(MachineState *ms, MemoryRegion *mr,
+                             uint64_t offset, uint64_t size, Error **errp)
+{
+    MemoryRegion *target = mr;
+    uint64_t start = offset;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran) {
+        error_setg(errp, "the code of shared RAM is flushed on an "
+                   "initialized pyqemu-board only");
+        return false;
+    }
+    if (!size || offset + size < offset ||
+        int128_gt(int128_make64(offset + size), mr->size)) {
+        error_setg(errp, "flush_code: range 0x%" PRIx64 "+0x%" PRIx64
+                   " is empty or outside the region %s", offset, size,
+                   memory_region_name(mr));
+        return false;
+    }
+    /* an alias window shows [alias_offset, +size) of its target */
+    while (target->alias) {
+        start += target->alias_offset;
+        target = target->alias;
+    }
+    if (!g_hash_table_contains(PYQEMU_BOARD(ms)->regions, target) ||
+        !target->ram_block || memory_region_get_fd(target) < 0 ||
+        !qemu_ram_is_shared(target->ram_block)) {
+        error_setg(errp, "flush_code: the region %s is not shared RAM of "
+                   "the machine, nor an alias window of it",
+                   memory_region_name(mr));
+        return false;
+    }
+#ifdef CONFIG_TCG
+    if (tcg_enabled()) {
+        ram_addr_t ram = memory_region_get_ram_addr(target) + start;
+
+        tb_invalidate_phys_range(NULL, ram, ram + size - 1);
+    }
+#endif
+    return true;
+}
+
 MemoryRegion *pyqemu_board_add_view(MachineState *ms, const char *name,
                                     bool base_system, Error **errp)
 {
@@ -946,6 +1107,8 @@ static void pyqemu_board_finalize(Object *obj)
      */
     assert(!s->views->len);
     g_ptr_array_free(s->views, true);
+    /* frees the reason (D70) */
+    migrate_del_blocker(&s->shared_blocker);
     error_free(s->hook_err);
 }
 

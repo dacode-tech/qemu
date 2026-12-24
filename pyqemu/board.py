@@ -208,11 +208,13 @@ from .regblock import RegBlockDescriptor
 from .regblock import RegisterHooks as _RegisterHooks
 from .regblock import descriptor as _regblock_descriptor
 from .rtc import RTCPolicy, struct_tm_to_datetime
+from .shared import PAGE_SIZE, SharedMemory, SharedWindow
 from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
-           'RTCPolicy', 'SpawnedMachine', 'SyncPolicy', 'View',
+           'RTCPolicy', 'SharedMemory', 'SharedWindow', 'SpawnedMachine',
+           'SyncPolicy', 'View',
            # Python peripherals (U27, U217, U300), from pyqemu.peripheral
            'MAX_GPIO_INPUTS', 'MAX_IRQ_OUTPUTS', 'MAX_LINK_PORTS',
            'MAX_REGIONS',
@@ -229,7 +231,8 @@ _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
 _LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount', 'cpus',
                'tcg_thread')
 _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
-                             'shutdown_timeout', 'sync', 'link', 'peer_id')
+                             'shutdown_timeout', 'sync', 'link', 'peer_id',
+                             'shared_memory')
 # Seconds to let a child that failed the QMP connect or a QMP command
 # finish exiting before it is classified as an exit rather than a QMP
 # failure.  A child that sent its ready report and then shut down is
@@ -580,6 +583,11 @@ class Region(_Wrapper):
     and an alias or container of it destroyed (`remove`, U270).
     """
 
+    # D70: the size known without a QEMU call, for
+    # PeripheralHandle.flush_code inside a callback (add_shared_ram and
+    # add_alias set it; the size of those regions never changes)
+    _flush_size: Optional[int] = None
+
     def __init__(self, machine: 'Machine', path: str):
         self._path = path
         super().__init__(machine, machine._ext.memory_region_ref(path))
@@ -678,6 +686,10 @@ class Region(_Wrapper):
                              f'of a mapped alias; unmap or remove the alias '
                              f'first')
         return info
+
+    def flush_code(self, offset: int = 0, size: Optional[int] = None) -> None:
+        """`Machine.flush_code` of this region (D70)."""
+        self._machine.flush_code(self, offset, size)
 
     def unmap(self) -> None:
         """
@@ -874,6 +886,22 @@ class View(Region):
         if self.closed:
             return '<View closed>'
         return f'<View {self.name} {self.path}>'
+
+
+def _flush_range(region: 'Region', offset: Any, size: Any) -> tuple:
+    """The (offset, size) of a code flush of region, checked (D70)."""
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise TypeError('offset must be an int')
+    total = region.size
+    if size is None:
+        size = total - offset
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise TypeError('size must be an int')
+    if offset < 0 or size <= 0 or offset + size > total:
+        raise ValueError(f'flush_code: {offset:#x}+{size:#x} is empty or '
+                         f'outside the region {region.path} '
+                         f'(size {total:#x})')
+    return offset, size
 
 
 def _check_range(base: Any, size: Any) -> None:
@@ -1735,6 +1763,9 @@ class Machine:
         # this module, for the ones outside the QOM tree, which
         # Device.destroy() checks besides the tree (pruned on use)
         self._link_sources: List['weakref.ref[Device]'] = []
+        # D70: the shared memory windows handed to this instance (a
+        # spawned child: Machine.spawn shared_memory=), by name
+        self._shared: Dict[str, SharedWindow] = {}
 
     @property
     def _ext(self) -> Any:
@@ -1798,6 +1829,10 @@ class Machine:
           ``-accel tcg,thread=`` (D67); None leaves QEMU's auto default
           (MTTCG on for Arm when icount is off, RR with icount).  An
           explicit ``'multi'`` with icount is refused
+        - shared_memory: `pyqemu.shared.SharedMemory` objects or
+          `SharedWindow` windows of them (D70), `shared_memory` inside build;
+          their fds stay the caller's (the RAM regions map duplicates).
+          ``spawn`` hands them to the child over ``pass_fds``
 
         If build raises, or a component fails to be instantiated inside
         it (D26, even if build catches the error), the extension's
@@ -1806,11 +1841,16 @@ class Machine:
         failure after qemu_init() closes the machine (qemu_cleanup()):
         the process cannot host another one.
         """
-        return cls._local(target, build, opts, ())
+        opts = dict(opts)
+        shared = _shared_windows(opts.pop('shared_memory', None))
+        return cls._local(target, build, opts, (),
+                          {w.name: w for w in shared})
 
     @classmethod
     def _local(cls, target: str, build: Callable[['Machine'], None],
-               opts: Dict[str, Any], extra_args: Sequence[str]) -> 'Machine':
+               opts: Dict[str, Any], extra_args: Sequence[str],
+               shared: Optional[Dict[str, SharedWindow]] = None
+               ) -> 'Machine':
         # P1, before the extension is imported
         module = _module_name(target)
         if not callable(build):
@@ -1819,6 +1859,7 @@ class Machine:
         checked = _validate_local(module, opts)
         # P0: the lazy extension import
         m = cls(_LOCAL_TOKEN)
+        m._shared = dict(shared or {})
         m._rtc = checked['rtc']
         m._smp_cpus = (checked['cpus'] if checked['cpus'] is not None
                        else _SMP_DEFAULT_CPUS)
@@ -2092,8 +2133,129 @@ class Machine:
             raise ValueError(f'alias {name}: window {offset:#x}+{size:#x} '
                              f'is outside the target {target.path} '
                              f'(size {tsize:#x})')
-        return self._add_region('alias', name, base, size, priority,
-                                container, target.path, offset)
+        region = self._add_region('alias', name, base, size, priority,
+                                  container, target.path, offset)
+        region._flush_size = size  # pylint: disable=protected-access
+        return region
+
+    @property
+    def shared_memory(self) -> Dict[str, SharedWindow]:
+        """
+        The shared memory windows handed to this instance by
+        ``Machine.spawn(shared_memory=)`` (D70), by name (a copy); empty
+        for a local machine.  Their ``fd`` is valid inside build only:
+        the child closes its inherited copies once the construction
+        ended.
+        """
+        return dict(self._shared)
+
+    def add_shared_ram(self, name: str, base: Optional[int], size: int,
+                       fd: Any = None, path: Optional[str] = None,
+                       offset: int = 0, priority: Optional[int] = None,
+                       container: Optional[Region] = None) -> Region:
+        """
+        Map size bytes of shared RAM (D60, D70): [offset, offset + size)
+        of the file behind fd, with RAM_SHARED, so that every process
+        mapping the same file sees the same bytes.  fd is a
+        `SharedWindow` (``Machine.shared_memory[name]`` in a spawned
+        child, or ``SharedMemory.window()``), whose window is the
+        permitted range (offset is relative to it, and a range outside
+        it is a ValueError), a `SharedMemory` (its whole file), or an
+        int file descriptor that this machine does not take over (the
+        region maps a duplicate; the C side refuses a range outside the
+        file with a QEMUError).  path= (a shared file) raises
+        NotImplementedError until the shared-file wave (D70); memfd
+        only today.
+
+        base, priority and container as for `add_ram`; base None creates
+        the region unmapped (container and priority None): a backing
+        that `add_alias` windows show, as the IR's ``shared_memory``
+        lowering does.  size and offset are multiples of the host page
+        size (`pyqemu.shared.PAGE_SIZE`) and of 4 KiB.
+
+        The region is not migrated, and from now on migrate and
+        savevm/snapshot-save of this machine fail with an explicit
+        error.  Another process's writes never invalidate this
+        process's translated code: executing from shared RAM needs
+        `flush_code` (or ``PeripheralHandle.flush_code``) at a release
+        point.  The region lives as long as the machine.
+        """
+        self._check_thread('add_shared_ram()')
+        self._check_hook('add_shared_ram()')
+        if path is not None:
+            raise NotImplementedError(
+                'add_shared_ram(path=): a shared file is the later '
+                'Windows/shared-file wave (D60, D70); pass fd= (memfd)')
+        if not isinstance(name, str) or not _NAME.match(name):
+            raise ValueError(f'invalid shared RAM name {name!r}')
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError('size must be an int')
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            raise TypeError('offset must be an int')
+        align = max(PAGE_SIZE, _REGION_ALIGN)
+        if size <= 0 or offset < 0 or size % align or offset % align:
+            raise ValueError(f'shared RAM {name}: size {size:#x} and offset '
+                             f'{offset:#x} must be positive multiples of '
+                             f'{align:#x}')
+        if isinstance(fd, SharedMemory):
+            fd = fd.window()
+        if isinstance(fd, SharedWindow):
+            if offset + size > fd.size:
+                raise ValueError(f'shared RAM {name}: {offset:#x}+{size:#x} '
+                                 f'is outside the window of {fd.size:#x} '
+                                 f'bytes permitted for shared memory '
+                                 f'{fd.name}')
+            fd_offset = fd.offset + offset
+            fdno = fd.fd
+        elif fd is None:
+            raise TypeError('add_shared_ram() needs fd= (or path=)')
+        elif isinstance(fd, bool) or not isinstance(fd, int):
+            raise TypeError(f'fd must be a SharedWindow, a SharedMemory or '
+                            f'an int, not {type(fd).__name__}')
+        elif fd < 0:
+            raise ValueError(f'invalid file descriptor {fd}')
+        else:
+            fd_offset, fdno = offset, fd
+        if base is None:
+            if priority is not None or container is not None:
+                raise ValueError(f'shared RAM {name}: an unmapped region '
+                                 f'(base None) has no priority or container')
+            region = self._add_region('shared_ram', name, 0, size, None,
+                                      None, fd=fdno, fd_offset=fd_offset,
+                                      map=False)
+        else:
+            _check_range(base, size)
+            if base % _REGION_ALIGN:
+                raise ValueError(f'shared RAM {name}: base must be a '
+                                 f'multiple of {_REGION_ALIGN:#x}')
+            region = self._add_region('shared_ram', name, base, size,
+                                      priority, container, fd=fdno,
+                                      fd_offset=fd_offset)
+        region._flush_size = size  # pylint: disable=protected-access
+        return region
+
+    def flush_code(self, region: Region, offset: int = 0,
+                   size: Optional[int] = None) -> None:
+        """
+        The explicit code flush of shared RAM (D70): invalidate the
+        translated code of [offset, offset + size) of region (size
+        defaults to the rest), a region of `add_shared_ram` or an
+        `add_alias` window of one.  Call it at a release point (a link
+        barrier, a release-from-hold) before a vCPU executes code
+        another process wrote: nothing invalidates it automatically.
+        On the thread that built the machine, inside build or once it
+        is ready; inside a Python peripheral callback use
+        ``PeripheralHandle.flush_code``, committed when the callback
+        returns.  QEMUError for another region or a range outside it.
+        """
+        self._check_thread('flush_code()')
+        if self._phase not in ('hook', 'ready'):
+            raise RuntimeError(f'flush_code() needs a machine in build or '
+                               f'ready; the machine is {self._phase}')
+        if not isinstance(region, Region):
+            raise TypeError('region must be a Region')
+        offset, size = _flush_range(region, offset, size)
+        self._ext._board_flush_code(self.handle, region.path, offset, size)
 
     def add_view(self, name: str, base: Optional[str] = 'system') -> View:
         """
@@ -2123,7 +2285,9 @@ class Machine:
     def _add_region(self, kind: str, name: str, base: int, size: int,
                     priority: Any, container: Any,
                     alias_of: Optional[str] = None,
-                    offset: int = 0) -> Region:
+                    offset: int = 0, fd: int = -1, fd_offset: int = 0,
+                    map: bool = True) -> Region:
+        # pylint: disable=redefined-builtin
         """
         The common checks and the C call of add_ram/_rom/_container/_alias;
         the container must live as long as the machine (a device's
@@ -2131,8 +2295,9 @@ class Machine:
         """
         if not isinstance(name, str) or not _NAME.match(name):
             raise ValueError(f'invalid {kind} name {name!r}')
-        self._check_peripheral_map(_Span(name, size), base, priority,
-                                   container)
+        if map:
+            self._check_peripheral_map(_Span(name, size), base, priority,
+                                       container)
         cpath = None
         if container is not None and not isinstance(container, Memory):
             cpath = container.path
@@ -2140,7 +2305,7 @@ class Machine:
                 cpath = None
         path = self._ext._board_add_region(self.handle, kind, name, size,
                                            cpath, base, priority, alias_of,
-                                           offset)
+                                           offset, fd, fd_offset, map)
         return Region(self, path)
 
     def clock(self, name: str, hz: int) -> Clock:
@@ -2366,7 +2531,7 @@ class Machine:
                 reset_type=ResetType, irqs=nirqs, irq_levels=handle._levels,
                 unstamped=handle._unstamped, stamp=handle._stamp,
                 on_release=released, gpio_inputs=ngpio,
-                gpio_levels=handle._inputs)
+                gpio_levels=handle._inputs, flushes=handle._flushes)
         except BaseException:
             dev.close()
             raise
@@ -2860,6 +3025,31 @@ class Machine:
 _LOCAL_TOKEN = object()
 
 
+def _shared_windows(value: Any) -> List[SharedWindow]:
+    """
+    D70: the shared_memory= option of Machine.spawn, checked before the
+    launch: a sequence of `SharedMemory` (the whole file) or
+    `SharedWindow` (the permitted window), open, with distinct names.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (SharedMemory, SharedWindow, str, bytes)):
+        raise TypeError('shared_memory must be a sequence of SharedMemory '
+                        'or SharedWindow')
+    out: List[SharedWindow] = []
+    for item in value:
+        if isinstance(item, SharedMemory):
+            item = item.window()
+        if not isinstance(item, SharedWindow):
+            raise TypeError(f'shared_memory: {type(item).__name__} is not '
+                            f'a SharedMemory or SharedWindow')
+        item.fd  # pylint: disable=pointless-statement  (ValueError: closed)
+        if any(w.name == item.name for w in out):
+            raise ValueError(f'shared_memory: {item.name!r} is given twice')
+        out.append(item)
+    return out
+
+
 class ConstructionError(MachineError):
     """
     A spawned machine's construction failed once build was called (the
@@ -2919,6 +3109,7 @@ class SpawnedMachine:
         if not isinstance(build_args, dict):
             raise TypeError('build_args must be a dict')
         pythonpath = [os.path.abspath(p) for p in opts.get('pythonpath', ())]
+        shared = _shared_windows(opts.get('shared_memory'))
         self._launch_timeout = float(opts.get('launch_timeout', 30.0))
         self._shutdown_timeout = float(opts.get('shutdown_timeout', 30.0))
         loaded = loaded_extensions()
@@ -2944,7 +3135,9 @@ class SpawnedMachine:
         # the child rebuilds the policy with this explicit epoch
         rtc_config = self._rtc._config()  # pylint: disable=protected-access
         config = {'target': target, 'build': build, 'build_args': build_args,
-                  'opts': local, 'rtc': rtc_config}
+                  'opts': local, 'rtc': rtc_config,
+                  # D70: the child inherits each fd under its number
+                  'shared_memory': [w._config() for w in shared]}
         link_socks = None
         if link is not None:
             # pylint: disable=import-outside-toplevel
@@ -2979,7 +3172,8 @@ class SpawnedMachine:
                 link_socks[1].close()
             raise
         self._start(config_json, pythonpath,
-                    None if link_socks is None else link_socks[1])
+                    None if link_socks is None else link_socks[1],
+                    tuple(w.fd for w in shared))
 
     def _check_sync(self, opts: Dict[str, Any],
                     local: Dict[str, Any]) -> Any:
@@ -3076,7 +3270,8 @@ class SpawnedMachine:
         self._shift = shift
 
     def _start(self, config_json: str, pythonpath: List[str],
-               link_sock: Optional[socket.socket] = None) -> None:
+               link_sock: Optional[socket.socket] = None,
+               shared_fds: tuple = ()) -> None:
         parent_sock, child_sock = socket.socketpair()
         report_r, report_w = os.pipe()
         # pylint: disable=consider-using-with
@@ -3091,6 +3286,9 @@ class SpawnedMachine:
         fds = (child_sock.fileno(), report_w)
         if link_sock is not None:
             fds += (link_sock.fileno(),)
+        # D70: the coordinator's memfds stay its own (SharedMemory owns
+        # them); the child gets copies under the same numbers
+        fds += shared_fds
         try:
             self._proc = subprocess.Popen(
                 [sys.executable, '-c',
@@ -4004,6 +4202,10 @@ def _child_main(argv: List[str]) -> int:
     config = json.loads(argv[0])
     qmp_fd, report_fd = int(argv[1]), int(argv[2])
     link_cfg = config.get('link')
+    # D70: the windows over the inherited memfd copies, which this child
+    # owns and closes once its construction ended (the RAM regions map
+    # duplicates of their own)
+    shared: Dict[str, SharedWindow] = {}
     called = []
     child_link: Optional[_ChildLink] = None
 
@@ -4024,6 +4226,10 @@ def _child_main(argv: List[str]) -> int:
 
     with os.fdopen(report_fd, 'w') as report:
         try:
+            for entry in config.get('shared_memory', ()):
+                # pylint: disable-next=protected-access
+                window = SharedWindow._inherited(entry)
+                shared[window.name] = window
             modname, funcname = config['build'].split(':')
             func = getattr(importlib.import_module(modname), funcname)
             build_args = config['build_args']
@@ -4035,9 +4241,13 @@ def _child_main(argv: List[str]) -> int:
             opts = dict(config['opts'],
                         rtc=RTCPolicy._from_config(config['rtc']))
             machine = Machine._local(  # pylint: disable=protected-access
-                config['target'], build, opts, args)
+                config['target'], build, opts, args, shared)
         except BaseException as exc:  # pylint: disable=broad-except
             return fail(exc, 'build' if called else 'setup')
+        finally:
+            for window in shared.values():
+                window._close_inherited()  # pylint: disable=W0212
+            # an entry that failed to parse leaves its fd to the exit
         if link_cfg is not None:
             # the link is launch configuration: a failure is "setup"
             try:

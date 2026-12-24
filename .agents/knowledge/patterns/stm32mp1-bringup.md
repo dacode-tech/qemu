@@ -290,6 +290,17 @@ for a `cpus`/IR mismatch.
   memory unless the TB cache is flushed at a release point.
 - Caveat (I): icount is per process. Migration would copy shared RAM;
   mark it unmigrated and refuse migration/snapshot (D70).
+- **Status (U356, E7/E8 W3, 2026-12-24): implemented.** `RAM_FD` in
+  `pyqemu_board_add_region()` (dup of the fd, `RAM_SHARED`, file-size
+  and page checks, optional unmapped backing), a per-machine migration
+  blocker on the first one, `pyqemu_board_flush_code()`;
+  `pyqemu.shared.SharedMemory`/`SharedWindow`, `Machine.add_shared_ram`
+  (`path=` raises `NotImplementedError`), `Machine.flush_code`,
+  `Region.flush_code`, `PeripheralHandle.flush_code` (committed after
+  the callback), `Machine.spawn/local(shared_memory=)` with the
+  `pass_fds` handoff, and the `MachineIR.shared_memory` lowering.
+  Details: `high-level-api.md` (Memory), `binding-boundary.md`
+  (Process model).
 
 ### 3.2 M2 — link MMIO windows and the synchronous proxy question
 
@@ -307,6 +318,14 @@ for a `cpus`/IR mismatch.
 Two spawned children share a memfd: A writes and B reads after a link
 barrier. Alias windows are refused outside the permitted range. M2: an
 IPCC-like doorbell over link ports.
+
+M1 is covered by `tests/pyqemu/test_shared_ram.py` and
+`shared_build.py` (U356): `pyqemu-shared-ram-linked-<target>` (needs
+protobuf) runs the two-child memfd exchange over a link doorbell with
+B's refused windows (Python and C) and `path=`;
+`pyqemu-shared-ram-<target>` runs the rest: migrate/savevm refusal,
+`-only-migratable`, the stale-then-flushed code from shared RAM, two
+refused flushes in one callback, the memfd seals and the IR lowering.
 
 ## 4. Boot schema and firmware flow (D61)
 
@@ -592,7 +611,7 @@ heavy implementer roles. Dependent work waits for the next wave.
 | W1 | E4 | heavy | Views and link props: `pyqemu/qemu/pyqemu-board.c`/`.h`, `pyqemu/qemu/_qemu.pyx`, `pyqemu/board.py` | `pyqemu-memory-arm` plus a secure-view test |
 | W2 | E5 | default | IR views/links/CPU-source/boot/shared_memory: `pyqemu/ir.py`, `pyqemu/construct.py`, `pyqemu/overrides.py` | `pyqemu-ir`, `pyqemu-construct`, `pyqemu-overrides` |
 | W2 | E5 | default | DTS reader: `pyqemu/dts.py` | new `pyqemu-dts` |
-| W3 | E7/E8 | heavy | M1 `RAM_FD` plus spawn handoff | a new two-child test |
+| W3 | E7/E8 | heavy | M1 `RAM_FD` plus spawn handoff (done, U356) | `pyqemu-shared-ram-<target>`, `pyqemu-shared-ram-linked-<target>` |
 | W3 | E8 | heavy | M2 sync proxy (hybrid) and per-port `Attrs` template plus initiator gate (D71, D72) | — (covered by the two-child + doorbell tests) |
 | W3 | E10 | default | Multi-core icount shift | — (SMP tests under icount RR) |
 | W4 | E6/E11 | — | STM32MP1 stubs, ETZPC/TZC gate, IPCC; then SDMMC, I2C/PMIC, UART | — (device tests as added) |

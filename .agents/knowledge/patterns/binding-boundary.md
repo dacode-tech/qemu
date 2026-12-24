@@ -152,6 +152,23 @@ the caller reports the error and exits, and a machine child that hits
 it exits. `tests/pyqemu/one_target.py` reads the first target before
 the second import and touches no QEMU state after it.
 
+**Shared RAM across children (D60, D70, U356).** The coordinator owns
+each `pyqemu.shared.SharedMemory` memfd (`os.memfd_create` with
+`MFD_CLOEXEC`, `os.ftruncate`); `Machine.spawn(shared_memory=)` adds the
+fds to the child's `pass_fds` and the config JSON carries `{name, fd,
+offset, size}` per window. The child owns its inherited copy and closes
+it in `_child_main` once the construction ended (success or failure);
+`pyqemu_board_add_region(RAM_FD)` maps a `qemu_dup_flags(fd,
+O_CLOEXEC)` duplicate that the RAM block owns (closed by
+`reclaim_ramblock()`; closed by the helper itself when the init fails).
+Closing the coordinator's memfd never unmaps a child. No cross-process
+atomics (D71); the migration blocker and the explicit code flush are in
+`high-level-api.md` (Memory). The core objects
+(`pyqemu/qemu/meson.build`, `pyqemu-core-objs`) are compiled with
+libsystem's `-DCONFIG_SOFTMMU -DCOMPILING_SYSTEM_VS_USER`, so
+`pyqemu-board.c` can include `exec/translation-block.h` for
+`tb_invalidate_phys_range()`.
+
 ### Shared-library split (D17 option C, U33)
 
 U31's classification:

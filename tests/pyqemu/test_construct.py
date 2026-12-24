@@ -1740,7 +1740,7 @@ def test_shared_memory_schema():
 
 
 def test_schema_only_lowering_unsupported():
-    """D65-D70: schema-only items fail clearly in build, before QEMU."""
+    """D65-D69: schema-only items fail clearly in build, before QEMU."""
     class _Fake:
         _target = 'arm'
         _smp_cpus = 1
@@ -1755,8 +1755,21 @@ def test_schema_only_lowering_unsupported():
             return
         raise AssertionError(f'NotImplementedError not raised ({contains})')
 
-    m = dataclasses.replace(ir(), shared_memory=(SharedRAM('ipc', 0x1000),))
-    build_error(m, 'shared memory')
+    # D70: shared memory is lowered now; a SharedRAM that was not
+    # handed to the instance (Machine.shared_memory) or is larger than
+    # its window is a SchemaError, before anything is built
+    m = dataclasses.replace(ir(), shared_memory=(SharedRAM('ipc', 0x2000),))
+    raises(SchemaError, construct.Construction(_Fake(), prepare(m)).build,
+           contains='not handed')
+
+    class _Window:
+        size = 0x1000
+
+    class _Granted(_Fake):
+        shared_memory = {'ipc': _Window()}
+
+    raises(SchemaError, construct.Construction(_Granted(), prepare(m)).build,
+           contains='larger than the window')
     build_error(dataclasses.replace(
         ir(), boot=BootSpec('firmware', entry_cpu='cpu0')), 'boot')
     m = dataclasses.replace(ir(), views=(ViewNode('s', None),),

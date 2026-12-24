@@ -126,6 +126,45 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   reports its own flag (False) while guest writes through it still fail.
   U270 adds `m.memory.write_rom(addr, data)`, `Region.unmap()` and
   `Region.remove()` (below).
+- **Shared RAM (U356, D60, D70):** `m.add_shared_ram(name, base, size,
+  fd=, path=None, offset=0, priority=None, container=None)` is the
+  `RAM_FD` kind of `pyqemu_board_add_region()`:
+  `memory_region_init_ram_from_fd(..., RAM_SHARED, dup(fd), offset)`
+  plus `qemu_ram_set_idstr()` only (no `vmstate_register_ram`, so the
+  block is not migratable). `fd` is a `pyqemu.shared.SharedWindow`
+  (its window is the permitted range: a larger region is ValueError),
+  a `SharedMemory`, or an int fd the machine never owns (the RAM block
+  owns a duplicate; the C side refuses a non-regular file, unaligned
+  size/offset, or a range past the end of the file, which it never
+  grows). `path=` raises `NotImplementedError` (shared-file wave).
+  `base=None` creates the region unmapped (the C `map=false` case): a
+  backing that `add_alias` windows show. The first `RAM_FD` region adds
+  a machine-owned `migrate_add_blocker()` (removed by the finalize), so
+  QMP `migrate` and HMP `savevm` fail with "the pyqemu-board machine has
+  shared RAM (<name>) ... (D70)" (tested). QMP `snapshot-save` is a job:
+  it goes through the same `save_snapshot()` check and fails
+  asynchronously (job error), untested. Under `-only-migratable`,
+  `migrate_add_blocker()` refuses (-EACCES), so the first
+  `add_shared_ram` fails with a QEMUError "disallowing migration blocker
+  (--only-migratable) for: ..." and maps nothing (the duplicate fd is
+  closed). The permitted window of a `SharedWindow` is a cooperative
+  limit enforced in Python, not an isolation boundary: the child
+  inherits the whole memfd and C checks only alignment and EOF. The
+  memfd is sealed against resizing (`F_SEAL_SHRINK|F_SEAL_GROW|
+  F_SEAL_SEAL`), not writes.
+  `Machine.flush_code(region, offset=0, size=None)` /
+  `Region.flush_code()` (thread that built the machine, build or ready)
+  and `PeripheralHandle.flush_code(region, ...)` (inside a peripheral
+  callback; committed by the binding's `_commit()` after the callback,
+  as IRQ levels are) call `pyqemu_board_flush_code()`:
+  `tb_invalidate_phys_range(NULL, ram_addr, last)` on a `RAM_FD` region
+  or an alias window of one, nothing without TCG. Rule: another
+  process's writes never invalidate local translations; code in shared
+  RAM runs only after an explicit flush at a release point (link
+  barrier, release-from-hold). `Machine.local(shared_memory=[...])`
+  and `Machine.spawn(shared_memory=[...])` set `Machine.shared_memory`
+  (name -> `SharedWindow`). Tests: `pyqemu-shared-ram-<target>` and
+  `pyqemu-shared-ram-linked-<target>`.
 - **Construction:** a fork C helper (`pyqemu_board_add_ram`, the
   low-level seam `_board_add_ram`; the high-level `add_ram` goes
   through `pyqemu_board_add_region()` since U269) allocates

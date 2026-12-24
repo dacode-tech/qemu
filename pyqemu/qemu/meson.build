@@ -119,6 +119,10 @@ endforeach
 pyqemu_core_objs = static_library('pyqemu-core-objs',
   files('pyqemu-board.c', 'pyqemu-peripheral.c', 'pyqemu-regblock.c',
         'pyqemu-vclock.c') + genh,
+  # system-mode code, compiled as libsystem's sources are: pyqemu-board.c
+  # reaches tb_invalidate_phys_range() through exec/translation-block.h
+  # for the D70 code flush of shared RAM
+  c_args: ['-DCONFIG_SOFTMMU', '-DCOMPILING_SYSTEM_VS_USER'],
   objects: pyqemu_core_objects,
   pic: true,
   build_by_default: false)

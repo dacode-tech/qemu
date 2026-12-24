@@ -173,7 +173,11 @@ _object_property_set_link_path() sets a link property to a region or
 device named by its canonical QOM path (a CPU's "memory" or
 "secure-memory"); _board_link_holding() finds a link into an object
 that is about to be destroyed; _cpu_address_space_root() reports where
-a CPU's address spaces were bound.  All need the BQL and a created machine.
+a CPU's address spaces were bound.  D70 (U356): _board_add_region()
+also creates shared RAM ('shared_ram', a duplicate of a memfd mapped
+RAM_SHARED, unmigrated, behind a machine migration blocker), and
+_board_flush_code() invalidates the translated code of shared RAM or an
+alias window of it.  All need the BQL and a created machine.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -263,11 +267,16 @@ cdef extern from "pyqemu-board.h":
         PYQEMU_BOARD_ROM
         PYQEMU_BOARD_CONTAINER
         PYQEMU_BOARD_ALIAS
+        PYQEMU_BOARD_RAM_FD
     memory.MemoryRegion *pyqemu_board_add_region(
         MachineState *ms, PyqemuBoardRegionKind kind, const char *name,
         uint64_t size, memory.MemoryRegion *alias_of, uint64_t alias_offset,
+        int fd, uint64_t fd_offset, c_bool map,
         memory.MemoryRegion *container, uint64_t base, c_bool overlap,
         int priority, Error **errp)
+    c_bool pyqemu_board_flush_code(MachineState *ms,
+                                   memory.MemoryRegion *mr, uint64_t offset,
+                                   uint64_t size, Error **errp)
     c_bool pyqemu_board_machine_lifetime(memory.MemoryRegion *mr)
     const char *pyqemu_board_alias_holding(MachineState *ms,
                                            qom.Object *obj)
@@ -2214,15 +2223,18 @@ _BOARD_REGION_KINDS = {
     'rom': PYQEMU_BOARD_ROM,
     'container': PYQEMU_BOARD_CONTAINER,
     'alias': PYQEMU_BOARD_ALIAS,
+    'shared_ram': PYQEMU_BOARD_RAM_FD,
 }
 
 
 def _board_add_region(ObjectHandle machine not None, str kind, str name,
                       uint64_t size, str container, uint64_t base,
                       priority=None, str alias_of=None,
-                      uint64_t alias_offset=0):
+                      uint64_t alias_offset=0, int fd=-1,
+                      uint64_t fd_offset=0, bint map=True):
     """
-    Create a region of kind ('ram', 'rom', 'container' or 'alias')
+    Create a region of kind ('ram', 'rom', 'container', 'alias' or
+    'shared_ram')
     owned by the pyqemu-board machine, inside the construction hook, and
     map it at base in the region at the canonical QOM path container
     (the system memory if None), at priority if it is not None (it may
@@ -2233,6 +2245,13 @@ def _board_add_region(ObjectHandle machine not None, str kind, str name,
     "machine_lifetime"); a device's region is refused.  The canonical
     QOM path of the new region, which lives as long as the machine
     (U256).
+
+    'shared_ram' (D70) maps [fd_offset, fd_offset + size) of the file
+    behind fd with RAM_SHARED; fd stays the caller's (the region maps a
+    duplicate), the region is not migrated and the machine refuses
+    migration and snapshots from then on.  Without map the region is
+    created unmapped (container None, base 0, priority None): a backing
+    shown through aliases only.
     """
     _check_machine('_board_add_region()')
     if kind not in _BOARD_REGION_KINDS:
@@ -2250,10 +2269,44 @@ def _board_add_region(ObjectHandle machine not None, str kind, str name,
         prio = priority
     cdef memory.MemoryRegion *mr = pyqemu_board_add_region(
         ms, _BOARD_REGION_KINDS[kind], name.encode(), size, target,
-        alias_offset, c, base, priority is not None, prio, &err)
+        alias_offset, fd, fd_offset, map, c, base, priority is not None,
+        prio, &err)
     if mr == NULL:
         _raise_error(err)
     return _region_path(mr)
+
+
+cdef int _flush_code_path(str path, uint64_t offset, uint64_t size,
+                          Error **errp) except -1:
+    """
+    pyqemu_board_flush_code() of the region at path on the machine of
+    this process, 1 or 0 with *errp set; the caller holds the BQL.
+    KeyError for no region.
+    """
+    cdef qom.Object *o = qom.object_resolve_path_type(
+        b'/machine', b'pyqemu-board-machine', NULL)
+    if o == NULL:
+        raise RuntimeError('the machine of this process is not a '
+                           'pyqemu-board')
+    if pyqemu_board_flush_code(<MachineState *>o, _region(path), offset,
+                               size, errp):
+        return 1
+    return 0
+
+
+def _board_flush_code(ObjectHandle machine not None, str path,
+                      uint64_t offset, uint64_t size):
+    """
+    D70: invalidate the translated code of [offset, offset + size) of the
+    shared RAM region at the canonical QOM path path, or of the shared
+    RAM an alias window at path shows (pyqemu_board_flush_code()).
+    QEMUError for another region or a range outside it.
+    """
+    _check_machine('_board_flush_code()')
+    _get_board(machine)
+    cdef Error *err = NULL
+    if not _flush_code_path(path, offset, size, &err):
+        _raise_error(err)
 
 
 def _board_alias_holding(ObjectHandle machine not None,
@@ -2875,6 +2928,9 @@ cdef class _PeripheralBinding:
     # the handle's events recorded inside callbacks, and its stamp(vtime)
     cdef object _unstamped
     cdef object _stamp
+    # D70: the handle's code flushes requested inside callbacks, items
+    # (region path, offset, size) appended and cleared, never replaced
+    cdef object _flushes
     # called once, with the GIL, when the device drops the binding
     cdef object _on_release
 
@@ -3013,6 +3069,8 @@ cdef class _PeripheralBinding:
                 self._stamp(vtime if vtime > 0 else 0)
         except BaseException as e:
             self._lifecycle_failed(e, 'event stamp', NULL)
+        if self._flushes:
+            self._flush_code()
         if self.nirqs == 0:
             return
         try:
@@ -3030,6 +3088,34 @@ cdef class _PeripheralBinding:
                     self._committed[i] = old
         except BaseException as e:
             self._lifecycle_failed(e, 'irq commit', NULL)
+
+    cdef void _flush_code(self) noexcept:
+        """
+        D70, from _commit(), with the BQL and the GIL held: the code
+        flushes of shared RAM the callback requested on its handle
+        (PeripheralHandle.flush_code), in order; a refused one is a
+        recorded error and the others still run.  No Python runs inside
+        pyqemu_board_flush_code().
+        """
+        cdef Error *err = NULL
+        cdef str path
+        cdef uint64_t offset
+        cdef uint64_t size
+        try:
+            items = list(self._flushes)
+            del self._flushes[:len(items)]
+        except BaseException as e:
+            self._lifecycle_failed(e, 'flush_code', NULL)
+            return
+        for item in items:
+            # _raise_error() frees the Error: a fresh one per flush
+            err = NULL
+            try:
+                path, offset, size = item
+                if not _flush_code_path(path, offset, size, &err):
+                    _raise_error(err)
+            except BaseException as e:
+                self._lifecycle_failed(e, 'flush_code', NULL)
 
     cdef int _call(self, object fn, object args) noexcept:
         """
@@ -3214,7 +3300,7 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
                      attrs, reset_type=None, unsigned int irqs=0,
                      list irq_levels=None, list unstamped=None, stamp=None,
                      on_release=None, unsigned int gpio_inputs=0,
-                     list gpio_levels=None):
+                     list gpio_levels=None, list flushes=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -3241,11 +3327,18 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     (U300; at most PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS), registered by the
     realize as the unnamed qdev inputs 0..gpio_inputs-1; an edge on one
     sets gpio_levels[n] (a list of gpio_inputs levels, never replaced)
-    and calls impl.gpio_input(n, level) as a callback.
+    and calls impl.gpio_input(n, level) as a callback.  flushes (D70) is
+    the handle's list of code flushes of shared RAM, (path, offset,
+    size), run after each callback by the commit; a binding that shares
+    a handle's unstamped list must share its flushes too (ValueError
+    otherwise: the handle's flush_code() would never be committed).
     TypeError, ValueError or OverflowError for a bad argument; QEMUError
     if the shim refuses.
     """
     _check_machine('_peripheral_bind()')
+    if unstamped is not None and flushes is None:
+        raise ValueError('a handle-backed binding (unstamped=) needs the '
+                         "handle's flushes= list (D70)")
     cdef qdev.DeviceState *d = _get_device(dev)
     cdef PyqemuRegionSpec *cspecs
     cdef _PeripheralBinding binding
@@ -3337,6 +3430,7 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding._inputs = gpio_levels
         binding._unstamped = unstamped
         binding._stamp = stamp
+        binding._flushes = flushes
         binding._on_release = on_release
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)

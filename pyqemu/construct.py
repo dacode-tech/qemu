@@ -178,8 +178,12 @@ In this order, inside ``build(m)``:
 
 1. the construction hooks' callables are imported; schema-only inputs
    that cannot be lowered yet raise `NotImplementedError` before QEMU
-   is touched (``shared_memory``, ``boot``, a firmware ``view``/
-   non-zero offset, a view ``base_priority`` other than -1);
+   is touched (``boot``, a firmware ``view``/non-zero offset, a view
+   ``base_priority`` other than -1); each ``shared_memory`` entry must
+   have been handed to this instance (``Machine.shared_memory``, from
+   ``Machine.spawn(shared_memory=)``) with a window at least its size
+   and a host-page multiple size, else `SchemaError` (D70); one window
+   per memfd and instance (windows are handed by name);
 2. clocks: a source is ``m.clock(id, hz)``; a derived clock is a
    machine clock driven by its source with ``clock_set_mul_div`` on it,
    as ``stm32f405-soc``'s ``refclk``: QEMU applies the multiplier and
@@ -189,7 +193,10 @@ In this order, inside ``build(m)``:
    (``Construction.clocks[id].hz``) reports its source's frequency,
    exactly as the C board's ``refclk`` does;
 3. views (``m.add_view``), before memory because memory nodes and MMIO
-   mappings may name a view as their container;
+   mappings may name a view as their container; then each
+   ``shared_memory`` entry as an unmapped shared RAM backing
+   (``m.add_shared_ram(id, None, size, fd=grant)``), which the memory
+   nodes with ``alias_of`` its id show as this instance's windows;
 4. memory other than aliases, containers before their contents:
    ``add_ram``/``add_rom``/``add_container`` with ``container=`` the
    region built for that node or the view (``_container`` resolves
@@ -2171,10 +2178,28 @@ class Construction:
                              f'base_priority {v.base_priority} is not '
                              'lowered: Machine.add_view maps the system '
                              'memory at -1 (D65)')
-        if ir.shared_memory:
-            _unsupported('shared_memory',
-                         'shared memory is schema-only here; the C '
-                         'RAM_FD/shared_ram runtime is W3 (D60, D70)')
+        # D60, D70: each SharedRAM is the window of shared memory that
+        # the coordinator handed to this instance (Machine.spawn
+        # shared_memory=), checked before anything is built.  The schema
+        # takes 4 KiB multiples; mapping needs host pages too, checked
+        # here (16/64 KiB page hosts).  One window per memfd and
+        # instance: windows are handed by name, unique per instance.
+        # pylint: disable-next=import-outside-toplevel
+        from .shared import PAGE_SIZE
+        granted = getattr(m, 'shared_memory', None) or {}
+        for r in ir.shared_memory:
+            at = f'shared_memory.{r.id}'
+            _need(r.size % PAGE_SIZE == 0, SchemaError,
+                  f'shared memory {r.id!r}: size {r.size:#x} is not a '
+                  f'multiple of the host page size {PAGE_SIZE:#x}', at)
+            grant = granted.get(r.id)
+            _need(grant is not None, SchemaError,
+                  f'shared memory {r.id!r} was not handed to this instance '
+                  '(Machine.spawn shared_memory=, D70)', at)
+            _need(r.size <= grant.size, SchemaError,
+                  f'shared memory {r.id!r} of {r.size:#x} bytes is larger '
+                  f'than the window of {grant.size:#x} bytes handed to this '
+                  'instance', at)
         if ir.boot is not None:
             _unsupported('boot',
                          'boot is schema-only here; firmware view loading '
@@ -2203,6 +2228,11 @@ class Construction:
                     i, self.clocks[c.source], c.period_mul, c.period_div)
         for v in ir.views:
             self.views[v.id] = m.add_view(v.id, base=v.base)
+        # the shared backings are unmapped: the memory nodes that alias
+        # them (alias_of the SharedRAM id) are the instance's windows
+        for r in ir.shared_memory:
+            self.regions[r.id] = m.add_shared_ram(
+                r.id, None, r.size, fd=granted[r.id])
         mem = {n.id: n for n in ir.memory}
         for i in self.plan.memory:
             n = mem[i]

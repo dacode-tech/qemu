@@ -308,6 +308,23 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+# M1 shared RAM without a link (D60, D70): SharedMemory/SharedWindow,
+# migrate and savevm refused, -only-migratable, the explicit flush_code
+# of code in shared RAM (stale until flushed), two refused flushes in
+# one peripheral callback, the MachineIR shared_memory lowering.  No
+# protobuf needed; the linked scenario is pyqemu-shared-ram-linked.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-shared-ram-' + target, python,
+         args: [files('test_shared_ram.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module'], '--group', 'standalone'],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
 # Clock-synchronized (lockstep) mode (U47, D5): pyqemu.sync.SyncPolicy,
 # the lockstep launch of Machine.spawn, the peer time adapter and the
 # coordinator time master over the U216 hook (T1-T8 of
@@ -352,6 +369,20 @@ if pyqemu_protoc.found()
                   '--pkgdir', meson.project_build_root() / 'pyqemu',
                   '--gendir', meson.project_build_root(),
                   '--module', info['module']],
+           depends: [info['ext'], pyqemu_link_schema],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 300)
+      # M1 shared RAM over a link (D60, D70): two spawned pyqemu-board
+      # children share a memfd of this process, A writes and B reads
+      # after a link barrier, B's refused windows (Python and C), path=
+      # NotImplementedError.  Same prerequisites and skip (exit 77) as
+      # pyqemu-lockstep; the other scenarios are pyqemu-shared-ram.
+      test('pyqemu-shared-ram-linked-' + target, python,
+           args: [files('test_shared_ram.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--gendir', meson.project_build_root(),
+                  '--module', info['module'], '--group', 'linked'],
            depends: [info['ext'], pyqemu_link_schema],
            env: pyqemu_test_env,
            suite: 'pyqemu',

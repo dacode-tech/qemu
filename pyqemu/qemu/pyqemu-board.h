@@ -91,6 +91,7 @@ typedef enum PyqemuBoardRegionKind {
     PYQEMU_BOARD_ROM,
     PYQEMU_BOARD_CONTAINER,
     PYQEMU_BOARD_ALIAS,
+    PYQEMU_BOARD_RAM_FD,
 } PyqemuBoardRegionKind;
 
 /*
@@ -117,6 +118,23 @@ typedef enum PyqemuBoardRegionKind {
  * @alias_of must not contain @container (the rendering would not
  * terminate).  @alias_of is given for an alias only.
  *
+ * Shared RAM (D60, D70): RAM_FD maps [@fd_offset, @fd_offset + @size)
+ * of the file behind @fd (a memfd the coordinator created) with
+ * RAM_SHARED (memory_region_init_ram_from_fd()), so that every process
+ * that maps the same file sees the same bytes.  @fd stays the caller's:
+ * the region maps a duplicate, which its RAM block owns and closes.
+ * @size and @fd_offset are multiples of the host page size, and the
+ * file is at least @fd_offset + @size bytes long (it is never grown).
+ * The region is not migrated (no vmstate_register_ram()): the first
+ * RAM_FD region adds a migration blocker to the machine, so migrate and
+ * savevm/snapshot-save fail with an explicit error instead of copying
+ * memory another process owns.  @fd is -1 and @fd_offset 0 for any
+ * other kind.
+ *
+ * Without @map the region is created unmapped (@container NULL, @base
+ * 0, no @overlap): a backing that the machine shows through aliases
+ * only, as for the per-instance windows of shared RAM.
+ *
  * @container must live as long as the machine: the system memory, the
  * main RAM, or a region owned by @ms (pyqemu_board_machine_lifetime());
  * a device's region is refused, as its finalize would drop the new
@@ -137,9 +155,25 @@ MemoryRegion *pyqemu_board_add_region(MachineState *ms,
                                       const char *name, uint64_t size,
                                       MemoryRegion *alias_of,
                                       uint64_t alias_offset,
-                                      MemoryRegion *container, uint64_t base,
-                                      bool overlap, int priority,
-                                      Error **errp);
+                                      int fd, uint64_t fd_offset,
+                                      bool map, MemoryRegion *container,
+                                      uint64_t base, bool overlap,
+                                      int priority, Error **errp);
+
+/*
+ * The explicit code flush of shared RAM (D70): invalidate the
+ * translated code of [@offset, @offset + @size) of @mr, a RAM_FD region
+ * of @ms or an alias window of one (resolved through the alias), with
+ * tb_invalidate_phys_range().  A write by another process to shared RAM
+ * does not reach this process's dirty/code tracking, so translations
+ * of that range stay stale until this runs at a release point (a link
+ * barrier, a release-from-hold): nothing invalidates them
+ * automatically.  A vCPU inside an invalidated block finishes it.
+ * Nothing to do without TCG.  False with @errp set for another region,
+ * an empty range or one outside @mr.  Needs the BQL.
+ */
+bool pyqemu_board_flush_code(MachineState *ms, MemoryRegion *mr,
+                             uint64_t offset, uint64_t size, Error **errp);
 
 /* The main RAM of @ms (from -m), or NULL; borrowed. */
 MemoryRegion *pyqemu_board_ram(MachineState *ms);

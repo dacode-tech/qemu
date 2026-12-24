@@ -722,7 +722,9 @@ class SharedRAM(_Frozen):
     """
     A shared-memory backing region of ``size`` bytes (D60, D70; section
     2.2).  Each instance maps windows of it with aliases (``alias_of``
-    naming this id); the runtime support is W3.
+    naming this id); the lowering maps the window of the same name that
+    the coordinator handed to the instance (``Machine.shared_memory``)
+    as an unmapped shared RAM backing (U356).
     """
 
     id: str

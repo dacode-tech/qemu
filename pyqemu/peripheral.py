@@ -433,6 +433,11 @@ class PeripheralHandle:
       exception (a ``pyqemu.link`` error, e.g. ``BusError``, or
       ``LinkDown``).  Once the device was retired (unrealized, or the
       machine closing), ``done`` is not called.
+    - `flush_code` (D70): request the explicit code flush of shared RAM
+      at a release point (a link event, a release-from-hold GPIO edge,
+      a guest's doorbell write): committed by the extension, under the
+      BQL, after the next callback of the device returns, as IRQ levels
+      are.  A refused flush is a recorded callback error.
 
     The link service queues at most ``PORT_QUEUE_MAX`` operations of a
     child; past that, without a link service, or once it stopped, an
@@ -453,6 +458,9 @@ class PeripheralHandle:
         self._levels: List[bool] = [False] * irqs
         self._inputs: List[bool] = [False] * gpio_inputs
         self._unstamped: List[tuple] = []
+        # D70: (region path, offset, size) code flushes, committed and
+        # cleared by the extension after a callback
+        self._flushes: List[tuple] = []
         self._ports: Dict[str, LinkPort] = {p.name: p for p in ports}
         self._service: Any = None
         self._lock = threading.Lock()
@@ -536,6 +544,35 @@ class PeripheralHandle:
             self._unstamped.clear()
         for port, line, level in items:
             self._post(('level', port, line, level, vtime_ns))
+
+    def flush_code(self, region: Any, offset: int = 0,
+                   size: Optional[int] = None) -> None:
+        """
+        D70: invalidate the translated code of [offset, offset + size)
+        of region (a ``pyqemu.board.Region`` of shared RAM or an alias
+        window of it; size defaults to the rest) when the current (or
+        next) callback of the device returns.  Pure Python: the region's
+        path and size are read from the wrapper here (no QEMU call); the
+        flush itself runs in the commit.
+        """
+        path = getattr(region, 'path', None)
+        total = getattr(region, '_flush_size', None)
+        if not isinstance(path, str):
+            raise TypeError('region must be a pyqemu.board.Region')
+        _check_int('offset', offset)
+        if size is not None:
+            _check_int('size', size)
+        if total is not None:
+            if size is None:
+                size = total - offset
+            if offset < 0 or size <= 0 or offset + size > total:
+                raise ValueError(f'flush_code: {offset:#x}+{size:#x} is '
+                                 f'empty or outside the region {path} '
+                                 f'(size {total:#x})')
+        elif size is None or offset < 0 or size <= 0:
+            raise ValueError('flush_code: give offset and a positive size')
+        with self._lock:
+            self._flushes.append((path, offset, size))
 
     def set_level(self, port: str, line: int, level: Any) -> None:
         """Queue a level event on line of the irq/gpio port."""
