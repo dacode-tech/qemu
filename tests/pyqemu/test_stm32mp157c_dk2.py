@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The STM32MP157C-DK2 L3 machine file (E11 W4, U368):
+# pyqemu.machines.stm32mp1 (the mirror_ready register hook and the RCC
+# Python peripheral) on synthetic register blocks, then the machine
+# definition pyqemu.machines.stm32mp157c_dk2: machine IR, ready values
+# and hooks, the permanent secure map (G11: the ROM only; SYSRAM,
+# BKPSRAM, TAMP, BSEC are gated at run time by qemu:U380) and
+# pyqemu.construct's prepare, all pure Python; and, with a build tree,
+# the machine built in a fresh child process (views, DDR aliases, ready
+# values, RCC).  Each runs over a small hand-written SVD
+# (stm32mp157_synth.py), and again over the pinned ST SVD (catalogue
+# entry stm32mp157-svd, D76) when it is available.
+#
+# The ST SVD is never vendored (D22): those tests read it from
+# PYQEMU_STM32MP157_SVD (a local copy outside the QEMU tree) or from
+# the per-user input cache (<state>/qemu/inputs/sha256/<sha256>/
+# STM32MP157x.svd), and are skipped when neither has it.  Run:
+#
+#   tests/pyqemu/test_stm32mp157c_dk2.py
+#   <build>/pyvenv/bin/python3 tests/pyqemu/test_stm32mp157c_dk2.py \
+#       --pkgdir <build>/pyqemu [--module qemu._qemu_arm]
+#
+# Without --pkgdir (or PYQEMU_PKGDIR) the machine scenario is skipped.
+
+import argparse
+import collections
+import json
+import os
+import subprocess
+import sys
+import traceback
+
+PKGDIR = os.environ.get('PYQEMU_PKGDIR')
+MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
+SVD_ENV = 'PYQEMU_STM32MP157_SVD'
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRCROOT = os.path.dirname(os.path.dirname(TESTS))
+WHEEL = os.path.join(SRCROOT, 'python', 'wheels',
+                     'qemu_qmp-0.0.6-py3-none-any.whl')
+for p in (WHEEL, os.path.join(SRCROOT, 'python'), SRCROOT, TESTS):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+sys.dont_write_bytecode = True
+
+# pylint: disable=wrong-import-position
+from pyqemu.catalogue import InputCache  # noqa: E402
+from pyqemu.ir import (  # noqa: E402
+    Access, DeviceNode, Field, Hook, MachineIR, ProvenanceError, Register,
+    RegisterBlock, SchemaError,
+)
+from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
+from pyqemu.machines.stm32mp1 import (  # noqa: E402
+    RCC_READY, Rcc, mirror_ready, rcc_init,
+)
+from pyqemu.overrides import RegisterDispatcher  # noqa: E402
+import stm32mp157_synth as synth  # noqa: E402
+
+SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
+                     'runtime error:')
+RO, RW = Access.RO, Access.RW
+_SVD = []
+
+
+def svd():
+    """The imported SVD, or None when it is not available locally."""
+    if not _SVD:
+        local = os.environ.get(SVD_ENV) or None
+        try:
+            _SVD.append(dk2.load_svd(
+                InputCache.user(allow_fetch=False), local=local))
+        except ProvenanceError as e:
+            _SVD.append(None)
+            print(f'note: no STM32MP157 SVD ({e}); set {SVD_ENV} or seed '
+                  'the user input cache')
+    return _SVD[0]
+
+
+def reg(name, offset, reset=0, access=RW, fields=()):
+    return Register(name, offset, 32, access, reset, 0xffff_ffff,
+                    fields=tuple(fields))
+
+
+def fld(name, lsb, access=RW, width=1):
+    return Field(name, lsb, width, access)
+
+
+# The register hook
+
+def test_mirror_ready():
+    """mirror_ready keeps RDY bits equal to their ON bits (OC6-B)."""
+    block = RegisterBlock('pwr-block', 'pwr', 'little', 32, registers=(
+        reg('CR3', 0, 0xF000_0000,
+            fields=(fld('EN1', 28), fld('RDY1', 29, RO),
+                    fld('EN2', 30), fld('RDY2', 31, RO))),
+        reg('OTHER', 4)))
+    hook = Hook('rdy', 'runtime', 'pwr.CR3',
+                'pyqemu.machines.stm32mp1:mirror_ready', 'after',
+                {'pairs': '28:29,30:31'})
+    m = MachineIR('t', 'arm', devices=(DeviceNode(
+        'pwr', impl='svd_stub', registers=block, hooks=(hook,)),))
+    d = RegisterDispatcher(m, 'pwr')
+    assert d.read(0, 4).value == 0xF000_0000
+    d.write(0, 0x1000_0000, 4)            # EN1 only
+    assert d.peek('CR3') == 0x3000_0000, hex(d.peek('CR3'))
+    assert d.read(0, 4).value == 0x3000_0000
+    d.write(0, 0x4000_0000, 4)            # EN2 only; RDY1 drops
+    assert d.read(0, 4).value == 0xC000_0000
+    d.write(4, 0x1234, 4)
+    assert d.read(4, 4).value == 0x1234
+    for bad in ('', '28', '28:40', 'a:b', None):
+        ctx = collections.namedtuple('C', 'value config register hook_id')(
+            0, {'pairs': bad} if bad is not None else {}, block.registers[0],
+            'rdy')
+        try:
+            mirror_ready(ctx)
+        except ValueError:
+            continue
+        raise AssertionError(f'pairs {bad!r} accepted')
+
+
+# The RCC Python peripheral
+
+def rcc_block():
+    """A synthetic RCC with the registers the rules need."""
+    on = (fld('HSION', 0), fld('CSION', 4), fld('HSEON', 8))
+    return RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=(
+        reg('RCC_OCENSETR', 0x0C, 0x1, fields=on),
+        reg('RCC_OCENCLRR', 0x10, 0x1, fields=on),
+        reg('RCC_MPCKSELR', 0x20, 0x8000_0000,
+            fields=(fld('MPUSRC', 0, width=2), fld('MPUSRCRDY', 31, RO))),
+        *(reg(f'RCC_PLL{i}CR', 0x80 + 0x20 * i, 0,
+              fields=(fld('PLLON', 0), fld(f'PLL{i}RDY', 1, RO)))
+          for i in range(1, 5)),
+        reg('RCC_BDCR', 0x140, 0x20,
+            fields=(fld('LSEON', 0), fld('LSERDY', 2, RO))),
+        reg('RCC_RDLSICR', 0x144, 0,
+            fields=(fld('LSION', 0), fld('LSIRDY', 1, RO))),
+        reg('RCC_BR_RSTSCLRR', 0x400, 0x15),
+        reg('RCC_MP_RSTSSETR', 0x404, 0),
+        reg('RCC_MP_RSTSCLRR', 0x408, 0),
+        reg('RCC_OCRDYR', 0x808, 0, RO,
+            fields=(fld('HSIRDY', 0, RO), fld('HSIDIVRDY', 2, RO),
+                    fld('CSIRDY', 4, RO), fld('HSERDY', 8, RO),
+                    fld('MPUCKRDY', 23, RO), fld('AXICKRDY', 24, RO))),
+        reg('RCC_MP_APB1ENSETR', 0xA00, 0),
+        reg('RCC_MP_APB1ENCLRR', 0xA04, 0),
+    ))
+
+
+def rd(p, off, size=4):
+    return p.read(0, off, size, None)
+
+
+def wr(p, off, value, size=4):
+    p.write(0, off, value, size, None)
+
+
+def test_rcc_rules():
+    """Rcc: set/clear pairs, w1c, ON->RDY, RO bits, lanes, reset."""
+    init = rcc_init(rcc_block())
+    assert init['setclr'] == 'c:10,404:408,a00:a04', init['setclr']
+    assert init['w1c'] == '400', init['w1c']
+    assert len(init['ready'].split(',')) == len(RCC_READY)
+    p = Rcc(**init)
+    # HSI is on at reset and ready; the divider/MPU/AXI bits read 1
+    assert rd(p, 0x808) == (1 << 0) | (1 << 2) | (1 << 23) | (1 << 24)
+    wr(p, 0x0C, 1 << 8)                       # HSEON set
+    assert rd(p, 0x0C) == rd(p, 0x10) == 0x101
+    assert rd(p, 0x808) & (1 << 8)
+    wr(p, 0x10, 1 << 0)                       # HSION clear
+    assert rd(p, 0x0C) == 0x100 and not rd(p, 0x808) & 1
+    wr(p, 0x0C, 0)                            # zeros change nothing
+    assert rd(p, 0x0C) == 0x100
+    # same-register PLL ready; RDY is read-only
+    wr(p, 0xA0, 0x2)
+    assert rd(p, 0xA0) == 0
+    wr(p, 0xA0, 0x1)
+    assert rd(p, 0xA0) == 0x3
+    wr(p, 0x140, 0x21)                       # LSEON, keep bit 5
+    assert rd(p, 0x140) == 0x25
+    wr(p, 0x144, 1)
+    assert rd(p, 0x144) == 0x3
+    # bit-31 ready bits keep their reset value
+    wr(p, 0x20, 0x2)
+    assert rd(p, 0x20) == 0x8000_0002
+    # write-1-to-clear reset status, and the MP set/clear pair
+    wr(p, 0x400, 0x4)
+    assert rd(p, 0x400) == 0x11
+    wr(p, 0x404, 0x6)
+    wr(p, 0x408, 0x2)
+    assert rd(p, 0x404) == rd(p, 0x408) == 0x4
+    # byte lanes, and the set/clear pair's sub-word write
+    wr(p, 0xA00, 0x80, 1)
+    wr(p, 0xA01, 0x01, 1)
+    assert rd(p, 0xA00) == 0x180 and rd(p, 0xA01, 1) == 0x01
+    wr(p, 0xA04, 0x80, 1)
+    assert rd(p, 0xA04) == 0x100
+    wr(p, 0x24, 0x8000, 2)
+    assert rd(p, 0x24) == rd(p, 0x24, 2) == 0
+    # an offset outside the table reads 0, a write is ignored
+    wr(p, 0xFFC, 0xFFFF_FFFF)
+    assert rd(p, 0xFFC) == 0
+    p.reset(None)
+    assert rd(p, 0x0C) == 0x1 and rd(p, 0xA00) == 0 and \
+        rd(p, 0xA0) == 0 and rd(p, 0x400) == 0x15
+
+
+def test_rcc_init_errors():
+    """Malformed init strings and SVD blocks fail before QEMU."""
+    good = rcc_init(rcc_block())
+    for key, bad in (('regs', 'c:1'), ('regs', 'zz:0:0'), ('regs', '3:0:0'),
+                     ('setclr', 'c:999'), ('w1c', 'c'),
+                     ('ready', '1000:0:808:0'), ('ready', 'c:40:808:0'),
+                     # unsigned bare hex only (no sign, prefix, separator)
+                     ('regs', '-4:0:0'), ('regs', 'c:-1:0'),
+                     ('regs', '0xc:0:0'), ('regs', '1_0:0:0'),
+                     ('regs', 'c:100000000:0'), ('regs', ' c:0:0'),
+                     ('w1c', '-400'), ('setclr', 'c:-10'),
+                     ('ready', 'c:-1:808:0'), ('ready', 'c:0:808:-1')):
+        try:
+            Rcc(**{**good, key: bad})
+        except ValueError:
+            continue
+        raise AssertionError(f'{key}={bad!r} accepted')
+    try:
+        Rcc(regs=1)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('a non-str regs accepted')
+    blk = rcc_block()
+    no_lsi = RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=tuple(
+        r for r in blk.registers if r.name != 'RCC_RDLSICR'))
+    try:
+        rcc_init(no_lsi)
+    except SchemaError as e:
+        assert 'RCC_RDLSICR.LSION' in str(e), e
+    else:
+        raise AssertionError('a missing ready register accepted')
+
+
+def test_ddr_size_checked():
+    """machine_ir refuses a DDR size outside [64 MiB, 1 GiB] or not 2**n."""
+    for bad in (0, 1, 4096, dk2.DDR_MIN_SIZE // 2, 3 << 20, 96 << 20,
+                2 << 30, -(512 << 20), True, 512.0 * (1 << 20)):
+        try:
+            dk2.machine_ir(None, ddr_size=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'ddr_size {bad!r} accepted')
+    mem = {n.id for n in dk2.machine_ir(synth.svd(),
+                                        ddr_size=dk2.DDR_MIN_SIZE).memory}
+    assert {f'ddr.alias{n}' for n in range(1, 16)} <= mem
+    assert 'ddr.alias16' not in mem
+    mem = {n.id for n in dk2.machine_ir(synth.svd(),
+                                        ddr_size=dk2.DDR_WINDOW).memory}
+    assert not any(i.startswith('ddr.alias') for i in mem)
+
+
+# The machine definition, over the synthetic SVD (always) and the
+# pinned ST SVD (when available)
+
+def test_svd_import():
+    """The pinned SVD imports whole, with one unresolved alternate."""
+    s = svd()
+    assert s.device.name == 'STM32MP157x' and s.device.version == '1.7'
+    assert len(s.peripherals) == 123, len(s.peripherals)
+    unres = [d for d in s.diagnostics
+             if d.code == 'SVD-ALTERNATE-UNRESOLVED']
+    assert len(unres) == 1 and 'ETH_DMAC0CARxDR' in unres[0].at, unres
+    assert s.provenance.catalog_sha256 == \
+        '141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f'
+    assert {d.severity for d in s.diagnostics} == {'warning'}
+    for name in dk2.NOT_MAPPED + ('RCC', 'TAMP', 'BSEC', 'DDRCTRL',
+                                  'DDRPHYC', 'PWR', 'SYSCFG', 'TZC',
+                                  'STGENC', 'STGENR'):
+        s.peripheral(name)
+
+
+test_svd_import.svd = True
+
+
+def check_plan(s):
+    """prepare_machine over SVD import ``s``, and the plan's checks."""
+    plan = dk2.prepare_machine(s)
+    m = plan.machine
+    assert plan.cpus == 2
+    assert not plan.diagnostics, plan.diagnostics
+    devs = {d.id: d for d in m.devices}
+    stubs = {i for i, d in devs.items() if d.impl == 'svd_stub'}
+    svd_ids = {p.name.lower() for p in s.peripherals
+               if p.name not in dk2.NOT_MAPPED}
+    assert stubs == (svd_ids - {'rcc'}) | {'dbgmcu'}, stubs ^ svd_ids
+    assert set(plan.descriptors) == stubs
+    assert devs['rcc'].impl == 'python'
+    assert devs['gic'].qom_type == 'a15mpcore_priv'
+    assert 'gicd' not in devs
+    for cpu in ('cpu0', 'cpu1'):
+        d = devs[cpu]
+        assert d.qom_type == dk2.CPU_TYPE and d.props['cntfrq'] == 24_000_000
+        assert (d.links['memory'].view, d.links['secure-memory'].view) == \
+            ('nonsecure', 'secure')
+    assert len(m.irq_links) == 8
+    # G11 (narrowed): only the boot ROM is permanently secure-only;
+    # SYSRAM, BKPSRAM, TAMP, BSEC are in the system memory (both views)
+    # until the U380 gates
+    mem = {n.id: n for n in m.memory}
+    secure = {i for i, n in mem.items() if n.container == 'secure'}
+    secure |= {i for i, d in devs.items()
+               if any(x.container is not None for x in d.mmio)}
+    assert secure == {'rom'} == set(dk2.SECURE_ONLY), secure
+    for i in ('sysram', 'bkpsram'):
+        assert mem[i].container is None, mem[i]
+    assert devs['tamp'].mmio[0].base == 0x5C00A000
+    assert devs['bsec'].mmio[0].base == 0x5C005000
+    # the DDR repeats over the 1 GiB window
+    assert mem['ddr'].size == 512 << 20
+    assert mem['ddr.alias1'].base == 0xE000_0000 and \
+        mem['ddr.alias1'].alias_of == 'ddr'
+    # every override is reported with its reason
+    entries = [(e.op, e.path) for e in plan.report.entries]
+    assert ('merge', 'ddrctrl.registers.DDRCTRL_STAT') in entries
+    assert ('add', 'tzc#tzc_gate_keeper_rdy') in entries
+    assert ('merge', 'memory.rom') in entries
+    for path in ('memory.sysram', 'memory.bkpsram', 'tamp', 'bsec'):
+        assert ('merge', path) not in entries, path
+    assert all(e.reason.startswith(('D74', 'G7', 'G11'))
+               for e in plan.report.entries)
+
+    def r(dev, name):
+        return next(x for x in devs[dev].registers.registers
+                    if x.name == name)
+
+    assert (r('ddrctrl', 'DDRCTRL_STAT').reset,
+            r('ddrctrl', 'DDRCTRL_DBGCAM').reset,
+            r('ddrctrl', 'DDRCTRL_SWSTAT').reset,
+            r('ddrphyc', 'DDRPHYC_PGSR').reset,
+            r('syscfg', 'SYSCFG_CMPCR').reset & 0x100) == \
+        (1, 0x3600_0000, 1, 1, 0x100)
+    assert r('ddrctrl', 'DDRCTRL_STAT').access is Access.RO
+    # the hooks bind and behave on the final IR
+    assert {b.hook.id for b in plan.hooks} == \
+        {'pwr_cr2_rdy', 'pwr_cr3_rdy', 'tzc_gate_keeper_rdy'}
+    tzc = RegisterDispatcher(m, 'tzc')
+    gk = r('tzc', 'TZC_GATE_KEEPER').offset
+    tzc.write(gk, 0x3, 4)
+    assert tzc.read(gk, 4).value == 0x30003
+    pwr = RegisterDispatcher(m, 'pwr')
+    cr3 = r('pwr', 'PWR_CR3').offset
+    assert pwr.read(cr3, 4).value == 0xF000_0000
+    pwr.write(cr3, 1 << 24, 4)
+    assert pwr.read(cr3, 4).value == 0x0500_0000
+    # RCC from the SVD table
+    rcc = Rcc(**devs['rcc'].python.init)
+    ocen = r('rcc', 'RCC_OCENSETR').offset
+    ocrdy = r('rcc', 'RCC_OCRDYR').offset
+    rcc.write(0, ocen, 1 << 8, 4, None)
+    assert rcc.read(0, ocrdy, 4, None) & (1 << 8)
+    assert rcc.read(0, r('rcc', 'RCC_MPCKSELR').offset, 4, None) >> 31
+    assert devs['dbgmcu'].registers.registers[0].reset == dk2.DBGMCU_IDC
+    # boot images are W5 placeholders: nothing is loaded yet
+    assert [slot for slot, _what in dk2.BOOT_PLACEHOLDERS] == \
+        ['rom_stub', 'fsbl', 'fip']
+    assert m.boot is None and not m.firmware
+
+
+def test_machine_prepare_synthetic():
+    """machine_ir prepares over the synthetic SVD (pure Python)."""
+    check_plan(synth.svd())
+
+
+def test_machine_prepare():
+    """machine_ir prepares over the pinned ST SVD (pure Python)."""
+    check_plan(svd())
+
+
+test_machine_prepare.svd = True
+
+
+# The machine, built
+
+CHILD = r"""
+import json, sys
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+
+if sys.argv[1] == 'synthetic':
+    import stm32mp157_synth
+    svd = stm32mp157_synth.svd()
+else:
+    svd = dk2.load_svd(local=sys.argv[1] or None)
+b = IRBuilder(dk2.machine_ir(svd), warn=None)
+out = {}
+
+
+def rd(v, a):
+    try:
+        return int.from_bytes(v.read(a, 4), 'little')
+    except Exception as e:  # pylint: disable=broad-except
+        return type(e).__name__
+
+
+def wr(v, a, x):
+    v.write(a, x.to_bytes(4, 'little'))
+
+
+with Machine.local('arm', b, **b.local_options()) as m:
+    c = b.result
+    s, ns = c.views['secure'], c.views['nonsecure']
+    out['cpus'] = [cpu.path for cpu in m.cpus]
+    out['secure'] = {n: [rd(s, a), rd(ns, a)] for n, a in (
+        ('rom', 0), ('sysram', 0x2FFC0000), ('bkpsram', 0x54000000),
+        ('tamp', 0x5C00A000), ('bsec', 0x5C005000),
+        ('sram1', 0x30000000), ('usart2', 0x4000E000))}
+    wr(ns, 0xC0000000, 0xCAFEF00D)
+    out['ddr_alias'] = rd(ns, 0xE0000000)
+    out['ready'] = [rd(ns, 0x5A003004), rd(ns, 0x5A003308),
+                    rd(ns, 0x5A003324), rd(ns, 0x5A00400C),
+                    rd(ns, dk2.DBGMCU_BASE)]
+    wr(ns, 0x50000000 + 0xC, 1 << 8)
+    out['hserdy'] = rd(ns, 0x50000808) >> 8 & 1
+    wr(ns, 0x50000000 + 0x10, 1 << 8)
+    out['hserdy_off'] = rd(ns, 0x50000808) >> 8 & 1
+    wr(ns, 0x5C006008, 1)
+    out['tzc_gk'] = rd(s, 0x5C006008)
+print(json.dumps(out))
+"""
+
+
+def _skip_machine():
+    if not PKGDIR:
+        return 'PYQEMU_PKGDIR (the <build>/pyqemu directory) is not set'
+    if MODULE.split('_qemu_', 1)[-1] != 'arm':
+        return 'the scenario uses the arm target'
+    return None
+
+
+def run_build(source):
+    """The built-machine checks; ``source`` is 'synthetic' or a path."""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', CHILD, source],
+                          env=env, cwd=PKGDIR, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    assert out['cpus'] == ['/machine/cpu[0]', '/machine/cpu[1]'], out
+    sec = out['secure']
+    # G11 (narrowed): the ROM is secure-only; the non-secure world gets a
+    # bus error
+    assert isinstance(sec['rom'][0], int), sec
+    assert sec['rom'][1] == 'MemoryAccessError', sec
+    # SYSRAM, BKPSRAM, TAMP, BSEC: both worlds until the U380 gates
+    for name in ('sysram', 'bkpsram', 'tamp', 'bsec', 'sram1', 'usart2'):
+        assert all(isinstance(v, int) for v in sec[name]), (name, sec)
+    assert sec['tamp'] == [0xFFFF_0000] * 2, sec   # TAMP_CR1 SVD reset
+    assert out['ddr_alias'] == 0xCAFEF00D, out
+    assert out['ready'] == [1, 0x3600_0000, 1, 1, dk2.DBGMCU_IDC], out
+    assert (out['hserdy'], out['hserdy_off']) == (1, 0), out
+    assert out['tzc_gk'] == 0x10001, out
+
+
+def test_machine_build_synthetic():
+    """The DK2 IR over the synthetic SVD, lowered in a child."""
+    run_build('synthetic')
+
+
+test_machine_build_synthetic.machine = True
+
+
+def test_machine_build():
+    """The DK2 IR over the pinned ST SVD, lowered in a child."""
+    run_build(os.environ.get(SVD_ENV, ''))
+
+
+test_machine_build.machine = True
+test_machine_build.svd = True
+
+
+def main():
+    global PKGDIR, MODULE  # pylint: disable=global-statement
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pkgdir', default=PKGDIR)
+    parser.add_argument('--module', default=MODULE)
+    args = parser.parse_args()
+    PKGDIR, MODULE = args.pkgdir, args.module
+    failed = ran = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith('test_') or not callable(fn):
+            continue
+        reason = None
+        if getattr(fn, 'machine', False):
+            reason = _skip_machine()
+        if reason is None and getattr(fn, 'svd', False) and svd() is None:
+            reason = 'the pinned STM32MP157 SVD is not available locally'
+        if reason:
+            print(f'SKIP {name}: {reason}')
+            continue
+        try:
+            fn()
+            ran += 1
+            print(f'PASS {name}')
+        except Exception:  # pylint: disable=broad-except
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+    if failed:
+        return 1
+    return 0 if ran else 77
+
+
+if __name__ == '__main__':
+    sys.exit(main())

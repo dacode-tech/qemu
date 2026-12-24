@@ -260,6 +260,22 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+# The STM32MP157C-DK2 L3 machine file (E11 W4, U368), built in a child
+# process: secure/non-secure views, DDR aliases, D74 ready values, RCC,
+# over a hand-written synthetic SVD, and over the pinned ST SVD when
+# PYQEMU_STM32MP157_SVD or the user input cache has it (D22, D76).
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu'
+    test('pyqemu-stm32mp157c-dk2-' + target, python,
+         args: [files('test_stm32mp157c_dk2.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
 # The multi-CPU pyqemu-board (D67): two Cortex-A7 CPUs, a15mpcore_priv
 # (num-cpu=2) and an A32 ELF; CPU1 writes MPIDR and acknowledges CPU0's
 # SGI, RAM is checked after shutdown, under MTTCG and under icount RR.
@@ -602,6 +618,14 @@ test('pyqemu-dts', python,
 # run in pyqemu-construct-<target> above.
 test('pyqemu-construct', python,
      args: [files('test_construct.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+
+# The pure-Python half of the STM32MP157C-DK2 machine file test (U368):
+# the RCC peripheral and ready hook, and the machine IR and its prepare
+# over a synthetic SVD, and over the pinned ST SVD when available.
+test('pyqemu-stm32mp157c-dk2', python,
+     args: [files('test_stm32mp157c_dk2.py')],
      suite: 'pyqemu',
      timeout: 60)
 

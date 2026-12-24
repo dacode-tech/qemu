@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+A small hand-written STM32MP157-shaped SVD for the U368 tests.
+
+It holds only the peripherals and registers the STM32MP157C-DK2
+machine file names (RCC ready rules, D74 ready values, ready hooks)
+plus a few plain blocks, at their RM0436 addresses, with the reset
+values the tests check.  Written for these tests from the register
+names and addresses alone; it is not derived from the ST SVD file.
+`svd()` returns it parsed with `pyqemu.svd.parse_svd`, pinned by its
+own sha256.
+"""
+
+import hashlib
+
+from pyqemu.svd import SvdImport, parse_svd
+
+RO, RW = 'read-only', 'read-write'
+
+# (name, base, size, [(register, offset, reset, access,
+#                      [(field, lsb, width, access)])])
+PERIPHERALS = (
+    ('RCC', 0x5000_0000, 0x1000, [
+        ('RCC_OCENSETR', 0x0C, 0x1, RW,
+         [('HSION', 0, 1, RW), ('CSION', 4, 1, RW), ('HSEON', 8, 1, RW)]),
+        ('RCC_OCENCLRR', 0x10, 0x1, RW,
+         [('HSION', 0, 1, RW), ('CSION', 4, 1, RW), ('HSEON', 8, 1, RW)]),
+        ('RCC_MPCKSELR', 0x20, 0x8000_0000, RW,
+         [('MPUSRC', 0, 2, RW), ('MPUSRCRDY', 31, 1, RO)]),
+        ('RCC_PLL1CR', 0x80, 0, RW, [('PLLON', 0, 1, RW),
+                                     ('PLL1RDY', 1, 1, RO)]),
+        ('RCC_PLL2CR', 0x94, 0, RW, [('PLLON', 0, 1, RW),
+                                     ('PLL2RDY', 1, 1, RO)]),
+        ('RCC_BDCR', 0x140, 0x20, RW, [('LSEON', 0, 1, RW),
+                                       ('LSERDY', 2, 1, RO)]),
+        ('RCC_RDLSICR', 0x144, 0, RW, [('LSION', 0, 1, RW),
+                                       ('LSIRDY', 1, 1, RO)]),
+        ('RCC_BR_RSTSCLRR', 0x400, 0x15, RW, []),
+        ('RCC_MP_RSTSSETR', 0x404, 0, RW, []),
+        ('RCC_MP_RSTSCLRR', 0x408, 0, RW, []),
+        ('RCC_OCRDYR', 0x808, 0, RO,
+         [('HSIRDY', 0, 1, RO), ('HSIDIVRDY', 2, 1, RO),
+          ('CSIRDY', 4, 1, RO), ('HSERDY', 8, 1, RO),
+          ('MPUCKRDY', 23, 1, RO), ('AXICKRDY', 24, 1, RO)]),
+        ('RCC_PLL3CR', 0x880, 0, RW, [('PLLON', 0, 1, RW),
+                                      ('PLL3RDY', 1, 1, RO)]),
+        ('RCC_PLL4CR', 0x894, 0, RW, [('PLLON', 0, 1, RW),
+                                      ('PLL4RDY', 1, 1, RO)]),
+        ('RCC_MP_APB1ENSETR', 0xA00, 0, RW, []),
+        ('RCC_MP_APB1ENCLRR', 0xA04, 0, RW, []),
+    ]),
+    ('PWR', 0x5000_1000, 0x400, [
+        ('PWR_CR2', 0x8, 0, RW, [('BREN', 0, 1, RW), ('RREN', 1, 1, RW),
+                                 ('BRRDY', 16, 1, RO),
+                                 ('RRRDY', 17, 1, RO)]),
+        ('PWR_CR3', 0xC, 0x5000_0000, RW,
+         [('USB33DEN', 24, 1, RW), ('USB33RDY', 26, 1, RO),
+          ('REG18EN', 28, 1, RW), ('REG18RDY', 29, 1, RO),
+          ('REG11EN', 30, 1, RW), ('REG11RDY', 31, 1, RO)]),
+    ]),
+    ('SYSCFG', 0x5002_0000, 0x400, [
+        ('SYSCFG_CMPCR', 0x20, 0x87_0000, RW,
+         [('SW_CTRL', 1, 1, RW), ('READY', 8, 1, RO)]),
+    ]),
+    ('DDRCTRL', 0x5A00_3000, 0x1000, [
+        ('DDRCTRL_STAT', 0x4, 0, RO, [('OPERATING_MODE', 0, 3, RO)]),
+        ('DDRCTRL_DBGCAM', 0x308, 0, RO, []),
+        ('DDRCTRL_SWSTAT', 0x324, 0x1, RO, [('SW_DONE_ACK', 0, 1, RO)]),
+    ]),
+    ('DDRPHYC', 0x5A00_4000, 0x1000, [
+        ('DDRPHYC_PGSR', 0xC, 0, RO, [('IDONE', 0, 1, RO)]),
+    ]),
+    ('TZC', 0x5C00_6000, 0x1000, [
+        ('TZC_GATE_KEEPER', 0x8, 0, RW,
+         [('OPENREQ', 0, 2, RW), ('OPENSTAT', 16, 2, RO)]),
+    ]),
+    ('BSEC', 0x5C00_5000, 0x1000, [('BSEC_OTP_CONFIG', 0x0, 0xE, RW, [])]),
+    ('TAMP', 0x5C00_A000, 0x400, [('TAMP_CR1', 0x0, 0xFFFF_0000, RW, [])]),
+    ('USART2', 0x4000_E000, 0x400, [('USART_CR1', 0x0, 0, RW, [])]),
+    ('GICD', 0xA002_1000, 0x1000, [('GICD_CTLR', 0x0, 0, RW, [])]),
+)
+
+
+def text() -> str:
+    """The SVD document."""
+    out = ['<?xml version="1.0"?>\n<device schemaVersion="1.1">'
+           '<name>SYNTH_MP157</name><version>0</version>'
+           '<addressUnitBits>8</addressUnitBits><width>32</width>'
+           '<size>32</size><resetValue>0</resetValue>'
+           '<resetMask>0xFFFFFFFF</resetMask><peripherals>']
+    for name, base, size, regs in PERIPHERALS:
+        out.append(f'<peripheral><name>{name}</name>'
+                   f'<baseAddress>{base:#x}</baseAddress><addressBlock>'
+                   f'<offset>0</offset><size>{size:#x}</size>'
+                   '<usage>registers</usage></addressBlock><registers>')
+        for rname, off, reset, access, fields in regs:
+            out.append(f'<register><name>{rname}</name>'
+                       f'<addressOffset>{off:#x}</addressOffset>'
+                       f'<access>{access}</access>'
+                       f'<resetValue>{reset:#x}</resetValue><fields>')
+            for fname, lsb, width, faccess in fields:
+                out.append(f'<field><name>{fname}</name>'
+                           f'<bitOffset>{lsb}</bitOffset>'
+                           f'<bitWidth>{width}</bitWidth>'
+                           f'<access>{faccess}</access></field>')
+            out.append('</fields></register>')
+        out.append('</registers></peripheral>')
+    out.append('</peripherals></device>\n')
+    return ''.join(out)
+
+
+def svd() -> SvdImport:
+    """The synthetic SVD, parsed (little-endian supplied by the caller)."""
+    data = text().encode()
+    return parse_svd(data, source_id='synthetic-stm32mp157',
+                     catalog_sha256=hashlib.sha256(data).hexdigest(),
+                     origin='synthetic-stm32mp157.svd',
+                     default_endian='little')
