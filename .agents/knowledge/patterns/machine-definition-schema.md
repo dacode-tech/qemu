@@ -1224,6 +1224,22 @@ IR carries. R1's binding-specific cell decoding lives in named Python
 mapper hooks (construction-time) or data; R19's hand-patched inputs are
 pinned by hash so a bad input is reproducible.
 
+**Implementation status (qemu:U354, E5 W2 follow-up):**
+`pyqemu.svd.expectations_from_dts(DtsImport)` builds the
+`PeripheralExpectation`s from each imported device's alias-applied
+`MMIOMapping` for its lowest sysbus region (falling back to the first
+decoded DTS `reg`) and the `IRQExpectation`s from the decoded
+interrupts (`number` in the binding/SVD space; `controller` the decoded
+controller id already checked against `IRQMapper.controller`).  It
+leaves `svd_only` and the SVD-side controller id to the caller and
+raises `ValueError` for a container-relative `MMIOMapping` (its base is
+not absolute until construct/override memory resolution, W4).
+`tests/pyqemu/test_dts.py` uses it instead of a test-local builder.
+Invoking `svd.cross_check`
+from construct/board lowering with the board `svd_only` flag and the
+SVD import remains E5 W4/W5 (`pyqemu/construct.py:prepare` has no DTS
+integration yet).
+
 ### 3.3 Catalogue shape and provenance (D22, D9)
 
 No DTS or SVD input file is vendored or copied into the QEMU tree
@@ -1313,10 +1329,14 @@ string as `str` before the 4-byte cell (so `"smc"` is a str and
 24000000 is a `u32`), else a 4-byte `u32`; explicit `dts:u32:<prop>`,
 `dts:str:<prop>` and `dts:bool:<prop>` prefixes disambiguate.  Register maps/blocks, impl without an alias, buses,
 views/secure-world placement, non-GIC controllers and actual boot
-lowering remain SVD/alias/L3/W5 work.  `tests/pyqemu/test_dts.py`
-(meson `pyqemu-dts`, 34 tests: 33 pass plus the system-dtc case skipped
-when dtc/cpp are absent) uses a synthetic stdlib DTB writer (meson
+lowering remain SVD/alias/L3/W5 work.  The production SVD cross-check
+expectation builder is `pyqemu.svd.expectations_from_dts` (3.2,
+qemu:U354); it is used by `tests/pyqemu/test_dts.py`, which now has 37
+tests (36 pass plus the system-dtc case skipped when dtc/cpp are
+absent) and uses a synthetic stdlib DTB writer (meson
 `find_program('dtc', required: false)`; no gated subproject added).
+Calling `svd.cross_check` from the construct/board path with the board
+`svd_only` and controller id remains W4/W5.
 
 ## 4. Override precedence and fallback behaviour
 
@@ -3119,11 +3139,15 @@ and `qemu:U285` validation pass, following signed `qemu:D42` and
   cached `DtbArtifact` into partial `MachineIR` and apply alias
   mappers at import time; `resolve_aliases` in `pyqemu/construct.py`
   still does not apply mappers for hand-written IR and raises a single
-  `ALIAS-MAPPER-UNUSED` warning per such device; the imported IR
+  `ALIAS-MAPPER-UNUSED` warning per such device (its diagnostic text
+  still says no DTS importer, follow-up `qemu:U365`); the imported IR
   remains partial (no qom_type/impl without alias, register maps, buses
   or views; GICv2 3-cell SPI/PPI only; address-only child reg ignored
   with a warning; `/chosen` -> `DirectBoot` only when `boot_kernel` is
-  supplied, not lowering); the construct hook protocol
+  supplied, not lowering); `pyqemu.svd.expectations_from_dts` builds
+  SVD cross-check expectations from the import (U354), while the
+  construct/board `svd.cross_check` call with `svd_only` remains
+  W4/W5; the construct hook protocol
   is documented (section 2.5) rather than being an open choice; ELF
   validation is fail-closed for targets absent from `_ELF_TARGETS`;
   raw firmware written by `write_rom` is not restored on reset; a raw
@@ -3505,11 +3529,22 @@ by the worktree's build tree (`./run meson test pyqemu-dts
 pyqemu-catalogue pyqemu-ir`, 3/3 OK), direct `test_dts.py` (34 tests, 1
 skipped), and `git diff --cached --check` clean; checkpatch skipped
 (Python/doc-only).  Residuals for
-store findings: `pyqemu/construct.py`/`pyqemu/catalogue.py` docstrings
-still say no DTS importer / U24, production SVD cross-check expectation
-wiring and importer-to-construct lowering are later waves, and
-`_alias_table` is duplicated from `construct.py` (not imported to keep
-the importer independent).
+store findings: the runtime `ALIAS-MAPPER-UNUSED` diagnostic text at
+`pyqemu/construct.py:481` still says no DTS importer (the U353
+docstring fixes landed at base `a2c47b1fb1`; tracked as follow-up
+`qemu:U365`), and `_alias_table` is duplicated from
+`construct.py` (not imported to keep the importer independent).  The
+production SVD cross-check expectation builder landed in `qemu:U354`:
+`pyqemu.svd.expectations_from_dts` derives `PeripheralExpectation`s
+from the alias-applied `MMIOMapping` (lowest sysbus region, else first
+decoded DTS `reg`) and `IRQExpectation`s from the decoded interrupts,
+and `tests/pyqemu/test_dts.py` uses it (no test-local builder).  A
+container-relative `MMIOMapping` is refused with `ValueError` (no
+absolute base before construct/override memory resolution).  Wiring
+the imported DTS regs/interrupts into `svd.cross_check` from
+construct/board lowering with the board `svd_only` flag (and the
+SVD-side controller id) remains E5 W4/W5; `prepare` has no DTS
+integration yet.
 
 ### U349 E5 W2(a) STM32MP1 IR views, links, CPU source, boot and shared memory (2026-12-24)
 

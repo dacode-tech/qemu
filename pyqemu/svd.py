@@ -26,6 +26,13 @@ Public API
     Resolving, fetching and caching inputs is the OC4 stage (U260), not
     this module: callers hand it bytes and the pin from the catalogue.
 
+``expectations_from_dts(imported) -> tuple[PeripheralExpectation, ...]``
+    Build the section 3.2 expectations from a `pyqemu.dts.DtsImport`
+    (`PeripheralExpectation` base/size from the alias-applied
+    `MMIOMapping` or the first decoded DTS ``reg``; `IRQExpectation`
+    number/controller from the decoded interrupts).  A container-relative
+    `MMIOMapping` raises `ValueError` (no absolute base before W4).
+
 ``cross_check(imported, expectations, *, svd_only=False, controller=None)``
     The section 3.2 cross-check of an `SvdImport` against
     `PeripheralExpectation`s; returns a `CrossCheckReport` or raises
@@ -222,8 +229,11 @@ import os
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from xml.parsers import expat
+
+if TYPE_CHECKING:
+    from .dts import DtsImport
 
 from .ir import (
     Access,
@@ -253,7 +263,7 @@ from .ir import (
 )
 
 __all__ = (
-    'load_svd', 'parse_svd', 'cross_check',
+    'load_svd', 'parse_svd', 'expectations_from_dts', 'cross_check',
     'SvdImport', 'SvdDevice', 'SvdPeripheral', 'SvdInterrupt',
     'PeripheralExpectation', 'IRQExpectation', 'CrossCheckMatch',
     'CrossCheckReport', 'MAX_DERIVE_DEPTH',
@@ -1636,6 +1646,55 @@ class _Importer:
 
 
 # Cross-check (section 3.2)
+
+def expectations_from_dts(imported: 'DtsImport'
+                          ) -> tuple[PeripheralExpectation, ...]:
+    """
+    Build the section 3.2 expectations from a `pyqemu.dts.DtsImport`.
+
+    One `PeripheralExpectation` per enabled imported device that has a
+    DTS ``reg``, in device order.  ``base``/``size`` come from the
+    alias-applied `MMIOMapping` of the device's lowest sysbus region
+    when the alias table mapped one (the `MMIOMapper` selected the
+    ``dts:reg[N]`` entry), else from the first decoded DTS `RegRegion`.
+    Each decoded interrupt becomes an `IRQExpectation` with its
+    binding/SVD ``number`` and decoded ``controller`` id (already
+    checked against any alias `IRQMapper.controller` at import).  The
+    optional SVD ``name`` hint is left None.  ``svd_only`` and the
+    SVD-side ``controller`` id stay caller (board) arguments of
+    `cross_check`.  `ValueError` is raised when the selected
+    `MMIOMapping` is container-relative (``container`` set): its base is
+    a container offset, not an absolute address, and resolving it
+    belongs to construct/override memory resolution (W4).
+    """
+    from .dts import DtsImport
+    if not isinstance(imported, DtsImport):
+        raise TypeError(
+            f'expected a DtsImport, not {type(imported).__name__}')
+    out = []
+    for d in imported.machine.devices:
+        if not d.enabled:
+            continue
+        if d.mmio:
+            m = min(d.mmio, key=lambda x: x.region)
+            if m.container is not None:
+                raise ValueError(
+                    f'devices.{d.id}: MMIO region {m.region} is mapped '
+                    f'into container {m.container!r}; an absolute SVD '
+                    'expectation base needs construct/override memory '
+                    'resolution (W4)')
+            base, size = m.base, m.size
+        else:
+            regs = imported.regs.get(d.id, ())
+            if not regs:
+                continue
+            base, size = regs[0].base, regs[0].size
+        irqs = tuple(
+            IRQExpectation(x.number, controller=x.controller)
+            for x in imported.interrupts.get(d.id, ()))
+        out.append(PeripheralExpectation(d.id, base, size, irqs=irqs))
+    return tuple(out)
+
 
 def cross_check(imported: SvdImport,
                 expectations: Collection[PeripheralExpectation], *,

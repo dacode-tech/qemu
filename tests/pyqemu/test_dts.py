@@ -1081,18 +1081,82 @@ class TestSvdCrossCheck(unittest.TestCase):
         cls.imp = dts.import_dtb(make_artifact(sample_dtb()), ALIASES,
                                  boot_kernel='/fw/Image')
 
-    def expectations(self, imp):
-        out = []
-        for d in imp.machine.devices:
-            regs = imp.regs.get(d.id)
-            if not regs:
-                continue
-            irqs = tuple(
-                svd.IRQExpectation(x.number, controller=x.controller)
-                for x in imp.interrupts.get(d.id, ()))
-            out.append(svd.PeripheralExpectation(
-                d.id, regs[0].base, regs[0].size, irqs=irqs))
-        return out
+    def test_expectations_from_dts(self):
+        exps = svd.expectations_from_dts(self.imp)
+        self.assertEqual(
+            [(e.id, e.base, e.size,
+              [(i.number, i.controller) for i in e.irqs]) for e in exps],
+            [('intc', 0x40021000, 0x1000, []),
+             ('uart0', 0x40010000, 0x400, [(37, 'intc')]),
+             ('rcc', 0x40050000, 0x1000, []),
+             ('secure_30000', 0x40030000, 0x400, [])])
+        self.assertTrue(all(e.name is None for e in exps))
+        with self.assertRaises(TypeError):
+            svd.expectations_from_dts(object())
+
+    def test_expectations_alias_mapped_region(self):
+        root = _mini_root({'interrupt-parent': u32(1)}, [
+            Node('intc', {
+                'compatible': strings('arm,cortex-a7-gic'),
+                '#interrupt-cells': u32(3),
+                'interrupt-controller': b'', 'phandle': u32(1),
+            }),
+            Node('two', {
+                'compatible': strings('acme,two'),
+                'reg': u32(0x1000, 0x100, 0x2000, 0x80),
+                'interrupts': u32(0, 42, 4),
+            }),
+            Node('pair', {
+                'compatible': strings('acme,pair'),
+                'reg': u32(0x3000, 0x40, 0x4000, 0x20),
+            }),
+            Node('plain', {
+                'compatible': strings('acme,plain'),
+                'reg': u32(0x5000, 0x10),
+            }),
+        ])
+        aliases = (
+            AliasEntry('acme,two', 'qom', qom_type='x',
+                       mmio=(MMIOMapper(0, base_from='dts:reg[1]',
+                                        size_from='dts:reg[1]'),),
+                       irq=(IRQMapper(0, controller='intc'),)),
+            AliasEntry('acme,pair', 'qom', qom_type='x',
+                       mmio=(MMIOMapper(1, base_from='dts:reg[1]',
+                                        size_from='dts:reg[1]'),
+                             MMIOMapper(0, base_from='dts:reg[0]',
+                                        size_from='dts:reg[0]'))),
+        )
+        imp = dts.import_dtb(make_artifact(build_dtb(root)), aliases)
+        exps = svd.expectations_from_dts(imp)
+        self.assertEqual(
+            [(e.id, e.base, e.size,
+              [(i.number, i.controller) for i in e.irqs]) for e in exps],
+            [('two', 0x2000, 0x80, [(42, 'intc')]),
+             ('pair', 0x3000, 0x40, []),
+             ('plain', 0x5000, 0x10, [])])
+        res = parse_svd(svd_doc(svd_periph('TWO', 0x2000, 'USART2', 42)))
+        rep = svd.cross_check(res, [e for e in exps if e.id == 'two'],
+                              controller='intc')
+        self.assertEqual(rep.matches,
+                         (svd.CrossCheckMatch('two', 'TWO', 0x2000),))
+
+    def test_expectations_container_mapping_refused(self):
+        root = _mini_root({}, [
+            Node('boxed', {
+                'compatible': strings('acme,boxed'),
+                'reg': u32(0x7000, 0x20),
+            }),
+        ])
+        aliases = (AliasEntry(
+            'acme,boxed', 'qom', qom_type='x',
+            mmio=(MMIOMapper(0, container='soc-bus'),)),)
+        imp = dts.import_dtb(make_artifact(build_dtb(root)), aliases)
+        self.assertEqual(
+            [(m.region, m.base, m.size, m.container)
+             for m in imp.machine.devices[0].mmio],
+            [(0, 0x7000, 0x20, 'soc-bus')])
+        with self.assertRaisesRegex(ValueError, 'soc-bus'):
+            svd.expectations_from_dts(imp)
 
     def test_match_and_mismatch(self):
         ureg = self.imp.regs['uart0'][0]
@@ -1102,7 +1166,8 @@ class TestSvdCrossCheck(unittest.TestCase):
             svd_periph('RCC', 0x40050000, 'RCC', 999)))
         # Expect only uart0 (with its decoded SPI 37); RCC is not expected
         # so it stays unmatched (OC9) and its SVD IRQ 999 is not checked.
-        exp = [e for e in self.expectations(self.imp) if e.id == 'uart0']
+        exp = [e for e in svd.expectations_from_dts(self.imp)
+               if e.id == 'uart0']
         rep = svd.cross_check(res, exp, controller='intc')
         self.assertEqual(rep.matches,
                          (svd.CrossCheckMatch('uart0', 'UART0',
@@ -1139,7 +1204,8 @@ class TestSvdCrossCheck(unittest.TestCase):
 
     def test_controller_mismatch(self):
         res = parse_svd(svd_doc(svd_periph('UART0', 0x40010000, 'U', 37)))
-        exp = [e for e in self.expectations(self.imp) if e.id == 'uart0']
+        exp = [e for e in svd.expectations_from_dts(self.imp)
+               if e.id == 'uart0']
         with self.assertRaises(ImportMismatchError):
             svd.cross_check(res, exp, controller='other')
 

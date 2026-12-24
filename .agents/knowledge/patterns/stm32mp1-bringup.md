@@ -481,15 +481,28 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   otherwise `DTS-BOOT-KERNEL-MISSING` and `machine.boot` stays None;
   `/psci` method `smc`/`hvc`/`disabled` copied when enabled, unknown
   method warns `DTS-PSCI-METHOD`).
-- Tests: new `pyqemu-dts` (`tests/pyqemu/test_dts.py`, 34 tests: 33 pass
+- SVD cross-check expectation builder (U354):
+  `pyqemu.svd.expectations_from_dts(DtsImport)` derives
+  `PeripheralExpectation`s from the imported devices' alias-applied
+  `MMIOMapping` (lowest sysbus region, else first decoded DTS `reg`)
+  and `IRQExpectation`s from the decoded interrupts (binding/SVD
+  `number`, decoded controller id); a container-relative `MMIOMapping`
+  raises `ValueError` (its base is not absolute before construct/
+  override memory resolution).  `tests/pyqemu/test_dts.py` uses it
+  instead of a test-local builder; construct/board wiring with the
+  board `svd_only` flag and SVD-side controller id remains W4/W5.
+- Tests: new `pyqemu-dts` (`tests/pyqemu/test_dts.py`, 37 tests: 36 pass
   plus the system-dtc compile case skipped when `dtc`/`cpp` are absent)
   with a stdlib synthetic DTB writer, depth (including exact cap)/
   duplicate/zero-cell/phandle/suffix-shared-nameoff regressions,
   disabled provider/ancestor and bus-child cases, CPU-clocks case,
   4096-alignment cases, `validate_machine` regression, bare numeric/
   string alias props and mapper cases, GICv3/generic rejection, SVD
-  cross-check cases against `pyqemu/svd.py:cross_check`, stub-tool
-  cached `compile_dtb` reuse, and a system-`dtc` case (meson
+  cross-check cases against `pyqemu/svd.py:cross_check` through
+  `expectations_from_dts` (including alias-mapped `dts:reg[1]` region
+  selection, lowest-region selection, IRQ controller handling and
+  container-relative mapping refusal), stub-tool cached `compile_dtb`
+  reuse, and a system-`dtc` case (meson
   `find_program('dtc', required: false)`, D73; no subproject option
   added).
 - `pyqemu/construct.py:resolve_aliases` is unchanged: the importer
@@ -518,9 +531,18 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   otherwise `machine.boot` stays None and `DTS-BOOT-KERNEL-MISSING`
   warns for L3/overrides (W5).  The kernel/initrd host paths are not in
   DT.
-- `pyqemu/construct.py`'s stale docstring still says no DTS importer
-  exists and `resolve_aliases` still does not apply mappers for
-  hand-written IR (out of this task's file set; report a finding).
+- `resolve_aliases` in `pyqemu/construct.py` still does not apply
+  mappers for hand-written IR; its runtime `ALIAS-MAPPER-UNUSED`
+  diagnostic text at `pyqemu/construct.py:481` still says no DTS
+  importer (the U353 docstring fixes landed at base `a2c47b1fb1`;
+  tracked as follow-up `qemu:U365`).
+  The SVD cross-check expectation builder is
+  `pyqemu.svd.expectations_from_dts` (U354; a container-relative
+  `MMIOMapping` raises `ValueError` because its base is not absolute
+  until construct/override memory resolution), but `construct.prepare`
+  has no DTS integration yet, so calling `svd.cross_check` with the
+  imported expectations, the board `svd_only` flag and the SVD-side
+  controller id remains W4/W5 work.
   `secure-status` per-view split and `/aliases` node use await the
   views/links work.
 
