@@ -1732,6 +1732,52 @@ implements D57 option A1. No wire or schema change: `link.proto` and
   `tests/pyqemu/test_vswitch_peer.py` (section 14, including unequal
   sender/recipient port ids).
 
+## U357 record (transaction attributes across the link, D72)
+
+U357 (2026-12-24, branch `qemu/u357` from `b0e83b1325`, staged)
+implements D72 (DX8) options 2+3. No wire or schema change:
+`link.proto`, `wire.py`, the coordinator and the C codec are
+untouched; no capability is added. Without `attrs=` and without a gate
+the behaviour is the one before.
+
+- **Serving side: per-port template.** `LinkPort('regs', 'mmio', 'in',
+  region=..., attrs=Attrs(secure=True, requester_id=0x42))`: only a
+  serving `mmio` port takes it; the fields are checked against the
+  MemTxAttrs bitfields and `unspecified=True` is refused (absence is
+  `attrs=None`, the unspecified attributes). `_PortService` passes the
+  template to `_peripheral_link_dispatch(..., attrs=)`, and
+  `pyqemu_peripheral_dispatch()` dispatches the served request to the
+  region with it instead of `MEMTXATTRS_UNSPECIFIED`; the peripheral's
+  `read`/`write` get it as their `Attrs`. Details:
+  python-peripheral-api.md, U357 notes.
+- **Rule.** The serving port's attributes are the ceiling. The link
+  carries none today; a future wire attribute (capability
+  `'mem.attrs'/1` with a `MemAttrs` message on the mmio/mem requests,
+  deferred by D72 until a consumer exists: fan-in DMA masters /
+  `requester_id`, RME space, debug access, PCIe/SMMU) may only narrow
+  the template, and the coordinator clamps it.
+- **Initiator side: C gate.** The initiator's world is filtered
+  locally, before its link window, by the generic `pyqemu-attrs-gate`
+  sysbus device (`pyqemu/qemu/pyqemu-attrs-gate.c/.h`): the window
+  peripheral is mapped only into a view, the gate's mmio 0 is where
+  the initiator sees it, `downstream=` the view. Static policy
+  `allow-secure`/`allow-nonsecure`, blocked response `MEMTX_ERROR` or
+  `raz-wi`; GPIO input 0/1 high denies secure/non-secure at run time
+  (the D65 firewall-controller hook, e.g. an ETZPC model in W4); the
+  gate's reset clears them (tz-ppc precedent, user decision
+  2026-12-24) and the controller re-drives them after a reset. A
+  blocked access never reaches the window's Python callback, so nothing
+  is queued on its `out` port. Unspecified attributes count as
+  non-secure.
+- **Tests:** `tests/pyqemu/test_link_port.py`
+  `test_served_attrs_through_gate` (two spawned children: B's `regs`
+  port with the template, A's `Bridge` behind a secure-only gate, A's
+  guest in Secure SVC completes the remote write/read/bus error, B sees
+  `secure` and `requester_id` 0x42 and no unspecified link access, A's
+  monitor read is blocked and counted), `test_port_attrs_and_gate_local`,
+  `test_gate_refused`, `test_link_port_attrs`. Guests and
+  `target_attrs`/`initiator_gated` builds: `tests/pyqemu/link_build.py`.
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user

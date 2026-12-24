@@ -1229,6 +1229,11 @@ trip (~1%); the round trip dominates; (1) does not remove the need for
 On sign-off: W3 link-port task adds the per-port Attrs template and
 initiator gate; capability 'mem.attrs'/1 stays deferred as a follow-up
 decision when a consumer exists.
+Amendment 2026-12-24 (user, U357 review): the generic initiator gate
+(pyqemu-attrs-gate) clears its deny inputs on system reset, following
+the tz_ppc_reset precedent (hw/misc/tz-ppc.c); the security controller
+must re-drive its deny line after a reset. The gate filters S/NS from
+attrs.secure only; unspecified attrs count as non-secure.
 
 ## D73 — dtc provisioning: system dtc with skip, synthetic DTB tests, gated subproject only if needed (DX9)
 Store: qemu:D73

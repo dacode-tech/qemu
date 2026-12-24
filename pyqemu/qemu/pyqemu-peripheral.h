@@ -35,6 +35,30 @@ typedef struct PyqemuMemAttrs {
     bool unspecified;
 } PyqemuMemAttrs;
 
+/*
+ * @a as MemTxAttrs, MEMTXATTRS_UNSPECIFIED if NULL.  The caller checked
+ * the fields against the bitfields (_qemu.pyx's _board_attrs()).
+ */
+static inline MemTxAttrs pyqemu_mem_attrs(const PyqemuMemAttrs *a)
+{
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+
+    if (a) {
+        attrs = (MemTxAttrs) {
+            .secure = a->secure,
+            .space = a->space,
+            .user = a->user,
+            .memory = a->memory,
+            .debug = a->debug,
+            .requester_id = a->requester_id,
+            .pid = a->pid,
+            .address_type = a->address_type,
+            .unspecified = a->unspecified,
+        };
+    }
+    return attrs;
+}
+
 /* The reset kinds passed to PyqemuPeripheralOps.reset (enum ResetType). */
 #define PYQEMU_RESET_COLD              0
 #define PYQEMU_RESET_SNAPSHOT_LOAD     1
@@ -195,8 +219,9 @@ int pyqemu_peripheral_flags(DeviceState *dev);
  * mmio link port served on the link thread under the BQL, U217):
  * dispatch one access of @size bytes (1, 2, 4 or 8) at
  * @addr to region @n of the realized pyqemu-peripheral @dev through
- * memory_region_dispatch_read/write() with unspecified attributes,
- * bypassing the flat view, so that an offset outside the region
+ * memory_region_dispatch_read/write() with the attributes @attrs
+ * (unspecified if NULL; a served mmio link port passes its template,
+ * D72), bypassing the flat view, so that an offset outside the region
  * reaches the shim's own bounds check.  *@result is the MemTxResult;
  * false with @errp set for a bad device, region or size.  BQL held.
  * With @without_bql the BQL is released around the access itself and
@@ -205,6 +230,7 @@ int pyqemu_peripheral_flags(DeviceState *dev);
  */
 bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
                                 unsigned size, bool is_write,
+                                const PyqemuMemAttrs *attrs,
                                 uint64_t *data, MemTxResult *result,
                                 bool without_bql, Error **errp);
 

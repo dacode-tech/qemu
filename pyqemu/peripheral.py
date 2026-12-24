@@ -81,7 +81,8 @@ IRQ outputs and link ports (U217, D44, amending U230 option B):
   ``name=`` then).  An ``mmio`` port with direction ``in`` (or
   ``inout``) serves link MMIO requests on one of the regions: the
   link thread takes the BQL and dispatches the access to the region,
-  so it reaches ``read``/``write`` exactly as a guest access does.  An
+  so it reaches ``read``/``write`` exactly as a guest access does, with
+  the port's ``attrs`` template (D72) or unspecified attributes.  An
   ``irq`` or ``gpio`` port with direction ``in`` (or ``inout``) calls
   ``link_event(port, line, level, vtime_ns, applied_ns)`` for each level
   event it receives, under the BQL, as a callback: ``vtime_ns`` is the
@@ -333,6 +334,30 @@ class Attrs:
     unspecified: bool = False
 
 
+# The MemTxAttrs bitfield ranges (include/exec/memattrs.h).  Keep in
+# sync with _qemu.pyx's _board_attrs(), which checks the same ranges
+# again before the conversion (this module imports no extension)
+_ATTRS_INTS = (('space', 3), ('requester_id', 0xffff), ('pid', 0xff),
+               ('address_type', 1))
+_ATTRS_BOOLS = ('secure', 'user', 'memory', 'debug', 'unspecified')
+
+
+def _check_attrs_fields(what: str, attrs: 'Attrs') -> None:
+    """
+    attrs's fields against the MemTxAttrs bitfields: TypeError for a
+    field of the wrong type, ValueError for one out of range.
+    """
+    for field, high in _ATTRS_INTS:
+        value = getattr(attrs, field)
+        _check_int(f'{what}.{field}', value)
+        if not 0 <= value <= high:
+            raise ValueError(f'{what}.{field} {value} is out of range '
+                             f'[0, {high}]')
+    for field in _ATTRS_BOOLS:
+        if not isinstance(getattr(attrs, field), bool):
+            raise TypeError(f'{what}.{field} must be a bool')
+
+
 @dataclass(frozen=True)
 class LinkPort:
     """
@@ -347,6 +372,25 @@ class LinkPort:
     ``Machine.add_peripheral``).  A served request's address is an
     offset in that region.  An ``out`` port, and a line port, has no
     region.
+
+    ``attrs`` (D72) is the transaction-attribute template of a serving
+    ``mmio`` port (``in``/``inout``): an `Attrs` whose fields fit the
+    MemTxAttrs bitfields (``space`` 0..3, ``requester_id`` 0..0xffff,
+    ``pid`` 0..0xff, ``address_type`` 0..1, the flags bools) and whose
+    ``unspecified`` is False.  Every request the port serves is
+    dispatched to the region with these attributes, so ``read``/
+    ``write`` see e.g. ``attrs.secure`` and ``attrs.requester_id`` as
+    configured.  None (the default) keeps the unspecified attributes
+    (MEMTXATTRS_UNSPECIFIED: ``Attrs(unspecified=True)``).  The link
+    carries no attributes (link.proto is unchanged): the port's
+    attributes are the ceiling of what a served request may claim; a
+    future wire attribute (capability ``'mem.attrs'/1``, deferred) may
+    only narrow them, clamped by the coordinator.  Filtering the
+    initiator's accesses by their attributes before they reach its link
+    window is the ``pyqemu-attrs-gate`` device's job, not the port's.
+    TypeError for attrs that is not an Attrs (or a field of the wrong
+    type), ValueError for attrs on a port that does not serve mmio, a
+    field out of range or ``unspecified=True``.
     """
 
     name: str
@@ -354,6 +398,7 @@ class LinkPort:
     direction: str
     width: int = 0
     region: Optional[Union[int, str]] = None
+    attrs: Optional[Attrs] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME.match(self.name):
@@ -390,6 +435,21 @@ class LinkPort:
                 not isinstance(self.region, (int, str))):
             raise TypeError(f'link port {self.name}: region must be an index '
                             f'or a region name')
+        if self.attrs is not None:
+            if not isinstance(self.attrs, Attrs):
+                raise TypeError(f'link port {self.name}: attrs must be a '
+                                f'pyqemu.peripheral.Attrs or None, not '
+                                f'{type(self.attrs).__name__}')
+            if self.kind != 'mmio' or not self.serves:
+                raise ValueError(f'link port {self.name}: attrs= is the '
+                                 f'template of a serving mmio port (in or '
+                                 f'inout), not of a {self.direction} '
+                                 f'{self.kind} port')
+            _check_attrs_fields(f'link port {self.name}: attrs', self.attrs)
+            if self.attrs.unspecified:
+                raise ValueError(f'link port {self.name}: attrs.unspecified '
+                                 f'is the absence of a template; leave '
+                                 f'attrs=None instead')
 
     @property
     def serves(self) -> bool:

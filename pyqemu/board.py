@@ -3672,8 +3672,9 @@ class _PortService:
       (``_peripheral_link_dispatch``/``_peripheral_link_event``) releases
       the GIL, takes the BQL, re-checks that the device is still
       realized and bound, and dispatches to the region (the
-      peripheral's ``read``/``write``) or calls ``link_event`` as a
-      callback with the virtual time read under the BQL at which the
+      peripheral's ``read``/``write``, with the port's ``attrs``
+      template, D72, or unspecified attributes) or calls ``link_event``
+      as a callback with the virtual time read under the BQL at which the
       event is applied (U301, D46: also the time the session's lateness
       counters use; an event is applied on receipt, early or late);
       the IRQ levels a callback set are committed before the BQL is
@@ -3738,8 +3739,9 @@ class _PortService:
             for port, region in ports:
                 kw: Dict[str, Any] = {}
                 if port.serves and port.kind == 'mmio':
-                    kw['read'] = self._reader(dev, region)
-                    kw['write'] = self._writer(dev, region)
+                    # the port's Attrs template (D72; None: unspecified)
+                    kw['read'] = self._reader(dev, region, port.attrs)
+                    kw['write'] = self._writer(dev, region, port.attrs)
                 elif port.serves:
                     kw['event'] = self._eventer(dev, periph, port.name)
                 self.ports.append(Port(f'{name}.{port.name}', port.kind,
@@ -3757,14 +3759,14 @@ class _PortService:
             raise ClosedError('the machine is stopping')
 
     def _mmio(self, dev: Device, region: int, addr: int, size: int,
-              is_write: bool, value: int) -> int:
+              is_write: bool, value: int, attrs: Optional[Attrs]) -> int:
         # pylint: disable=import-outside-toplevel
         from .link import BusError, ClosedError
         self._check_open()
         if dev.closed:
             raise ClosedError('the peripheral was destroyed')
         status, result, data = self._ext._peripheral_link_dispatch(
-            dev.handle, region, addr, size, is_write, value)
+            dev.handle, region, addr, size, is_write, value, attrs)
         if status != 'ok':
             self._bump('closed')
             raise ClosedError('the peripheral was retired')
@@ -3773,13 +3775,15 @@ class _PortService:
             raise BusError(f'MemTxResult {result:#x} at {addr:#x}/{size}')
         return data
 
-    def _reader(self, dev: Device, region: int) -> Callable[..., int]:
+    def _reader(self, dev: Device, region: int,
+                attrs: Optional[Attrs]) -> Callable[..., int]:
         return lambda addr, size: self._mmio(dev, region, addr, size,
-                                             False, 0)
+                                             False, 0, attrs)
 
-    def _writer(self, dev: Device, region: int) -> Callable[..., None]:
+    def _writer(self, dev: Device, region: int,
+                attrs: Optional[Attrs]) -> Callable[..., None]:
         def write(addr: int, size: int, value: int) -> None:
-            self._mmio(dev, region, addr, size, True, value)
+            self._mmio(dev, region, addr, size, True, value, attrs)
         return write
 
     def _call(self, dev: Device, fn: Callable[..., None],

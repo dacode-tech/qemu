@@ -115,10 +115,12 @@ endforeach
 # virtual-clock-hook.md), core code beside them.  pyqemu-regblock.c is
 # the generic SVD-backed register block of the svd_stub implementation
 # (U257), on the Register API, whose hw/core/register.c the shared set
-# above always contains.
+# above always contains.  pyqemu-attrs-gate.c is the generic
+# transaction-attribute gate (D72, D65): the initiator-side filter in
+# front of a link window and the per-access gate of a firewall model.
 pyqemu_core_objs = static_library('pyqemu-core-objs',
-  files('pyqemu-board.c', 'pyqemu-peripheral.c', 'pyqemu-regblock.c',
-        'pyqemu-vclock.c') + genh,
+  files('pyqemu-attrs-gate.c', 'pyqemu-board.c', 'pyqemu-peripheral.c',
+        'pyqemu-regblock.c', 'pyqemu-vclock.c') + genh,
   # system-mode code, compiled as libsystem's sources are: pyqemu-board.c
   # reaches tb_invalidate_phys_range() through exec/translation-block.h
   # for the D70 code flush of shared RAM

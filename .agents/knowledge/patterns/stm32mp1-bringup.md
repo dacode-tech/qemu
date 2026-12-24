@@ -237,7 +237,8 @@ for a `cpus`/IR mismatch.
   (`pyqemu/peripheral.py:322-334`).
 - Link across worlds: the secure bit is lost on the wire. Options: add
   an attrs field to `link.proto` (a D6 change) or use a fixed world per
-  port.
+  port. Resolved by D72: a per-port `Attrs` template plus the
+  initiator-side `pyqemu-attrs-gate` (implemented by `qemu:U357`).
 - QEMU handles secure SVC reset at 0 or hivecs, Monitor mode, SCR.NS
   banking, the secure timer (`GTIMER_SEC`) and GIC group banking.
 
@@ -616,6 +617,17 @@ heavy implementer roles. Dependent work waits for the next wave.
 | W3 | E10 | default | Multi-core icount shift | — (SMP tests under icount RR) |
 | W4 | E6/E11 | — | STM32MP1 stubs, ETZPC/TZC gate, IPCC; then SDMMC, I2C/PMIC, UART | — (device tests as added) |
 | W5 | E11 | — | Boot (firmware view loader, Python direct boot, rewritten mask-ROM stub); then TF-A boot (D68, D69, D74) | manual: boot log reaches BL2 and BL32, then U-Boot |
+
+W3 status, D72 part (`qemu:U357`, 2026-12-24, staged on `qemu/u357`):
+`LinkPort(attrs=Attrs(...))` serving-side template and the generic
+initiator gate `pyqemu-attrs-gate` (`pyqemu/qemu/pyqemu-attrs-gate.c`;
+static `allow-secure`/`allow-nonsecure`, `raz-wi`, GPIO deny inputs
+for a runtime controller, cleared by the gate's reset so the
+controller re-drives them, as tz-ppc) are implemented and tested in
+`tests/pyqemu/test_link_port.py`; `link.proto` unchanged,
+`'mem.attrs'/1` still deferred (interconnect-protocol.md, U357
+record). The W4 ETZPC/TZC model can drive the gate's deny inputs or
+reuse the device per protected region (D65).
 
 ## 9. Resolved decisions (DX1-DX12)
 

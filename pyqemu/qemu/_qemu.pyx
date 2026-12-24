@@ -348,8 +348,10 @@ cdef extern from "pyqemu-peripheral.h":
     int pyqemu_peripheral_flags(qdev.DeviceState *dev) nogil
     c_bool pyqemu_peripheral_dispatch(qdev.DeviceState *dev, unsigned n,
                                       uint64_t addr, unsigned size,
-                                      c_bool is_write, uint64_t *data,
-                                      uint32_t *result, c_bool without_bql,
+                                      c_bool is_write,
+                                      const PyqemuMemAttrs *attrs,
+                                      uint64_t *data, uint32_t *result,
+                                      c_bool without_bql,
                                       Error **errp) nogil
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
@@ -2462,6 +2464,8 @@ cdef int _board_attrs(object attrs, PyqemuMemAttrs *a) except -1:
     """
     Fill a from attrs, an object with the fields of pyqemu.peripheral.
     Attrs; ValueError for a field out of the MemTxAttrs bitfield's range.
+    The ranges are also pyqemu/peripheral.py's _ATTRS_INTS (LinkPort's
+    pre-QEMU check of attrs=, D72); keep the two in sync.
     """
     cdef object v
     for field, high in (('space', 3), ('requester_id', 0xffff),
@@ -3508,20 +3512,26 @@ def _savevm_blocked():
 
 def _peripheral_dispatch(ObjectHandle dev not None, unsigned int n,
                          uint64_t addr, unsigned int size, bint is_write,
-                         uint64_t value=0):
+                         uint64_t value=0, attrs=None):
     """
     For tests: one access of size bytes at offset addr of region n of
     the realized pyqemu-peripheral dev, dispatched to the region itself
-    (memory_region_dispatch_read/write(), unspecified attributes), so an
-    offset outside the region reaches the shim's bounds check.
-    (MemTxResult, value): the value read, or the value written.
+    (memory_region_dispatch_read/write(), with the attributes attrs, a
+    pyqemu.peripheral.Attrs, unspecified if None), so an offset outside
+    the region reaches the shim's bounds check.  (MemTxResult, value):
+    the value read, or the value written.
     """
     _check_machine('_peripheral_dispatch()')
     cdef uint64_t data = value
     cdef uint32_t result = MEMTX_OK
     cdef Error *err = NULL
+    cdef PyqemuMemAttrs a
+    cdef PyqemuMemAttrs *ap = NULL
+    if attrs is not None:
+        _board_attrs(attrs, &a)
+        ap = &a
     if not pyqemu_peripheral_dispatch(_get_device(dev), n, addr, size,
-                                      is_write, &data, &result, False,
+                                      is_write, ap, &data, &result, False,
                                       &err):
         _raise_error(err)
     return result, data
@@ -3558,8 +3568,8 @@ def _peripheral_dispatch_without_bql(ObjectHandle dev not None,
                            'Python peripheral callback')
     # dev's handle keeps the device alive while the BQL is released
     ts = PyEval_SaveThread()
-    ok = pyqemu_peripheral_dispatch(d, n, addr, size, is_write, &data,
-                                    &result, True, &err)
+    ok = pyqemu_peripheral_dispatch(d, n, addr, size, is_write, NULL,
+                                    &data, &result, True, &err)
     PyEval_RestoreThread(ts)
     if not ok:
         _raise_error(err)
@@ -3627,15 +3637,17 @@ cdef qdev.DeviceState *_hand_off_device(ObjectHandle dev,
 
 def _peripheral_link_dispatch(ObjectHandle dev not None, unsigned int n,
                               uint64_t addr, unsigned int size,
-                              bint is_write, uint64_t value=0):
+                              bint is_write, uint64_t value=0, attrs=None):
     """
     The BQL hand-off of an mmio link port (U217): from a thread without
     the BQL (and not in a callback), one access of size bytes (1, 2, 4
     or 8) at offset addr of region n of the pyqemu-peripheral dev,
     dispatched to the region under the BQL as _peripheral_dispatch()
-    does.  (status, MemTxResult, value): status "ok", or "closed" (with
-    0, 0) for a device that is not realized and bound any more, or once
-    QEMU was cleaned up.  QEMUError for a region it does not have.
+    does, with the attributes attrs (the port's Attrs template, D72;
+    unspecified if None), converted and checked before the hand-off.
+    (status, MemTxResult, value): status "ok", or "closed" (with 0, 0)
+    for a device that is not realized and bound any more, or once QEMU
+    was cleaned up.  QEMUError for a region it does not have.
     """
     cdef qdev.DeviceState *d = _hand_off_device(
         dev, '_peripheral_link_dispatch()')
@@ -3643,15 +3655,21 @@ def _peripheral_link_dispatch(ObjectHandle dev not None, unsigned int n,
     cdef uint32_t result = MEMTX_OK
     cdef Error *err = NULL
     cdef int st = 0
+    cdef PyqemuMemAttrs a
+    cdef PyqemuMemAttrs *ap = NULL
     if size not in (1, 2, 4, 8):
         raise ValueError(f'access size {size} is not 1, 2, 4 or 8')
+    if attrs is not None:
+        _board_attrs(attrs, &a)
+        ap = &a
     with nogil:
         pyqemu_bql_lock()
         if _cleaned_up or not (pyqemu_peripheral_flags(d) &
                                PYQEMU_PERIPHERAL_READY):
             st = 1
         elif not pyqemu_peripheral_dispatch(d, n, addr, size, is_write,
-                                            &data, &result, False, &err):
+                                            ap, &data, &result, False,
+                                            &err):
             st = 3
         pyqemu_bql_unlock()
     if st == 3:

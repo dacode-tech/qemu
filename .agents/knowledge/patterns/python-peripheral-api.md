@@ -1590,6 +1590,64 @@ change; the U26/U29 callback rules are unchanged.
   peripherals and the `GPIO_TOGGLE` guests are in
   `tests/pyqemu/link_build.py`.
 
+### U357 implementation notes (2026-12-24, D72)
+
+`qemu:U357` implements D72 (DX8): a per-port `Attrs` template on the
+serving side and an initiator-side C gate. No D6 wire or `link.proto`
+change, no new capability, no new dependency; without `attrs=` and
+without a gate nothing changes.
+
+- **`LinkPort(..., attrs=Attrs(...))`.** Accepted only on an `mmio`
+  port that serves (`in`/`inout`); checked in `LinkPort.__post_init__`
+  (`pyqemu/peripheral.py`, `_check_attrs_fields`) against the
+  MemTxAttrs bitfields, the same ranges `_board_attrs()` checks
+  (`space` 0..3, `requester_id` 0..0xffff, `pid` 0..0xff,
+  `address_type` 0..1, flags bool). `TypeError` for a non-`Attrs` or a
+  field of the wrong type, `ValueError` for another port kind or
+  direction, a field out of range, or `unspecified=True` (the template's
+  absence is `attrs=None`). Default None: unspecified, as before.
+- **Dispatch.** `_PortService` passes `port.attrs` to
+  `_peripheral_link_dispatch(..., attrs=)`, which converts it with
+  `_board_attrs()` before the hand-off; `pyqemu_peripheral_dispatch()`
+  gained a `const PyqemuMemAttrs *attrs` (NULL: unspecified) and calls
+  `memory_region_dispatch_read/write()` with it, so `read`/`write` see
+  the template's `Attrs`. The conversion `PyqemuMemAttrs` ->
+  `MemTxAttrs` is the shared `pyqemu_mem_attrs()` inline in
+  `pyqemu-peripheral.h` (pyqemu-board.c's private copy removed). The
+  test helper `_peripheral_dispatch` takes `attrs=` too.
+- **Rule (D72).** The port's template is the ceiling of what a served
+  request may claim. A future wire attribute (capability
+  `'mem.attrs'/1`, deferred until a consumer exists) may only narrow it;
+  the coordinator clamps. Not implemented.
+- **Initiator gate: `pyqemu-attrs-gate`.** A generic sysbus device in
+  the shared core (`pyqemu/qemu/pyqemu-attrs-gate.c/.h`), no target or
+  board names. Properties: `downstream` (strong link to a
+  MemoryRegion, typically a view's root), `size`, `allow-secure`,
+  `allow-nonsecure` (both default true), `raz-wi` (default false:
+  blocked is `MEMTX_ERROR`). Two unnamed GPIO inputs: 0 denies secure,
+  1 denies non-secure while high (runtime policy for a firewall
+  controller; migrated). **Reset policy (user decision 2026-12-24):**
+  the gate's reset hold phase clears both deny levels, following
+  `tz_ppc_reset` (which clears `cfg_nonsec`/`cfg_ap`); the controller
+  must re-drive a line after the reset to deny again. A Python
+  controller's output commits only a level change, so one that held the
+  line high across the reset lowers and raises it. Read-only QOM
+  counters `blocked` and `forwarded` are for tests/inspection only:
+  neither reset nor migrated. An allowed access is forwarded with the
+  same attrs through an AddressSpace over the downstream
+  (`address_space_ld*/st*_le`); a blocked one never reaches it.
+  `MEMTXATTRS_UNSPECIFIED` has `secure` clear, so it is non-secure.
+  Placement: map the link-window peripheral only into a view
+  (`Machine.add_view(..., base=None)`, `add_peripheral(container=)`)
+  and the gate's mmio 0 where the initiator sees the window.
+- **Tests:** `tests/pyqemu/test_link_port.py` `test_link_port_attrs`
+  (validation), `test_port_attrs_and_gate_local` (served attrs from a
+  thread without the BQL; gate S/NS, RAZ/WI, deny inputs, deny cleared
+  by a system reset while the driver holds its line, re-drive, destroy),
+  `test_gate_refused`, `test_served_attrs_through_gate` (two children:
+  B's served write carries `secure`+`requester_id`, A's Secure guest
+  goes through the gate, A's monitor read is blocked).
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are

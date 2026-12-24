@@ -1025,32 +1025,11 @@ AddressSpace *pyqemu_board_view_as(MachineState *ms, MemoryRegion *mr)
     return NULL;
 }
 
-/* @a as MemTxAttrs; MEMTXATTRS_UNSPECIFIED if NULL */
-static MemTxAttrs pyqemu_board_attrs(const PyqemuMemAttrs *a)
-{
-    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
-
-    if (a) {
-        attrs = (MemTxAttrs) {
-            .secure = a->secure,
-            .space = a->space,
-            .user = a->user,
-            .memory = a->memory,
-            .debug = a->debug,
-            .requester_id = a->requester_id,
-            .pid = a->pid,
-            .address_type = a->address_type,
-            .unspecified = a->unspecified,
-        };
-    }
-    return attrs;
-}
-
 MemTxResult pyqemu_board_as_rw(AddressSpace *as, uint64_t addr,
                                const PyqemuMemAttrs *a, void *buf,
                                uint64_t len, bool is_write)
 {
-    MemTxAttrs attrs = pyqemu_board_attrs(a);
+    MemTxAttrs attrs = pyqemu_mem_attrs(a);
 
     assert(bql_locked());
     if (is_write) {
@@ -1071,7 +1050,7 @@ MemoryRegion *pyqemu_board_cpu_as_root(CPUState *cpu,
     }
     as = cpu_get_address_space(cpu,
                                cpu_asidx_from_attrs(cpu,
-                                                    pyqemu_board_attrs(a)));
+                                                    pyqemu_mem_attrs(a)));
     return as ? as->root : NULL;
 }
 

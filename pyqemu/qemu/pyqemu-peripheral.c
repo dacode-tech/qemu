@@ -445,9 +445,11 @@ int pyqemu_peripheral_flags(DeviceState *dev)
 
 bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
                                 unsigned size, bool is_write,
+                                const PyqemuMemAttrs *attrs,
                                 uint64_t *data, MemTxResult *result,
                                 bool without_bql, Error **errp)
 {
+    MemTxAttrs ma = pyqemu_mem_attrs(attrs);
     PyqemuPeripheral *p;
     MemoryRegion *mr;
 
@@ -479,12 +481,10 @@ bool pyqemu_peripheral_dispatch(DeviceState *dev, unsigned n, hwaddr addr,
     }
     if (is_write) {
         *result = memory_region_dispatch_write(mr, addr, *data,
-                                               size_memop(size),
-                                               MEMTXATTRS_UNSPECIFIED);
+                                               size_memop(size), ma);
     } else {
         *result = memory_region_dispatch_read(mr, addr, data,
-                                              size_memop(size),
-                                              MEMTXATTRS_UNSPECIFIED);
+                                              size_memop(size), ma);
     }
     if (without_bql) {
         bql_lock();

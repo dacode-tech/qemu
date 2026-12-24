@@ -33,6 +33,7 @@ import struct
 
 from pyqemu.board import (
     AccessSize,
+    Attrs,
     LinkPort,
     MMIORegion,
     Peripheral,
@@ -142,7 +143,11 @@ class Bridge(Peripheral):
     0x40 EVENTS (link level events received), 0x44 UNSPEC (accesses
     with unspecified attributes: the link-served ones and the
     monitor's), 0x48 VTIME (1 if every event carried a non-zero
-    virtual time), 0x4c IRQ (the IRQ output level set).
+    virtual time), 0x4c IRQ (the IRQ output level set), 0x50 SATTRS
+    (D72: the attributes of the last SCRATCH write, bit 0 secure, bit 1
+    user, bit 2 unspecified, bits 16-31 requester_id).  ports=, if
+    given, replaces LINK_PORTS (e.g. a "regs" port with an attrs=
+    template).
     """
 
     REGIONS = _REGS
@@ -151,9 +156,11 @@ class Bridge(Peripheral):
                   LinkPort('bus', 'mmio', 'out'),
                   LinkPort('regs', 'mmio', 'in', region='regs'))
 
-    def __init__(self, role):
+    def __init__(self, role, ports=None):
         assert role in ('initiator', 'target')
         self.role = role
+        if ports is not None:
+            self.LINK_PORTS = ports
         self.reset(None)
 
     def reset(self, kind):
@@ -169,6 +176,7 @@ class Bridge(Peripheral):
         self.events = 0
         self.unspec = 0
         self.vtime_ok = 1
+        self.sattrs = 0
         if self.handle is not None:
             self.handle.set_irq(0, False)
 
@@ -206,11 +214,17 @@ class Bridge(Peripheral):
             return self.vtime_ok
         if offset == 0x4c:
             return int(self.handle.irq(0))
+        if offset == 0x50:
+            return self.sattrs
         raise PeripheralDecodeError(f'no register at {offset:#x}')
 
     def write(self, region, offset, value, size, attrs):
         if attrs.unspecified:
             self.unspec += 1
+        if 0x20 <= offset < 0x40:
+            self.sattrs = (int(attrs.secure) | int(attrs.user) << 1 |
+                           int(attrs.unspecified) << 2 |
+                           attrs.requester_id << 16)
         if offset == 0x00:
             self.doorbell = value & 1
             self.handle.set_level('irq', 0, self.doorbell)
@@ -310,6 +324,45 @@ def target(m):
     m.memory.write(0, TARGET)
     dev = m.add_peripheral(Bridge('target'), name='br', base=BASE)
     dev.irq_out[0].connect(cpu._gpio_in(0))  # pylint: disable=W0212
+
+
+# D72: the attribute template of B's served "regs" port, and where
+# child A's gated link window is mapped
+PORT_ATTRS = Attrs(secure=True, requester_id=0x42)
+GATE = 'pyqemu-attrs-gate'
+
+
+def target_attrs(m):
+    """Child B of D72: as target, but B's "regs" port serves with the
+    PORT_ATTRS template."""
+    cpu = _cpu(m)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, TARGET)
+    ports = (LinkPort('irq', 'irq', 'inout', 1),
+             LinkPort('bus', 'mmio', 'out'),
+             LinkPort('regs', 'mmio', 'in', region='regs',
+                      attrs=PORT_ATTRS))
+    dev = m.add_peripheral(Bridge('target', ports), name='br', base=BASE)
+    dev.irq_out[0].connect(cpu._gpio_in(0))  # pylint: disable=W0212
+
+
+def initiator_gated(m):
+    """Child A of D72: the INITIATOR guest; its Bridge "br" (the link
+    window) is mapped only in the view "win", behind a pyqemu-attrs-gate
+    "gate" at BASE that lets secure accesses through and blocks
+    non-secure ones (the guest runs in Secure SVC; the monitor's
+    unspecified accesses are non-secure)."""
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.board import Device
+    _cpu(m)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, INITIATOR)
+    win = m.add_view('win', base=None)
+    m.add_peripheral(Bridge('initiator'), name='br', base=0, container=win)
+    gate = Device(GATE, downstream=win, size=0x100,
+                  **{'allow-nonsecure': False})
+    m.attach(gate, name='gate')
+    gate.mmio[0].map(BASE)
 
 
 def writer(m):

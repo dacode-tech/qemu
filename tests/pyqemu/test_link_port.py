@@ -194,6 +194,56 @@ def test_link_port_descriptors():
     assert raises(TypeError, pp._link_ports, obj, ())  # pylint: disable=W0212
 
 
+def test_link_port_attrs():
+    # D72: the Attrs template of a serving mmio port, checked without QEMU
+    tmpl = pp.Attrs(secure=True, requester_id=0xffff, space=3, pid=0xff,
+                    address_type=1, user=True, memory=True, debug=True)
+    for d in ('in', 'inout'):
+        assert pp.LinkPort('r', 'mmio', d, region=0, attrs=tmpl).attrs is tmpl
+    assert pp.LinkPort('r', 'mmio', 'in', region=0).attrs is None
+    assert pp.LinkPort('r', 'mmio', 'in', region=0,
+                       attrs=pp.Attrs()).attrs == pp.Attrs()
+    for args, kwargs, exc in (
+            # not an Attrs
+            (('r', 'mmio', 'in'), {'region': 0, 'attrs': {'secure': True}},
+             TypeError),
+            (('r', 'mmio', 'in'), {'region': 0, 'attrs': 1}, TypeError),
+            # not a serving mmio port
+            (('r', 'mmio', 'out'), {'attrs': pp.Attrs()}, ValueError),
+            (('r', 'irq', 'in', 1), {'attrs': pp.Attrs()}, ValueError),
+            (('r', 'gpio', 'inout', 1), {'attrs': pp.Attrs()}, ValueError),
+            # out of the MemTxAttrs bitfields, or of the wrong type
+            (('r', 'mmio', 'in'), {'region': 0,
+                                   'attrs': pp.Attrs(requester_id=1 << 16)},
+             ValueError),
+            (('r', 'mmio', 'in'), {'region': 0,
+                                   'attrs': pp.Attrs(requester_id=-1)},
+             ValueError),
+            (('r', 'mmio', 'in'), {'region': 0, 'attrs': pp.Attrs(space=4)},
+             ValueError),
+            (('r', 'mmio', 'in'), {'region': 0, 'attrs': pp.Attrs(pid=256)},
+             ValueError),
+            (('r', 'mmio', 'in'), {'region': 0,
+                                   'attrs': pp.Attrs(address_type=2)},
+             ValueError),
+            (('r', 'mmio', 'in'), {'region': 0,
+                                   'attrs': pp.Attrs(secure=1)}, TypeError),
+            (('r', 'mmio', 'in'), {'region': 0,
+                                   'attrs': pp.Attrs(requester_id=True)},
+             TypeError),
+            (('r', 'mmio', 'in'), {'region': 0,
+                                   'attrs': pp.Attrs(pid=1.0)}, TypeError),
+            # unspecified is the absence of a template
+            (('r', 'mmio', 'in'), {'region': 0,
+                                   'attrs': pp.Attrs(unspecified=True)},
+             ValueError)):
+        assert raises(exc, pp.LinkPort, *args, **kwargs), (args, kwargs)
+    # the handle carries the template with the port
+    h = pp.PeripheralHandle('x', 0, (pp.LinkPort('r', 'mmio', 'in', region=0,
+                                                 attrs=tmpl),))
+    assert h.link_ports[0].attrs is tmpl
+
+
 def test_handle_without_link():
     # the handle alone, as Machine.add_peripheral makes it: levels are
     # pure Python, link operations are checked, then dropped and
@@ -317,6 +367,67 @@ def test_register_access_and_interrupt():
         check_exit(a)
         check_exit(b)
         # no port service failure, and the service thread was joined
+        assert 'link port service' not in a.output + b.output
+        no_extension()
+    finally:
+        for p in (a, b):
+            if p is not None:
+                p.kill()
+        coord.close()
+    assert not link_threads(), link_threads()
+
+
+def hmp(p, line):
+    return p.qmp('human-monitor-command', **{'command-line': line})
+
+
+def qom_get(p, path, prop):
+    return p.qmp('qom-get', path=path, property=prop)
+
+
+@machine
+def test_served_attrs_through_gate():
+    # D72 over the real endpoint: the register access of
+    # test_register_access_and_interrupt, with child B's "regs" port
+    # serving with an Attrs template (secure, requester_id 0x42) and
+    # child A's link window (its Bridge) mapped only behind a
+    # pyqemu-attrs-gate that passes secure accesses and blocks
+    # non-secure ones.  A's guest (Secure SVC) reaches its window and
+    # the link through the gate; B's peripheral sees the served write
+    # with the template, not unspecified; A's monitor (unspecified, so
+    # non-secure) is blocked by the gate and never reaches the window.
+    coord = link.Coordinator()
+    coord.connect('a', 'br.irq', 'b', 'br.irq')
+    coord.connect('a', 'br.bus', 'b', 'br.regs')
+    a = b = None
+    try:
+        b = spawn(coord, 'b', 'target_attrs')
+        coord.wait_peer('b', 10)
+        a = spawn(coord, 'a', 'initiator_gated')
+        coord.wait_peer('a', 10)
+        base = lb.BASE
+        wait_for(lambda: xp(a, lb.RESULT) == lb.MAGIC, what="A's result")
+        # B: the served write carried the port's template; only this
+        # monitor read itself is unspecified (the link accesses are not)
+        assert xp(b, base + 0x44) == 1
+        assert xp(b, base + 0x50) == 1 | 0x42 << 16
+        assert xp(b, base + 0x20) == 0x12345678
+        # A: the guest's remote write/read and the bus error went
+        # through the gate (RESULT+4 the value read, +8 RERR)
+        assert xp(a, lb.RESULT + 4) == 0x12345678
+        assert xp(a, lb.RESULT + 8) == 1
+        wait_for(lambda: xp(b, lb.RESULT) == 1, what="B's ISR")
+        forwarded = qom_get(a, '/machine/gate', 'forwarded')
+        assert forwarded > 0
+        assert qom_get(a, '/machine/gate', 'blocked') == 0
+        # the monitor's non-secure read is blocked before the window
+        assert 'Cannot access memory' in hmp(a, f'xp /1wx {base + 0x1c:#x}')
+        assert qom_get(a, '/machine/gate', 'blocked') == 1
+        assert qom_get(a, '/machine/gate', 'forwarded') == forwarded
+        a.close()
+        b.close()
+        check_exit(a)
+        check_exit(b)
         assert 'link port service' not in a.output + b.output
         no_extension()
     finally:
@@ -680,6 +791,267 @@ print(json.dumps(out))
     assert 'injected hand-off failure' in out['_stderr']
     assert out['br_handle'] is None and out['early_handle'] is None
     assert out['alive'] == [], out['alive']
+
+
+@machine
+def test_port_attrs_and_gate_local():
+    # D72 in one local machine (fresh child):
+    # - the served path: the port service's read/write handlers of three
+    #   mmio "in" ports on one region, called from a thread without the
+    #   BQL while the machine runs, reach the peripheral with the port's
+    #   template (secure + requester_id; user + requester_id) or, without
+    #   one, unspecified attributes as before;
+    # - the initiator gate: a Bridge (the link window) mapped only in a
+    #   view, behind pyqemu-attrs-gate devices in the system memory.  A
+    #   blocked access fails (MEMTX_ERROR) or reads as zero (raz-wi)
+    #   without reaching the window: its remote-write command is not
+    #   queued on the "bus" port; an allowed one is forwarded and queues
+    #   it.  The deny inputs, driven by a Python peripheral's IRQ
+    #   output, block a world at run time and release it again; a
+    #   system reset clears them (the driver must re-drive the line);
+    # - the teardown (Device.destroy of a gate, Machine.close); the
+    #   realize refusals are test_gate_refused.
+    out = run_child(r'''
+import json, os, signal, sys, threading
+import link_build as lb
+import pyqemu.link as pl
+from pyqemu.board import *
+from pyqemu.board import _PortService
+pl.load_schema(sys.argv[2])
+target = sys.argv[1]
+out = {}
+S, NS = Attrs(secure=True), Attrs(secure=False)
+TMPL = Attrs(secure=True, requester_id=0x42)
+NS_TMPL = Attrs(user=True, requester_id=7)
+GW, GR, GD = lb.BASE + 0x1000, lb.BASE + 0x2000, lb.BASE + 0x3000
+
+
+def bits(a):
+    return [a.secure, a.user, a.unspecified, a.requester_id]
+
+
+class Recorder(lb.IrqRegs):
+    REGIONS = (MMIORegion('regs', 0x20, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    LINK_PORTS = (LinkPort('plain', 'mmio', 'in', region='regs'),
+                  LinkPort('sec', 'mmio', 'in', region=0, attrs=TMPL),
+                  LinkPort('nsu', 'mmio', 'inout', region=0,
+                           attrs=NS_TMPL))
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def reset(self, kind):
+        # holds its IRQ outputs (the gate's deny lines) across a reset
+        self.resets.append(kind.name)
+
+    def read(self, region, offset, size, attrs):
+        self.seen.append(['r', offset] + bits(attrs))
+        return 0x5a
+
+    def write(self, region, offset, value, size, attrs):
+        self.seen.append(['w', offset, value] + bits(attrs))
+
+
+rec = Recorder()
+win = lb.Bridge('initiator')
+st = {}
+
+
+def outcome(fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+        return 'ok'
+    except Exception as e:
+        return type(e).__name__
+
+
+def build(m):
+    m.add_cpu(lb.CPU_TYPE)
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, lb.TARGET)
+    st['rec'] = m.add_peripheral(rec, name='rec', base=lb.BASE)
+    view = m.add_view('win', base=None)
+    m.add_peripheral(win, name='br', base=0, container=view)
+    # secure only, bus error; non-secure only, RAZ/WI; both, deny lines
+    gw = Device(lb.GATE, downstream=view, size=0x100,
+                **{'allow-nonsecure': False})
+    m.attach(gw, name='gw')
+    gw.mmio[0].map(GW)
+    gr = Device(lb.GATE, downstream=view, size=0x100,
+                **{'allow-secure': False, 'raz-wi': True})
+    m.attach(gr, name='gr')
+    gr.mmio[0].map(GR)
+    gd = Device(lb.GATE, downstream=view, size=0x100)
+    m.attach(gd, name='gd')
+    gd.mmio[0].map(GD)
+    st['rec'].irq_out[0].connect(gd.gpio_in(0))     # deny secure
+    st['rec'].irq_out[1].connect(gd.gpio_in(1))     # deny non-secure
+    st['gates'] = (gw, gr, gd)
+    extra = Device(lb.GATE, downstream=view, size=0x10)
+    m.attach(extra, name='extra')
+    extra.mmio[0].map(lb.BASE + 0x4000)
+    extra.destroy()
+
+
+m = Machine.local(target, build)
+ext = m._ext
+gw, gr, gd = st.pop('gates')
+
+
+def rd(addr, attrs):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return 'err'
+
+
+def wr(addr, value, attrs):
+    try:
+        m.memory.write(addr, value.to_bytes(4, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError:
+        return 'err'
+
+
+# the window's "bus" port queues into a service that is not started
+svc = _PortService(m, 'q')
+win.handle._service = svc
+
+
+def queued():
+    items = [svc._queue.get_nowait() for _ in range(svc._pending)]
+    svc._pending = 0
+    return [[it[0], it[1], it[2], it[4]] for _, it in items]
+
+
+def cmd(addr, attrs):
+    # RADDR 0x20, RDATA 0x77, RCMD 2: a remote write on "bus"
+    return [wr(addr + 0x10, 0x20, attrs), wr(addr + 0x14, 0x77, attrs),
+            wr(addr + 0x18, 2, attrs)]
+
+
+g = {}
+g['ns_blocked'] = [cmd(GW, NS), rd(GW + 0x10, NS), win.raddr, queued(),
+                   gw.props['blocked'], gw.props['forwarded']]
+g['s_forwarded'] = [cmd(GW, S), rd(GW + 0x14, S), win.raddr, queued(),
+                    gw.props['blocked'], gw.props['forwarded']]
+g['unspec_blocked'] = [rd(GW + 0x10, None), gw.props['blocked']]
+win.raddr = 0
+g['raz_wi'] = [cmd(GR, S), rd(GR + 0x14, S), win.raddr, queued(),
+               rd(GR + 0x10, NS), gr.props['blocked']]
+# the deny inputs: rec's IRQ outputs, committed after rec's next callback
+rec.handle.set_irq(0, True)
+m.memory.read(lb.BASE + 0xc, 4)
+g['deny_s'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS), gd.props['blocked']]
+# a system reset clears the gate's deny levels (the tz-ppc precedent),
+# although the driver's committed level stays high; the controller must
+# re-drive the line (a change of the level) to deny again
+m.reset()
+g['after_reset'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS),
+                    gd.props['blocked'],
+                    ext._peripheral_irq_level(st['rec'].handle, 0)]
+rec.handle.set_irq(0, False)
+m.memory.read(lb.BASE + 0xc, 4)
+rec.handle.set_irq(0, True)
+m.memory.read(lb.BASE + 0xc, 4)
+g['redriven'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS), gd.props['blocked']]
+rec.handle.set_irq(0, False)
+rec.handle.set_irq(1, True)
+m.memory.read(lb.BASE + 0xc, 4)
+g['deny_ns'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS), gd.props['blocked']]
+rec.handle.set_irq(1, False)
+m.memory.read(lb.BASE + 0xc, 4)
+g['released'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS), gd.props['blocked']]
+out['gate'] = g
+win.handle._service = None
+svc.release()
+rec.seen.clear()
+
+# the served path, from a thread without the BQL while the machine runs
+served = _PortService(m, 'x')
+ports = {p.name: p for p in served.ports}
+
+
+def work():
+    try:
+        ports['rec.sec'].write(0x4, 4, 0x11)
+        ports['rec.sec'].read(0x8, 4)
+        ports['rec.nsu'].write(0x4, 4, 0x22)
+        ports['rec.plain'].read(0x8, 4)
+    except BaseException as e:
+        out['thread_error'] = repr(e)
+    finally:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+t = threading.Thread(target=work)
+t.start()
+m.run()
+t.join()
+out['served'] = list(rec.seen)
+served.release()
+del gw, gr, gd, ports, served
+m.close()
+print(json.dumps(out))
+''')
+    assert 'thread_error' not in out, out['thread_error']
+    g = out['gate']
+    # blocked: a bus error each, nothing reached the window, nothing
+    # queued on its link port
+    assert g['ns_blocked'] == [['err'] * 3, 'err', 0, [], 4, 0], g
+    # allowed: forwarded to the window, which queued the remote write
+    assert g['s_forwarded'] == [['ok'] * 3, 0x77, 0x20,
+                                [['write', 'bus', 0x20, 0x77]], 4, 4], g
+    # MEMTXATTRS_UNSPECIFIED is non-secure
+    assert g['unspec_blocked'] == ['err', 5], g
+    # raz-wi: writes ignored, reads zero, nothing forwarded or queued
+    assert g['raz_wi'] == [['ok'] * 3, 0, 0, [], 0, 4], g
+    assert g['deny_s'] == ['err', 0, 1], g
+    # reset cleared deny-secure; the driver still holds its line high
+    assert g['after_reset'] == [0, 0, 1, True], g
+    assert g['redriven'] == ['err', 0, 2], g
+    assert g['deny_ns'] == [0, 'err', 3], g
+    assert g['released'] == [0, 0, 3], g
+    # the port's template reaches the callbacks; no template: unspecified
+    # ([secure, user, unspecified, requester_id])
+    assert out['served'] == [
+        ['w', 4, 0x11, True, False, False, 0x42],
+        ['r', 8, True, False, False, 0x42],
+        ['w', 4, 0x22, False, True, False, 7],
+        ['r', 8, False, False, True, 0]], out['served']
+
+
+@machine
+def test_gate_refused():
+    # D72: a pyqemu-attrs-gate without its downstream link, or with size
+    # 0, fails its realize: a construction failure (D26), one fresh child
+    # each
+    for props, why in (("size=0x100", 'downstream link is not set'),
+                       ("downstream=v, size=0", 'size must be non-zero')):
+        out = run_child(r'''
+import json, sys
+import link_build as lb
+from pyqemu.board import *
+out = {}
+
+
+def build(m):
+    m.add_cpu(lb.CPU_TYPE)
+    v = m.add_view('v', base=None)
+    m.attach(Device(lb.GATE, %s))
+
+
+try:
+    Machine.local(sys.argv[1], build)
+    out['error'] = None
+except Exception as e:  # the extension's ConstructionError
+    out['error'] = f'{type(e).__name__}: {e}'
+print(json.dumps(out))
+''' % props)
+        assert out['error'].startswith('ConstructionError') and \
+            why in out['error'], (props, out)
 
 
 # --- Without pytest (the meson suite) --------------------------------------
