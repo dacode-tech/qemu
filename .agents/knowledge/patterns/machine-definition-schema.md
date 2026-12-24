@@ -1331,12 +1331,46 @@ string as `str` before the 4-byte cell (so `"smc"` is a str and
 views/secure-world placement, non-GIC controllers and actual boot
 lowering remain SVD/alias/L3/W5 work.  The production SVD cross-check
 expectation builder is `pyqemu.svd.expectations_from_dts` (3.2,
-qemu:U354); it is used by `tests/pyqemu/test_dts.py`, which now has 37
-tests (36 pass plus the system-dtc case skipped when dtc/cpp are
+qemu:U354); it is used by `tests/pyqemu/test_dts.py`, which now has 38
+tests (37 pass plus the system-dtc case skipped when dtc/cpp are
 absent) and uses a synthetic stdlib DTB writer (meson
 `find_program('dtc', required: false)`; no gated subproject added).
 Calling `svd.cross_check` from the construct/board path with the board
 `svd_only` and controller id remains W4/W5.
+
+**Residuals (qemu:U355, E5 W2(b) follow-up; each names its wave):**
+
+- **GICv2 PPI**: the partial IR encodes PPI as line `1024 + number`
+  with the CPU mask preserved in `DecodedInterrupt.cpu_mask`, both
+  exposed in `DtsImport.interrupts`; lowering those partial lines to
+  QEMU per-CPU GPIO lines is **W5**.
+- **`/aliases` node**: not applied.  `/aliases` is a guest path-name
+  table (`serial0 = "/soc/..."`), not hardware topology, so the
+  importer skips it: it does not assign IR ids (still `/__symbols__`
+  labels or sanitized node names) and the compiled `DtsImport.dtb`
+  keeps it for direct boot.  Using aliases in boot/DTB fixups, if a
+  consumer ever needs them, is **W5**.
+- **`bus_address`**: an address-only child `reg` under
+  `#size-cells = 0` (I2C/SPI/MDIO) is validated then ignored with
+  `DTS-REG-ADDRESS-ONLY`; it is not stored in `DeviceNode.bus_address`.
+  The D43 lowering exists in construct, but the partial IR creates no
+  bus nodes/bus ids; decoding the address and attaching the device to
+  its bus is **W4** (STM32MP1 I2C/SPI bus and device wave).
+- **`secure-status` per-view split**: secure-only nodes stay enabled in
+  the partial IR with `DTS-SECURE-ONLY`; no per-view split is applied.
+  `DeviceNode` has no view field (views are referenced only through
+  memory/MMIO `container=` and links) and the NS/S view ids plus
+  secure-device placement are board/ETZPC/TZC design (D65 generic views
+  landed in W1; STM32MP1 secure placement is **W4**).
+- **`_alias_table` duplication**: closed in `qemu:U355`.  The table
+  normalization lives in `pyqemu.ir._alias_table`; both
+  `pyqemu/dts.py` and `pyqemu/construct.py` call it, so the importer
+  keeps no copy and stays stdlib/IR-only and independent of construct.
+  `tests/pyqemu/test_ir.py` covers the shared helper;
+  `tests/pyqemu/test_dts.py` covers `/aliases` skipped-by-design,
+  address-only `bus_address` absence and secure-only no-view behavior
+  (`python3 tests/pyqemu/test_dts.py`: 38 tests, 1 skipped;
+  `python3 tests/pyqemu/test_ir.py`: 26 tests OK).
 
 ## 4. Override precedence and fallback behaviour
 
@@ -3532,8 +3566,10 @@ skipped), and `git diff --cached --check` clean; checkpatch skipped
 store findings: the runtime `ALIAS-MAPPER-UNUSED` diagnostic text at
 `pyqemu/construct.py:481` still says no DTS importer (the U353
 docstring fixes landed at base `a2c47b1fb1`; tracked as follow-up
-`qemu:U365`), and `_alias_table` is duplicated from
-`construct.py` (not imported to keep the importer independent).  The
+`qemu:U365`), and `_alias_table` was duplicated from `construct.py`
+(not imported to keep the importer independent); the duplication is
+removed in `qemu:U355` by sharing `pyqemu.ir._alias_table`, and the
+importer stays stdlib/IR-only.  The
 production SVD cross-check expectation builder landed in `qemu:U354`:
 `pyqemu.svd.expectations_from_dts` derives `PeripheralExpectation`s
 from the alias-applied `MMIOMapping` (lowest sysbus region, else first

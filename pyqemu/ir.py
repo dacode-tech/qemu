@@ -897,3 +897,31 @@ class AliasEntry(_Frozen):
     irq: tuple[IRQMapper, ...] = ()
     clocks: tuple[ClockMapper, ...] = ()
     hooks: tuple[Hook, ...] = ()
+
+
+def _alias_table(aliases: Any) -> dict[str, AliasEntry]:
+    """
+    ``aliases`` (None, a mapping or an iterable of entries) by key.
+
+    Shared by the DTS importer and alias resolution so the importer
+    keeps no duplicate copy and stays independent of the construct
+    layer.
+    """
+    if aliases is None:
+        return {}
+    items = (list(aliases.items()) if isinstance(aliases, Mapping)
+             else [(getattr(e, 'compatible', None), e) for e in aliases])
+    table: dict[str, AliasEntry] = {}
+    for key, e in items:
+        if not isinstance(e, AliasEntry):
+            raise AliasLookupError(
+                f'alias table: not an AliasEntry: {type(e).__name__}',
+                at=str(key))
+        if key != e.compatible:
+            raise AliasLookupError(
+                f'alias table key {key!r} is not the entry\'s compatible '
+                f'{e.compatible!r}', at=str(key))
+        if key in table:
+            raise AliasLookupError(f'duplicate alias {key!r}', at=key)
+        table[key] = e
+    return table

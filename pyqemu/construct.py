@@ -300,14 +300,15 @@ from typing import Any
 
 from .board import WRITABLE_PROPS
 from .ir import (
-    AliasEntry, AliasLookupError, BootSpec, BusNode, ClockNode, ClockRef,
+    AliasLookupError, BootSpec, BusNode, ClockNode, ClockRef,
     DeviceNode, AddressOverlapError, Diagnostic, DirectBoot,
     DuplicateNameError, FirmwareImage, FrozenMap, FrozenValue,
     InterruptController, IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef,
     MachineIR, MemoryNode, MMIOMapping, NormalizeError, PortDecl,
     Provenance, PythonImpl, RegisterBlock, RegisterConflictError,
     RegisterSchemaError, SchemaError, SharedRAM, SourceRef,
-    UnknownReferenceError, UnsupportedHookError, ViewNode, _link_ref,
+    UnknownReferenceError, UnsupportedHookError, ViewNode, _alias_table,
+    _link_ref,
 )
 from .overrides import (
     HookBinding, MergeReport, _element_ids, apply_overrides,
@@ -403,26 +404,6 @@ def _normalize_links(machine: MachineIR) -> MachineIR:
 
 
 # Alias resolution (section 2.6, OC9)
-
-def _alias_table(aliases: Any) -> dict:
-    """``aliases`` (None, a mapping or an iterable of entries) by key."""
-    if aliases is None:
-        return {}
-    items = (list(aliases.items()) if isinstance(aliases, Mapping)
-             else [(getattr(e, 'compatible', None), e) for e in aliases])
-    table = {}
-    for key, e in items:
-        if not isinstance(e, AliasEntry):
-            raise AliasLookupError(f'alias table: not an AliasEntry: '
-                                   f'{type(e).__name__}', at=str(key))
-        if key != e.compatible:
-            raise AliasLookupError(f'alias table key {key!r} is not the '
-                                   f'entry\'s compatible {e.compatible!r}',
-                                   at=str(key))
-        if key in table:
-            raise AliasLookupError(f'duplicate alias {key!r}', at=key)
-        table[key] = e
-    return table
 
 
 def resolve_aliases(machine: MachineIR, aliases: Any = None, *,

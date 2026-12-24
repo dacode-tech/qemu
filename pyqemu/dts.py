@@ -40,7 +40,8 @@ What `import_dtb` builds (partial MachineIR)
   index belongs to the alias table/SVD (section 2.2).  A child of a
   bus with ``#size-cells = 0`` (I2C/SPI/MDIO ``reg = <addr>``) is
   accepted: its address-only reg is ignored with
-  ``DTS-REG-ADDRESS-ONLY`` (bus placement stays L3 work).
+  ``DTS-REG-ADDRESS-ONLY`` (bus placement and decoding into
+  `DeviceNode.bus_address`, D43, stay W4/L3 bus work).
 - interrupt decoding per interrupt controller: GICv2-family
   controllers only (``arm,gic-400``, ``arm,gic-v2``,
   ``arm,cortex-a{5,7,9,15}-gic``) with ``#interrupt-cells = <3>``.
@@ -49,7 +50,9 @@ What `import_dtb` builds (partial MachineIR)
   SPI decodes to controller line ``number`` (QEMU ``arm_gic`` external
   GPIO line 0 is GIC id 32); PPI decodes to the GICv2-specific
   partial-IR line ``1024 + number`` with the CPU mask preserved in
-  `DecodedInterrupt.cpu_mask`.  ``DecodedInterrupt.number`` is the
+  `DecodedInterrupt.cpu_mask`; lowering those partial lines to QEMU
+  per-CPU GPIO lines is W5 work (the partial IR carries the encoded
+  line and mask).  ``DecodedInterrupt.number`` is the
   binding/SVD interrupt space (STM32MP1 USART1 = 37), while ``irq_id``
   is the architectural GIC id (32 + 37 = 69).  Decoded specifiers are
   exposed in ``DtsImport.interrupts`` and only become `IRQLink`s through
@@ -74,9 +77,9 @@ What `import_dtb` builds (partial MachineIR)
 - `status` and `secure-status`: nodes disabled in both worlds are
   skipped with ``DTS-NODE-DISABLED``; a secure-only node (``status =
   "disabled"``, ``secure-status = "okay"``) is kept enabled with
-  ``DTS-SECURE-ONLY`` because the partial IR has no secure view
-  assignment yet (section 5.5); an NS-only node emits
-  ``DTS-SECURE-DISABLED``.
+  ``DTS-SECURE-ONLY`` because the partial IR has no per-view device
+  assignment yet (section 5.5; the split is W4 board/ETZPC work); an
+  NS-only node emits ``DTS-SECURE-DISABLED``.
 - ``/chosen`` -> `BootSpec(mode="direct")`/`DirectBoot`: ``bootargs``
   becomes ``cmdline``; the DTB is named by `SourceRef` of the base DTS
   catalogue id; the prebuilt DTB itself is `DtsImport.dtb`.  DT does not
@@ -89,7 +92,10 @@ What `import_dtb` builds (partial MachineIR)
   ``psci_conduit``; an unknown method emits ``DTS-PSCI-METHOD`` and
   leaves it unset.
 - Alias table application (exact ``compatible`` match, same ambiguity
-  rules as `pyqemu.construct.resolve_aliases`): impl/qom_type/python,
+  rules as `pyqemu.construct.resolve_aliases`; both normalize through
+  the shared `pyqemu.ir._alias_table` helper so the importer keeps no
+  duplicate and stays independent of the construct layer):
+  impl/qom_type/python,
   literal and ``dts:[u32:|str:|bool:]<prop>`` props, hooks,
   `MMIOMapper`, `IRQMapper` and `ClockMapper`.  A bare ``dts:<prop>``
   decodes a single NUL-terminated printable-ASCII string as a str
@@ -106,7 +112,10 @@ blocks, buses/DMA, views/secure worlds, ``chosen`` paths) stays partial
 and is supplied by SVD, aliases or overrides.  Structural nodes
 (``/aliases``, ``/__symbols__``, ``/__fixups__``,
 ``/__local_fixups__``, simple-bus containers) are traversed/skipped
-by design.  Node ids are derived deterministically from ``/__symbols__``
+by design: ``/aliases`` is a guest path-name table, not topology, so
+it is not applied to IR node ids (the compiled DTB keeps it; W5 boot
+DTB fixups if a consumer ever needs it).  Node ids are derived
+deterministically from ``/__symbols__``
 labels (when present) or the sanitized node name, with a numeric suffix
 only on collision; `DtsImport.node_map` maps DTS path -> IR id.
 """
@@ -118,13 +127,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .catalogue import DtbArtifact
-from .ir import (AliasEntry, AliasLookupError, BootSpec, ClockMapper,
+from .ir import (AliasLookupError, BootSpec, ClockMapper,
                  ClockNode, ClockRef, DeviceNode, Diagnostic, DirectBoot,
                  DtsCompileError, FrozenMap, FrozenValue,
                  ImportMismatchError, InterruptController, IRQLink,
                  IRQMapper, IRQOutput, IRQRef, MemoryNode, MMIOMapper,
                  MMIOMapping,
-                 MachineIR, Provenance, SourceRef)
+                 MachineIR, Provenance, SourceRef, _alias_table)
 
 __all__ = (
     'FDT_MAGIC', 'MAX_FDT_DEPTH', 'FdtNode', 'FdtTree', 'RegRegion',
@@ -708,7 +717,7 @@ class _Importer:
         self.tree = read_fdt(dtb.data)
         self.prov = dtb.provenance()
         self.base_source = self.prov.source_id
-        self.aliases = self._alias_table(aliases)
+        self.aliases = _alias_table(aliases)
         self.name = name or self._default_name()
         self.target = target
         self.boot_kernel = boot_kernel
@@ -731,26 +740,6 @@ class _Importer:
     def _default_name(self) -> str:
         model = self.tree.root.prop_string('model')
         return _sanitize(model) if model else _sanitize(self.base_source)
-
-    def _alias_table(self, aliases: Any) -> dict:
-        if aliases is None:
-            return {}
-        items = (list(aliases.items()) if isinstance(aliases, Mapping)
-                 else [(getattr(e, 'compatible', None), e) for e in aliases])
-        table: dict[str, AliasEntry] = {}
-        for key, e in items:
-            if not isinstance(e, AliasEntry):
-                raise AliasLookupError(
-                    f'alias table: not an AliasEntry: '
-                    f'{type(e).__name__}', at=str(key))
-            if key != e.compatible:
-                raise AliasLookupError(
-                    f'alias table key {key!r} is not the entry\'s '
-                    f'compatible {e.compatible!r}', at=str(key))
-            if key in table:
-                raise AliasLookupError(f'duplicate alias {key!r}', at=key)
-            table[key] = e
-        return table
 
     def prov_at(self, path: str) -> Provenance:
         return Provenance('dts', self.prov.source_id, path,

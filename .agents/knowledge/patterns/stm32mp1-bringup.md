@@ -491,7 +491,12 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   override memory resolution).  `tests/pyqemu/test_dts.py` uses it
   instead of a test-local builder; construct/board wiring with the
   board `svd_only` flag and SVD-side controller id remains W4/W5.
-- Tests: new `pyqemu-dts` (`tests/pyqemu/test_dts.py`, 37 tests: 36 pass
+- Residuals closed (U355): the importer no longer keeps a duplicate
+  `_alias_table`; `pyqemu.ir._alias_table` is shared with
+  `pyqemu.construct.resolve_aliases` from the neutral pure-Python IR
+  module, so `pyqemu/dts.py` stays stdlib/IR-only and independent of
+  the construct layer.
+- Tests: new `pyqemu-dts` (`tests/pyqemu/test_dts.py`, 38 tests: 37 pass
   plus the system-dtc compile case skipped when `dtc`/`cpp` are absent)
   with a stdlib synthetic DTB writer, depth (including exact cap)/
   duplicate/zero-cell/phandle/suffix-shared-nameoff regressions,
@@ -513,20 +518,40 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
 ### 5.2 What remains partial / missing (E5 W2(b) residuals)
 
 - The importer output is deliberately partial: `impl` without a
-  matching alias, `qom_type`, register maps/blocks, buses (I2C/SPI
-  `bus_address`; address-only child `reg` is ignored with
-  `DTS-REG-ADDRESS-ONLY`), DMA references, views/secure-world assignment
-  and secure-only device placement still come from SVD, aliases or L3
-  overrides.  Secure-only nodes are kept enabled with a warning (no
-  secure view mapping yet); `no-map` reserved regions and initrd
-  address properties have no IR representation and warn.
+  matching alias, `qom_type`, register maps/blocks, buses, DMA
+  references and views/secure-world assignment still come from SVD,
+  aliases or L3 overrides.  `no-map` reserved regions and initrd address
+  properties have no IR representation and warn.
+- Bus `bus_address` residual (W4): an address-only child `reg` under a
+  parent with `#size-cells = 0` (I2C/SPI/MDIO) is validated then
+  ignored with `DTS-REG-ADDRESS-ONLY`; it is not stored in
+  `DeviceNode.bus_address`.  The D43 lowering exists in construct, but
+  the partial IR builds no bus nodes/bus ids; decoding the address and
+  attaching the device to its bus is W4 (STM32MP1 I2C/SPI bus and
+  device wave).
+- `secure-status` per-view split residual (W4): secure-only nodes
+  (`status="disabled"`, `secure-status="okay"`) stay enabled in the
+  partial IR with `DTS-SECURE-ONLY`; no per-view split is applied.
+  `DeviceNode` has no view field (views are only referenced through
+  memory/MMIO `container=` and links) and the NS/S view ids plus
+  secure-device placement belong to the board/ETZPC/TZC design (D65
+  generic views landed in W1; STM32MP1 secure placement is W4).
 - Interrupt decoding is limited to GICv2-family 3-cell controllers
   (SPI/PPI; SGI, GICv3/GICv2M, other controllers and
   interrupts-extended raise `DtsCompileError`).  PPI uses the
-  GICv2-specific documented partial-IR line encoding with CPU mask
-  preserved; lowering to QEMU per-CPU GPIO lines is W5.
-  `DecodedInterrupt.number` is the binding/SVD space (SPI index, e.g.
-  STM32MP1 USART1 = 37) while `irq_id` is the architectural GIC id.
+  GICv2-specific documented partial-IR line encoding (`1024 + number`)
+  with the CPU mask preserved in `DecodedInterrupt.cpu_mask` (both in
+  `DtsImport.interrupts`); lowering those partial lines to QEMU per-CPU
+  GPIO lines is residual W5 work.  `DecodedInterrupt.number` is the
+  binding/SVD space (SPI index, e.g. STM32MP1 USART1 = 37) while
+  `irq_id` is the architectural GIC id.
+- `/aliases` node residual (W5): the node is skipped by design and not
+  applied.  It is a guest path-name table (e.g.
+  `serial0 = "/soc/serial@10000"`), not hardware topology; it does not
+  set IR ids (which still come from `/__symbols__` labels or sanitized
+  node names) and the compiled `DtsImport.dtb` retains it for direct
+  boot.  Using aliases in boot/DTB fixups, if a consumer ever needs
+  them, is W5.
 - `chosen` maps to `DirectBoot` only when `boot_kernel` is provided;
   otherwise `machine.boot` stays None and `DTS-BOOT-KERNEL-MISSING`
   warns for L3/overrides (W5).  The kernel/initrd host paths are not in
@@ -543,8 +568,8 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   has no DTS integration yet, so calling `svd.cross_check` with the
   imported expectations, the board `svd_only` flag and the SVD-side
   controller id remains W4/W5 work.
-  `secure-status` per-view split and `/aliases` node use await the
-  views/links work.
+  The `_alias_table` duplication is closed (U355, 5.1): both import and
+  `resolve_aliases` call `pyqemu.ir._alias_table`.
 
 ### 5.3 dtc provisioning
 
@@ -565,8 +590,9 @@ QEMU forces `tools=false` (`meson.build:2073`). Precedent:
 
 ### 5.5 IR gaps this importer exposes
 
-views/`secure-status`, links, CPU-sourced IRQs, PPI per-CPU lines,
-clock index cells, `chosen`/aliases, DMA references.
+views/`secure-status` per-view split (W4), links, CPU-sourced IRQs, PPI
+per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
+(W5), bus/`bus_address` placement (W4), DMA references.
 
 ## 6. STM32MP1 device and peripheral inventory
 

@@ -284,6 +284,20 @@ class TestValues(unittest.TestCase):
         self.assertEqual(alias.mmio, (ir.MMIOMapper(0),))
         self.assertEqual(alias.props['p'].source, 'dts:/x')
 
+    def test_shared_alias_table(self):
+        # U355: DTS import and construct share one table helper.
+        a = ir.AliasEntry('acme,dev', 'unimp')
+        self.assertEqual(ir._alias_table(None), {})
+        self.assertEqual(ir._alias_table({'acme,dev': a}),
+                         {'acme,dev': a})
+        self.assertEqual(ir._alias_table((a,)), {'acme,dev': a})
+        with self.assertRaises(ir.AliasLookupError):
+            ir._alias_table((object(),))  # type: ignore[arg-type]
+        with self.assertRaises(ir.AliasLookupError):
+            ir._alias_table({'other': a})
+        with self.assertRaises(ir.AliasLookupError):
+            ir._alias_table((a, a))
+
     def test_memory_container(self):
         # U269: a node inside a container node, base relative to it
         node = ir.MemoryNode('sram2', 'ram', 0x2000, 0x1000,

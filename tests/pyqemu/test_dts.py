@@ -594,6 +594,8 @@ class TestImport(unittest.TestCase):
         codes = [d.code for d in self.imp.diagnostics]
         self.assertIn('DTS-NODE-DISABLED', codes)
         self.assertIn('DTS-SECURE-ONLY', codes)
+        # No per-view split: secure-only stays in the partial IR (W4).
+        self.assertEqual(self.m.views, ())
         self.assertIn('DTS-RESERVED-NOMAP', codes)
         self.assertIn('DTS-CHOSEN-INITRD', codes)
         disabled = [d for d in self.imp.diagnostics
@@ -915,10 +917,42 @@ class TestImportRegressions(unittest.TestCase):
         pmic = next(d for d in imp.machine.devices if d.id == 'pmic_33')
         self.assertEqual(pmic.compatible, ('st,stpmic1',))
         self.assertIsNone(imp.regs.get('pmic_33'))
+        self.assertIsNone(pmic.bus_address)
+        self.assertEqual(imp.machine.buses, ())
         self.assertEqual(imp.regs['i2c_10000'], (dts.RegRegion(
             0x10000, 0x1000),))
         self.assertIn('DTS-REG-ADDRESS-ONLY',
                       [d.code for d in imp.diagnostics])
+
+    def test_aliases_node_skipped(self):
+        # /aliases is a guest path-name table, not topology: it is not
+        # applied to IR ids (documented residual; W5 boot fixups).
+        root = _mini_root({}, [
+            Node('aliases', {
+                'serial0': string('/soc/serial@10000'),
+            }),
+            Node('soc', {
+                'compatible': strings('simple-bus'),
+                '#address-cells': u32(1), '#size-cells': u32(1),
+                'ranges': b'',
+            }, [
+                Node('serial@10000', {
+                    'compatible': strings('acme,uart'),
+                    'reg': u32(0x10000, 0x400),
+                }),
+            ]),
+        ])
+        data = build_dtb(root)
+        imp = dts.import_dtb(make_artifact(data))
+        self.assertEqual([d.id for d in imp.machine.devices],
+                         ['serial_10000'])
+        self.assertNotIn('/aliases', imp.node_map)
+        self.assertNotIn('serial0', imp.node_map.values())
+        self.assertFalse(any(d.at == '/aliases' for d in imp.diagnostics))
+        # The compiled DTB keeps the node for guest/direct-boot use.
+        self.assertEqual(
+            dts.read_fdt(data).node('/aliases').prop_string('serial0'),
+            '/soc/serial@10000')
 
     def test_unaligned_reserved_and_memreserve_skipped(self):
         root = _mini_root({}, [
