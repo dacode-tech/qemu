@@ -277,6 +277,8 @@ qtests_arm = \
   (config_all_devices.has_key('CONFIG_CAN_FLEXCAN') ? ['flexcan-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32L4X5_SOC') and
    config_all_devices.has_key('CONFIG_DM163')? ['dm163-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_STM32MP1_SDMMC_TEST') ? \
+   ['stm32-sdmmc-test'] : []) + \
   ['arm-cpu-features',
    'boot-serial-test'] + \
   (config_all_devices.has_key('CONFIG_ALLWINNER_A10')? ['allwinner-gpio-test'] : [])

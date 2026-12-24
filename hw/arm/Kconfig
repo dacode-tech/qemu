@@ -774,3 +774,9 @@ config AXIADO_EVK
     default y
     depends on TCG && ARM
     select AXIADO_SOC
+
+config STM32MP1_SDMMC_TEST
+    bool
+    default y if TEST_DEVICES
+    depends on TCG && ARM
+    select STM32_SDMMC

@@ -2459,11 +2459,15 @@ M: Bin Meng <bmeng.cn@gmail.com>
 L: qemu-block@nongnu.org
 S: Odd Fixes
 F: include/hw/sd/sd*
+F: include/hw/sd/stm32-sdmmc.h
 F: hw/sd/core.c
 F: hw/sd/sd*
 F: hw/sd/ssi-sd.c
+F: hw/sd/stm32-sdmmc.c
+F: hw/arm/stm32mp1-sdmmc-test.c
 F: tests/qtest/fuzz-sdcard-test.c
 F: tests/qtest/sdhci-test.c
+F: tests/qtest/stm32-sdmmc-test.c
 F: tests/qtest/xilinx-zynq-sdhci-test.c
 
 USB
