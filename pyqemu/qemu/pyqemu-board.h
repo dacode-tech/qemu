@@ -12,6 +12,7 @@
 #define PYQEMU_BOARD_H
 
 #include "qapi/error.h"
+#include "pyqemu-peripheral.h"
 
 /* "pyqemu-board-machine"; MACHINE_TYPE_NAME() is in hw/core/boards.h */
 #define TYPE_PYQEMU_BOARD MACHINE_TYPE_NAME("pyqemu-board")
@@ -199,5 +200,64 @@ bool pyqemu_board_unmap_region(MachineState *ms, MemoryRegion *mr,
  */
 bool pyqemu_board_remove_region(MachineState *ms, MemoryRegion *mr,
                                 Error **errp);
+
+/*
+ * Add an address-space view named @name to @ms (D65): a root container
+ * of the whole 64-bit space, owned by @ms and mapped nowhere, and the
+ * AddressSpace rendered from it.  With @base_system, the root shows the
+ * system memory through an alias owned by @ms, always at priority -1,
+ * so any region mapped into the view without a priority (0) overlays it
+ * (the virt "secure-memory" pattern, hw/arm/virt.c); without, an access
+ * that hits no region of the view is unassigned.  The root is a
+ * container of machine lifetime (pyqemu_board_add_region() and the MMIO
+ * mapping helpers accept it), an alias target, and the target of a link
+ * property (a CPU's "memory" or "secure-memory"); a base alias is
+ * skipped by the overlap checks.
+ * Only inside the machine's init, with the BQL held.  The root, the
+ * alias and the AddressSpace live as long as the machine: neither
+ * pyqemu_board_unmap_region() nor _remove_region() takes them, and the
+ * AddressSpace's reference on the machine keeps the machine from being
+ * finalized, which QEMU never does.  NULL with @errp set, before
+ * anything is allocated, outside the hook, for an empty name or a view
+ * @name that exists.  The returned root is borrowed.
+ */
+MemoryRegion *pyqemu_board_add_view(MachineState *ms, const char *name,
+                                    bool base_system, Error **errp);
+
+/*
+ * A link property that points at @obj or into it (an embedded child, a
+ * region it owns), which destroying @obj would leave dangling: of @src
+ * if @src is not NULL, else of any object in the QOM tree outside @obj
+ * itself (D65).  Its name, borrowed from the property, with *@holder
+ * the object that has it; NULL, with *@holder NULL, if none does.
+ * Needs the BQL.
+ */
+const char *pyqemu_board_link_holding(Object *src, Object *obj,
+                                      Object **holder);
+
+/*
+ * The AddressSpace of @mr: address_space_memory for the system memory,
+ * the AddressSpace of the view of @ms whose root is @mr, else NULL.
+ * Borrowed; it lives as long as the machine.  Needs the BQL.
+ */
+AddressSpace *pyqemu_board_view_as(MachineState *ms, MemoryRegion *mr);
+
+/*
+ * address_space_read() or _write() of @len bytes at @addr in @as, with
+ * the attributes @a (MEMTXATTRS_UNSPECIFIED if NULL).  The MemTxResult.
+ * Needs the BQL.
+ */
+MemTxResult pyqemu_board_as_rw(AddressSpace *as, uint64_t addr,
+                               const PyqemuMemAttrs *a, void *buf,
+                               uint64_t len, bool is_write);
+
+/*
+ * The root region of the address space that an access of the realized
+ * @cpu with the attributes @a (MEMTXATTRS_UNSPECIFIED if NULL) goes to
+ * (cpu_asidx_from_attrs(), cpu_get_address_space()), borrowed, or NULL
+ * if the CPU has no such address space.  Needs the BQL.
+ */
+MemoryRegion *pyqemu_board_cpu_as_root(CPUState *cpu,
+                                       const PyqemuMemAttrs *a);
 
 #endif /* PYQEMU_BOARD_H */

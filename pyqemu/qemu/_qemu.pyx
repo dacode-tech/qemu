@@ -164,8 +164,16 @@ reference on the device, which _board_alias_holding() reports (U268).
 _board_unmap_region() takes such a region out of its container and
 _board_remove_region() destroys an alias or a container of them,
 releasing the alias's reference (U270).  address_space_write_rom()
-writes ROM as QEMU's loaders do.  All need the BQL and a created
-machine.
+writes ROM as QEMU's loaders do.  D65: _board_add_view() adds an
+address-space view (an unmapped root container owned by the machine and
+its AddressSpace, optionally over the system memory), which the region
+helpers take as a container; _board_as_read()/_board_as_write() access
+the system memory or a view with explicit MemTxAttrs, and
+_object_property_set_link_path() sets a link property to a region or
+device named by its canonical QOM path (a CPU's "memory" or
+"secure-memory"); _board_link_holding() finds a link into an object
+that is about to be destroyed; _cpu_address_space_root() reports where
+a CPU's address spaces were bound.  All need the BQL and a created machine.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -337,6 +345,23 @@ cdef extern from "pyqemu-peripheral.h":
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
     c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
+
+# The address-space views of the pyqemu-board (D65), after
+# PyqemuMemAttrs (pyqemu-board.h includes pyqemu-peripheral.h).
+cdef extern from "pyqemu-board.h":
+    memory.MemoryRegion *pyqemu_board_add_view(MachineState *ms,
+                                               const char *name,
+                                               c_bool base_system,
+                                               Error **errp)
+    const char *pyqemu_board_link_holding(qom.Object *src, qom.Object *obj,
+                                          qom.Object **holder)
+    memory.AddressSpace *pyqemu_board_view_as(MachineState *ms,
+                                              memory.MemoryRegion *mr)
+    uint32_t pyqemu_board_as_rw(memory.AddressSpace *as_, uint64_t addr,
+                                const PyqemuMemAttrs *a, void *buf,
+                                uint64_t len, c_bool is_write)
+    memory.MemoryRegion *pyqemu_board_cpu_as_root(cpu.CPUState *cpu,
+                                                  const PyqemuMemAttrs *a)
 
 # The pyqemu-regblock device type (U257), from the shared core
 # (pyqemu-regblock.c): the generic SVD-backed register block.
@@ -1074,6 +1099,28 @@ def object_property_set_link(ObjectHandle obj not None, str name,
     cdef qom.Error *err = NULL
     if t != NULL:
         _check_canonical_path(t, 'target')
+    if not qom.object_property_set_link(o, name.encode(), t, &err):
+        _raise_error(err)
+
+
+def _object_property_set_link_path(ObjectHandle obj not None, str name,
+                                   str path):
+    """
+    Set the link property name of obj to the object at the canonical QOM
+    path path (D65: a memory region, which a handle cannot name, or a
+    device), with object_property_set_link(): the property's own check
+    (a CPU's links are set before realize only) and its strength apply;
+    a strong link takes a reference on the target object.  KeyError if
+    path does not resolve, QEMUError if QEMU refuses (the wrong type).
+    """
+    cdef qom.Object *o = _use(obj)
+    cdef qom.Object *t
+    cdef qom.Error *err = NULL
+    if not path.startswith('/'):
+        raise ValueError(f'{path!r} is not a canonical QOM path')
+    t = qom.object_resolve_path(path.encode(), NULL)
+    if t == NULL:
+        raise KeyError(f'no object at {path!r}')
     if not qom.object_property_set_link(o, name.encode(), t, &err):
         _raise_error(err)
 
@@ -2304,6 +2351,159 @@ def _board_smp_max_cpus(ObjectHandle machine not None):
     """
     _check_machine('_board_smp_max_cpus()')
     return pyqemu_board_smp_max_cpus(_get_board(machine))
+
+
+def _board_add_view(ObjectHandle machine not None, str name,
+                    bint base_system):
+    """
+    Add an address-space view to the pyqemu-board machine inside the
+    construction hook (pyqemu_board_add_view(), D65): an unmapped root
+    container owned by the machine and its AddressSpace, showing the
+    system memory at priority -1 under its own regions if base_system.
+    The canonical QOM path of the root, which lives as long as the
+    machine.  QEMUError for a view name that exists or a call outside
+    the hook.
+    """
+    _check_machine('_board_add_view()')
+    cdef Error *err = NULL
+    cdef memory.MemoryRegion *mr = pyqemu_board_add_view(
+        _get_board(machine), name.encode(), base_system, &err)
+    if mr == NULL:
+        _raise_error(err)
+    return _region_path(mr)
+
+
+def _board_link_holding(ObjectHandle obj not None, ObjectHandle src=None):
+    """
+    A link property that points at obj or into it (an embedded child, a
+    region it owns), which destroying obj would leave dangling (D65):
+    of src if given (an object that may be outside the QOM tree), else
+    of any object in the QOM tree outside obj.  (holder path or None,
+    property name), or None if no link does.
+    """
+    _check_machine('_board_link_holding()')
+    cdef qom.Object *holder = NULL
+    cdef qom.Object *s = NULL if src is None else _get(src)
+    cdef const char *name = pyqemu_board_link_holding(s, _get(obj), &holder)
+    cdef char *path
+    if name == NULL:
+        return None
+    path = qom.object_get_canonical_path(holder)
+    try:
+        return (None if path == NULL else path.decode(), name.decode())
+    finally:
+        g_free(path)
+
+
+cdef memory.AddressSpace *_board_as(ObjectHandle machine,
+                                    str path) except NULL:
+    cdef memory.AddressSpace *as_ = pyqemu_board_view_as(_get_board(machine),
+                                                         _region(path))
+    if as_ == NULL:
+        raise ValueError(f'the region {path} is not the system memory or '
+                         f'the root of a view')
+    return as_
+
+
+cdef int _board_attrs(object attrs, PyqemuMemAttrs *a) except -1:
+    """
+    Fill a from attrs, an object with the fields of pyqemu.peripheral.
+    Attrs; ValueError for a field out of the MemTxAttrs bitfield's range.
+    """
+    cdef object v
+    for field, high in (('space', 3), ('requester_id', 0xffff),
+                        ('pid', 0xff), ('address_type', 1)):
+        v = getattr(attrs, field)
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise TypeError(f'attrs.{field} must be an int')
+        if not 0 <= v <= high:
+            raise ValueError(f'attrs.{field} {v} is out of range '
+                             f'[0, {high}]')
+    for field in ('secure', 'user', 'memory', 'debug', 'unspecified'):
+        if not isinstance(getattr(attrs, field), bool):
+            raise TypeError(f'attrs.{field} must be a bool')
+    a.secure = attrs.secure
+    a.space = attrs.space
+    a.user = attrs.user
+    a.memory = attrs.memory
+    a.debug = attrs.debug
+    a.requester_id = attrs.requester_id
+    a.pid = attrs.pid
+    a.address_type = attrs.address_type
+    a.unspecified = attrs.unspecified
+    return 0
+
+
+def _board_as_read(ObjectHandle machine not None, str path, uint64_t addr,
+                   Py_ssize_t size, attrs=None):
+    """
+    Read size bytes at addr from the address space of the region at path
+    (the system memory or a view's root, D65) with the attributes attrs
+    (a pyqemu.peripheral.Attrs; unspecified if None): (MemTxResult,
+    bytes).  The bytes are valid only if the result is MEMTX_OK (0).
+    """
+    _check_machine('_board_as_read()')
+    if size < 0:
+        raise ValueError('size must not be negative')
+    cdef memory.AddressSpace *as_ = _board_as(machine, path)
+    cdef PyqemuMemAttrs a
+    cdef PyqemuMemAttrs *ap = NULL
+    cdef uint32_t res = MEMTX_OK
+    if attrs is not None:
+        _board_attrs(attrs, &a)
+        ap = &a
+    cdef char *buf = <char *>PyMem_Malloc(size if size else 1)
+    if buf == NULL:
+        raise MemoryError()
+    try:
+        if size:
+            res = pyqemu_board_as_rw(as_, addr, ap, buf, size, False)
+        return res, buf[:size]
+    finally:
+        PyMem_Free(buf)
+
+
+def _board_as_write(ObjectHandle machine not None, str path, uint64_t addr,
+                    data, attrs=None):
+    """
+    Write the bytes-like data at addr in the address space of the region
+    at path (the system memory or a view's root, D65) with the
+    attributes attrs (unspecified if None); the MemTxResult.
+    """
+    _check_machine('_board_as_write()')
+    if isinstance(data, (int, str)):
+        raise TypeError('data must be bytes-like')
+    cdef memory.AddressSpace *as_ = _board_as(machine, path)
+    cdef PyqemuMemAttrs a
+    cdef PyqemuMemAttrs *ap = NULL
+    if attrs is not None:
+        _board_attrs(attrs, &a)
+        ap = &a
+    cdef bytes b = bytes(data)
+    cdef Py_ssize_t size = len(b)
+    cdef char *p = b
+    if size == 0:
+        return MEMTX_OK
+    return pyqemu_board_as_rw(as_, addr, ap, p, size, True)
+
+
+def _cpu_address_space_root(ObjectHandle obj not None, attrs=None):
+    """
+    The canonical QOM path of the root region of the address space that
+    an access of the realized CPU with the attributes attrs (a
+    pyqemu.peripheral.Attrs; unspecified if None) goes to
+    (cpu_asidx_from_attrs()), or None if the CPU has no such address
+    space (D65: which views a CPU's memory links bound).
+    """
+    cdef cpu.CPUState *cs = _get_realized_cpu(obj,
+                                              '_cpu_address_space_root()')
+    cdef PyqemuMemAttrs a
+    cdef PyqemuMemAttrs *ap = NULL
+    if attrs is not None:
+        _board_attrs(attrs, &a)
+        ap = &a
+    cdef memory.MemoryRegion *mr = pyqemu_board_cpu_as_root(cs, ap)
+    return None if mr == NULL else _region_path_or_none(mr)
 
 
 # --- The virtual-clock hook (U216) -----------------------------------------

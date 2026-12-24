@@ -26,7 +26,11 @@
 # U269: Machine.add_ram takes priority= and container= like add_rom, and
 # MemoryNode.container maps to the helpers' container= (base relative to
 # the container): a RAM node inside the peripheral container at priority
-# 1, overlaid by add_ram at priority 2, with add_ram's refusals.
+# 1, overlaid by add_ram at priority 2, with add_ram's refusals.  D65: a
+# view (Machine.add_view) as the container of every helper, a register
+# block and a device's MMIO map, a view's region as alias target, an
+# alias of a view without base in the system memory, and attrs= on
+# Memory.read/write (tests/pyqemu/test_secure_view.py has the rest).
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -611,6 +615,84 @@ print(json.dumps(out))
 '''
 
 
+# D65: a view (Machine.add_view) is accepted wherever container= is:
+# the region helpers, a register block, a device's MMIO map, and as an
+# alias target; its base (the system memory at -1) is not an overlap,
+# its own regions are; a view without base is empty, and an alias of it
+# shows it in the system memory.  Memory.read/write take attrs=.
+VIEW_CHILD = r'''
+import json, sys
+import regblock_build as rb
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+
+
+def outcome(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except BaseException as e:
+        return [type(e).__name__, str(e)]
+    return 'ok'
+
+
+def rd(r, addr, n=4):
+    try:
+        return r.read(addr, n).hex()
+    except BaseException as e:
+        return type(e).__name__
+
+
+def build(m):
+    m.add_cpu(rb.CPU_TYPE)
+    m.add_ram('sram', 0x2000_0000, 0x1_0000)
+    v = m.add_view('v')
+    e = m.add_view('e', base=None)
+    rom = m.add_rom('vrom', 0x2000_0000, 0x1000, container=v)
+    c = m.add_container('vc', 0x4000_0000, 0x1_0000, container=v)
+    m.add_ram('vram', 0x1000, 0x1000, container=c)
+    blk = m.add_register_block(rb.BE_BLOCK, name='vblk', base=0x5000_0000,
+                               container=v)
+    win = m.add_alias('vwin', 0x3000_0000, rom, container=e)
+    dma = Device('pl080', downstream=e)
+    m.attach(dma, name='vdma')
+    dma.mmio[0].map(0x6000_0000, container=v)
+    m.add_alias('eshow', 0x7000_0000, e, size=0x4000_0000)
+    out['containers'] = [rom.container, c.container, win.container,
+                         dma.mmio[0].container, win.alias_of]
+    m.memory.write(0x2000_0000, b'SYS!')
+    m.memory.write(0x2000_2000, b'BASE')
+    v.write(0x4000_1000, b'VRAM')
+    # the view's ROM, loaded through the system memory: eshow shows e,
+    # whose vwin shows the ROM
+    m.memory.write_rom(0xa000_0000, b'ROM!')
+    out['reads'] = [rd(v, 0x2000_0000), rd(v, 0x2000_2000),
+                    rd(m.memory, 0x2000_0000), rd(v, 0x4000_1000),
+                    rd(m.memory, 0x4000_1000), rd(v, 0x5000_0000),
+                    rd(m.memory, 0x5000_0000), rd(e, 0x3000_0000),
+                    rd(m.memory, 0xa000_0000), rd(e, 0x2000_0000),
+                    rd(v, 0x6000_0000),
+                    outcome(v.write, 0x2000_0000, b'XXXX')[0]]
+    out['overlap'] = [
+        outcome(m.add_ram, 'vdup', 0x2000_0000, 0x1000, container=v)[0],
+        outcome(m.add_rom, 'vrom2', 0x8000_0000, 0x1000, container=v),
+        outcome(m.add_ram, 'vbig', 0, 0x1000, container=v),
+    ]
+    out['attrs'] = [m.memory.read(0x2000_0000, 4,
+                                  attrs=Attrs(secure=True)).hex(),
+                    outcome(m.memory.write, 0x2000_0008, b'ATTR',
+                            attrs=Attrs(user=True)),
+                    rd(m.memory, 0x2000_0008),
+                    outcome(m.memory.read, 0, 4, attrs=1)[0]]
+
+
+m = Machine._local(target, build, {}, [])
+out['ready'] = [rd(m.memory, 0x2000_0000)]
+m.close()
+print(json.dumps(out))
+'''
+
+
 def run_child(timeout=180, script=None):
     env = dict(os.environ)
     env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
@@ -853,6 +935,27 @@ def test_ram_alias():
 
 
 test_ram_alias.machine = True
+
+
+def test_view_container():
+    """D65: a view wherever container= is accepted; attrs= on Memory."""
+    out = run_child(script=VIEW_CHILD)
+    assert out['containers'] == ['/machine/v[0]'] * 2 + \
+        ['/machine/e[0]', '/machine/v[0]', '/machine/vrom[0]'], \
+        out['containers']
+    assert out['reads'] == ['524f4d21', '42415345', '53595321', '5652414d',
+                            'MemoryAccessError', '11223344',
+                            'MemoryAccessError', '524f4d21', '524f4d21',
+                            'MemoryAccessError', '00000000',
+                            'MemoryAccessError'], out['reads']
+    ov = out['overlap']
+    assert ov[0] == 'ValueError' and ov[1:] == ['ok', 'ok'], ov
+    assert out['attrs'] == ['53595321', 'ok', '41545452', 'TypeError'], \
+        out['attrs']
+    assert out['ready'] == ['53595321'], out['ready']
+
+
+test_view_container.machine = True
 
 
 def main():

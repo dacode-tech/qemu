@@ -225,6 +225,23 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+# Address-space views and link-valued properties (D65): two views over
+# the system memory bound to an Arm CPU's "memory" and "secure-memory"
+# links, secure-only RAM reachable through the secure view only (host
+# and guest), transaction attributes, refusals and teardown; one machine
+# per fresh child process.  AArch32 only (an A15 with EL3).
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu'
+    test('pyqemu-secure-view-' + target, python,
+         args: [files('test_secure_view.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach
 # A machine built from a Python machine IR (U24): pyqemu.construct's
 # alias resolution, overrides, validation pass and plan (pure Python),
 # and one machine lowered from the IR in a fresh child process (an ELF

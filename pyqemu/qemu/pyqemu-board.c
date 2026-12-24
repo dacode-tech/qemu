@@ -51,6 +51,28 @@ typedef struct PyqemuBoardAliasRef {
     QTAILQ_ENTRY(PyqemuBoardAliasRef) next;
 } PyqemuBoardAliasRef;
 
+/*
+ * The priority of a view's base: below the regions mapped into the view
+ * without a priority (0), as virt maps the system memory in its secure
+ * container (D65).
+ */
+#define PYQEMU_BOARD_VIEW_BASE_PRIORITY ((-1))
+
+/*
+ * An address-space view (D65): @root, an unmapped container of the
+ * whole 64-bit space owned by the machine (its QOM child), @base, an
+ * alias of the system memory inside @root at a low priority or NULL, and
+ * @as, the AddressSpace rendered from @root.  All three live as long as
+ * the machine: address_space_init() takes a reference on @root's owner,
+ * the machine, which QEMU never finalizes (as for virt's
+ * "secure-memory" container and the CPU address spaces over it).
+ */
+typedef struct PyqemuBoardView {
+    MemoryRegion *root;
+    MemoryRegion *base;
+    AddressSpace *as;
+} PyqemuBoardView;
+
 struct PyqemuBoardState {
     MachineState parent_obj;
 
@@ -68,6 +90,8 @@ struct PyqemuBoardState {
      * pyqemu_board_remove_region() frees one: a set of MemoryRegion *.
      */
     GHashTable *regions;
+    /* the views of pyqemu_board_add_view(), PyqemuBoardView * */
+    GPtrArray *views;
 };
 
 /*
@@ -197,6 +221,30 @@ unsigned pyqemu_board_smp_max_cpus(MachineState *ms)
     return ms->smp.max_cpus;
 }
 
+/*
+ * Whether @mr is the base alias of a view of the machine of this
+ * process: the background that the regions of the view overlay.
+ */
+static bool pyqemu_board_is_view_base(MemoryRegion *mr)
+{
+    PyqemuBoardState *s;
+    guint i;
+
+    if (!current_machine ||
+        !object_dynamic_cast(OBJECT(current_machine), TYPE_PYQEMU_BOARD)) {
+        return false;
+    }
+    s = PYQEMU_BOARD(current_machine);
+    for (i = 0; i < s->views->len; i++) {
+        PyqemuBoardView *v = g_ptr_array_index(s->views, i);
+
+        if (v->base == mr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool pyqemu_board_overlap_in(MemoryRegion *container, uint64_t base,
                              uint64_t size, const char **name)
 {
@@ -209,6 +257,10 @@ bool pyqemu_board_overlap_in(MemoryRegion *container, uint64_t base,
         Int128 ostart = int128_make64(other->addr);
         Int128 oend = int128_add(ostart, other->size);
 
+        /* a view's base is a background at a lower priority (D65) */
+        if (pyqemu_board_is_view_base(other)) {
+            continue;
+        }
         if (other->enabled && int128_lt(start, oend) &&
             int128_lt(ostart, end)) {
             *name = memory_region_name(other);
@@ -525,6 +577,96 @@ const char *pyqemu_board_alias_holding(MachineState *ms, Object *obj)
     return NULL;
 }
 
+/* Whether @o is @obj or below it in the QOM tree. */
+static bool pyqemu_board_is_below(Object *o, Object *obj)
+{
+    for (; o; o = o->parent) {
+        if (o == obj) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The name of a link property of @src whose target is @obj or an object
+ * below it (an embedded child, or a region it owns), borrowed from the
+ * property; NULL if none is.
+ */
+static const char *pyqemu_board_link_into(Object *src, Object *obj)
+{
+    ObjectPropertyIterator iter;
+    ObjectProperty *prop;
+
+    object_property_iter_init(&iter, src);
+    while ((prop = object_property_iter_next(&iter))) {
+        Object *target;
+
+        if (!prop->type || !g_str_has_prefix(prop->type, "link<")) {
+            continue;
+        }
+        /* an unset link is NULL; a getter error is no target either */
+        target = object_property_get_link(src, prop->name, NULL);
+        if (!target) {
+            continue;
+        }
+        /*
+         * A bus's "child[n]" link to a device plugged into it: the
+         * device's unrealize and unparent take it out of the bus.
+         */
+        if (object_dynamic_cast(src, TYPE_BUS) &&
+            object_dynamic_cast(target, TYPE_DEVICE) &&
+            DEVICE(target)->parent_bus == BUS(src)) {
+            continue;
+        }
+        if (pyqemu_board_is_below(target, obj)) {
+            return prop->name;
+        }
+    }
+    return NULL;
+}
+
+typedef struct PyqemuBoardLinkScan {
+    Object *obj;
+    Object *holder;
+    const char *prop;
+} PyqemuBoardLinkScan;
+
+/* object_child_foreach_recursive(): a link of @child into scan->obj */
+static int pyqemu_board_link_scan(Object *child, void *opaque)
+{
+    PyqemuBoardLinkScan *scan = opaque;
+
+    /* the links of the object itself and its children go with it */
+    if (pyqemu_board_is_below(child, scan->obj)) {
+        return 0;
+    }
+    scan->prop = pyqemu_board_link_into(child, scan->obj);
+    if (scan->prop) {
+        scan->holder = child;
+        return 1;
+    }
+    return 0;
+}
+
+const char *pyqemu_board_link_holding(Object *src, Object *obj,
+                                      Object **holder)
+{
+    PyqemuBoardLinkScan scan = { .obj = obj };
+
+    assert(bql_locked());
+    if (src) {
+        scan.prop = pyqemu_board_is_below(src, obj) ? NULL :
+                    pyqemu_board_link_into(src, obj);
+        scan.holder = scan.prop ? src : NULL;
+    } else {
+        object_child_foreach_recursive(object_get_root(),
+                                       pyqemu_board_link_scan, &scan);
+    }
+    *holder = scan.holder;
+    return scan.prop;
+}
+
 /*
  * The checks that pyqemu_board_unmap_region() and _remove_region() share:
  * @ms is a pyqemu-board whose init ran, @mr is a region that
@@ -640,12 +782,145 @@ bool pyqemu_board_remove_region(MachineState *ms, MemoryRegion *mr,
     return true;
 }
 
+MemoryRegion *pyqemu_board_add_view(MachineState *ms, const char *name,
+                                    bool base_system, Error **errp)
+{
+    PyqemuBoardState *s;
+    PyqemuBoardView *v;
+    g_autofree char *base_name = NULL;
+    guint i;
+
+    assert(bql_locked());
+    /* the init sets hook_ran before it calls the hook */
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran ||
+        phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "a view is added inside the pyqemu-board "
+                   "construction hook only");
+        return NULL;
+    }
+    s = PYQEMU_BOARD(ms);
+    if (!name || !*name) {
+        error_setg(errp, "a view needs a name");
+        return NULL;
+    }
+    for (i = 0; i < s->views->len; i++) {
+        PyqemuBoardView *o = g_ptr_array_index(s->views, i);
+
+        if (!strcmp(memory_region_name(o->root), name)) {
+            error_setg(errp, "a view %s exists", name);
+            return NULL;
+        }
+    }
+
+    /*
+     * The machine's QOM children from here on, never removed; the views
+     * are not in s->regions, so pyqemu_board_unmap_region() and
+     * _remove_region() refuse them.
+     */
+    v = g_new0(PyqemuBoardView, 1);
+    v->root = g_new0(MemoryRegion, 1);
+    memory_region_init(v->root, OBJECT(ms), name, UINT64_MAX);
+    if (base_system) {
+        /*
+         * An alias rather than the system memory itself, as virt does
+         * (hw/arm/virt.c): a region has one container, and several views
+         * may show the system memory.  The system memory has no owner and
+         * is never freed, so the alias holds no reference.
+         */
+        base_name = g_strdup_printf("%s-system", name);
+        v->base = g_new0(MemoryRegion, 1);
+        memory_region_init_alias(v->base, OBJECT(ms), base_name,
+                                 get_system_memory(), 0, UINT64_MAX);
+        memory_region_add_subregion_overlap(v->root, 0, v->base,
+                                            PYQEMU_BOARD_VIEW_BASE_PRIORITY);
+    }
+    v->as = g_new0(AddressSpace, 1);
+    address_space_init(v->as, v->root, name);
+    g_ptr_array_add(s->views, v);
+    return v->root;
+}
+
+AddressSpace *pyqemu_board_view_as(MachineState *ms, MemoryRegion *mr)
+{
+    PyqemuBoardState *s;
+    guint i;
+
+    assert(bql_locked());
+    if (mr == get_system_memory()) {
+        return &address_space_memory;
+    }
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD)) {
+        return NULL;
+    }
+    s = PYQEMU_BOARD(ms);
+    for (i = 0; i < s->views->len; i++) {
+        PyqemuBoardView *v = g_ptr_array_index(s->views, i);
+
+        if (v->root == mr) {
+            return v->as;
+        }
+    }
+    return NULL;
+}
+
+/* @a as MemTxAttrs; MEMTXATTRS_UNSPECIFIED if NULL */
+static MemTxAttrs pyqemu_board_attrs(const PyqemuMemAttrs *a)
+{
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+
+    if (a) {
+        attrs = (MemTxAttrs) {
+            .secure = a->secure,
+            .space = a->space,
+            .user = a->user,
+            .memory = a->memory,
+            .debug = a->debug,
+            .requester_id = a->requester_id,
+            .pid = a->pid,
+            .address_type = a->address_type,
+            .unspecified = a->unspecified,
+        };
+    }
+    return attrs;
+}
+
+MemTxResult pyqemu_board_as_rw(AddressSpace *as, uint64_t addr,
+                               const PyqemuMemAttrs *a, void *buf,
+                               uint64_t len, bool is_write)
+{
+    MemTxAttrs attrs = pyqemu_board_attrs(a);
+
+    assert(bql_locked());
+    if (is_write) {
+        return address_space_write(as, addr, attrs, buf, len);
+    }
+    return address_space_read(as, addr, attrs, buf, len);
+}
+
+MemoryRegion *pyqemu_board_cpu_as_root(CPUState *cpu,
+                                       const PyqemuMemAttrs *a)
+{
+    AddressSpace *as;
+
+    assert(bql_locked());
+    /* cpu_address_space_init() sizes cpu_ases for indexes 0..max_as */
+    if (!cpu->cpu_ases) {
+        return NULL;
+    }
+    as = cpu_get_address_space(cpu,
+                               cpu_asidx_from_attrs(cpu,
+                                                    pyqemu_board_attrs(a)));
+    return as ? as->root : NULL;
+}
+
 static void pyqemu_board_instance_init(Object *obj)
 {
     PyqemuBoardState *s = PYQEMU_BOARD(obj);
 
     QTAILQ_INIT(&s->alias_refs);
     s->regions = g_hash_table_new(NULL, NULL);
+    s->views = g_ptr_array_new();
 }
 
 static void pyqemu_board_finalize(Object *obj)
@@ -665,6 +940,12 @@ static void pyqemu_board_finalize(Object *obj)
     }
     /* the regions are the machine's children, finalized already */
     g_hash_table_destroy(s->regions);
+    /*
+     * A view's AddressSpace holds a reference on the machine (the owner
+     * of its root), so a machine with a view is never finalized.
+     */
+    assert(!s->views->len);
+    g_ptr_array_free(s->views, true);
     error_free(s->hook_err);
 }
 

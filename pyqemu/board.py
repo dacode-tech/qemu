@@ -127,6 +127,17 @@ hosts the register block of an ``svd_stub`` device (a `pyqemu.ir`
 `RegisterBlock`) in the generic ``pyqemu-regblock`` sysbus device, from
 a construction-time descriptor (`pyqemu.regblock`); its guest accesses
 run QEMU's Register API in C, without Python.
+
+Address-space views and link properties (D65), inside ``build``:
+`Machine.add_view` adds a `View`, an unmapped root container with an
+AddressSpace of its own, optionally over the system memory at a low
+priority; a view is accepted wherever ``container=`` is, and
+``View.read``/``write`` (and `Memory.read`/``write``) take explicit
+transaction attributes (``attrs=Attrs(...)``).  A link property of a CPU
+or device takes a `Region`, `View` or `Device` before realize, e.g. a
+CPU's ``memory`` and ``secure-memory``.  The primitives are generic: the
+same serve TrustZone secure/non-secure views, x86 SMM or an M-profile
+memory link.
 """
 
 import datetime
@@ -201,7 +212,7 @@ from .sync import SyncPolicy, check_icount, icount_pacing, icount_shift_for
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
-           'RTCPolicy', 'SpawnedMachine', 'SyncPolicy',
+           'RTCPolicy', 'SpawnedMachine', 'SyncPolicy', 'View',
            # Python peripherals (U27, U217, U300), from pyqemu.peripheral
            'MAX_GPIO_INPUTS', 'MAX_IRQ_OUTPUTS', 'MAX_LINK_PORTS',
            'MAX_REGIONS',
@@ -366,12 +377,54 @@ def _validate_local(module: str, opts: Dict[str, Any],
             'icount': icount, 'cpus': cpus, 'tcg_thread': tcg_thread}
 
 
-def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> None:
+def _is_link(ptype: str) -> bool:
+    """Whether a QOM property type is a link (``link<memory-region>``)."""
+    return ptype.startswith('link<')
+
+
+def _link_path(ext: Any, name: str, value: Any) -> str:
+    """
+    The canonical QOM path a link property name is set to for value, a
+    `Region` (a `View`, `Machine.memory`) or a `Device` (D65), checked
+    before QEMU is called: TypeError for another value, ValueError for a
+    closed wrapper, an unparented device, or a region that does not live
+    as long as the machine (a device's region: the device could go while
+    the link still points into it).
+    """
+    if isinstance(value, Region):
+        path = value.path
+        if not ext.memory_region_info(path)['machine_lifetime']:
+            raise ValueError(f'{name}: the region {path} is a device\'s '
+                             f'region, which does not live as long as the '
+                             f'machine; link a machine region or view')
+        return path
+    if isinstance(value, Device):
+        path = value.path
+        if path is None:
+            raise ValueError(f'{name}: the device {value.type} is not in '
+                             f'the QOM tree (attach it first)')
+        return path
+    raise TypeError(f'{name}: a link takes a Region, View or Device (or a '
+                    f'QOM path str), not {type(value).__name__}')
+
+
+def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> bool:
     """
     Set a QOM property by its type; UnknownPropertyError (a KeyError) if
-    there is none.
+    there is none.  A link property also takes a `Region`, `View` or
+    `Device` (D65), set with object_property_set_link() through its
+    canonical path, or a QOM path str.  Whether the property is a link:
+    the caller records a source outside the QOM tree for
+    `Device.destroy`, which finds the links in QEMU itself.
     """
     ptype = ext.object_property_get_type(handle, name)
+    if isinstance(value, (Region, Device)):
+        if not _is_link(ptype):
+            raise TypeError(f'property {name} ({ptype}) is not a link; a '
+                            f'{type(value).__name__} is a link value')
+        path = _link_path(ext, name, value)
+        ext._object_property_set_link_path(handle, name, path)
+        return True
     if isinstance(value, bool):
         ext.object_property_set_bool(handle, name, value)
     elif isinstance(value, int):
@@ -387,14 +440,18 @@ def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> None:
         ext.object_property_set_str(handle, name, value)
     else:
         raise TypeError(f'{name}: value must be bool, int or str')
+    return _is_link(ptype)
 
 
 def _get_prop(ext: Any, handle: Any, name: str) -> Any:
     """
-    A bool, str or integer property's value; TypeError for other types
-    (links, enumerations, array "list" properties: not read in v0).
+    A bool, str or integer property's value, or a link's target as its
+    canonical QOM path (None if unset; D65); TypeError for other types
+    (enumerations, array "list" properties: not read in v0).
     """
     ptype = ext.object_property_get_type(handle, name)
+    if _is_link(ptype):
+        return ext.object_property_get_str(handle, name) or None
     if ptype == 'bool':
         return ext.object_property_get_bool(handle, name)
     if ptype in _STR_TYPES:
@@ -675,42 +732,81 @@ class Region(_Wrapper):
                 f'addr={info["addr"]:#x}>')
 
 
+def _check_attrs(attrs: Any) -> None:
+    if attrs is not None and not isinstance(attrs, Attrs):
+        raise TypeError(f'attrs must be a pyqemu.peripheral.Attrs or None, '
+                        f'not {type(attrs).__name__}')
+
+
+def _as_read(region: Region, addr: int, size: int, attrs: Any,
+             view: bool) -> bytes:
+    """
+    Memory.read and View.read: size bytes at addr in the address space
+    of region (the system memory, or a view's root when view), with
+    attrs (unspecified if None).
+    """
+    m = region._machine
+    ext = m._ext
+    path = region.path
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise TypeError('size must be an int')
+    if size < 0:
+        raise ValueError('size must not be negative')
+    _check_range(addr, max(size, 1))
+    _check_attrs(attrs)
+    if view or attrs is not None:
+        result, data = ext._board_as_read(m.handle, path, addr, size, attrs)
+    else:
+        result, data = ext.address_space_read(addr, size)
+    if result:
+        raise ext.MemoryAccessError(f'memory read of {size} bytes at '
+                                    f'{addr:#x} failed: MemTxResult '
+                                    f'{result:#x}', addr, size, result)
+    return data
+
+
+def _as_write(region: Region, addr: int, data: Any, attrs: Any,
+              view: bool) -> None:
+    """Memory.write and View.write, as `_as_read`."""
+    m = region._machine
+    ext = m._ext
+    path = region.path
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError('data must be bytes-like')
+    data = bytes(data)
+    _check_range(addr, max(len(data), 1))
+    _check_attrs(attrs)
+    if view or attrs is not None:
+        result = ext._board_as_write(m.handle, path, addr, data, attrs)
+    else:
+        result = ext.address_space_write(addr, data)
+    if result:
+        raise ext.MemoryAccessError(f'memory write of {len(data)} bytes '
+                                    f'at {addr:#x} failed: MemTxResult '
+                                    f'{result:#x}', addr, len(data),
+                                    result)
+
+
 class Memory(Region):
     """
     The system memory (get_system_memory()) and its address space
-    (address_space_memory), with unspecified transaction attributes.
+    (address_space_memory), with unspecified transaction attributes
+    unless attrs= gives them (D65).
     """
 
-    def read(self, addr: int, size: int) -> bytes:
-        """Read size bytes at addr; MemoryAccessError if it fails."""
-        ext = self._machine._ext
-        self.path  # pylint: disable=pointless-statement
-        if isinstance(size, bool) or not isinstance(size, int):
-            raise TypeError('size must be an int')
-        if size < 0:
-            raise ValueError('size must not be negative')
-        _check_range(addr, max(size, 1))
-        result, data = ext.address_space_read(addr, size)
-        if result:
-            raise ext.MemoryAccessError(f'memory read of {size} bytes at '
-                                        f'{addr:#x} failed: MemTxResult '
-                                        f'{result:#x}', addr, size, result)
-        return data
+    def read(self, addr: int, size: int,
+             attrs: Optional[Attrs] = None) -> bytes:
+        """
+        Read size bytes at addr, with the transaction attributes attrs
+        (a `pyqemu.peripheral.Attrs`; unspecified if None), which only
+        the devices that are accessed see; MemoryAccessError if it fails.
+        """
+        return _as_read(self, addr, size, attrs, False)
 
-    def write(self, addr: int, data: bytes) -> None:
-        """Write data at addr; MemoryAccessError if it fails."""
-        ext = self._machine._ext
-        self.path  # pylint: disable=pointless-statement
-        if not isinstance(data, (bytes, bytearray, memoryview)):
-            raise TypeError('data must be bytes-like')
-        data = bytes(data)
-        _check_range(addr, max(len(data), 1))
-        result = ext.address_space_write(addr, data)
-        if result:
-            raise ext.MemoryAccessError(f'memory write of {len(data)} bytes '
-                                        f'at {addr:#x} failed: MemTxResult '
-                                        f'{result:#x}', addr, len(data),
-                                        result)
+    def write(self, addr: int, data: bytes,
+              attrs: Optional[Attrs] = None) -> None:
+        """Write data at addr, attrs as for `read`; MemoryAccessError."""
+        _as_write(self, addr, data, attrs, False)
 
     def write_rom(self, addr: int, data: bytes) -> None:
         """
@@ -734,6 +830,50 @@ class Memory(Region):
                                         f'{addr:#x} failed: MemTxResult '
                                         f'{result:#x}', addr, len(data),
                                         result)
+
+
+class View(Region):
+    """
+    An address-space view of the machine (D65), made by `Machine.add_view`
+    inside the construction hook: a root container of the whole 64-bit
+    space, owned by the machine and mapped nowhere, with an AddressSpace
+    of its own.  A view is a container wherever ``container=`` is taken
+    (`Machine.add_ram`, `add_rom`, `add_container`, `add_alias`,
+    `MMIO.map`, `add_peripheral`, `add_register_block`), a target of
+    `Machine.add_alias`, and the value of a link property
+    (``m.add_cpu(..., memory=view)``).  `read`/`write` access its
+    address space with explicit transaction attributes.  The view, its
+    base and its address space live as long as the machine: `unmap` and
+    `remove` raise ValueError.
+    """
+
+    def read(self, addr: int, size: int,
+             attrs: Optional[Attrs] = None) -> bytes:
+        """
+        Read size bytes at addr in the view's address space, with the
+        transaction attributes attrs (a `pyqemu.peripheral.Attrs`;
+        unspecified if None); MemoryAccessError if it fails (an address
+        that no region of the view, nor its base, maps).
+        """
+        return _as_read(self, addr, size, attrs, True)
+
+    def write(self, addr: int, data: bytes,
+              attrs: Optional[Attrs] = None) -> None:
+        """Write data at addr, attrs as for `read`; MemoryAccessError."""
+        _as_write(self, addr, data, attrs, True)
+
+    def unmap(self) -> None:
+        raise ValueError(f'the view {self.path} is never mapped; it lives '
+                         f'as long as the machine')
+
+    def remove(self) -> None:
+        raise ValueError(f'the view {self.path} lives as long as the '
+                         f'machine; it is not removed')
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<View closed>'
+        return f'<View {self.name} {self.path}>'
 
 
 def _check_range(base: Any, size: Any) -> None:
@@ -767,10 +907,12 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
     """
     UnknownPropertyError for a property handle does not have, TypeError
     for a value of the wrong Python type, ValueError for an integer out
-    of the property type's range, before QEMU is called.  Properties of
-    other types (enumerations, links, ...) take a string; QEMU checks
-    its value.  Array ("list") properties are not supported in v0: a
-    str is passed and QEMU refuses it.
+    of the property type's range, before QEMU is called.  A link takes
+    a `Region`, `View` or `Device` (D65, `_link_path`) or a QOM path
+    string, and a wrapper value on a property that is not a link is a
+    TypeError; properties of other types (enumerations, ...) take a
+    string; QEMU checks its value.  Array ("list") properties are not
+    supported in v0: a str is passed and QEMU refuses it.
     """
     ptype = ext.object_property_get_type(handle, name)
     if ptype == 'bool':
@@ -785,6 +927,12 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
         if not low <= value <= high:
             raise ValueError(f'property {name} ({ptype}): {value} is out of '
                              f'range [{low}, {high}]')
+    elif isinstance(value, (Region, Device)):
+        # D65: checked here, set by _set_prop()
+        if not _is_link(ptype):
+            raise TypeError(f'property {name} ({ptype}) is not a link; a '
+                            f'{type(value).__name__} is a link value')
+        _link_path(ext, name, value)
     elif not isinstance(value, str):
         raise TypeError(f'property {name} ({ptype}): value must be a str')
 
@@ -811,7 +959,8 @@ class _DeviceProps:
         if dev.realized:
             raise ValueError(f'{dev.type}: property {name} is set before '
                              f'the device is realized only')
-        _set_prop(dev._machine._ext, handle, name, value)
+        if _set_prop(dev._machine._ext, handle, name, value):
+            dev._machine._note_link_source(dev)
 
     def __contains__(self, name: str) -> bool:
         dev = self._device
@@ -1158,14 +1307,18 @@ class Device(_Wrapper):
             raise TypeError(f'{typename!r} is a CPU type; use '
                             f'Machine.add_cpu()')
         handle = ext.qdev_new(typename)
+        linked = False
         try:
             for name, value in props.items():
                 _check_prop_value(ext, handle, name, value)
-                _set_prop(ext, handle, name, value)
+                linked |= _set_prop(ext, handle, name, value)
         except BaseException:
+            # the last reference: the finalize releases any link set
             ext.object_unref(handle)
             raise
         self._init(machine, handle)
+        if linked:
+            machine._note_link_source(self)
 
     @classmethod
     def _wrap(cls, machine: 'Machine', handle: Any) -> 'Device':
@@ -1246,9 +1399,12 @@ class Device(_Wrapper):
     def props(self) -> _DeviceProps:
         """
         The QOM properties: read anytime, written before realize only.
-        UnknownPropertyError (a KeyError) for an unknown name, TypeError
-        for a value of the wrong type, ValueError for an integer out of
-        the property's range or a write once realized.
+        A link property (D65) reads as its target's canonical QOM path,
+        or None if it is unset, and takes a `Region`, `View`, `Device`
+        or QOM path str.  UnknownPropertyError (a KeyError) for an
+        unknown name, TypeError for a value of the wrong type (a wrapper
+        on a property that is not a link), ValueError for an integer out
+        of the property's range or a write once realized.
         """
         return _DeviceProps(self)
 
@@ -1342,7 +1498,11 @@ class Device(_Wrapper):
         or of an embedded child (``/machine/mp/gic``) is the target of
         a `Machine.add_alias` alias for (U268: remove the alias first),
         or whose input line another device's output, or a handle other
-        than this wrapper's lines, still references.  The mapped-alias
+        than this wrapper's lines, still references, or which a link
+        property of another object points at or into (D65: an embedded
+        child or a region of it included; any link in the QOM tree,
+        however it was set, and the links of the not yet attached devices
+        that this module set).  The mapped-alias
         check (``mr->mapped_via_alias``) also counts aliases that QEMU
         code outside this module made, which the high-level API cannot
         remove: such a device is refused conservatively.  The
@@ -1404,6 +1564,19 @@ class Device(_Wrapper):
             raise RuntimeError(f'{self.type}: the alias {alias} shows a '
                                f'region of the device or of a child of '
                                f'it; remove the alias first')
+        link = ext._board_link_holding(handle)
+        for src in m._live_link_sources():
+            if link is not None:
+                break
+            # a source outside the QOM tree (not attached, or a failed
+            # attach) is not in the scan of the tree
+            if src is not self and src.path is None:
+                link = ext._board_link_holding(handle, src.handle)
+        if link is not None:
+            raise RuntimeError(f'{self.type}: the link property {link[1]} '
+                               f'of {link[0] or "an unparented object"} '
+                               f'points at the device or into it; clear '
+                               f'or remove it first')
         # the checks passed: from here on, the device goes
         for _, ref in self._lines:
             line = ref()
@@ -1558,6 +1731,10 @@ class Machine:
         # U217: (name, Device, peripheral, handle, ((LinkPort, region),
         # ...)) of each add_peripheral() with link ports, for _ChildLink
         self._linked: List[Any] = []
+        # D65: the Device wrappers whose link properties were set through
+        # this module, for the ones outside the QOM tree, which
+        # Device.destroy() checks besides the tree (pruned on use)
+        self._link_sources: List['weakref.ref[Device]'] = []
 
     @property
     def _ext(self) -> Any:
@@ -1692,6 +1869,18 @@ class Machine:
             raise RuntimeError(f'{what} needs a ready machine; the machine '
                                f'is {self._phase}')
 
+    def _note_link_source(self, dev: 'Device') -> None:
+        """Record dev, whose link properties were set (D65)."""
+        if not any(r() is dev for r in self._link_sources):
+            self._link_sources.append(weakref.ref(dev))
+
+    def _live_link_sources(self) -> List['Device']:
+        """The recorded link sources still open; prunes the others."""
+        live = [r() for r in self._link_sources]
+        live = [d for d in live if d is not None and not d.closed]
+        self._link_sources = [weakref.ref(d) for d in live]
+        return live
+
     def _register(self, wrapper: _Wrapper) -> None:
         self._wrappers = [w for w in self._wrappers if w() is not None]
         self._wrappers.append(weakref.ref(wrapper))
@@ -1719,6 +1908,14 @@ class Machine:
         does not find an unrealized device, but not freed: realize has
         put it on QEMU's global CPU list, which holds no reference, so
         its reference is leaked for the life of the process.
+
+        A link property takes a `Region`, `View` or `Device` (D65), set
+        before realize with object_property_set_link(), so a strong link
+        (a CPU's ``memory``, an Arm CPU's ``secure-memory``) holds its
+        target: ``m.add_cpu(t, memory=ns, **{'secure-memory': s})``.  A
+        region must live as long as the machine (ValueError for a
+        device's region).  A CPU whose realize fails has its links
+        cleared before it is leaked.
         """
         self._check_thread('add_cpu()')
         self._check_hook('add_cpu()')
@@ -1734,9 +1931,11 @@ class Machine:
                                f'configured for at most {max_cpus} CPUs '
                                f'(-smp maxcpus)')
         handle = ext.object_new(typename)
+        links: List[str] = []
         try:
             for name, value in props.items():
-                _set_prop(ext, handle, name, value)
+                if _set_prop(ext, handle, name, value):
+                    links.append(name)
             self._construction._add_child(f'cpu[{self._ncpus}]', handle)
             try:
                 ext.qdev_realize(handle)
@@ -1744,6 +1943,17 @@ class Machine:
                 # D26: poison first, so that nothing below can skip it
                 self._construction._poison(exc)
                 ext.object_unparent(handle)
+                # D65: the leaked CPU, outside the QOM tree, must not
+                # keep a link into an object that goes later.  Not
+                # tested: a failed CPU realize poisons the construction
+                # (D26), so Machine.local raises and closes the machine
+                # before any later Device.destroy could be refused or
+                # allowed by this link; only the clearing itself runs.
+                for name in links:
+                    try:
+                        ext.object_property_set_link(handle, name, None)
+                    except Exception:  # pylint: disable=broad-except
+                        pass
                 ext._object_leak(handle)
                 raise
             ext.qemu_register_resettable(handle)
@@ -1825,8 +2035,9 @@ class Machine:
         with priority, the region may overlap.  ValueError for a bad
         name, a wrapping range, a range that does not fit in container
         or a container that is an alias or does not live as long as the
-        machine: container is the system memory, `Machine.ram` or a
-        region of this machine (`add_ram`, `add_rom`, `add_container`);
+        machine: container is the system memory, `Machine.ram`, a
+        region of this machine (`add_ram`, `add_rom`, `add_container`)
+        or a `View` (`add_view`, D65);
         a device's region is refused, since its device's finalize would
         drop the new region from it silently (U268).  The region lives
         as long as the machine (U256), or until `Region.remove` once it
@@ -1883,6 +2094,31 @@ class Machine:
                              f'(size {tsize:#x})')
         return self._add_region('alias', name, base, size, priority,
                                 container, target.path, offset)
+
+    def add_view(self, name: str, base: Optional[str] = 'system') -> View:
+        """
+        Add an address-space view named name (D65): a root container of
+        the whole 64-bit space owned by the machine, mapped nowhere, and
+        its own AddressSpace.  base='system' shows the system memory in
+        it at priority -1, under the regions mapped into the view, as
+        virt's secure container does; base=None leaves it empty, so an
+        address no region of the view maps is unassigned.  The view is
+        accepted wherever ``container=`` is (offsets relative to it; its
+        base does not count as an overlap), as an alias target, and as
+        the value of a link property, e.g. a CPU's ``memory`` or an Arm
+        CPU's ``secure-memory``.  Nothing here is architecture-specific.
+        ValueError for a bad name or base; QEMUError for a view name the
+        machine has already.  The view lives as long as the machine.
+        """
+        self._check_thread('add_view()')
+        self._check_hook('add_view()')
+        if not isinstance(name, str) or not _NAME.match(name):
+            raise ValueError(f'invalid view name {name!r}')
+        if base not in ('system', None):
+            raise ValueError(f'view {name}: base must be "system" or None, '
+                             f'not {base!r}')
+        path = self._ext._board_add_view(self.handle, name, base is not None)
+        return View(self, path)
 
     def _add_region(self, kind: str, name: str, base: int, size: int,
                     priority: Any, container: Any,
@@ -2540,6 +2776,7 @@ class Machine:
                 wrapper.close()
         self._wrappers = []
         self._linked = []
+        self._link_sources = []
         handle, self._handle = self._handle, None
         if handle is not None and not handle.released:
             self._ext.object_unref(handle)
