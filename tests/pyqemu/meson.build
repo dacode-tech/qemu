@@ -614,3 +614,26 @@ test('pyqemu-overrides', python,
      args: [files('test_overrides.py')],
      suite: 'pyqemu',
      timeout: 60)
+
+# The STM32MP1 TrustZone gates (U371, U361): the TZC-400 (hw/misc/
+# tzc400.c) filtering a DDR by world and NSAID with its faults (DECERR,
+# tzcint, FAIL_* registers, overrun, overlap) and a guest whose TLB sees
+# a reconfiguration; the ETZPC (hw/misc/stm32mp1_etzpc.c) driving
+# pyqemu-attrs-gate deny lines, re-driven after a system reset.  One
+# machine in a fresh child process.  AArch32 only (an A15 with EL3).
+# Registered only where the target's Kconfig selects both devices
+# (not with --without-default-devices unless a board selects them).
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu' and \
+     config_target_mak[target].has_key('CONFIG_TZC400') and \
+     config_target_mak[target].has_key('CONFIG_STM32MP1_ETZPC')
+    test('pyqemu-tz-gates-' + target, python,
+         args: [files('test_tz_gates.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach

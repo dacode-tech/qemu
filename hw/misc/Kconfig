@@ -185,6 +185,16 @@ config TZ_MSC
 config TZ_PPC
     bool
 
+config TZC400
+    bool
+    default y
+    depends on ARM
+
+config STM32MP1_ETZPC
+    bool
+    default y
+    depends on ARM
+
 config IOTKIT_SECCTL
     bool
 

@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The STM32MP1 TrustZone gates (U371, D65/G6) and the reset re-drive of
+# their deny lines (U361), on the C devices of hw/misc:
+#
+# - tzc400 (Arm TZC-400) in front of a DDR RAM that is mapped nowhere
+#   else, its two filter ports in the system memory: the register
+#   interface (ID and build configuration, secure-only access, region
+#   0 fixed bounds), the gate keeper (closed at reset: a DECERR without
+#   touching the DDR), the TF-A programming sequence (region 0 secure,
+#   then non-secure and secure DDR regions), allowed and denied accesses
+#   by security world and NSAID (attrs.requester_id), a denied access
+#   that never reaches the DDR, the FAIL_* registers, overrun, overlap,
+#   per-filter region enables, INT_CLEAR, ACTION (OKAY/DECERR response,
+#   tzcint on a GPIO input of a Python peripheral), and a reset;
+# - the guest: a Secure SVC program loads the DDR through the filter
+#   (the IOMMU fast path into the TLB), revokes the secure access of
+#   region 0 in the TZC and loads it again; the second load must see
+#   the new configuration (the TLB was invalidated);
+# - stm32mp1-etzpc: the RM0436 reset values and ID registers, the
+#   write-secure rule (non-secure and unspecified writes are bus
+#   errors), DECPROT and its lock, the three deny lists of one
+#   peripheral on GPIO inputs of a Python peripheral, and a
+#   pyqemu-attrs-gate (the fork's generic firewall) driven by the
+#   ETZPC for I2C4 (DECPROT0[11:10], secure at reset);
+# - U361: a system reset with the gate's line high before and after it.
+#   The gate clears its deny inputs in its reset hold phase, the ETZPC
+#   re-drives them in its exit phase, so non-secure accesses stay
+#   blocked; a reset also restores the DECPROT reset value and releases
+#   the locks, and re-drives a line that the reset changes.
+# - the unrealize of a mapped TZC and ETZPC (Device.destroy during the
+#   construction), under the sanitizers of an ASan/UBSan build.
+#
+# Why a pyqemu test and not a qtest: the behaviour under test depends on
+# the transaction attributes (secure, NSAID in requester_id, user,
+# debug), which qtest's memory commands cannot carry (they are always
+# MEMTXATTRS_UNSPECIFIED), on an EL3 guest whose TLB caches the filter's
+# translation, and on sysbus devices with a link to a downstream region
+# made at construction, which "-M none -device" cannot build.  pyqemu
+# builds that machine and issues accesses with explicit attributes.  For
+# upstream submission of the hw/misc devices, a qtest (once a board maps
+# them; secure-only and attribute cases need a guest or a qtest
+# attribute extension) or a unit test is a follow-up.
+#
+# Machine.local() initializes QEMU in its process, once, so the machine
+# scenario runs in a fresh child process that builds one machine,
+# reports JSON and exits; this process never imports the extension.
+# Run, with the build tree's pyvenv (on an ASan/UBSan build, with the
+# environment of tests/pyqemu/meson.build):
+#
+#   <build>/pyvenv/bin/python3 tests/pyqemu/test_tz_gates.py \
+#       --pkgdir <build>/pyqemu [--module qemu._qemu_arm]
+#
+# Without --pkgdir (or PYQEMU_PKGDIR) the machine scenario is skipped
+# (exit 77).
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import traceback
+
+PKGDIR = os.environ.get('PYQEMU_PKGDIR')
+MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRCROOT = os.path.dirname(os.path.dirname(TESTS))
+
+SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
+                     'runtime error:')
+
+
+def _target():
+    return MODULE.split('_qemu_', 1)[-1]
+
+
+def _skip_reason():
+    if not PKGDIR:
+        return 'PYQEMU_PKGDIR (the <build>/pyqemu directory) is not set'
+    if _target() != 'arm':
+        return 'the scenario uses an AArch32 Arm CPU with EL3'
+    return None
+
+
+CHILD = r'''
+import json, struct, sys
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+
+CPU = 'cortex-a15-arm-cpu'
+PSCI_CONDUIT_SMC = 1
+TZC = 0x5c00_6000
+ETZPC = 0x5c00_7000
+DDR = 0xc000_0000          # TZC filter 0 port (the DDR base address)
+DDR_F1 = 0xd000_0000       # TZC filter 1 port, the same DDR
+DDR_SIZE = 0x4000
+GATE = 0x4000_0000         # the I2C4 firewall, a pyqemu-attrs-gate
+RESULT = 0x100             # in the RAM at 0
+I2C4 = 5                   # DECPROT0[11:10], secure at reset
+TIM2 = 16                  # DECPROT1[1:0], non-secure at reset
+
+S = Attrs(secure=True)
+NS = Attrs(secure=False)
+
+
+def movw(rd, imm):
+    return 0xe3000000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def movt(rd, imm):
+    return 0xe3400000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+# Secure SVC after reset (has_el3, MMU off): load the DDR through
+# filter 0, revoke region 0's secure access (TZC REGION_ATTRIBUTES0 =
+# 0, ACTION 0: a denied read is RAZ with OKAY), load it again, store
+# both loads at RESULT, PSCI SYSTEM_OFF.
+PROGRAM = struct.pack('<17I',
+    movw(1, TZC & 0xffff), movt(1, TZC >> 16),
+    movw(2, DDR & 0xffff), movt(2, DDR >> 16),
+    0xe5923000,                         # ldr r3, [r2]
+    movw(4, 0),
+    0xe5814110,                         # str r4, [r1, #0x110]
+    0xe5925000,                         # ldr r5, [r2]
+    movw(6, RESULT), movt(6, 0),
+    0xe5863000,                         # str r3, [r6]
+    0xe5865004,                         # str r5, [r6, #4]
+    movw(0, 0x0008), movt(0, 0x8400),   # r0 = PSCI SYSTEM_OFF
+    0xe1600070,                         # smc #0
+    0xeafffffe,                         # b .
+    0)
+
+
+class Probe(Peripheral):
+    """The protected peripheral behind the gate: reads 0x5a00 | offset."""
+
+    REGIONS = (MMIORegion('regs', 0x100, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+
+    def __init__(self):
+        self.writes = []
+
+    def realize(self):
+        pass
+
+    def reset(self, kind):
+        pass
+
+    def unrealize(self):
+        pass
+
+    def read(self, region, offset, size, attrs):
+        return 0x5a00 | offset
+
+    def write(self, region, offset, value, size, attrs):
+        self.writes.append([offset, value, bool(attrs.secure)])
+
+
+class Lines(Peripheral):
+    """GPIO inputs only: 0 tzcint, 1..3 the ETZPC lists of TIM2."""
+
+    REGIONS = (MMIORegion('regs', 0x4, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    GPIO_INPUTS = 4
+
+    def realize(self):
+        pass
+
+    def reset(self, kind):
+        pass
+
+    def unrealize(self):
+        pass
+
+    def read(self, region, offset, size, attrs):
+        return 0
+
+    def write(self, region, offset, value, size, attrs):
+        pass
+
+    def levels(self):
+        return [int(self.handle.input_level(n)) for n in range(4)]
+
+
+keep = {}
+
+
+def build(m):
+    m.add_cpu(CPU, has_el3=True, **{'psci-conduit': PSCI_CONDUIT_SMC})
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, PROGRAM)
+    # the DDR, reachable only through the TZC (and the view for checks)
+    ddrbus = m.add_view('ddrbus', base=None)
+    ddr = m.add_ram('ddr', 0, DDR_SIZE, container=ddrbus)
+    tzc = Device('tzc400', downstream=ddr, **{'base-address': DDR})
+    m.attach(tzc, name='tzc')
+    tzc.mmio[0].map(TZC)
+    tzc.mmio[1].map(DDR)
+    tzc.mmio[2].map(DDR_F1)
+    lines = Lines()
+    ldev = m.add_peripheral(lines, name='lines', base=0x4800_0000)
+    tzc.irq_out[0].connect(ldev.gpio_in(0))
+    # the ETZPC, its I2C4 lines driving the gate in front of the probe
+    etzpc = Device('stm32mp1-etzpc')
+    m.attach(etzpc, name='etzpc')
+    etzpc.mmio[0].map(ETZPC)
+    perbus = m.add_view('perbus', base=None)
+    probe = Probe()
+    m.add_peripheral(probe, name='i2c4', base=0, container=perbus)
+    gate = Device('pyqemu-attrs-gate', downstream=perbus, size=0x100)
+    m.attach(gate, name='i2c4_gate')
+    gate.mmio[0].map(GATE)
+    etzpc._connect_gpio_out(I2C4, 'deny-secure', gate.gpio_in(0))
+    etzpc._connect_gpio_out(I2C4, 'deny-nonsecure-write', gate.gpio_in(1))
+    for n, name in enumerate(('deny-secure', 'deny-nonsecure-read',
+                              'deny-nonsecure-write'), 1):
+        etzpc._connect_gpio_out(TIM2, name, ldev.gpio_in(n))
+    # unrealize/finalize of mapped instances (the AddressSpaces of a
+    # TZC, the GPIO lists of an ETZPC)
+    extra = Device('tzc400', downstream=ddr, **{'base-address': DDR})
+    m.attach(extra, name='tzc_extra')
+    extra.mmio[0].map(0x5d00_0000)
+    extra.mmio[1].map(0xe000_0000)
+    extra.destroy()
+    extra = Device('stm32mp1-etzpc')
+    m.attach(extra, name='etzpc_extra')
+    extra.mmio[0].map(0x5d00_1000)
+    extra.destroy()
+    keep.update(ddrbus=ddrbus, tzc=tzc, lines=lines, etzpc=etzpc,
+                gate=gate, probe=probe)
+
+
+m = Machine.local(target, build)
+ext = m._ext
+ddrbus, lines, gate, probe = (keep['ddrbus'], keep['lines'], keep['gate'],
+                              keep['probe'])
+
+
+def rd(addr, attrs=S):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def wr(addr, value, attrs=S):
+    try:
+        m.memory.write(addr, value.to_bytes(4, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def ddr(off):
+    return int.from_bytes(ddrbus.read(off, 4), 'little')
+
+
+def treg(off, value=None, attrs=S):
+    if value is None:
+        return rd(TZC + off, attrs)
+    return wr(TZC + off, value, attrs)
+
+
+def ereg(off, value=None, attrs=S):
+    if value is None:
+        return rd(ETZPC + off, attrs)
+    return wr(ETZPC + off, value, attrs)
+
+
+def fail(f):
+    return [treg(0x20 + 0x10 * f), treg(0x24 + 0x10 * f),
+            treg(0x28 + 0x10 * f), treg(0x2c + 0x10 * f)]
+
+
+def region(r, base, top, attr, ids):
+    o = 0x100 + 0x20 * r
+    return [treg(o, base), treg(o + 8, top), treg(o + 0x10, attr),
+            treg(o + 0x14, ids)]
+
+
+t = {}
+# --- TZC-400: identity, reset values, secure-only registers ---
+t['ids'] = [treg(0x000), treg(0xfe0), treg(0xfe4), treg(0xfe8),
+            treg(0xfd0), treg(0xff0), treg(0xffc)]
+t['reset'] = [treg(0x004), treg(0x008), treg(0x010), treg(0x100),
+              treg(0x108), treg(0x110), treg(0x114), treg(0x128),
+              lines.levels()[0]]
+t['ns_regs'] = [treg(0x000, attrs=NS), treg(0x004, 3, attrs=NS),
+                treg(0x004), treg(0x000, attrs=None)]
+t['r0_fixed'] = [treg(0x100, 0x1000), treg(0x108, 0x2fff), treg(0x100),
+                 treg(0x108), treg(0x110, 0xc0000000), treg(0x110)]
+ddrbus.write(0, (0x11223344).to_bytes(4, 'little'))
+# gate keeper closed: DECERR, the DDR untouched, nothing recorded
+t['closed'] = [rd(DDR), wr(DDR, 0xdead), ddr(0), treg(0x010)]
+# TF-A early setup: region 0 secure RW, ACTION ERR, open both filters
+t['open'] = [treg(0x004, 1), treg(0x008, 3), treg(0x008)]
+t['secure'] = [rd(DDR), wr(DDR + 4, 0xcafe), ddr(4), rd(DDR_F1 + 4)]
+NSU = Attrs(secure=False, user=True, requester_id=0xfaa3)
+t['ns_denied'] = [rd(DDR + 8, NS), wr(DDR + 4, 0xbad, NSU), ddr(4),
+                  treg(0x010), fail(0), lines.levels()[0]]
+t['clear'] = [treg(0x014, 1), treg(0x010)]
+t['ns_write'] = [wr(DDR + 0x10, 0xbad, NSU), ddr(0x10), treg(0x010),
+                 fail(0)]
+treg(0x014, 1)
+# TF-A final setup: region 0 no access; region 1 non-secure for all
+# NSAIDs on both filters; region 2 secure; ACTION INT (OKAY + tzcint)
+t['final'] = [treg(0x110, 0), treg(0x114, 0),
+              region(1, DDR, DDR + 0x1fff, 0x3, 0xffffffff),
+              region(2, DDR + 0x2000, DDR + 0x3fff, 0xc0000003, 0),
+              treg(0x004, 2), treg(0x120), treg(0x128), treg(0x130)]
+ddrbus.write(0x2000, (0x5ec0).to_bytes(4, 'little'))
+t['ns_region'] = [wr(DDR + 0x20, 0x1234, NS), rd(DDR + 0x20, NS),
+                  ddr(0x20), rd(DDR_F1 + 0x20, NS), treg(0x010)]
+t['ns_to_secure'] = [rd(DDR + 0x2000, NS), wr(DDR + 0x2000, 1, NS),
+                     ddr(0x2000), treg(0x010), lines.levels()[0],
+                     fail(0)[0]]
+t['s_to_ns'] = [rd(DDR_F1 + 0x20), treg(0x010), fail(1)]
+t['clear_irq'] = [treg(0x014, 3), treg(0x010), lines.levels()[0],
+                  rd(DDR + 0x2000)]
+# NSAID: region 1 read for NSAID 3 only, write for none; region 1 off
+# filter 1 (region 0 there: no access)
+treg(0x134, 1 << 3)
+treg(0x130, 0x1)
+N3, N2 = Attrs(requester_id=3), Attrs(requester_id=2)
+t['nsaid'] = [rd(DDR + 0x20, N3), rd(DDR + 0x20, N2), treg(0x010),
+              treg(0x014, 1), wr(DDR + 0x20, 7, N3), ddr(0x20),
+              treg(0x010), treg(0x014, 1), rd(DDR_F1 + 0x20, N3),
+              treg(0x010), treg(0x014, 3)]
+# overlap: region 3 over region 1 on filter 0 only; ACTION ERR+INT
+treg(0x130, 0x3)
+treg(0x134, 0xffffffff)
+t['overlap'] = [region(3, DDR + 0x1000, DDR + 0x1fff, 0x1, 0xffffffff),
+                treg(0x004, 3), rd(DDR + 0x1000, NS), treg(0x010),
+                lines.levels()[0], rd(DDR_F1 + 0x1000, NS), treg(0x010),
+                rd(DDR + 0x0ffc, NS)]
+# an access straddling two granules, the second one secure-only (region
+# 2): the IOMMU splits it at the granule, the second half fails
+treg(0x014, 3)
+treg(0x170, 0)                    # region 3 off
+t['straddle'] = [rd(DDR + 0x1ffe, NS), treg(0x010), fail(0)[0]]
+treg(0x014, 3)
+
+# a debugger access is refused without a trace (no FAIL_*, no tzcint)
+DBG = Attrs(secure=False, debug=True)
+t['debug'] = [rd(DDR + 0x2000, DBG), treg(0x010), lines.levels()[0]]
+treg(0x014, 3)
+
+# --- ETZPC ---
+t['etzpc_reset'] = [ereg(0x000), ereg(0x004)] + \
+    [ereg(0x010 + 4 * x) for x in range(6)] + \
+    [ereg(0x030 + 4 * x) for x in range(3)] + \
+    [ereg(0x3f0), ereg(0x3f4), ereg(0x3f8), ereg(0x3fc)]
+# narrow reads (TF-A/OP-TEE read VERR by byte), word-only writes
+def rdn(addr, n, attrs=S):
+    try:
+        return int.from_bytes(m.memory.read(addr, n, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def wrn(addr, value, n, attrs=S):
+    try:
+        m.memory.write(addr, value.to_bytes(n, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+t['etzpc_narrow'] = [rdn(ETZPC + 0x3f4, 1), rdn(ETZPC + 0x3f4, 1, NS),
+                     rdn(ETZPC + 0x3f1, 1), rdn(ETZPC + 0x016, 2),
+                     rdn(ETZPC + 0x3fe, 2), wrn(ETZPC + 0x010, 0xff, 1),
+                     wrn(ETZPC + 0x010, 0xffff, 2), ereg(0x010)]
+t['etzpc_ns'] = [ereg(0x010, attrs=NS), ereg(0x010, 0xffffffff, attrs=NS),
+                 ereg(0x010, 0xffffffff, attrs=None), ereg(0x010)]
+# I2C4 secure at reset: the gate blocks non-secure accesses
+t['i2c4_reset'] = [rd(GATE + 4), rd(GATE + 4, NS), wr(GATE, 1, NS),
+                   gate.props['blocked']]
+ereg(0x010, 3 << 10)
+t['i2c4_ns_rw'] = [rd(GATE + 4, NS), wr(GATE, 2, NS), ereg(0x010)]
+ereg(0x010, 1 << 10)
+t['i2c4_ns_r_s_w'] = [rd(GATE + 4, NS), wr(GATE, 3, NS), wr(GATE, 4)]
+ereg(0x010, 2 << 10)
+t['i2c4_mcu'] = [rd(GATE + 4), rd(GATE + 4, NS)]
+ereg(0x010, 0)
+t['i2c4_s_rw'] = [rd(GATE + 4), rd(GATE + 4, NS)]
+# TIM2's three lists for each DECPROT value
+t['tim2'] = [lines.levels()[1:]]
+for v in (0, 1, 2, 3):
+    ereg(0x014, 0xfffffffc | v)
+    t['tim2'].append(lines.levels()[1:])
+# lock I2C4 (and TZMA0): later writes are ignored silently
+t['lock'] = [ereg(0x030, 1 << I2C4), ereg(0x010, 0xffffffff), ereg(0x010),
+             ereg(0x000, 0x80000010), ereg(0x000, 0x5), ereg(0x000),
+             ereg(0x030, 0), ereg(0x030), rd(GATE + 4, NS)]
+t['writes'] = list(probe.writes)
+
+# --- U361: a reset with the deny line high before and after ---
+# (I2C4 secure: the gate's deny-nonsecure input is high; TIM2 MCU
+# isolated: its lines are high and the reset brings them low)
+ereg(0x014, 0xfffffffe)
+t['pre_reset'] = [rd(GATE + 4, NS), lines.levels()[1:],
+                  gate.props['blocked']]
+m.reset()
+t['post_reset'] = [rd(GATE + 4, NS), rd(GATE + 4), wr(GATE, 9, NS),
+                   gate.props['blocked'], ereg(0x010), ereg(0x030),
+                   ereg(0x000), lines.levels()]
+t['tzc_post_reset'] = [treg(0x004), treg(0x008), treg(0x010),
+                       treg(0x110), treg(0x130), rd(DDR), ddr(0)]
+
+# --- the guest: the TLB sees a TZC reconfiguration ---
+ddrbus.write(0, (0x600dc0de).to_bytes(4, 'little'))
+treg(0x110, 0xc0000000)
+treg(0x008, 3)
+t['status'] = m.run()
+t['guest'] = [int.from_bytes(m.memory.read(RESULT, 4), 'little'),
+              int.from_bytes(m.memory.read(RESULT + 4, 4), 'little'),
+              treg(0x010), treg(0x110), treg(0x20), treg(0x28) >> 20]
+out['t'] = t
+m.close()
+print(json.dumps(out))
+'''
+
+
+def run_child(timeout=180, script=None):
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', script or CHILD, _target()],
+                          env=env, cwd=PKGDIR, check=False,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=timeout)
+    assert proc.returncode == 0, (
+        f'child exited with {proc.returncode}:\n{proc.stderr}')
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
+        f'a sanitizer reported an error:\n{proc.stderr}')
+    return json.loads(proc.stdout.splitlines()[-1])
+
+
+ERR = ['err', 1]        # MEMTX_ERROR: a firewall's bus error (SLVERR)
+DECERR = ['err', 2]     # MEMTX_DECODE_ERROR: the TZC's DECERR
+DDR = 0xc000_0000
+
+
+def check(t):
+    # BUILD_CONFIG (2 filters, 32-bit, 9 regions), PID0-2, PID4, CIDs
+    assert t['ids'] == [0x01001f08, 0x60, 0xb4, 0x2b, 0x04, 0x0d, 0xb1], t
+    # ACTION, GATE_KEEPER, INT_STATUS 0; region 0 0..4G, no access on
+    # both filters; region 1 TOP_LOW 0xfff; tzcint low
+    assert t['reset'] == [0, 0, 0, 0, 0xffffffff, 3, 0, 0xfff, 0], t
+    # non-secure (and unspecified) register accesses: bus errors
+    assert t['ns_regs'] == [ERR, ERR, 0, ERR], t
+    # region 0 bounds are fixed, its filter enables read as all
+    assert t['r0_fixed'] == ['ok', 'ok', 0, 0xffffffff, 'ok',
+                             0xc0000003], t
+    assert t['closed'] == [DECERR, DECERR, 0x11223344, 0], t
+    assert t['open'] == ['ok', 'ok', 0x00030003], t
+    # secure access on both filters, reaching the DDR
+    assert t['secure'] == [0x11223344, 'ok', 0xcafe, 0xcafe], t
+    # non-secure: DECERR (ACTION ERR), the write never reaches the DDR;
+    # status + overrun of filter 0; FAIL_* of the first failure (a
+    # privileged non-secure read at DDR + 8, FAIL_ID 0); tzcint low
+    assert t['ns_denied'] == [DECERR, DECERR, 0xcafe, 0x101,
+                              [DDR + 8, 0, 0x00200000 | 0x00100000, 0],
+                              0], t
+    assert t['clear'] == ['ok', 0], t
+    # an unprivileged non-secure write: DIRECTION, NON_SECURE, FAIL_ID
+    assert t['ns_write'] == [DECERR, 0, 1,
+                             [DDR + 0x10, 0, 0x01200000, 0x2a3]], t
+    # FAIL_ID keeps ID[10:0] of requester_id 0xfaa3
+    assert t['final'] == ['ok', 'ok', ['ok'] * 4, ['ok'] * 4, 'ok',
+                          DDR, DDR + 0x1fff, 0x3], t
+    assert t['ns_region'] == ['ok', 0x1234, 0x1234, 0x1234, 0], t
+    # ACTION INT: OKAY, reads zero, writes dropped, tzcint high
+    assert t['ns_to_secure'] == [0, 'ok', 0x5ec0, 0x101, 1,
+                                 DDR + 0x2000], t
+    # region 1 has no secure access: filter 1 fails, FAIL_CONTROL secure
+    assert t['s_to_ns'] == [0, 0x103, [DDR + 0x20, 0, 0x00100000, 0]], t
+    assert t['clear_irq'] == ['ok', 0, 0, 0x5ec0], t
+    assert t['nsaid'] == [0x1234, 0, 1, 'ok', 'ok', 0x1234, 1, 'ok', 0,
+                          2, 'ok'], t
+    # overlap of regions 1 and 3 on filter 0: DECERR + overlap + tzcint;
+    # filter 1 does not see region 3; outside region 3 no overlap
+    assert t['overlap'] == [['ok'] * 4, 'ok', DECERR, 0x10001, 1, 0,
+                            0x10001, 0], t
+    # the second granule of the access is region 2 (secure only)
+    assert t['straddle'] == [DECERR, 1, DDR + 0x2000], t
+    # region 2 secure-only, ACTION ERR+INT: DECERR, nothing recorded
+    assert t['debug'] == [DECERR, 0, 0], t
+    assert t['etzpc_reset'] == [0x3ff, 0x3ff, 0] + [0xffffffff] * 5 + \
+        [0, 0, 0, 0x00006002, 0x20, 0x00100061, 0xa3c5dd01], t
+    # byte VERR (secure and non-secure), byte HWCFGR[15:8], halfwords;
+    # narrow writes refused by the access check, DECPROT0 unchanged
+    assert t['etzpc_narrow'] == [0x20, 0x20, 0x60, 0xffff, 0xa3c5, DECERR,
+                                 DECERR, 0], t
+    assert t['etzpc_ns'] == [0, ERR, ERR, 0], t
+    assert t['i2c4_reset'] == [0x5a04, ERR, ERR, 2], t
+    assert t['i2c4_ns_rw'] == [0x5a04, 'ok', 3 << 10], t
+    # write-secure, gate on the write list: non-secure reads refused too
+    assert t['i2c4_ns_r_s_w'] == [ERR, ERR, 'ok'], t
+    assert t['i2c4_mcu'] == [ERR, ERR], t
+    assert t['i2c4_s_rw'] == [0x5a04, ERR], t
+    # [deny-secure, deny-nonsecure-read, deny-nonsecure-write]
+    assert t['tim2'] == [[0, 0, 0], [0, 1, 1], [0, 0, 1], [1, 1, 1],
+                         [0, 0, 0]], t
+    assert t['lock'] == ['ok', 'ok', 0xfffff3ff, 'ok', 'ok', 0x80000010,
+                         'ok', 1 << 5, ERR], t
+    assert t['writes'] == [[0, 2, False], [0, 4, True]], t
+    assert t['pre_reset'] == [ERR, [1, 1, 1], 9], t
+    # U361: still blocked after the reset (re-driven), secure allowed;
+    # DECPROT0, the lock and TZMA0 back to their reset values; TIM2's
+    # lines re-driven low; tzcint low
+    assert t['post_reset'] == [ERR, 0x5a04, ERR, 11, 0, 0, 0x3ff,
+                               [0, 0, 0, 0]], t
+    # the TZC back to reset: gate keeper closed, the DDR kept
+    assert t['tzc_post_reset'] == [0, 0, 0, 3, 0, DECERR, 0x11223344], t
+    assert t['status'] == 0, t
+    # first load through the fast path, second one after the TZC change
+    # sees a refused secure read (RAZ, OKAY), recorded as such
+    assert t['guest'] == [0x600dc0de, 0, 1, 3, DDR, 1], t
+
+
+def test_tz_gates():
+    """U371/U361: TZC-400 and ETZPC gates, faults, and reset re-drive."""
+    check(run_child()['t'])
+
+
+test_tz_gates.machine = True
+
+
+def main():
+    global PKGDIR, MODULE  # pylint: disable=global-statement
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pkgdir', default=PKGDIR)
+    parser.add_argument('--module', default=MODULE)
+    args = parser.parse_args()
+    PKGDIR, MODULE = args.pkgdir, args.module
+    reason = _skip_reason()
+    failed = ran = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith('test_') or not callable(fn):
+            continue
+        if getattr(fn, 'machine', False) and reason:
+            print(f'SKIP {name}: {reason}')
+            continue
+        try:
+            fn()
+            ran += 1
+            print(f'PASS {name}')
+        except Exception:  # pylint: disable=broad-except
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+    if failed:
+        return 1
+    return 0 if ran else 77
+
+
+if __name__ == '__main__':
+    sys.exit(main())
