@@ -81,7 +81,10 @@ static inline MemTxAttrs pyqemu_mem_attrs(const PyqemuMemAttrs *a)
  *   leaves its own state rolled back.
  * - reset is called from the resettable hold phase of a realized device
  *   with a PYQEMU_RESET_* kind (an unknown ResetType is COLD); it has
- *   no error channel.
+ *   no error channel.  @keep_timer (U392) is true at the machine-ready
+ *   reset only, where the shim kept the timer (see
+ *   pyqemu_peripheral_timer_mod) and the callee keeps its pending timer
+ *   request too; false: the shim cancelled the timer before the call.
  * - unrealize is called once, from the device's unrealize or the
  *   close-time pyqemu_peripheral_close_all(), only if realize
  *   succeeded; no error channel.
@@ -128,7 +131,7 @@ typedef struct PyqemuPeripheralOps {
                          uint64_t data, unsigned size,
                          const PyqemuMemAttrs *attrs);
     bool (*realize)(void *opaque, Error **errp);
-    void (*reset)(void *opaque, unsigned kind);
+    void (*reset)(void *opaque, unsigned kind, bool keep_timer);
     void (*unrealize)(void *opaque);
     void (*release)(void *opaque);
     void (*gpio_in)(void *opaque, unsigned n, bool level);
@@ -399,9 +402,19 @@ bool pyqemu_peripheral_sync_stats(DeviceState *dev, PyqemuSyncStats *out);
  * peripheral that never arms it behaves as before.  When it expires,
  * ops->timer runs (see PyqemuPeripheralOps).  It is cancelled before
  * ops->reset at every reset of the device (the reset callback re-arms
- * it if the model needs to), and at the retirement (unrealize, unbind,
- * close_all) and finalize; virtual time does not advance while the VM
- * is stopped, so it does not expire then either.
+ * it if the model needs to) but one, and at the retirement (unrealize,
+ * unbind, close_all) and finalize; virtual time does not advance while
+ * the VM is stopped, so it does not expire then either.
+ *
+ * The exception (U392): the device's first reset once the machine is
+ * ready (phase PHASE_MACHINE_READY), which is the machine-ready system
+ * reset of qdev_machine_creation_done() since a peripheral is realized
+ * during machine construction only, keeps the timer and passes
+ * keep_timer to ops->reset: a timer armed before it (or a request made
+ * in realize or during construction, which the wrapper commits after
+ * that reset) survives it and expires at its deadline, unless the reset
+ * callback cancels or moves it.  A reset during construction (before
+ * that one) and every later reset cancel it as above.
  *
  * pyqemu_peripheral_timer_mod: arm (or move) the timer of @dev to the
  * absolute QEMU_CLOCK_VIRTUAL time @expire_ns (>= 0; a time already

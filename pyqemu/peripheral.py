@@ -167,9 +167,17 @@ it re-arms committed when it returns); it never runs nested, nor while
 the VM is stopped (virtual time stands still), nor before the realize
 or after the retirement.  Every reset of the device cancels the timer
 before ``reset()`` runs: a model that keeps running over a reset (a
-backup-domain RTC) arms it again there.  A peripheral that never arms
-it is unchanged.  The timer is in the extension's device and goes with
-it: nothing to release.
+backup-domain RTC) arms it again there.  The one exception (U392) is
+the machine-ready reset, the machine's first reset once ``build``
+returned: a timer armed or requested before it (in ``realize()``, in
+``build`` after ``add_peripheral``, or by a callback during ``build``)
+survives it and expires at its deadline; ``reset()`` sees it in
+``handle.timer_deadline_ns`` and may still cancel it
+(``timer_cancel()``) or move it (``timer_mod_ns()``), and the request
+is committed when ``reset()`` returns.  A ``Device.reset`` inside
+``build`` (before that reset) and every later reset cancel it as above.
+A peripheral that never arms it is unchanged.  The timer is in the
+extension's device and goes with it: nothing to release.
 
 The handle (``self.handle``, a `PeripheralHandle`) is bound by
 ``Machine.add_peripheral`` and cleared when the device releases its
@@ -655,7 +663,8 @@ class PeripheralHandle:
         """
         U386: the absolute QEMU_CLOCK_VIRTUAL deadline of the timer, in
         ns, as last requested (committed or not); None when it is not
-        armed (cancelled, expired, or a reset cancelled it).
+        armed (cancelled, expired, or a reset other than the
+        machine-ready one cancelled it, U392).
         """
         return self._timer[1]
 

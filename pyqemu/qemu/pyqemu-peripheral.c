@@ -70,8 +70,9 @@
  * armed only by the wrapper's commit (pyqemu_peripheral_timer_mod()),
  * never by Python itself; pp_timer_cb() calls ops->timer with the BQL
  * held, only while realize_ok, never nested.  Every reset cancels it
- * before ops->reset, and the retirement and finalize cancel it, so no
- * expiry reaches a retired or finalized device.
+ * before ops->reset except the machine-ready one (U392: a timer armed
+ * or requested before it survives it), and the retirement and finalize
+ * cancel it, so no expiry reaches a retired or finalized device.
  * The vmsd is unmigratable, so savevm and migration fail instead of
  * silently skipping the Python state (U227); the type is not
  * hotpluggable (U232b).
@@ -183,6 +184,11 @@ struct PyqemuPeripheral {
     bool timer_busy;
     uint64_t timer_fired;
     uint64_t timer_dropped;
+    /*
+     * U392: the first reset once the machine is ready (the machine-ready
+     * reset) ran; until then a reset keeps the timer.  BQL.
+     */
+    bool timer_ready_reset;
 };
 
 static bool pp_size_ok(unsigned min, unsigned max)
@@ -1011,6 +1017,7 @@ static void pp_reset_hold(Object *obj, ResetType type)
 {
     PyqemuPeripheralClass *ppc = PYQEMU_PERIPHERAL_GET_CLASS(obj);
     PyqemuPeripheral *p = PYQEMU_PERIPHERAL(obj);
+    bool keep_timer;
 
     if (ppc->parent_phases.hold) {
         ppc->parent_phases.hold(obj, type);
@@ -1019,9 +1026,23 @@ static void pp_reset_hold(Object *obj, ResetType type)
     if (!bql_locked() || !p->realize_ok || !p->bound || p->released) {
         return;
     }
-    /* U386: a reset cancels the timer; the reset callback may re-arm */
-    pp_timer_stop(p);
-    p->ops->reset(p->cb_opaque, pp_reset_kind(type));
+    /*
+     * U386: a reset cancels the timer; the reset callback may re-arm.
+     * U392: except the machine-ready reset, the first one once the
+     * machine is ready (qdev_machine_creation_done()'s system reset: a
+     * peripheral is realized in the construction hook only, so before
+     * it): a timer armed before it, and the request the wrapper has not
+     * committed yet (made in realize or the hook), survive it, unless
+     * the reset callback cancels or moves them.  A reset before it (a
+     * Device.reset in the hook) or after it cancels as before.
+     */
+    keep_timer = !p->timer_ready_reset && phase_check(PHASE_MACHINE_READY);
+    if (keep_timer) {
+        p->timer_ready_reset = true;
+    } else {
+        pp_timer_stop(p);
+    }
+    p->ops->reset(p->cb_opaque, pp_reset_kind(type), keep_timer);
 }
 
 bool pyqemu_peripheral_reset(DeviceState *dev, int type, Error **errp)

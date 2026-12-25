@@ -12,6 +12,11 @@
 #   committed after it, with no guest access to the peripheral;
 # - a raising timer_expired() is recorded, the timer goes on;
 # - a reset cancels the timer before reset() (which may re-arm);
+# - except the machine-ready reset (U392): a timer requested in
+#   realize(), in build after add_peripheral, or armed by a callback in
+#   build survives it and fires at its deadline; reset() still cancels
+#   or moves it there; a Device.reset in build and a later reset cancel
+#   it; one still armed at the close is retired without an expiry;
 # - a destroyed peripheral's armed timer never fires (no use after the
 #   release, under ASan/UBSan), the close retires the rest;
 # - a peripheral that never arms its timer is unchanged (nothing armed,
@@ -197,6 +202,49 @@ class Sink(Peripheral):
         self.edges.append([bool(level), self.handle.vtime_ns])
 
 
+class Early(Peripheral):
+    """U392: arms its timer at deadline `at` in realize() (if set); at
+    each reset records the deadline it sees, then does `action` there:
+    None (keeps it), 'cancel', or an int (moves it there)."""
+
+    REGIONS = (region('early'),)
+
+    def __init__(self, at=None, action=None):
+        self.at = at
+        self.action = action
+        self.seen = []
+        self.fires = []
+
+    def realize(self):
+        if self.at is not None:
+            self.handle.timer_mod_ns(self.at)
+
+    def reset(self, kind):
+        self.seen.append(self.handle.timer_deadline_ns)
+        if self.action == 'cancel':
+            self.handle.timer_cancel()
+        elif self.action is not None:
+            self.handle.timer_mod_ns(self.action)
+
+    def write(self, region, offset, value, size, attrs):
+        pass
+
+    def timer_expired(self):
+        self.fires.append([self.handle.vtime_ns,
+                           self.handle.timer_deadline_ns])
+
+
+FAR = 10 ** 15
+early = {
+    'realize': Early(PERIOD),               # survives, fires
+    'build': Early(),                       # armed in build, fires
+    'cancel': Early(PERIOD, 'cancel'),      # reset() cancels it
+    'move': Early(PERIOD, 4 * PERIOD),      # reset() moves it
+    'committed': Early(2 * PERIOD),         # armed by a write in build
+    'prereset': Early(PERIOD),              # a build Device.reset
+    'far': Early(FAR),                      # armed at the close
+    'later': Early(FAR),                    # a later reset cancels it
+}
 ticker, doomed, plain, sink = Ticker(), Doomed(), Plain(), Sink()
 devs = {}
 
@@ -214,6 +262,16 @@ def build(m):
     out['doomed_armed'] = m._ext._peripheral_timer_info(d.handle)
     d.destroy()
     out['doomed_handle'] = doomed.handle is None
+    for i, (key, e) in enumerate(early.items()):
+        devs[key] = m.add_peripheral(e, base=0x4001_0000 + i * 0x1000)
+    # outside a callback: committed after the next callback
+    early['build'].handle.timer_mod_ns(3 * PERIOD)
+    # the write's commit arms the timer realize() requested
+    m.memory.write(0x4001_0000 + 4 * 0x1000, bytes(4))
+    out['committed_armed'] = m._ext._peripheral_timer_info(
+        devs['committed'].handle)
+    # a reset before the machine-ready one cancels as before
+    devs['prereset'].reset()
 
 
 opts = {'icount': 'shift=0,sleep=off'} if icount else {}
@@ -223,6 +281,10 @@ info = lambda name: list(ext._peripheral_timer_info(devs[name].handle))
 # the machine-ready reset armed the ticker; the plain one has nothing
 out['ready'] = [info('ticker'), ticker.handle.timer_deadline_ns,
                 info('plain')]
+# U392: what survived the machine-ready reset; a later reset cancels
+out['early_ready'] = {k: info(k) for k in early}
+devs['later'].reset()
+out['later_reset'] = [info('later'), early['later'].handle.timer_deadline_ns]
 # a reset cancels before reset(), which may arm again (or not)
 ticker.arm_on_reset = False
 devs['ticker'].reset()
@@ -236,7 +298,8 @@ start = ticker.handle.timer_deadline_ns - PERIOD
 
 def stop():
     deadline = time.monotonic() + 60
-    while len(ticker.fires) < FIRES and time.monotonic() < deadline:
+    while ((len(ticker.fires) < FIRES or not early['move'].fires) and
+           time.monotonic() < deadline):
         time.sleep(0.01)
     os.kill(os.getpid(), signal.SIGTERM)
 
@@ -254,8 +317,13 @@ out['errors'] = [devs['ticker']._binding.errors,
                  devs['ticker']._binding.last_error]
 out['edges'] = sink.edges
 out['doomed_fired'] = doomed.fired
+out['early_after'] = {k: info(k) for k in early}
+out['early_seen'] = {k: e.seen for k, e in early.items()}
+out['early_fires'] = {k: e.fires for k, e in early.items()}
+out['early_errors'] = [devs[k]._binding.errors for k in early]
 m.close()
 out['closed'] = ticker.handle is None
+out['early_closed'] = [e.handle is None for e in early.values()]
 print(json.dumps(out))
 '''
 
@@ -315,6 +383,53 @@ def check_machine(out):
     assert 'raised on purpose' in out['errors'][1], out
     assert 'Ticker.timer_expired() raised RuntimeError' in out['_stderr']
     assert out['status'] == 0 and out['closed'] is True, out
+    check_ready_survival(out, period)
+
+
+def check_ready_survival(out, period):
+    """U392: the machine-ready reset keeps a pre-ready timer request."""
+    far = 10 ** 15
+    assert out['committed_armed'] == [2 * period, 0, 0], out
+    assert out['early_ready'] == {
+        'realize': [period, 0, 0], 'build': [3 * period, 0, 0],
+        'cancel': [None, 0, 0], 'move': [4 * period, 0, 0],
+        'committed': [2 * period, 0, 0], 'prereset': [None, 0, 0],
+        'far': [far, 0, 0], 'later': [far, 0, 0]}, out
+    assert out['later_reset'] == [[None, 0, 0], None], out
+    # reset() saw the surviving request (not a cleared one), except
+    # after a cancelling reset
+    assert out['early_seen'] == {
+        'realize': [period], 'build': [3 * period], 'cancel': [period],
+        'move': [period], 'committed': [2 * period],
+        'prereset': [None, None], 'far': [far], 'later': [far, None]}, out
+    # each survivor fired once, at or after its deadline, deadline
+    # cleared before the call; the cancelled ones never fired
+    due = {'realize': period, 'build': 3 * period, 'move': 4 * period,
+           'committed': 2 * period}
+    fires = out['early_fires']
+    # 'far' is still armed at the close, unless icount's idle warp
+    # (sleep=off, nothing else armed) reached its deadline first
+    if fires['far']:
+        assert fires['far'] == [[far, None]], out
+        assert out['early_after']['far'] == [None, 1, 0], out
+    else:
+        assert out['early_after']['far'] == [far, 0, 0], out
+    for key in fires:
+        if key == 'far':
+            continue
+        if key in due:
+            assert len(fires[key]) == 1, (key, out)
+            assert fires[key][0][0] >= due[key], (key, out)
+            assert fires[key][0][1] is None, (key, out)
+            assert out['early_after'][key] == [None, 1, 0], (key, out)
+        else:
+            assert fires[key] == [], (key, out)
+    assert out['early_after']['later'] == [None, 0, 0], out
+    assert out['early_after']['cancel'] == [None, 0, 0], out
+    assert out['early_after']['prereset'] == [None, 0, 0], out
+    assert out['early_errors'] == [0] * len(fires), out
+    # the close retired every one, the armed 'far' too
+    assert out['early_closed'] == [True] * len(fires), out
 
 
 def test_timer_local():

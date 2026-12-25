@@ -309,7 +309,9 @@ cdef extern from "pyqemu-peripheral.h":
                           uint64_t data, unsigned size,
                           const PyqemuMemAttrs *attrs) noexcept
         c_bool (*realize)(void *opaque, Error **errp) noexcept
-        void (*reset)(void *opaque, unsigned kind) noexcept
+        # U392: keep_timer at the machine-ready reset only
+        void (*reset)(void *opaque, unsigned kind,
+                      c_bool keep_timer) noexcept
         void (*unrealize)(void *opaque) noexcept
         void (*release)(void *opaque) noexcept
         # U300: an edge on a GPIO input, BQL held
@@ -2960,8 +2962,12 @@ cdef class _PeripheralBinding:
     clears pending and arms (pyqemu_peripheral_timer_mod()) or cancels
     the device's timer, under the BQL: Python never calls QEMU (D44).
     The shim cancels the timer before every reset callback, and _reset()
-    clears the list to match; the expiry clears the deadline and calls
-    the peripheral's timer_expired() as a callback, then commits.
+    clears the list to match, except at the machine-ready reset (U392,
+    keep_timer): the shim kept the armed timer and _reset() keeps the
+    list, so a request made in realize() or during construction is
+    committed after that reset unless reset() changed it.  The expiry
+    clears the deadline and calls the peripheral's timer_expired() as a
+    callback, then commits.
     """
     cdef object _impl
     cdef object _access_error
@@ -3053,13 +3059,14 @@ cdef class _PeripheralBinding:
             self._lifecycle_failed(e, 'realize', errp)
         return False
 
-    cdef void _reset(self, unsigned kind) noexcept:
+    cdef void _reset(self, unsigned kind, c_bool keep_timer) noexcept:
         self._set_vclock()
         try:
             if self._impl is None:
                 return
-            # U386: the shim cancelled the timer before this callback
-            if self._timer is not None:
+            # U386: the shim cancelled the timer before this callback;
+            # U392: not at the machine-ready reset, whose request stays
+            if self._timer is not None and not keep_timer:
                 self._timer[0] = False
                 self._timer[1] = None
             if self._reset_type is None:
@@ -3336,11 +3343,12 @@ cdef c_bool _pp_realize_cb(void *opaque, Error **errp) noexcept with gil:
     return ok
 
 
-cdef void _pp_reset_cb(void *opaque, unsigned kind) noexcept with gil:
+cdef void _pp_reset_cb(void *opaque, unsigned kind,
+                       c_bool keep_timer) noexcept with gil:
     if not main_loop.bql_locked():
         return
     pyqemu_pp_enter()
-    (<_PeripheralBinding>opaque)._reset(kind)
+    (<_PeripheralBinding>opaque)._reset(kind, keep_timer)
     pyqemu_pp_leave()
     # the hold phase may drive outputs (docs/devel/reset.rst)
     (<_PeripheralBinding>opaque)._commit()
@@ -3512,8 +3520,9 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     device's QEMU_CLOCK_VIRTUAL timer at deadline (absolute ns) or
     cancel it (None), and clear pending; at expiry the binding clears
     deadline and calls impl.timer_expired() as a callback; a reset
-    clears both (the shim cancelled the timer).  Without it the timer is
-    never armed (ValueError for another length).
+    clears both (the shim cancelled the timer), except the machine-ready
+    reset, which keeps both and the armed timer (U392).  Without it the
+    timer is never armed (ValueError for another length).
     TypeError, ValueError or OverflowError for a bad argument; QEMUError
     if the shim refuses.
     """
