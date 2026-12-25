@@ -682,3 +682,38 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+
+# The STM32MP1 mask-ROM stub and CPU1 bring-up handoff (E11 W4, U374;
+# D74 2(a'), G2): the A32 stub blob's instruction shapes, the STM32 v1
+# header parser and checksum, the BootAPIContext layout, the handoff
+# range checks, and a DK2 machine over the synthetic SVD where the stub
+# at address 0 boots CPU0, handles SGI 0 and wrong-magic SGI 8, wakes
+# CPU1 with TAMP BKP4/BKP5 and SGI 8 and checks the GICC_IAR/EOIR path
+# (the second SGI is delivered only after the first EOI).  The pure
+# Python tests run unconditionally; the machine test runs for the arm
+# extension.  Without llvm-mc and llvm-objcopy the blob checks skip.
+pyqemu_stm32mp1_boot_args = [files('test_stm32mp1_boot.py')]
+pyqemu_stm32mp1_boot_deps = []
+if have_stm32mp1_rom_stub
+  pyqemu_stm32mp1_boot_args += [
+    '--stub', meson.project_build_root() / 'pyqemu' / 'machines' /
+              'stm32mp1_rom_stub.bin']
+  pyqemu_stm32mp1_boot_deps += [pyqemu_stm32mp1_rom_stub]
+endif
+test('pyqemu-stm32mp1-boot', python,
+     args: pyqemu_stm32mp1_boot_args,
+     depends: pyqemu_stm32mp1_boot_deps,
+     suite: 'pyqemu',
+     timeout: 60)
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu'
+    test('pyqemu-stm32mp1-boot-' + target, python,
+         args: pyqemu_stm32mp1_boot_args + [
+           '--pkgdir', meson.project_build_root() / 'pyqemu',
+           '--module', info['module']],
+         depends: pyqemu_stm32mp1_boot_deps + [info['ext']],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach

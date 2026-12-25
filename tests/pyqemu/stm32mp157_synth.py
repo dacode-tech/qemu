@@ -75,7 +75,11 @@ PERIPHERALS = (
          [('OPENREQ', 0, 2, RW), ('OPENSTAT', 16, 2, RO)]),
     ]),
     ('BSEC', 0x5C00_5000, 0x1000, [('BSEC_OTP_CONFIG', 0x0, 0xE, RW, [])]),
-    ('TAMP', 0x5C00_A000, 0x400, [('TAMP_CR1', 0x0, 0xFFFF_0000, RW, [])]),
+    ('TAMP', 0x5C00_A000, 0x400, [
+        ('TAMP_CR1', 0x0, 0xFFFF_0000, RW, []),
+        ('TAMP_BKP4R', 0x110, 0, RW, [('BKP', 0, 32, RW)]),
+        ('TAMP_BKP5R', 0x114, 0, RW, [('BKP', 0, 32, RW)]),
+    ]),
     ('USART2', 0x4000_E000, 0x400, [('USART_CR1', 0x0, 0, RW, [])]),
     ('GICD', 0xA002_1000, 0x1000, [('GICD_CTLR', 0x0, 0, RW, [])]),
     # the peripherals the ETZPC makes secure at reset (U380), one plain

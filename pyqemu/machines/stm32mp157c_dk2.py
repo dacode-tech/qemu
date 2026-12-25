@@ -101,12 +101,18 @@ Machine
 The ready and secure overrides are `pyqemu.ir.Override`s in the IR, so
 `prepare` applies them and its merge report names each with its reason.
 
-Boot (W5)
----------
+Boot (W4/W5)
+------------
 
 `BOOT_PLACEHOLDERS` names the images W5 pins (G1: prebuilt ST images,
 BL32 is OP-TEE); the IR has no `pyqemu.ir.BootSpec` yet and loads no
-firmware.
+firmware.  `boot_handoff` is the W4 handoff helper (D74 2(a'), G2,
+U374): it parses an STM32 v1 image, loads the rewritten mask-ROM stub
+at address 0 with its CPU0 entry pointed at the image entry, loads the
+image at ``load_address - sizeof(header)`` (the 256-byte header
+directly before the payload, so the payload starts at ``load_address``)
+and writes BootAPIContext at 0x2FFC0000.  W5 calls it once the prebuilt
+ST images are pinned.
 """
 
 import dataclasses
@@ -123,6 +129,7 @@ from ..ir import (
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import rcc_init
+from .stm32mp1_boot import handoff_boot
 
 __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'GIC_NUM_IRQ', 'DDR_BASE', 'DDR_SIZE', 'DDR_WINDOW',
@@ -131,7 +138,7 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
            'DBGMCU_BASE', 'DBGMCU_IDC',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
-           'secure_overrides', 'prepare_machine', 'build')
+           'secure_overrides', 'prepare_machine', 'boot_handoff', 'build')
 
 NAME = 'stm32mp157c-dk2'
 SVD_ID = 'stm32mp157-svd'
@@ -494,3 +501,18 @@ def build(m) -> None:
     `pyqemu.construct.IRBuilder` over `machine_ir` instead.
     """
     construct_from_ir(m, prepare_machine())
+
+
+def boot_handoff(m, construction, image, *, stub_blob=None,
+                 stub_path=None):
+    """
+    Apply the W4 mask-ROM handoff to a built DK2 machine (D74 2(a'),
+    G2): parse the STM32 v1 ``image`` (bytes or path), load the
+    rewritten ROM stub at 0 with CPU0's entry patched, load the image at
+    ``load_address - sizeof(header)`` and write BootAPIContext at
+    0x2FFC0000 through the ``secure`` view.  `stub_blob` or `stub_path`
+    supplies the generated stub; by default it is found next to the
+    extension.  Returns the parsed `Stm32Image`.
+    """
+    return handoff_boot(m, construction, image, stub_blob=stub_blob,
+                        stub_path=stub_path, view_id='secure')

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# The STM32MP157C-DK2 mask-ROM stub (D74 2(a'), G2, U374): the in-tree
+# A32 source is assembled to the flat blob the machine handoff loads at
+# address 0.  llvm-mc and llvm-objcopy are enough for a bare-metal A32
+# object (no C library or arm-none-eabi toolchain); both are optional,
+# as dtc is for the DTS importer (D73): without them the blob target is
+# absent and the machine tests that need it skip.  The generated blob
+# is a build output and is never checked in.  Build it with
+# "meson compile pyqemu-stm32mp1-rom-stub"; the machine handoff finds
+# <build>/pyqemu/machines/stm32mp1_rom_stub.bin next to the extension.
+# It stays build_by_default: false while the DK2 build() hook does not
+# call boot_handoff yet; W5 flips it to have_stm32mp1_rom_stub when it
+# wires the pinned images and the handoff into build().
+pyqemu_llvm_mc = find_program('llvm-mc', required: false)
+pyqemu_llvm_objcopy = find_program('llvm-objcopy', required: false)
+have_stm32mp1_rom_stub = (pyqemu_llvm_mc.found() and
+                          pyqemu_llvm_objcopy.found())
+pyqemu_stm32mp1_rom_stub = disabler()
+if have_stm32mp1_rom_stub
+  pyqemu_stm32mp1_rom_stub_obj = custom_target(
+    'stm32mp1-rom-stub-obj',
+    input: files('stm32mp1_rom_stub.S'),
+    output: 'stm32mp1_rom_stub.o',
+    command: [pyqemu_llvm_mc, '-triple=armv7a-none-eabi',
+              '-mcpu=cortex-a7', '-filetype=obj',
+              '-o', '@OUTPUT@', '@INPUT@'],
+    build_by_default: false)
+  pyqemu_stm32mp1_rom_stub = custom_target(
+    'stm32mp1-rom-stub-bin',
+    input: pyqemu_stm32mp1_rom_stub_obj,
+    output: 'stm32mp1_rom_stub.bin',
+    command: [pyqemu_llvm_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'],
+    build_by_default: false)
+  alias_target('pyqemu-stm32mp1-rom-stub', pyqemu_stm32mp1_rom_stub)
+endif

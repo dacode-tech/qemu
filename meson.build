@@ -5117,6 +5117,9 @@ endif
 # The schema module of the pure-Python pyqemu link (D33); it needs only
 # protoc, not have_pyqemu.
 subdir('pyqemu/link')
+# The STM32MP157C-DK2 mask-ROM stub blob (D74 2(a'), G2, U374); needs
+# llvm-mc and llvm-objcopy, not have_pyqemu.
+subdir('pyqemu/machines')
 # The pyqemu tests: the extension smoke test needs have_pyqemu; the
 # pure-Python subprocess coordinator test needs only an emulator.
 if get_option('tests').allowed() and host_os != 'emscripten'
