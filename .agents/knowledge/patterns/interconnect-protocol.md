@@ -1837,6 +1837,20 @@ the behaviour is the one before.
   `tests/pyqemu/test_tz_gates.py` (`test_gate_directions`,
   `test_gate_migration`).
 
+## U393 record (peripheral clock ports; no link change)
+
+U393 (2026-12-25, `90541e25be`) adds clock inputs and outputs to
+Python peripherals and wires the STM32MP1 RCC `rtc_ck` output into the
+RTC `rtc_ck` input through an IR `ClockRef`.  This is QEMU's qdev clock
+tree (`CLOCK_INPUTS`/`CLOCK_OUTPUTS`, `add_peripheral(clocks=)`,
+`handle.set_clock`/`clock_hz`, the `clock_changed()` callback), not a
+link port: `link.proto`, the coordinator and the codec are unchanged,
+no capability is added, and no clock event crosses the link.  A model
+that must distribute a frequency across processes still uses an
+event-mirrored device state or link messages; details are in
+`python-peripheral-api.md` (U393 notes) and `stm32mp1-bringup.md`
+(section 6.2).
+
 ## Open choices / unverified
 
 - Not implemented: the pipe/stdio transport (deferred by the user

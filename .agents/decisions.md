@@ -181,6 +181,21 @@ implement and measure. No code before U45 review. The Q1–Q10 detail
 resolutions (user, 2026-12-17) are in
 `.agents/knowledge/patterns/synchronization-design.md` section 11;
 U46–U48 implement that section.
+Note (2026-12-25, W4 final pass): the STM32MP1 RTC runs on the emulated
+timeline: the calendar follows `QEMU_CLOCK_VIRTUAL` through
+`PeripheralHandle.vtime_ns` (`qemu:U373`, `3a13c1ea19`), derives
+`ck_spre` from `RTC_PRER` at the real `RTCCLK` rate with an exact
+phase (`qemu:U391`, `efc6ef50a3`), and raises alarm/wakeup events from
+a virtual-clock one-shot timer (`qemu:U386`, `158ce870b8`; the
+machine-ready keep-timer rule `qemu:U392`, `44f73a364a`).  The RTC
+clock is the RCC's `rtc_ck` qdev clock, not a fixed injection
+(`qemu:U393`, `90541e25be`); without an enabled RCC source the calendar
+stops.  The RNG is outside the deterministic timeline: its `RNG_DR`
+reads the host kernel CSPRNG (`os.urandom`, user decision 2026-12-25;
+`qemu:U373`), so values differ between runs and are not reproduced
+under icount, lockstep or record/replay; the injectable `source` is a
+test hook only.  A deterministic RNG would need a separate record/replay
+decision.
 
 ## D6 — Remote interconnect transport and protocol
 Store: qemu:D6
@@ -746,6 +761,25 @@ is stamped with the virtual time the wrapper reads under the BQL after
 the callback, so Python reads no QEMU clock; the queue of a child's port
 service is bounded (`PORT_QUEUE_MAX`, overflow dropped and counted);
 one live binding per `Peripheral` instance.
+Note (2026-12-25, D44 amendment for timers and clock ports; user):
+D44's no-QEMU-call rule is amended, not broken.  `PeripheralHandle`
+gained a one-shot `QEMU_CLOCK_VIRTUAL` timer per peripheral
+(`timer_mod_ns`/`timer_cancel`/`timer_deadline_ns`, `timer_expired()`
+callback; `qemu:U386`, `158ce870b8`): Python only updates a pending
+list, the extension commits it after the next callback like IRQ levels,
+and the C timer callback runs under the BQL, takes the GIL, guards
+against re-entry and calls Python.  Every reset cancels the timer except
+the first reset at or after `PHASE_MACHINE_READY` (`qemu:U392`,
+`44f73a364a`, `ops->reset` `keep_timer` and per-instance
+`timer_ready_reset`), so a request from `realize()` or `build()` survives
+with its pending list and may be cancelled or moved in `reset()`;
+retire, unrealize and finalize always cancel.  `PeripheralHandle` also
+carries `vtime_ns` (`qemu:U373`, `_peripheral_bind(vclock=)`), qdev
+clock ports `CLOCK_INPUTS`/`CLOCK_OUTPUTS` with `set_clock`/`clock_hz`
+and the `clock_changed(name, hz)` callback (`qemu:U393`,
+`90541e25be`), committed with the GIL released and the BQL held as the
+IRQ commit is; clocks are the qdev clock tree, not link ports.  Reset
+re-drive of IRQ levels in the extension stays open (`qemu:U388`).
 
 ## D45 — U303 python IR irq_out: DeviceNode.irq_out on Python nodes (A1)
 Store: qemu:D45
@@ -1084,6 +1118,19 @@ docstring does not claim a derivation from ETZPC reset defaults. The
 W4 machine definition (`pyqemu/machines/stm32mp157c_dk2.py`, U368) is
 in place with the secure/non-secure views; the boot handoff itself
 remains W5.
+Note (2026-12-25, W4 final pass): the narrowed G11 map is implemented in
+the machine and IR (`qemu:U380`, `7a59d81080`): ROM permanently
+secure-view-only, SYSRAM behind the ETZPC TZMA1 port, the 13 reset-secure
+DECPROT indices behind `pyqemu-attrs-gate` driven by the ETZPC, TAMP/BSEC
+left to their own register security, and the real TZC-400 in front of
+DDR (DECERR until firmware opens it).  The W4 handoff helper
+(`qemu:U374`, `7576ad5aef`) parses the STM32 v1 image and writes the
+160-byte BootAPIContext at `0x2FFC0000`; the D68 view loader, the pinned
+prebuilt images and the boot chain remain W5.  W5 risks: `auth_status`
+`0x7CFDD351` vs TF-A `AUTH_NO=0`, signed-image checksum tolerance, D68
+loader, RCC reset-domain/LSI confirmations, `handoff_boot` does not
+program `RCC_BDCR` (a boot without TF-A must program the RCC), and the
+TZMA1 `R0SIZE` pages-1 TF-A sp_min mismatch.
 
 ## D62 — STM32MP1 peripheral source: re-implement from user-authored private Renode models
 Store: qemu:D62
@@ -1108,7 +1155,24 @@ eMMC partition backing landed in `hw/`; RCC is a Python peripheral
 `pyqemu/machines/`. The Python ports (BSEC, HSEM, RNG, RTC, IPCC,
 TAMP; `qemu:U373`), I2C v2 with the STPMIC1 slave (`qemu:U372`), the
 A32 ROM stub (`qemu:U374`) and the gate/TZMA machine wiring
-(`qemu:U380`) remain W4 open.
+(`qemu:U380`) were open at this pass and landed later the same day
+(final note below).
+Note (2026-12-25, W4 final pass): the G14 provenance wording is
+unchanged.  W4 complete status: TZC-400, ETZPC (TZMA ports), SDMMC2,
+I2C v2, STPMIC1 and the eMMC partition backing are C devices in `hw/`
+(`21fa7f1ebd`, `d1ce0b51f4`, `f15cf84a18`, `5d0db15dd0`,
+`7a59d81080`); RCC and BSEC/HSEM/IPCC/RNG/RTC/TAMP are Python
+peripherals in `pyqemu/machines/` (`3a13c1ea19`); the rewritten A32 ROM
+stub source is in the tree with a `build_by_default=false` blob rule
+(`7576ad5aef`).  No private names or paths are recorded.  Open
+follow-ups are store nodes `qemu:U381` (U368 low nits), `U382` (U372
+low), `U383` (gate all 81 DECPROT indices), `U384` (U380 low), `U385`
+(U374 low), `U388` (extension reset IRQ re-commit/protobuf CI), `U390`
+(timer facility low and U391 low doc nits) and `U394` (RCC->RTC low:
+VSWRST write dropping other bits, clock range above ~2 GHz doc,
+tuple/list check, WUTWF gated, rtc_hz constants, `_realize` vtime, RCC
+RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
+DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS).
 
 ## D63 — DTS importer: partial MachineIR plus prebuilt cached DTB
 Store: qemu:D63
@@ -1168,9 +1232,37 @@ direction only. The ETZPC drives `deny-secure` to unnamed 0 and
 so `0b01` passes non-secure reads and refuses non-secure writes.
 `qemu:U380` wires the gates. W4 landed `hw/misc/tzc400.c` and
 `hw/misc/stm32mp1_etzpc.c` (`qemu:U371`), with the U361 reset exit
-phase re-driving all three ETZPC deny lists; the ETZPC TZMA registers
-are implemented but drive nothing yet, and the DECPROT index mapping
-(peripheral n -> line n) is not in the device.
+phase re-driving all three ETZPC deny lists; at the U377 pass the ETZPC
+TZMA registers drove nothing yet and the DECPROT index mapping was not
+in the device (completed by U380, final note below).
+Note (2026-12-25, W4 final pass): `qemu:U380` (`7a59d81080`) wires the
+narrowed G11 map in the machine.  `hw/misc/stm32mp1_etzpc.c` and
+`include/hw/misc/stm32mp1_etzpc.h` add
+TZMA0/TZMA1 IOMMU filter ports (sysbus regions 1/2 with downstream
+links and size properties; 4 KiB granule, a write or reset that changes
+the secure size unmaps translations); the SYSRAM view sits behind TZMA1
+at `0x2FFC0000`, with the secure part `R0SIZE * 4 KiB` as OP-TEE reads
+it and non-secure access to it a `MEMTX_ERROR`.  TF-A sp_min writes the
+number of secure pages minus one, so under this model TF-A-configured
+SYSRAM is one secure page short: a W5 risk to check against firmware.
+Unspecified attributes count as secure on the TZMA ports only (loader
+and SDMMC DMA paths), a documented D72 exception; the ETZPC registers,
+DECPROT gates and TZC-400 keep treating unspecified as non-secure.
+`pyqemu/machines/stm32mp15_etzpc.py` holds the public DECPROT table
+(81 assigned indices from OP-TEE/TF-A headers, no private names) and the
+13 reset-secure indices, each behind a `pyqemu-attrs-gate` driven by
+the ETZPC deny lines (SVD-name lookup; a missing gated device is a
+`SchemaError`).  Peripherals non-secure at reset remain ungated: gate
+all 81 indices is follow-up `qemu:U383`.  TAMP and BSEC have no DECPROT
+index and keep their own register security (`qemu:U373`; user decision
+2026-12-25).  The real `tzc400` C device replaces the machine `tzc`
+`svd_stub` placeholder in front of the DDR window (filter 0 at
+`0xC0000000`, `tzcint` on GIC SPI 4; filter 1 unmapped): DDR answers
+DECERR until secure firmware opens the gate keeper.  Tests:
+`tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and guest
+tests, DECPROT open/locks, U361 reset re-drive, TZMA1 guest TLB
+invalidation red without invalidate, reset state).  Low follow-ups:
+`qemu:U384`.
 
 ## D66 — IR link-valued properties: DeviceNode.links with typed LinkRef (DX2)
 Store: qemu:D66
@@ -1288,6 +1380,16 @@ Note (2026-12-25, user): the gate gained per-direction deny inputs
 are or-ed, the reset clears all six, and the per-direction levels
 migrate in a `pyqemu-attrs-gate/direction` subsection (sent only while
 one is high; `pre_load` clears them).
+Note (2026-12-25, W4 final pass): `qemu:U376` (`e656f8b2f3`) landed the
+per-direction deny inputs and `qemu:U380` (`7a59d81080`) drives them
+from the ETZPC.  One documented exception to D72's rule that unspecified
+attributes count as non-secure: the ETZPC's TZMA ports treat
+`MEMTXATTRS_UNSPECIFIED` as secure so loaders and DMA masters reach the
+memory (as `tz-mpc` does); the ETZPC registers, the DECPROT gates and
+the TZC-400 keep unspecified non-secure
+(`include/hw/misc/stm32mp1_etzpc.h`).
+The machine `SECURE_ONLY` map is ROM only permanently; TZMA and gates
+enforce the rest.
 
 ## D73 — dtc provisioning: system dtc with skip, synthetic DTB tests, gated subproject only if needed (DX9)
 Store: qemu:D73
@@ -1380,9 +1482,91 @@ Note (2026-12-25, user): W4 decisions and confirmations.
   (`f15cf84a18`, U369), attrs-gate per-direction inputs
   (`e656f8b2f3`, U376), SVD warning and pin (`627b748c1e`,
   `ca7fdcaf32`) and the MP157C-DK2 machine definition (`319cb955ff`,
-  U368). Remaining W4 open: I2C v2/STPMIC1 (`qemu:U372`), Python
-  BSEC/HSEM/RNG/RTC/IPCC/TAMP (`qemu:U373`), A32 ROM stub/handoff
-  (`qemu:U374`) and gate/TZMA wiring (`qemu:U380`).
+  U368). Open at this U377 pass (all landed, final note below): I2C
+  v2/STPMIC1 (`qemu:U372`), Python BSEC/HSEM/RNG/RTC/IPCC/TAMP
+  (`qemu:U373`), A32 ROM stub/handoff (`qemu:U374`) and gate/TZMA
+  wiring (`qemu:U380`).
+Note (2026-12-25, W4 final pass): remaining W4 work landed and the
+2026-12-25 user decisions are recorded.
+- I2C v2 and STPMIC1 (`qemu:U372`, `5d0db15dd0`):
+  `hw/i2c/stm32-i2c-v2.c` (7-bit master, CR2/ISR/ICR, repeated start,
+  autoend, reload, 1-byte RXDR/TXDR accesses, `VMState` with validated
+  `post_load`, master-only, no 10-bit/SMBus/PEC/DMA/timing) and
+  `hw/misc/stpmic1.c` (minimal 256-byte I2C slave: `VERSION_SR=0x21`
+  read-only, `MAIN_CONTROL`/`BUCK2`/`LDO3`/`0x33`, last-addressed-register
+  pointer across transfers, `VMSTATE_I2C_SLAVE`); qtest
+  `tests/qtest/stm32-i2c-test.c` with a `TEST_DEVICES` machine covers
+  mid-transfer migration; pyqemu machine-class counts follow (99/113).
+  Machine wiring on I2C4 is W5.
+- Python peripherals (`qemu:U373`, `3a13c1ea19`): BSEC, HSEM, IPCC,
+  RNG, RTC and TAMP in `pyqemu/machines/stm32mp1_peripherals.py`
+  replace their `svd_stub` blocks.  `PeripheralHandle.vtime_ns` through
+  `_peripheral_bind(vclock=)` exposes `QEMU_CLOCK_VIRTUAL` under the
+  BQL before each callback (D5); the RTC calendar follows it.  RNG uses
+  host entropy (`os.urandom`, injectable source; D5 record/replay note
+  above).  TAMP/RTC security follows RM0436 (RM0441/RM0442 same IP):
+  open at backup-domain reset except `SMCR` writes, firmware closes via
+  `SMCR`; BSEC OTP-SECURED denies with APB SLVERR; HSEM uses the D71
+  sync proxy; SPIs: HSEM 125, IPCC 103/104, RNG 133/134, RTC 198/199,
+  TAMP 2/197.
+- A32 ROM stub and handoff (`qemu:U374`, `7576ad5aef`):
+  `pyqemu/machines/stm32mp1_rom_stub.S` at address 0 (CPU0 passes
+  `r0=0x2FFC0000` and branches to the patched entry; CPU1 GIC
+  group/PMR/SGI 0+8, WFI, `GICC_IAR`/`EOIR`, TAMP BKP4 magic
+  `0xCA7FACE1` -> BKP5).  Blob build rule is `build_by_default=false`
+  until W5 calls `build()`.  `pyqemu/machines/stm32mp1_boot.py` parses
+  and checksums the STM32 v1 header, writes the 160-byte D74/G2
+  BootAPIContext (public TF-A STM32MP15 148-byte layout documented
+  separately), and loads stub at 0, image at `load_address - 0x100` and
+  context at `0x2FFC0000`.  User decision: keep
+  `auth_status=0x7CFDD351` per D74/G2 and verify against the pinned
+  TF-A/OP-TEE image in W5 (current TF-A STM32MP15 spells
+  `AUTH_NO=0`); D68 view loader remains W5; signed-image checksum
+  tolerance is a W5 risk.
+- TZMA/TZC-400 and secure map (`qemu:U380`, `7a59d81080`):
+  see the D65 final note; the user decisions (R0SIZE 4 KiB pages as
+  OP-TEE / TF-A sp_min pages-1 W5 risk, unspecified attrs secure on the
+  TZMA ports only as a D72 exception, 13 reset-secure DECPROT gates with
+  gate-all follow-up `qemu:U383`, real `tzc400` wired with DDR DECERR
+  until firmware opens it, TAMP/BSEC own-register security) are recorded
+  there.
+- Catalogue no-vendoring allowlist (`qemu:U389`, `4154deb23a`):
+  `tests/pyqemu/test_catalogue.py` allows `catalogue.toml`,
+  `meson.build`, `*.py` and `*.S` under `pyqemu/machines`, rejects any
+  other file or directory, and still checks allowed files against the
+  pinned input sha256s (with rejection tests).
+- RTC PRER and write rules (`qemu:U391`, `efc6ef50a3`):
+  `ck_spre = rtcclk_hz / ((PREDIV_A+1)*(PREDIV_S+1))` in exact RTCCLK
+  ticks; explicit SSR shadow-valid flag (year-2000 calendar, SSR resets
+  to 0); two-RTCCLK `RSF`/shadow copy with `BYPSHAD` re-sync; WPR not
+  re-locked by a system reset (RM0436 50.3.9); WUTR writable only with
+  `WUTE=0`; documented two-write `PRER` HAL simplification; `WUCKSEL`
+  and `WUTR` wakeup periods; `rtcclk_hz` injection kept for pure tests.
+- RCC->RTC clock ports (`qemu:U393`, `90541e25be`, user decision: a
+  real RCC clock model, not a fixed clock): Python peripheral
+  `CLOCK_INPUTS`/`CLOCK_OUTPUTS`, `set_clock`/`clock_hz`/`clock_changed`,
+  `add_peripheral(clocks=)`, IR `ClockRef` lowering; RCC_BDCR
+  RTCSRC/RTCCKEN/RTCDIV/LSE/LSI/HSE (whole Hz), RTCSRC write-once until
+  VSWRST/backup reset with the SVD read-only mark kept; RTC consumes
+  `rtc_ck` dynamically with exact phase across rate changes; with the
+  reset-gated clock calendar/SSR/wakeup/RSF stop, INITF stays 0,
+  TR/DR/PRER writes are refused and no timer is armed.  `handoff_boot`
+  does not program `RCC_BDCR`: a W5 boot without TF-A must program RCC
+  first (W5 risk).
+- Peripheral timer facility (`qemu:U386`, `158ce870b8`) and
+  machine-ready keep-timer (`qemu:U392`, `44f73a364a`): see the D44
+  amendment; low follow-ups `qemu:U390` and W5/CI items `qemu:U388`.
+- Open follow-up nodes: `qemu:U381` (U368 low nits), `U382` (U372 low),
+  `U383` (gate all 81 DECPROT indices), `U384` (U380 low), `U385`
+  (U374 low), `U388` (extension reset IRQ re-commit/protobuf CI),
+  `U390` (timer facility low and U391 low doc nits), `U394` (RCC->RTC
+  low: VSWRST write drops other bits, clock range above ~2 GHz doc,
+  tuple/list check, WUTWF gated, rtc_hz constants, `_realize` vtime,
+  RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
+  DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS).
+- W5 risks: `auth_status` vs TF-A `AUTH_NO=0`, signed-image checksum
+  tolerance, D68 view loader, RCC reset-domain/LSI confirmations,
+  `handoff_boot` RCC program, TZMA1 `R0SIZE` TF-A sp_min pages-1.
 
 ## D75 — Multi-core lockstep icount shift: declare(..., cores=N) total-rate shift now, adaptive later (DX11)
 Store: qemu:D75
@@ -1446,6 +1630,12 @@ SVD-ALTERNATE-UNRESOLVED warning amending `qemu:U264` is confirmed
 (`627b748c1e`; `machine-definition-schema.md` 3.1.1) and the
 MP157C-DK2 machine definition (`319cb955ff`) imports the pinned SVD,
 with a synthetic test SVD in `tests/pyqemu/test_stm32mp157c_dk2.py`.
+Note (2026-12-25, W4 final pass): the no-vendoring test allows the
+machine build glue and ROM stub source under `pyqemu/machines`
+(`qemu:U389`, `4154deb23a`): `tests/pyqemu/test_catalogue.py` accepts
+only `catalogue.toml`, `meson.build`, `*.py` and `*.S` there, rejects
+any other file or directory, and still checks every allowed file
+against the pinned input sha256s.  No SVD or firmware is vendored.
 
 Format for a signed decision:
 

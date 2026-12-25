@@ -11,7 +11,10 @@ implementation notes); `U230` (IRQ path) was resolved by the user's
 2026-12-18 option B decision (no `irq_out` in v0), which D44 (signed
 2026-12-21) supersedes: `qemu:U217` adds IRQ outputs with a deferred
 commit and the G3 link ports (`LINK_PORTS`, section 10 U217 notes);
-`U225` (`accepts`) remains open.
+`U225` (`accepts`) remains open.  W4 additions (2026-12-25, section 10):
+`PeripheralHandle.vtime_ns` (`qemu:U373`), the virtual-clock timer
+facility with the D44 amendment (`qemu:U386`), the machine-ready
+keep-timer rule (`qemu:U392`) and clock ports (`qemu:U393`).
 
 Fork path note: this tree keeps `MemoryRegion` in
 `include/system/memory.h` (`docs/devel/memory.rst:366`) and the device
@@ -395,7 +398,9 @@ class MMIORegion:
 | realize | shim `DeviceClass.realize` | held / held | initialize region MRs, `sysbus_init_mmio`, then `Peripheral.realize()`; a raise sets `Error **`, returns false, and does **not** get a QEMU `unrealize` call (`hw/core/qdev.c:528-533,643-644`) |
 | map | after realize, in `add_peripheral` or `Device.mmio[n].map` | held / held | not mapped before realization; overlap validated first |
 | MMIO | memory core dispatch | BQL held by core for `read`/`write`; GIL taken at boundary | `read`/`write`; `accepts` is also reachable off-BQL (`system/physmem.c:3681-3712`), deferred or guarded (section 10, Q4/U225) |
-| reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state; the IRQ levels it sets are committed after it (U217/D44) |
+| reset | resettable `phases.hold` | held / held | check `realize_ok`, then `reset(kind)` restores model reset state; the IRQ levels it sets are committed after it (U217/D44); the timer is cancelled before `reset()` except at the first reset >= `PHASE_MACHINE_READY` (U392 keep_timer) |
+| timer expiry (U386) | QEMU virtual-clock timer (BQL held) | held / taken | `timer_expired()` as a callback, not nested; IRQ levels, timer re-arm and clock changes committed after it; cancelled at reset (with the U392 exception), retire, unrealize and finalize |
+| clock change (U393) | qdev clock propagation (BQL held) | held / taken | `clock_changed(name, hz)` as a callback inside the source's change, after the extension records `handle.clock_hz(name)`; what the callback sets is committed after it |
 | link port | link reader/service thread (U217/D44) | taken by the hand-off / taken under the BQL | an mmio request dispatches to the region (read/write above); an irq/gpio event calls `link_event()` (with `applied_ns`, U301/D46); a `done` completion; all as callbacks with IRQ commit |
 | sync proxy access (D71, U358) | the accessing thread (vCPU, monitor) | held on entry, released while waiting / never | a `sync=True` port's region: no Python on the accessor; the `link-<id>-sync-<n>` thread runs the link request (GIL, no BQL) and completes the C slot; a GIL holder or a callback is refused (MEMTX_ACCESS_ERROR) |
 | unrealize | shim `DeviceClass.unrealize` or `device_unparent` | held / held | unmap/disable regions, `Peripheral.unrealize()`, release the Python ref exactly once |
@@ -635,11 +640,14 @@ class MMIORegion:
   Python helpers. It must not:
   - call QEMU/QOM/memory APIs, or the high-level `Machine`, `Device`,
     `Memory`, `Region`, `Clock` or `Bus` wrappers. The `PeripheralHandle`
-    (`self.handle`, U217/D44) is not an exception: its `set_irq` only
-    sets a Python level (committed by the trampoline after the
-    callback), and its link operations only queue work for the link
-    service thread (no I/O and no clock read in the callback: the
-    trampoline stamps a recorded event under the BQL afterwards);
+    (`self.handle`, U217/D44) is not an exception: its `set_irq`,
+    `timer_mod_ns`/`timer_cancel` (U386, D44 amendment) and
+    `set_clock` (U393) only set pure-Python state (committed by the
+    trampoline after the callback), its `vtime_ns` is a value the
+    extension read under the BQL (U373), and its link operations only
+    queue work for the link service thread (no I/O and no clock read in
+    the callback: the trampoline stamps a recorded event under the BQL
+    afterwards);
   - create, realize, unmap, destroy or reset any device or region;
   - block on I/O, locks, threads, `time.sleep` or wait for the main loop;
     or call another QEMU entry point.
@@ -1711,6 +1719,131 @@ in `_peripheral_bind`, 9 still accepted) whose accesses never reach
 - Tests: `tests/pyqemu/test_link_sync.py` (`pyqemu-link-sync-*`,
   `pyqemu-link-doorbell-*`).
 
+### U373 implementation notes (2026-12-25, D5)
+
+`qemu:U373` (`3a13c1ea19`) adds virtual time to the Python peripheral
+API for the STM32MP1 models (the peripherals themselves are recorded in
+`stm32mp1-bringup.md` 6.2).
+
+- **`PeripheralHandle.vtime_ns`.** The extension reads
+  `QEMU_CLOCK_VIRTUAL` in ns under the BQL it already holds just before
+  every callback (`read`, `write`, `reset`, `gpio_input`, `link_event`,
+  the link `done` callbacks, and later `timer_expired`/`clock_changed`)
+  and stores it in a per-handle list; `handle.vtime_ns` is a pure-Python
+  read (0 before the first callback, the last callback's value outside
+  one).  It does not advance while the VM is stopped and is not reset by
+  a machine reset.  `pyqemu_peripheral_bind()` / `_peripheral_bind` gained
+  the keyword `vclock=` for that list; existing callers are unchanged,
+  and the binding drops its reference to the list at release.  Under
+  icount and lockstep the value is the instruction-count time, so a
+  model that keeps time follows the emulated timeline deterministically
+  (D5) without calling QEMU (D44).
+
+### U386 implementation notes (2026-12-25, D44 amendment)
+
+`qemu:U386` (`158ce870b8`) adds the virtual-clock timer facility; D44
+is amended, not broken: Python still calls no QEMU function.
+
+- **One one-shot timer per peripheral.** The C shim embeds a
+  `QEMUTimer` on `QEMU_CLOCK_VIRTUAL` in the device, initialized by
+  realize and armed only through the wrapper's commit.  `PeripheralHandle`
+  exposes `timer_mod_ns(deadline_ns)` (absolute virtual ns, int in
+  `0..2**63-1`; past deadlines expire at once), `timer_cancel()` and
+  `timer_deadline_ns` (last request, `None` when not armed).  They only
+  update the shared `[pending, deadline]` list: the extension commits it
+  under the BQL when the current callback returns (a request made outside
+  a callback commits after the next callback of the device), like IRQ
+  levels.
+- **Expiry boundary.** `pp_timer_cb()` runs under the BQL, takes the GIL
+  in the trampoline, guards against re-entry, sets `vtime_ns` and calls
+  `Peripheral.timer_expired()`; the IRQ levels, a re-armed timer and
+  clock changes it makes are committed when it returns.  It never runs
+  nested, never while the VM is stopped (virtual time stands still),
+  never before realize or after retirement; a raise is recorded and
+  logged.  The timer is cancelled before `reset()` at every reset (the
+  U392 exception below), and at retire, unrealize and finalize; a
+  peripheral that never arms it is unchanged.  A model that keeps
+  running over a reset (a backup-domain RTC) re-arms in `reset()`.
+- **STM32MP1 RTC use (`pyqemu/machines/stm32mp1_peripherals.py`).** The
+  RTC computes the next alarm match analytically (no stepping) and the
+  next wakeup period end, sets `ALRAF`/`ALRBF`/`WUTF` and routes the
+  outputs per `SMCR` (SPIs 198/199), with `INIT` pausing alarm/ck_spre
+  events and an injected test clock exposing `next_event_ns` instead of
+  arming the timer.
+- **Follow-ups.** `qemu:U390` tracks the timer-facility low review
+  items (arm in `realize()` dropped by machine-ready reset was solved by
+  U392; cancel/move before commit, dropped-fire deadline handling,
+  `WUCKSEL` write-lock while `WUTE`, LSan disabled in the pyqemu test
+  environment, docs).  Reset-time IRQ re-drive is `qemu:U388`.
+
+### U392 implementation notes (2026-12-25, W54)
+
+`qemu:U392` (`44f73a364a`) keeps a timer request made before the
+machine-ready reset.
+
+- `PyqemuPeripheralOps.reset()` gained a `bool keep_timer` argument and
+  the device a per-instance `timer_ready_reset` flag.  The first reset
+  of a device at or after `PHASE_MACHINE_READY` (the
+  `qdev_machine_creation_done()` system reset, the only first post-ready
+  reset of a pyqemu peripheral) skips cancelling the C timer, and
+  `_reset()` keeps the pending `[pending, deadline]` list.  A request
+  from `realize()` or a `build` callback therefore reaches `reset()`
+  through `handle.timer_deadline_ns`, which may cancel or move it; the
+  commit after `reset()` arms or cancels the timer.
+- A `Device.reset` inside `build` (before that reset) and every later
+  reset cancel as before; retire, unrealize and finalize are unchanged.
+  Tests cover early-arm survival, cancel/move, pre-reset and later
+  resets under default and icount clocks.  Low follow-ups (comment
+  wording on the phase-based exemption, the machine_init_done notifier
+  edge case, FAR deadline under icount sleep=off, test file mode) are
+  tracked under `qemu:U390`.
+
+### U393 implementation notes (2026-12-25, D44/D5)
+
+`qemu:U393` (`90541e25be`) adds qdev clock ports to Python peripherals;
+the clocks are QEMU's qdev clock tree, not link ports, and no link wire
+changes.
+
+- **Declaration.** `Peripheral.CLOCK_INPUTS`/`CLOCK_OUTPUTS` are tuples
+  of names (at most `MAX_CLOCKS` = 32 each, unique among clocks and
+  region names).  `Machine.add_peripheral(clocks=)` takes a mapping from
+  input name to a `Clock` (a machine clock or another device's
+  `clock_out`) and connects each via `Device.clock_in(name).connect()`
+  before realize; an input left out stays stopped (0 Hz), and an output
+  is `Device.clock_out(name)`.  The IR schema accepts `clock_in` and
+  `clock_out` on `python` nodes, checks the names against the class's
+  declarations at `prepare`/build, and lowers `clock_in` through
+  `add_peripheral(clocks=)`; a `ClockRef(device=...)` may name a Python
+  device's output.
+- **Handle API.** `handle.set_clock(name, hz)` requests an output
+  frequency (int in `0..2**32-1`; 0 = stopped) and only changes the
+  pure-Python output list; the extension commits it with the GIL
+  released and the BQL held after the current (or next) callback, calls
+  `clock_update_hz()` and QEMU propagates to connected inputs.  An
+  output starts stopped; a request in `realize()` is committed after the
+  machine-ready reset.  `handle.clock_hz(name)` returns an input's
+  current frequency (refreshed before `realize()` and every `reset()`)
+  or an output's last request.  On an input change the extension records
+  the new value and calls `clock_changed(name, hz)` as a callback (BQL
+  and GIL held, `vtime_ns` set, what it sets committed when it returns),
+  inside the propagation of the source's change.  Values are whole Hz:
+  a whole-Hz rate round-trips exactly, a fractional rate is truncated by
+  its producer.  Clocks are not reset by a device reset (QEMU's rule);
+  a model sets output reset values in `reset()`.
+- **STM32MP1 use.** The RCC `RCC_BDCR`/`RCC_RTCDIVR` model drives
+  `rtc_ck` into the RTC's `rtc_ck` input; the RTC consumes the
+  frequency dynamically instead of reading RCC state
+  (`stm32mp1-bringup.md` 6.2).  Tests:
+  `tests/pyqemu/test_peripheral_clock.py` (handle API, declarations,
+  built src/sink/machine clock) and the DK2/RTC scenarios
+  `test_rcc_rtc_clock`, `test_rtc_clock_input` and
+  `test_rtc_rcc_events_icount`.
+- **Follow-ups.** `qemu:U394` tracks the low review items (VSWRST write
+  dropping other BDCR bits, clock range above ~2 GHz doc, tuple/list
+  check, `WUTWF` gated, `rtc_hz` bit constants, `_realize` vtime,
+  RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup
+  registers, DBP/TZCR/LSECSSD, W5 handoff RCC programming, MAINTAINERS).
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are
@@ -1744,6 +1877,22 @@ in `_peripheral_bind`, 9 still accepted) whose accesses never reach
 - The machine-ready reset calls every peripheral's `reset(COLD)` after
   `build` returns: state set in `build` that `reset()` does not restore
   to it is lost before the machine runs.
+- A timer armed or requested in `realize()`/`build()` survives only the
+  first reset at or after `PHASE_MACHINE_READY` (U392); a `Device.reset`
+  inside `build` and every later reset cancel it.  `timer_expired` must
+  re-arm if the event repeats; a timer requested inside a callback is
+  committed only after the callback returns, and `timer_deadline_ns` is
+  the request (committed or not).
+- `handle.vtime_ns` is 0 before the first callback, is the last
+  callback's value outside one, and does not advance while the VM is
+  stopped; it is not reset by a machine reset (U373).
+- Clock ports are qdev clocks (whole Hz, set by the wrapper commit after
+  the callback, propagated through QEMU); they are not link ports and are
+  not reset by a device reset, so set output reset values in `reset()`.
+  A fractional rate is truncated by its producer (U393).
+- `_peripheral_bind` callers pass the per-handle `vclock=` list (U373)
+  and the timer/clock lists; an existing caller that omits them is
+  unchanged, but a custom binding that needs `vtime_ns` must pass it.
 - QEMU's re-entrancy guard is per device (`mr->dev`), not per region;
   do not set `disable_reentrancy_guard`
   (`include/system/memory.h:605-606`).
@@ -1825,6 +1974,13 @@ in `_peripheral_bind`, 9 still accepted) whose accesses never reach
   `test_gpio_input_nested_commit` failed on the first U300 extension
   (Python low, shim high, one edge only) and passes with the
   re-entrant `_commit()`.
+- W4 notes (2026-12-25, U373/U386/U392/U393) are documentation only:
+  no source change was made in this pass; the cited commits
+  (`3a13c1ea19`, `158ce870b8`, `44f73a364a`, `90541e25be`) and tests
+  (`tests/pyqemu/test_peripheral_timer.py`,
+  `test_peripheral_clock.py`, `test_stm32mp1_peripherals.py`) were
+  checked against the tree; `git diff --cached --check` was run in this
+  worktree.
 
 ## References
 
