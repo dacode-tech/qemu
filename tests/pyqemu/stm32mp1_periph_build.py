@@ -18,6 +18,9 @@
 #   VtimeProbe at VPROBE that answers handle.vtime_ns.
 # - "rtc_events" (U386, no link): an idle guest and an Rtc whose alarm
 #   and wakeup flags raise its outputs on virtual time alone (below).
+# - "rtc_prer_events" (U391, no link): the same with PRER PREDIV_A=0x7f,
+#   PREDIV_S=0x7f (2 Hz ck_spre): alarm A at 00:00:02 (1 s) and the
+#   ck_spre wakeup at 0.5 s.
 #
 # MCU_PROG (llvm-mc -triple=armv7a -mcpu=cortex-a15, at 0): r0 = BASE,
 # r2 = RESULT; RLR3 (one-step lock, LOCK | core 2 expected) at RESULT +
@@ -196,6 +199,31 @@ def rtc_events(m):
     for off, value in ((0x20, 0xE00B),             # SMCR: WUTDPROT=0
                        (0x24, 0xCA), (0x24, 0x53),  # WPR
                        (0x40, 0x80_80_80_03),       # ALRMAR: ss = 03
+                       (0x14, 0),                   # WUTR: WUT = 0
+                       # CR: WUCKSEL ck_spre, ALRAE, WUTE, ALRAIE, WUTIE
+                       (0x18, 4 | 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14)):
+        rtc.write(0, off, value, 4, sec)
+    rtc.counting = True
+
+
+def rtc_prer_events(m):
+    """An idle guest; a CountingRtc with PRER PREDIV_A=0x7f,
+    PREDIV_S=0x7f (2 Hz ck_spre): the secure wakeup (WUT=0) rises at
+    0.5 s and alarm A (00:00:02) at 1 s of virtual time."""
+    _machine(m, WFI)
+    rtc = CountingRtc('')
+    dev = m.add_peripheral(rtc, base=RTC_BASE)
+    a = m.add_peripheral(EdgeProbe(rtc), base=PROBE_A)
+    w = m.add_peripheral(EdgeProbe(rtc), base=PROBE_W)
+    dev.irq_out[0].connect(a.gpio_in(0))
+    dev.irq_out[2].connect(w.gpio_in(0))
+    sec = Attrs(secure=True)
+    for off, value in ((0x24, 0xCA), (0x24, 0x53),  # WPR
+                       (0xC, 0x80),                 # INIT
+                       (0x10, 0x7F00_7F),           # PRER: 2 Hz
+                       (0xC, 0),                    # leave INIT
+                       (0x20, 0xE00B),              # SMCR: WUTDPROT=0
+                       (0x40, 0x8000_0002),         # ALRMAR: 00:00:02
                        (0x14, 0),                   # WUTR: WUT = 0
                        # CR: WUCKSEL ck_spre, ALRAE, WUTE, ALRAIE, WUTIE
                        (0x18, 4 | 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14)):

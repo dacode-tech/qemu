@@ -188,11 +188,37 @@ The write protection (``RTC_WPR`` keys 0xCA then 0x53; any other value
 locks again) guards ``TR``, ``DR``, ``PRER``, ``WUTR``, ``CR``,
 ``CALR``, ``SHIFTR``, the alarm registers and ``ICSR.INIT``;
 ``TR``/``DR``/``PRER`` are writable in initialization mode only
-(``INITF`` follows ``INIT`` at once), an alarm register only while its
-alarm is disabled, ``WUTR`` while the wakeup timer is.  ``ICSR``:
-``RSF`` reads 1 outside initialization mode, ``INITS`` is a non-zero
-year, ``ALRAWF``/``ALRBWF``/``WUTWF`` follow the enable bits.
-``RTC_SSR`` reads ``PREDIV_S``.  ``RTC_SCR`` clears ``RTC_SR`` flags.
+(``INITF`` follows ``INIT`` at once) and ``PRER`` keeps its SVD fields
+(``PREDIV_A[6:0]`` at bits 22:16, ``PREDIV_S[14:0]`` at bits 14:0);
+an alarm register only while its alarm is disabled or in
+initialization mode, ``WUTR`` only while ``WUTE`` is 0 (``WUTWF``;
+initialization mode only skips the WUTWF poll, it does not allow a
+write while the wakeup timer is enabled).  RM0436 50.6.5 gives the
+software sequence for ``PRER`` as two separate writes, ``PREDIV_S``
+then ``PREDIV_A``; the model deliberately accepts any unlocked write
+in initialization mode and updates both fields at once, as the
+register itself updates each write.  The write-protection mechanism
+(``WPR``) is not affected by a system reset (RM0436 50.3.9); only a
+backup-domain reset relocks it.  In ``RTC_CR``, ``FMT`` and
+``REFCKON`` are writable in initialization mode only, ``WUCKSEL[2:0]``
+only while ``WUTE`` is 0 (and ``WUTWF`` is 1 outside initialization
+mode), and ``ADD1H``/``SUB1H`` are write-only one-hour shifts of the
+calendar outside initialization mode and read 0.  ``ICSR``: ``INITS``
+is a non-zero year, ``ALRAWF``/``ALRBWF``/``WUTWF`` follow the enable
+bits and are cleared in initialization mode, ``RSF`` resets to 0 (SVD
+reset ``RTC_ICSR`` 0x7), is cleared by initialization mode, a system
+reset, ``BYPSHAD`` or a software write of 0, and is set by the shadow
+copy every two ``RTCCLK`` cycles (``BYPSHAD=0``); clearing ``BYPSHAD``
+clears ``RSF`` and restarts that two-cycle synchronisation.  A system
+reset clears ``INIT``/``INITF``/``RSF`` (the live calendar itself is
+kept).  ``RTC_SSR`` resets to 0 (SVD): an explicit shadow-valid flag
+keeps it 0 after a backup-domain reset or a system reset with
+``BYPSHAD=0`` until the shadow copy, and after leaving initialization
+mode the loaded counters make it valid (``PREDIV_S`` at phase 0,
+independent of the year field, so a year-2000 calendar works).  With
+``BYPSHAD=1`` it reads the direct counter; otherwise it is
+``PREDIV_S - phase // (PREDIV_A+1)``.  ``RTC_SCR`` clears ``RTC_SR``
+flags.
 
 TrustZone (RM0436 "RTC secure protection modes", ``RTC_SMCR``):
 ``RTC_SMCR`` is writable by a secure access only and resets (backup
@@ -209,18 +235,47 @@ output 0 ``RTC_WKUP_ALARM`` (alarm/wakeup), 1 ``RTC_TS``, 2
 ``RTC_WKUP_ALARM_S``, 3 ``RTC_TS_S``.
 
 Time (user decision 2026-12-25, D5): the calendar runs on the emulated
-timeline, one calendar second per second of QEMU_CLOCK_VIRTUAL (the
-1 Hz ``ck_spre`` of the reset ``PRER``; another ``PRER`` does not change
-the rate).  Before every callback the extension stores the virtual
-clock in ``handle.vtime_ns`` (U373), and every access, and every expiry
-of the peripheral's timer, first brings ``TR``/``DR`` up to it: the
-calendar jumps by the elapsed seconds and an enabled alarm whose next
-match (computed from its masks, not by stepping) lies in the gap sets
-its flag.  Initialization mode stops the calendar and leaving it
-restarts it from the current virtual time.  Virtual time advances only
+timeline at the ``ck_spre`` rate from ``RTC_PRER``,
+``f(ck_spre) = f(RTCCLK) / ((PREDIV_A+1) * (PREDIV_S+1))`` (RM0436
+50.3.5); the SVD reset ``PRER`` 0x007F00FF gives 1 Hz with an LSE
+``RTCCLK`` of 32768 Hz.  The model counts ``RTCCLK`` ticks in exact
+integer arithmetic from the current calendar's origin (``elapsed_ns *
+rtcclk_hz // (divider * 1e9)`` calendar ticks), so a non-default
+``PRER`` changes the calendar rate, the subsecond ``SSR`` counter and
+the ck_spre wakeup rate, and there is no drift across accesses; the
+divisors are ``field + 1`` (minimum 1, so ``PREDIV_A``/``PREDIV_S`` 0
+are valid divide-by-1 values, not a zero divisor).  Before every
+callback the extension stores the virtual clock in ``handle.vtime_ns``
+(U373), and every access, and every expiry of the peripheral's timer,
+first brings ``TR``/``DR`` up to it: the calendar jumps by the elapsed
+calendar ticks and an enabled alarm whose next match (computed from its
+masks, not by stepping) lies in the gap sets its flag.
+Initialization mode stops the calendar and leaving it restarts it from
+the current clock with the new ``PRER``.  Virtual time advances only
 while the VM runs (under icount and lockstep it is the
 instruction-count time, so it is deterministic) and is not reset by a
 machine reset, so the calendar keeps running over a system reset.
+
+``RTCCLK`` is 32768 Hz (the LSE) in the machine.  The RCC is an
+independent Python peripheral and ``RCC_BDCR``'s
+``RTCSRC``/``RTCCKEN`` clock selection is not wired to the RTC.
+Blockers: Python peripherals have only static IR init values and no
+clock-port or dynamic-clock hook between devices; the generic RCC
+model comes from SVD v1.7, which marks ``RCC_BDCR.RTCSRC[1:0]``
+read-only and resets ``RCC_BDCR`` to 0x20 (``RTCSRC=0`` no clock,
+``RTCCKEN=0``), whereas RM0436 50.7.87 makes ``RTCSRC`` write-once and
+``RTCCKEN`` a clock gate; the HSE/RTCDIV (and LSI) frequencies are not
+modelled in RCC either.  Options for the separate long-term
+clock-distribution task (user decision, tracked as ``qemu:U393``):
+(a) a shared clock/state object wired by a DK2 build hook or a new
+IR/construct relation between the two Python peripherals; (b) a
+gpio/link port carrying ``RTCSRC``/``RTCCKEN`` with IR wiring; or
+(c) an SVD override or RCC semantic hook for the write-once field and
+gate plus a dynamic clock input on `Rtc`.  Until that is decided and
+implemented, the SVD-derived machine construction assumes LSE
+32768 Hz.  ``Rtc``'s optional ``rtcclk_hz`` constructor value (default
+32768) is a static test/future hook for LSI 32000 Hz, HSE/RTCDIV or
+another source, not a dynamic RCC link.
 
 Alarm and wakeup events without an access (U386): after every callback
 the model arms the peripheral's timer (``handle.timer_mod_ns``) at the
@@ -232,20 +287,26 @@ wakeup counter, which set the flags, and drives the outputs, so
 ``RTC_WKUP_ALARM`` (or ``RTC_WKUP_ALARM_S``, SPIs 198/199 per
 ``RTC_SMCR``) rises when the instant passes, while the guest is idle.
 The wakeup timer (``WUTE``) counts from its enable: a period is
-``WUT + 1`` cycles of ``RTCCLK``/16, /8, /4 or /2 (``WUCKSEL`` 0xx,
-``RTCCLK`` 32768 Hz) or ``ck_spre`` (10x; 11x adds 2^16 to ``WUT``),
-and each period end sets ``WUTF`` (cleared by ``RTC_SCR.CWUTF``);
-periods are counted from the enable without drift.  A ``ck_spre``
-wakeup does not count in initialization mode and restarts at its exit;
-an ``RTCCLK`` one keeps counting.  A test injects its own ``clock`` (a
+``WUT + 1`` cycles of ``RTCCLK``/16, /8, /4 or /2 (``WUCKSEL`` 0xx) or
+``WUT + 1`` ``ck_spre`` cycles (10x; 11x adds 2^16 to ``WUT``), with
+the same ``PRER``-derived ``ck_spre`` rate as the calendar, and each
+period end sets ``WUTF`` (cleared by ``RTC_SCR.CWUTF``); periods are
+counted in exact ``RTCCLK`` cycles from the enable without drift.  A
+``ck_spre`` wakeup does not count in initialization mode and restarts
+at its exit; an ``RTCCLK`` one keeps counting.  The RM0436 forbidden
+combination ``WUT=0`` with ``WUCKSEL=011`` is not rejected by the
+model: it still counts one period of two ``RTCCLK`` cycles and never
+aborts.  A test injects its own ``clock`` (a
 callable returning ns) instead of the virtual clock: the timer is then
 not armed, `Rtc.next_event_ns` gives the instant it would be armed at,
 and `Rtc.timer_expired` runs the expiry by hand.  `Rtc.advance` steps
-the calendar by hand (tests).  The RTC is in the backup domain: a reset
-keeps its registers, re-locks the write protection and re-arms the
-timer (the extension cancels it at every reset); `Rtc.backup_reset`
-restores the SVD reset values and stops the wakeup timer, as a
-backup-domain reset does.
+the calendar by hand (tests), leaving the clock-derived tick counter
+unchanged.  The RTC is in the backup domain: a system reset keeps its
+registers and the WPR unlock state, clears ``ICSR.INIT``/``INITF``/
+``RSF`` (and the ``BYPSHAD=0`` SSR shadow), keeps the live calendar
+and re-arms the timer (the extension cancels it at every reset);
+`Rtc.backup_reset` restores the SVD reset values, relocks WPR and stops
+the wakeup timer, as a backup-domain reset does.
 
 TAMP (`Tamp`, 1 KiB)
 --------------------
@@ -962,6 +1023,16 @@ _T_ALRMAR, _T_ALRMASSR, _T_ALRMBR, _T_ALRMBSSR = 0x40, 0x44, 0x48, 0x4C
 _T_SR, _T_MISR, _T_SMISR, _T_SCR = 0x50, 0x54, 0x58, 0x5C
 _T_INIT, _T_INITF, _T_RSF, _T_INITS = 1 << 7, 1 << 6, 1 << 5, 1 << 4
 _T_ALRAE, _T_ALRBE, _T_WUTE = 1 << 8, 1 << 9, 1 << 10
+_T_ADD1H, _T_SUB1H = 1 << 16, 1 << 17
+_T_FMT, _T_REFCKON, _T_BYPSHAD = 1 << 6, 1 << 4, 1 << 5
+_T_WUCKSEL = 0x7
+_T_WUCKSEL_SPRE = 1 << 2
+_T_PRER_MASK = 0x7F7FFF
+_T_CR_MASK = 0xE7FF_FF7F
+_T_WUTR_MASK = 0xFFFF
+_T_SMCR_MASK = 0xE00F
+_T_CALR_MASK = 0xE1FF
+_T_ALRMSSR_MASK = 0x0F00_7FFF
 _T_ALRAF, _T_ALRBF, _T_WUTF = 1 << 0, 1 << 1, 1 << 2
 # RTC_SMCR protection groups (their SMCR bits) and DECPROT; _T_G_DEC
 # stands for what only DECPROT protects
@@ -992,7 +1063,8 @@ _T_IE = ((0, 12, _T_G_ALRA), (1, 13, _T_G_ALRB), (2, 14, _T_G_WUT),
 _T_PROTECTED = (_T_TR, _T_DR, _T_PRER, _T_WUTR, _T_CR, _T_CALR, _T_SHIFTR,
                 _T_ALRMAR, _T_ALRMASSR, _T_ALRMBR, _T_ALRMBSSR)
 _NS = 1_000_000_000
-#: RTCCLK (the LSE) in Hz, the wakeup timer's clock for WUCKSEL 0xx
+#: RTCCLK default (the LSE) in Hz: the machine's fixed clock until RCC
+#: clock selection is wired, or an `Rtc` `rtcclk_hz` value
 _T_RTCCLK = 32768
 #: the days `Rtc` searches for an alarm's next match: a date alarm on
 #: day 31 matches within two months; past a year an alarm never matches
@@ -1087,22 +1159,36 @@ class Rtc(_RegFile):
                  'rtc_ts_s')
     LAYOUT = (('RTC_TR', _T_TR), ('RTC_DR', _T_DR), ('RTC_SSR', _T_SSR),
               ('RTC_ICSR', _T_ICSR), ('RTC_PRER', _T_PRER),
-              ('RTC_CR', _T_CR), ('RTC_SMCR', _T_SMCR), ('RTC_WPR', _T_WPR),
-              ('RTC_ALRMAR', _T_ALRMAR), ('RTC_ALRMBR', _T_ALRMBR),
+              ('RTC_WUTR', _T_WUTR), ('RTC_CR', _T_CR),
+              ('RTC_SMCR', _T_SMCR), ('RTC_WPR', _T_WPR),
+              ('RTC_CALR', _T_CALR), ('RTC_SHIFTR', _T_SHIFTR),
+              ('RTC_ALRMAR', _T_ALRMAR), ('RTC_ALRMASSR', _T_ALRMASSR),
+              ('RTC_ALRMBR', _T_ALRMBR), ('RTC_ALRMBSSR', _T_ALRMBSSR),
               ('RTC_SR', _T_SR), ('RTC_MISR', _T_MISR),
               ('RTC_SMISR', _T_SMISR), ('RTC_SCR', _T_SCR))
+    #: the SVD reset values (RM0436 50.6) of the registers the model
+    #: needs: PRER 0x007F00FF (PREDIV_A 0x7F, PREDIV_S 0xFF), WUTR
+    #: 0xFFFF, CR 0, SMCR 0xE00F, CALR 0, DR 0x2101; ICSR 0x7 and SSR
+    #: 0 are produced from the SVD reset/state in `_icsr` and `_ssr_value`
     DEFAULTS = ((_T_TR, 0, 0x7F7F7F), (_T_DR, 0x2101, 0xFFFF3F),
-                (_T_PRER, 0x7F00FF, 0x7F7FFF), (_T_WUTR, 0xFFFF, 0xFFFF),
-                (_T_CR, 0, 0x03FF_FF7F), (_T_SMCR, 0xE00F, 0xE00F),
-                (_T_CALR, 0, 0xE1FF),
-                (_T_ALRMAR, 0, _U32), (_T_ALRMBR, 0, _U32))
+                (_T_PRER, 0x7F00FF, _T_PRER_MASK),
+                (_T_WUTR, 0xFFFF, _T_WUTR_MASK),
+                (_T_CR, 0, _T_CR_MASK), (_T_SMCR, 0xE00F, _T_SMCR_MASK),
+                (_T_CALR, 0, _T_CALR_MASK),
+                (_T_ALRMAR, 0, _U32), (_T_ALRMASSR, 0, _T_ALRMSSR_MASK),
+                (_T_ALRMBR, 0, _U32), (_T_ALRMBSSR, 0, _T_ALRMSSR_MASK))
 
     def __init__(self, regs: str,
-                 clock: Optional[Callable[[], int]] = None):
+                 clock: Optional[Callable[[], int]] = None,
+                 rtcclk_hz: int = _T_RTCCLK):
         super().__init__(regs)
         if clock is not None and not callable(clock):
             raise TypeError('Rtc clock: expected a callable or None')
+        if isinstance(rtcclk_hz, bool) or not isinstance(rtcclk_hz, int) \
+                or rtcclk_hz <= 0:
+            raise ValueError('Rtc rtcclk_hz: expected a positive int')
         self._clock = clock
+        self._rtcclk_hz = rtcclk_hz
         self.backup_reset()
 
     def backup_reset(self) -> None:
@@ -1115,23 +1201,69 @@ class Rtc(_RegFile):
         # counting), and the periods counted since
         self._wut_anchor: Optional[int] = None
         self._wut_done = 0
-        # running from now: the injected clock's time, or virtual time 0
-        # (the machine's start) when the virtual clock drives it
-        now = self._clock_s()
-        self._run_s = now if now is not None else (
-            0 if self._clock is None else None)
+        # calendar ticks applied since the origin, and the RSF/shadow
+        # state (the SVD reset value of RTC_ICSR 0x7 has RSF clear, and
+        # RTC_SSR resets to 0: the shadow counters are not valid until
+        # the first two-RTCCLK copy, or a calendar load leaves INIT)
+        self._applied_ct = 0
+        self._rsf = False
+        self._rsf_t0 = 0
+        self._ssr_valid = False
+        self._shadow_t0 = 0
+        self._origin_ns: Optional[int] = None
+        self._restart_run()
         self._drive()
 
     def reset(self, kind) -> None:
-        # backup domain: the registers survive; the protection re-locks;
-        # the outputs drop and the next access raises them again (module
-        # doc); the extension cancelled the timer: arm it again
-        self._wpr = 0
+        # backup domain: the registers survive; the protection mechanism
+        # (WPR) is not affected by a system reset (RM0436 50.3.9); the
+        # outputs drop and the next access raises them again (module
+        # doc); the extension cancelled the timer: arm it again.  A
+        # system reset clears ICSR INIT/INITF/RSF (RM0436 50.6.4), and
+        # when BYPSHAD is 0 resets the SSR shadow to 0 (RM0436 50.6.3)
+        # while the live calendar keeps running.
         self._sync()
+        if self._init:
+            self._set_init(False)
+        now = self._clock_ns()
+        now = now if now is not None else 0
+        bypshad = bool(self._get(_T_CR) & _T_BYPSHAD)
+        self._rsf = False
+        self._rsf_t0 = now
+        self._shadow_t0 = now
+        if not bypshad:
+            self._ssr_valid = False
         if self.handle is not None:
             for n in range(self.IRQ_OUTPUTS):
                 self.handle.set_irq(n, False)
         self._rearm()
+
+    def _set_init(self, enable: bool) -> None:
+        """Enter or leave initialization mode (INIT/INITF, module doc)."""
+        if enable == self._init:
+            return
+        self._init = enable
+        if enable:
+            self._rsf = False
+            now = self._clock_ns()
+            self._rsf_t0 = now if now is not None else 0
+        else:
+            self._restart_run()
+            # leaving INIT loads the calendar counters: SSR is valid
+            self._ssr_valid = True
+
+    def _restart_run(self) -> None:
+        """Restart the calendar clock and a ck_spre wakeup from now."""
+        now = self._clock_ns()
+        self._origin_ns = now if now is not None else (
+            0 if self._clock is None else None)
+        self._applied_ct = 0
+        self._rsf = False
+        self._rsf_t0 = now if now is not None else 0
+        self._shadow_t0 = self._rsf_t0
+        cr = self._get(_T_CR)
+        if cr & _T_WUTE and cr & _T_WUCKSEL_SPRE:
+            self._wut_restart()
 
     def timer_expired(self) -> None:
         """
@@ -1157,55 +1289,99 @@ class Rtc(_RegFile):
             pass
         return None
 
-    def _clock_s(self) -> Optional[int]:
-        """The time in whole seconds (see `_clock_ns`)."""
-        now = self._clock_ns()
-        return None if now is None else now // _NS
+    def _prescalers(self) -> tuple:
+        """The RTC_PRER (PREDIV_A, PREDIV_S) fields (module doc)."""
+        prer = self._get(_T_PRER) & _T_PRER_MASK
+        return prer >> 16 & 0x7F, prer & 0x7FFF
 
-    def _wut_clock(self) -> Optional[tuple]:
-        """The wakeup timer's (frequency in Hz, period in its cycles) per
-        WUCKSEL and WUTR, or None when it does not count now (disabled,
-        or ck_spre in initialization mode)."""
+    def _ckspre_div(self) -> int:
+        """The total prescaler division factor for ck_spre."""
+        pre_a, pre_s = self._prescalers()
+        return (pre_a + 1) * (pre_s + 1)
+
+    def _shadow_period_ns(self) -> int:
+        """Two RTCCLK periods (the shadow register copy interval) in ns."""
+        return (2 * _NS + self._rtcclk_hz - 1) // self._rtcclk_hz
+
+    def _ssr_value(self) -> int:
+        """The synchronous prescaler counter (RTC_SSR.SS, module doc)."""
+        pre_a, pre_s = self._prescalers()
+        if self._init:
+            return pre_s
+        cr = self._get(_T_CR)
+        if not cr & _T_BYPSHAD and not self._ssr_valid:
+            return 0
+        now = self._clock_ns()
+        if now is None or self._origin_ns is None:
+            return pre_s
+        elapsed = max(0, now - self._origin_ns)
+        rtc_ticks = elapsed * self._rtcclk_hz // _NS
+        phase = rtc_ticks % self._ckspre_div()
+        return pre_s - phase // (pre_a + 1)
+
+    def _wut_period(self) -> Optional[int]:
+        """The wakeup timer's period in RTCCLK cycles per WUCKSEL and
+        WUTR, or None when it does not count now (disabled, or ck_spre
+        in initialization mode)."""
         cr = self._get(_T_CR)
         if not cr & _T_WUTE:
             return None
         sel, wut = cr & 7, self._get(_T_WUTR) & 0xFFFF
         if sel < 4:
-            return _T_RTCCLK, (wut + 1) * (16 >> sel)
+            return (wut + 1) * (16 >> sel)
         if self._init:
             return None
-        return 1, wut + 1 + (0x10000 if sel >= 6 else 0)
+        count = wut + 1 + (0x10000 if sel >= 6 else 0)
+        return count * self._ckspre_div()
 
     def _wut_restart(self) -> None:
         self._wut_anchor = self._clock_ns()
         self._wut_done = 0
 
     def _sync_wakeup(self, now: int) -> None:
-        clk = self._wut_clock()
-        if clk is None:
+        cycles = self._wut_period()
+        if cycles is None:
             return
         if self._wut_anchor is None:
             self._wut_restart()
             return
-        freq, period = clk
-        done = max(0, now - self._wut_anchor) * freq // _NS // period
+        elapsed = max(0, now - self._wut_anchor)
+        done = elapsed * self._rtcclk_hz // (cycles * _NS)
         if done > self._wut_done:
             self._wut_done = done
             self._sr |= _T_WUTF
+
+    def _sync_shadow(self, now: int) -> None:
+        """The shadow copy timer (every two RTCCLK cycles, BYPSHAD=0)."""
+        if self._init or self._get(_T_CR) & _T_BYPSHAD:
+            return
+        period = self._shadow_period_ns()
+        if not self._ssr_valid and now - self._shadow_t0 >= period:
+            self._ssr_valid = True
+        if not self._rsf and now - self._rsf_t0 >= period:
+            self._rsf = True
 
     def _sync(self) -> None:
         now = self._clock_ns()
         if now is None:
             return
         self._sync_wakeup(now)
+        self._sync_shadow(now)
         if self._init:
             return
-        now //= _NS
-        if self._run_s is None:
-            self._run_s = now
-        elif now > self._run_s:
-            steps, self._run_s = now - self._run_s, now
-            self.advance(steps)
+        if self._origin_ns is None:
+            self._origin_ns = now
+            self._applied_ct = 0
+            return
+        elapsed = now - self._origin_ns
+        if elapsed > 0:
+            ticks = elapsed * self._rtcclk_hz // \
+                (self._ckspre_div() * _NS)
+            steps = ticks - self._applied_ct
+            if steps > 0:
+                self._applied_ct = ticks
+                self._advance_calendar(steps)
+                self._drive()
 
     def next_event_ns(self) -> Optional[int]:
         """
@@ -1216,26 +1392,30 @@ class Rtc(_RegFile):
         """
         best = None
         cr = self._get(_T_CR)
-        if not self._init and self._run_s is not None:
+        if not self._init and self._origin_ns is not None:
             try:
                 now = self._now()
             except ValueError:
                 now = None
+            div = self._ckspre_div()
             for en, flag, reg in ((_T_ALRAE, _T_ALRAF, _T_ALRMAR),
                                   (_T_ALRBE, _T_ALRBF, _T_ALRMBR)):
                 if now is None or not cr & en or self._sr & flag:
                     continue
                 nxt = alarm_next(self._get(reg), now)
                 if nxt is not None:
-                    at = (self._run_s +
-                          int((nxt - now).total_seconds())) * _NS
+                    ticks = self._applied_ct + \
+                        int((nxt - now).total_seconds())
+                    at = self._origin_ns + (
+                        ticks * div * _NS + self._rtcclk_hz - 1) // \
+                        self._rtcclk_hz
                     best = at if best is None else min(best, at)
-        clk = self._wut_clock()
-        if clk is not None and self._wut_anchor is not None and \
+        cycles = self._wut_period()
+        if cycles is not None and self._wut_anchor is not None and \
                 not self._sr & _T_WUTF:
-            freq, period = clk
-            ticks = (self._wut_done + 1) * period
-            at = self._wut_anchor + (ticks * _NS + freq - 1) // freq
+            ticks = (self._wut_done + 1) * cycles
+            at = self._wut_anchor + (
+                ticks * _NS + self._rtcclk_hz - 1) // self._rtcclk_hz
             best = at if best is None else min(best, at)
         return best
 
@@ -1282,19 +1462,25 @@ class Rtc(_RegFile):
 
     def _icsr(self) -> int:
         cr = self._get(_T_CR)
-        v = 0 if cr & _T_ALRAE else 1
-        v |= 0 if cr & _T_ALRBE else 2
-        v |= 0 if cr & _T_WUTE else 4
+        v = 0
+        if not self._init:
+            v |= 0 if cr & _T_ALRAE else 1
+            v |= 0 if cr & _T_ALRBE else 2
+            v |= 0 if cr & _T_WUTE else 4
         if self._get(_T_DR) >> 16 & 0xFF:
             v |= _T_INITS
-        return v | (_T_INIT | _T_INITF if self._init else _T_RSF)
+        if self._init:
+            return v | _T_INIT | _T_INITF
+        if self._rsf and not cr & _T_BYPSHAD:
+            v |= _T_RSF
+        return v
 
     def _read(self, off: int, attrs: Any) -> int:
         self._sync()
         if off == _T_ICSR:
             return self._icsr()
         if off == _T_SSR:
-            return self._get(_T_PRER) & 0x7FFF
+            return self._ssr_value()
         if off == _T_SR:
             return self._sr
         if off in (_T_MISR, _T_SMISR):
@@ -1303,12 +1489,29 @@ class Rtc(_RegFile):
             return 0
         return super()._read(off, attrs)
 
+    def _adjust_hour(self, add: bool, sub: bool) -> None:
+        """ADD1H/SUB1H: one-hour calendar shift outside INIT (RM0436)."""
+        if add == sub:
+            return
+        try:
+            t = self._now()
+            if sub:
+                if t.hour == 0:
+                    return
+                t -= datetime.timedelta(hours=1)
+            else:
+                t += datetime.timedelta(hours=1)
+            self._set(t)
+        except (ValueError, OverflowError):
+            pass
+
     def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
         self._sync()
         prot = 0 if _secure(attrs) else self._secure_groups()
         if off == _T_SMCR:
             if _secure(attrs):
-                self._store(off, value, lane)
+                self._store(off, value & _T_SMCR_MASK,
+                            lane & _T_SMCR_MASK)
             return
         # silent: DECPROT=0 protects every register, a group bit its
         # registers (its RTC_CR and RTC_SCR bits are filtered below)
@@ -1321,14 +1524,14 @@ class Rtc(_RegFile):
             self._wpr = 1 if key == 0xCA else (
                 2 if key == 0x53 and self._wpr == 1 else 0)
         elif off == _T_ICSR:
-            if unlocked and lane & _T_INIT and not prot & _T_G_INIT:
-                was = self._init
-                self._init = bool(value & _T_INIT)
-                if was and not self._init:
-                    self._run_s = self._clock_s()
-                    # a ck_spre wakeup restarts with the prescalers
-                    if cr & _T_WUTE and cr & 4:
-                        self._wut_restart()
+            init = bool(value & _T_INIT)
+            if unlocked and lane & _T_INIT and not prot & _T_G_INIT \
+                    and init != self._init:
+                self._set_init(init)
+            if lane & _T_RSF and not value & _T_RSF:
+                self._rsf = False
+                now = self._clock_ns()
+                self._rsf_t0 = now if now is not None else 0
         elif off == _T_SCR:
             for flag, _ie, group in _T_IE:
                 if value >> flag & 1 and not prot & group:
@@ -1338,22 +1541,58 @@ class Rtc(_RegFile):
                 return
             if off in (_T_TR, _T_DR, _T_PRER) and not self._init:
                 return
-            if off in (_T_ALRMAR, _T_ALRMASSR) and cr & _T_ALRAE:
+            if off in (_T_ALRMAR, _T_ALRMASSR) and not self._init and \
+                    cr & _T_ALRAE:
                 return
-            if off in (_T_ALRMBR, _T_ALRMBSSR) and cr & _T_ALRBE:
+            if off in (_T_ALRMBR, _T_ALRMBSSR) and not self._init and \
+                    cr & _T_ALRBE:
                 return
             if off == _T_WUTR and cr & _T_WUTE:
                 return
+            hour_op = 0
             if off == _T_CR:
+                lane &= _T_CR_MASK
                 for group, bits in _T_CR_GROUPS:
                     if prot & group:
                         lane &= ~bits
+                if not self._init:
+                    lane &= ~(_T_FMT | _T_REFCKON)
+                if cr & _T_WUTE:
+                    lane &= ~_T_WUCKSEL
+                hour_op = value & lane & (_T_ADD1H | _T_SUB1H)
+                lane &= ~(_T_ADD1H | _T_SUB1H)
+            elif off == _T_PRER:
+                value &= _T_PRER_MASK
+                lane &= _T_PRER_MASK
+            elif off == _T_WUTR:
+                value &= _T_WUTR_MASK
+                lane &= _T_WUTR_MASK
+            elif off in (_T_ALRMASSR, _T_ALRMBSSR):
+                value &= _T_ALRMSSR_MASK
+                lane &= _T_ALRMSSR_MASK
+            elif off == _T_CALR:
+                value &= _T_CALR_MASK
+                lane &= _T_CALR_MASK
             self._store(off, value, lane)
-            if off == _T_CR and (cr ^ self._get(_T_CR)) & _T_WUTE:
-                # the wakeup counter starts at its enable (U386)
-                self._wut_anchor, self._wut_done = None, 0
-                if self._get(_T_CR) & _T_WUTE:
-                    self._wut_restart()
+            if off == _T_CR:
+                new_cr = self._get(_T_CR)
+                if hour_op and not self._init:
+                    self._adjust_hour(bool(hour_op & _T_ADD1H),
+                                      bool(hour_op & _T_SUB1H))
+                if (cr ^ new_cr) & _T_BYPSHAD:
+                    # BYPSHAD clears RSF; leaving it re-synchronises the
+                    # shadow registers over two RTCCLK cycles
+                    now = self._clock_ns()
+                    now = now if now is not None else 0
+                    self._rsf = False
+                    self._rsf_t0 = now
+                    self._shadow_t0 = now
+                    self._ssr_valid = False
+                if (cr ^ new_cr) & _T_WUTE:
+                    # the wakeup counter starts at its enable (U386)
+                    self._wut_anchor, self._wut_done = None, 0
+                    if new_cr & _T_WUTE:
+                        self._wut_restart()
         elif off not in (_T_SSR, _T_SR, _T_MISR, _T_SMISR):
             self._store(off, value, lane)
 
@@ -1370,17 +1609,7 @@ class Rtc(_RegFile):
         self._v[_T_DR] = _bcd(t.year % 100) << 16 | t.isoweekday() << 13 | \
             _bcd(t.month) << 8 | _bcd(t.day)
 
-    def advance(self, seconds: int) -> None:
-        """
-        Move the calendar ``seconds`` ahead, unless in initialization
-        mode or holding an invalid date, setting the flag of each
-        enabled alarm whose next match (`alarm_next`) lies in
-        ``(now, now + seconds]``: one jump, whatever the gap (U386).
-        Every access calls it to catch up with the clock (module doc); a
-        test calls it directly, outside a running machine.
-        """
-        if self._init or seconds <= 0:
-            return
+    def _advance_calendar(self, seconds: int) -> None:
         try:
             old = self._now()
             new = old + datetime.timedelta(seconds=seconds)
@@ -1394,6 +1623,21 @@ class Rtc(_RegFile):
             self._set(new)
         except (ValueError, OverflowError):
             pass
+
+    def advance(self, seconds: int) -> None:
+        """
+        Move the calendar ``seconds`` ahead, unless in initialization
+        mode or holding an invalid date, setting the flag of each
+        enabled alarm whose next match (`alarm_next`) lies in
+        ``(now, now + seconds]``: one jump, whatever the gap (U386).
+        A test calls it directly; `_sync` catches the calendar up from
+        the clock with the same calendar step.  It leaves the
+        clock-derived ``_applied_ct`` unchanged, so a later clock sync
+        still advances by the time elapsed from the origin.
+        """
+        if self._init or seconds <= 0:
+            return
+        self._advance_calendar(seconds)
         self._drive()
 
 

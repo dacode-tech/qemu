@@ -20,6 +20,10 @@
 #   bound handle, and, with a build tree, its alarm and secure wakeup
 #   outputs rising in a spawned child whose guest never accesses it
 #   (default clock and icount);
+# - U391: the RTC PRER divisors (calendar, SSR and ck_spre wakeup
+#   rates), WUCKSEL choices with a non-default PRER, RTC_CR/PRER/ICSR
+#   write rules and SVD reset values, an injected RTCCLK, and with a
+#   build tree the idle alarm/wakeup timing at a non-default PRER;
 # - with a build tree and the link runtime (protobuf, the schema): the
 #   HSEM one-owner synchronous path in two spawned children (D71), the
 #   M4 side's HsemProxy accesses executed by the owner's model with core
@@ -439,7 +443,9 @@ def set_calendar(t, tr, dr, attrs=NS):
 def test_rtc():
     """RTC: WPR, init mode, INITS, alarm A event/IRQ, backup domain."""
     t = bind(mp.Rtc(''))
-    assert rd(t, 0x4) == 0x2101 and rd(t, 0xC) == 0x27   # WF bits, RSF
+    vclock = t.handle._vclock            # pylint: disable=protected-access
+    assert rd(t, 0x4) == 0x2101 and rd(t, 0xC) == 0x7    # SVD reset: WF
+    assert rd(t, 0x8) == 0                               # SSR reset value
     assert rd(t, 0x20) == 0xE00F                         # all unprotected
     wr(t, 0xC, 1 << 7)                                   # locked: ignored
     assert not rd(t, 0xC) & (1 << 6)
@@ -452,6 +458,7 @@ def test_rtc():
     wr(t, 0x0, 0x23_5958)                                # 23:59:58
     wr(t, 0x4, 0x26_9231)                                # 2026-12-31 Thu
     wr(t, 0xC, 0)
+    vclock[0] = 100_000                  # two RTCCLK cycles set RSF
     assert rd(t, 0xC) & 0xF0 == 0x30                     # RSF, INITS
     assert rd(t, 0x8) == 0xFF                            # SSR: PREDIV_S
     # alarm A at 00:00:00, any date (MSK4)
@@ -477,14 +484,21 @@ def test_rtc():
     wr(t, 0x24, 0xFF)
     wr(t, 0x18, 0)
     assert rd(t, 0x18) == 1 << 8 | 1 << 12
-    # backup domain: a reset keeps the calendar and re-locks
+    # a system reset keeps the calendar and the WPR unlock state
+    # (RM0436 50.3.9: the protection mechanism is not affected)
     wr(t, 0x24, 0xCA)
     wr(t, 0x24, 0x53)
     t.reset(None)
     wr(t, 0x18, 0)
-    assert rd(t, 0x18) == 1 << 8 | 1 << 12 and rd(t, 0x4) >> 16 == 0x27
+    assert rd(t, 0x18) == 0 and rd(t, 0x4) >> 16 == 0x27
+    # backup-domain reset restores the SVD values and relocks WPR
+    wr(t, 0x24, 0xCA)
+    wr(t, 0x24, 0x53)
     t.backup_reset()
     assert rd(t, 0x4) == 0x2101 and rd(t, 0x18) == 0 and rd(t, 0x0) == 0
+    assert rd(t, 0xC) == 0x7 and rd(t, 0x8) == 0         # SVD reset values
+    wr(t, 0xC, 1 << 7)                                   # locked: ignored
+    assert not rd(t, 0xC) & 0x80
 
 
 def test_rtc_clock():
@@ -760,6 +774,341 @@ def test_rtc_timer_secure_and_clock():
     wr(u, 0x18, 1 << 8)
     now[0] += 3 * 86400 * S
     assert rd(u, 0x4) == 0x26_3228 and rd(u, 0x50) == 1
+
+
+def test_rtc_prer_rates():
+    """U391: PRER-derived calendar/SSR rates and RTCCLK injection."""
+    S = 10**9
+    # default reset PRER 0x007F00FF: 32768 / (128*256) = 1 Hz
+    now = [0]
+    t = bind(mp.Rtc('', clock=lambda: now[0]))
+    assert rd(t, 0x10) == 0x7F00FF
+    # PRER requires WPR unlock and initialization mode
+    wr(t, 0x10, 0x0000_00FF)
+    assert rd(t, 0x10) == 0x7F00FF
+    unlock(t)
+    wr(t, 0x10, 0x0000_00FF)
+    assert rd(t, 0x10) == 0x7F00FF
+    # PREDIV_A=0, PREDIV_S=0xFF -> 32768 / 256 = 128 Hz
+    wr(t, 0xC, 1 << 7)
+    wr(t, 0x10, 0xFFFF_FFFF)             # reserved bits ignored
+    assert rd(t, 0x10) == 0x7F7FFF
+    wr(t, 0x10, 0x0000_00FF)
+    assert rd(t, 0x10) == 0x0000_00FF
+    wr(t, 0x0, 0x12_0000)                # 12:00:00
+    wr(t, 0x4, 0x26_B225)                # 2026-12-25 Fri
+    wr(t, 0xC, 0)
+    assert rd(t, 0x8) == 0xFF            # SSR at phase 0
+    period = 256 * S // 32768            # 7,812,500 ns exactly
+    now[0] = period - 1
+    assert rd(t, 0x0) == 0x12_0000
+    now[0] = period
+    assert rd(t, 0x0) == 0x12_0001
+    # SSR counts down on ck_apre = RTCCLK/(PREDIV_A+1) = 32768 Hz
+    now[0] += 100_000
+    assert rd(t, 0x8) == 252             # 255 - (3 RTCCLK ticks // 1)
+    now[0] = 3 * period
+    assert rd(t, 0x0) == 0x12_0003
+    # PREDIV_A=0x7F, PREDIV_S=0x7F -> 32768 / 16384 = 2 Hz
+    now2 = [1000]
+    u = bind(mp.Rtc('', clock=lambda: now2[0]))
+    unlock(u)
+    wr(u, 0xC, 1 << 7)
+    wr(u, 0x10, 0x7F00_7F)
+    wr(u, 0x0, 0x12_0000)
+    wr(u, 0x4, 0x26_B225)
+    wr(u, 0xC, 0)
+    assert rd(u, 0x8) == 0x7F            # SSR at phase 0
+    now2[0] += 250_000_000               # phase 8192 of 16384
+    assert rd(u, 0x8) == 63              # 127 - (8192 // 128)
+    assert rd(u, 0x0) == 0x12_0000
+    now2[0] += 250_000_000 - 1
+    assert rd(u, 0x0) == 0x12_0000
+    now2[0] += 1
+    assert rd(u, 0x0) == 0x12_0001
+    # PREDIV_A=0, PREDIV_S=0: division factors are field + 1 = 1,
+    # not a zero divisor: ck_spre = RTCCLK = 32768 Hz
+    now3 = [0]
+    z = bind(mp.Rtc('', clock=lambda: now3[0]))
+    unlock(z)
+    wr(z, 0xC, 1 << 7)
+    wr(z, 0x10, 0)
+    wr(z, 0x0, 0x12_0000)
+    wr(z, 0x4, 0x26_B225)
+    wr(z, 0xC, 0)
+    assert rd(z, 0x8) == 0
+    now3[0] = 30517                     # floor(30517*32768/1e9) = 0
+    assert rd(z, 0x0) == 0x12_0000
+    now3[0] = 30518                     # one RTCCLK tick
+    assert rd(z, 0x0) == 0x12_0001
+    # an injected RTCCLK (LSI 32000 Hz): default PRER period 1.024 s
+    now4 = [0]
+    l = bind(mp.Rtc('', clock=lambda: now4[0], rtcclk_hz=32000))
+    unlock(l)
+    wr(l, 0xC, 1 << 7)
+    wr(l, 0x0, 0x12_0000)
+    wr(l, 0x4, 0x26_B225)
+    wr(l, 0xC, 0)
+    now4[0] = 32768 * S // 32000 - 1
+    assert rd(l, 0x0) == 0x12_0000
+    now4[0] += 1
+    assert rd(l, 0x0) == 0x12_0001
+    for bad in (0, -1, True, 32768.0, '32768'):
+        try:
+            mp.Rtc('', rtcclk_hz=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'rtcclk_hz {bad!r} accepted')
+
+
+def test_rtc_write_rules():
+    """U391: RTC_CR/PRER/ICSR write rules and reset values (RM0436)."""
+    t = bind(mp.Rtc(''))
+    vclock = t.handle._vclock            # pylint: disable=protected-access
+    assert rd(t, 0xC) == 0x7 and rd(t, 0x8) == 0
+    vclock[0] = 61036                    # two RTCCLK cycles
+    assert rd(t, 0xC) & 0x20             # RSF
+    assert rd(t, 0x8) == 0xFF            # SSR shadow valid
+    # WPR locked: no INIT, PRER or TR write
+    wr(t, 0xC, 1 << 7)
+    assert not rd(t, 0xC) & 0xC0
+    wr(t, 0x10, 0x0000_00FF)
+    assert rd(t, 0x10) == 0x7F00FF
+    unlock(t)
+    # TR/DR/PRER only in initialization mode
+    wr(t, 0x10, 0x0000_00FF)
+    assert rd(t, 0x10) == 0x7F00FF
+    wr(t, 0x0, 0x12_0000)
+    assert rd(t, 0x0) == 0
+    wr(t, 0xC, 1 << 7)
+    assert rd(t, 0xC) & 0xE0 == 0xC0     # INIT, INITF; RSF clear
+    assert rd(t, 0xC) & 0x07 == 0        # WF bits clear in init
+    wr(t, 0x10, 0xFFFF_FFFF)             # reserved bits ignored
+    assert rd(t, 0x10) == 0x7F7FFF
+    wr(t, 0x10, 0x0000_00FF)
+    assert rd(t, 0x10) == 0x0000_00FF
+    # FMT/REFCKON writable in initialization mode only
+    wr(t, 0x18, (1 << 6) | (1 << 4))
+    assert rd(t, 0x18) == ((1 << 6) | (1 << 4))
+    wr(t, 0x0, 0x05_0000)                # 05:00:00
+    wr(t, 0x4, 0x26_B225)                # 2026-12-25 Fri
+    # INIT re-entry is idempotent: the calendar values stay
+    wr(t, 0xC, 1 << 7)
+    wr(t, 0xC, 0)
+    assert rd(t, 0x0) == 0x05_0000
+    assert rd(t, 0xC) & 0x07 == 0x07     # WF bits back outside init
+    wr(t, 0x18, 0)                       # outside init: locked
+    assert rd(t, 0x18) == ((1 << 6) | (1 << 4))
+    # ADD1H/SUB1H: one-hour shifts outside init, write-only (read 0)
+    wr(t, 0x18, 1 << 16)
+    assert rd(t, 0x0) == 0x06_0000
+    assert rd(t, 0x18) == ((1 << 6) | (1 << 4))
+    wr(t, 0x18, 1 << 17)
+    assert rd(t, 0x0) == 0x05_0000
+    # clear FMT/REFCKON in init mode
+    wr(t, 0xC, 1 << 7)
+    wr(t, 0x18, 0)
+    wr(t, 0xC, 0)
+    assert rd(t, 0x18) == 0
+    # WUCKSEL writable only while WUTE=0; WUTR only when WUTWF=1
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 4 | 1 << 10)             # ck_spre, WUTE
+    assert not rd(t, 0xC) & 4            # WUTWF clears
+    wr(t, 0x14, 0x1234)                  # WUTE=1: ignored
+    assert rd(t, 0x14) == 0
+    wr(t, 0x18, 3 | 1 << 10)             # WUCKSEL locked
+    assert rd(t, 0x18) & 7 == 4
+    wr(t, 0x18, 0)                       # WUTE clears, WUCKSEL stays
+    assert not rd(t, 0x18) & (1 << 10)
+    assert rd(t, 0x18) & 7 == 4
+    wr(t, 0x14, 0x1234)                  # allowed now (WUTE=0)
+    assert rd(t, 0x14) == 0x1234
+    wr(t, 0x18, 3)                       # WUCKSEL changes now
+    assert rd(t, 0x18) & 7 == 3
+    # alarm registers: writable while disabled or in init mode
+    wr(t, 0x40, 0x8000_0000)
+    wr(t, 0x18, 1 << 8)                  # ALRAE
+    wr(t, 0x40, 0x8000_0005)             # enabled: ignored
+    assert rd(t, 0x40) == 0x8000_0000
+    wr(t, 0xC, 1 << 7)
+    assert rd(t, 0xC) & 0x07 == 0        # all WF bits clear in init
+    wr(t, 0x40, 0x8000_0005)             # init: allowed
+    assert rd(t, 0x40) == 0x8000_0005
+    wr(t, 0xC, 0)
+    # a system reset clears INIT/INITF/RSF but not WPR (RM0436 50.3.9)
+    wr(t, 0xC, 1 << 7)
+    t.reset(None)
+    assert not rd(t, 0xC) & 0xE0
+    wr(t, 0xC, 1 << 7)                   # still unlocked after reset
+    assert rd(t, 0xC) & 0x80
+    wr(t, 0x0, 0x01_0000)                # TR writable in init
+    assert rd(t, 0x0) == 0x01_0000
+    wr(t, 0xC, 0)
+    wr(t, 0x24, 0xFF)                    # a wrong key locks again
+    wr(t, 0xC, 1 << 7)
+    assert not rd(t, 0xC) & 0x80
+
+
+def test_rtc_shadow_bypshad():
+    """U391: two-RTCCLK RSF/SSR shadow, BYPSHAD and software clear."""
+    t = bind(mp.Rtc(''))
+    vclock = t.handle._vclock            # pylint: disable=protected-access
+    vclock[0] = 61035                    # ceil(2e9 / 32768) - 1
+    assert not rd(t, 0xC) & 0x20
+    assert rd(t, 0x8) == 0               # SSR shadow still reset
+    vclock[0] = 61036
+    assert rd(t, 0xC) & 0x20             # RSF set after two cycles
+    assert rd(t, 0x8) == 0xFF            # SSR shadow copied
+    # software write 0 clears RSF and restarts the two-cycle wait
+    wr(t, 0xC, 0)
+    assert not rd(t, 0xC) & 0x20
+    vclock[0] += 61035
+    assert not rd(t, 0xC) & 0x20
+    vclock[0] += 1
+    assert rd(t, 0xC) & 0x20
+    # BYPSHAD clears RSF; leaving it restarts synchronisation
+    unlock(t)
+    wr(t, 0x18, 1 << 5)
+    assert not rd(t, 0xC) & 0x20
+    assert rd(t, 0x8) == 0xFF            # direct counter
+    vclock[0] += 61036
+    assert not rd(t, 0xC) & 0x20         # RSF stays 0 in bypass
+    wr(t, 0x18, 0)
+    assert not rd(t, 0xC) & 0x20
+    assert rd(t, 0x8) == 0               # shadow invalid until copy
+    vclock[0] += 61035
+    assert not rd(t, 0xC) & 0x20
+    vclock[0] += 1
+    assert rd(t, 0xC) & 0x20
+    assert rd(t, 0x8) != 0
+
+
+def test_rtc_ssr_shadow():
+    """U391: SSR shadow flag, year-2000 calendar and system reset."""
+    now = [0]
+    t = bind(mp.Rtc('', clock=lambda: now[0]))
+    unlock(t)
+    wr(t, 0xC, 1 << 7)
+    wr(t, 0x0, 0)                        # 00:00:00
+    wr(t, 0x4, 0xC101)                   # 2000-01-01 Sat (year BCD 00)
+    wr(t, 0xC, 0)
+    assert not rd(t, 0xC) & (1 << 4)     # INITS clear (year field 0)
+    now[0] = 250_000_000
+    assert rd(t, 0x8) == 191             # 255 - (8192 // 128)
+    # system reset clears the SSR shadow when BYPSHAD=0 (RM0436 50.6.3)
+    t.reset(None)
+    assert rd(t, 0x8) == 0
+    now[0] += 61036
+    assert rd(t, 0x8) != 0               # shadow copied again
+    # BYPSHAD=1: SSR reads the direct counter and a reset keeps it
+    wr(t, 0x18, 1 << 5)
+    direct = rd(t, 0x8)
+    assert direct != 0
+    t.reset(None)
+    assert rd(t, 0x8) == direct
+
+
+def test_rtc_advance_clock():
+    """U391: advance() leaves the clock-derived tick count unchanged."""
+    S = 10**9
+    t = bind(mp.Rtc(''))
+    vclock = t.handle._vclock            # pylint: disable=protected-access
+    set_calendar(t, 0x00_0000, 0x26_B225)
+    wr(t, 0x40, 1 << 31 | 0x20)          # alarm A 00:00:20
+    wr(t, 0x18, 1 << 8 | 1 << 12)
+    assert deadline(t) == 20 * S
+    t.advance(10)
+    assert rd(t, 0x0) == 0x00_0010
+    assert deadline(t) == 10 * S
+    vclock[0] = 5 * S
+    assert rd(t, 0x0) == 0x00_0015
+    assert deadline(t) == 10 * S
+
+
+def test_rtc_wakeup_prer():
+    """U391: WUCKSEL choices with a non-default PRER ck_spre rate."""
+    S = 10**9
+    now = [1_000_000_000]
+    t = bind(mp.Rtc('', clock=lambda: now[0]))
+    unlock(t)
+    wr(t, 0xC, 1 << 7)
+    wr(t, 0x10, 0x0000_00FF)             # PREDIV_A=0, S=0xFF: 128 Hz
+    wr(t, 0xC, 0)
+    p = 7_812_500                        # 256 ck_apre @ 32768 Hz
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 4 | 1 << 10)             # 10x: one ck_spre period
+    assert t.next_event_ns() == now[0] + p
+    wr(t, 0x18, 0)
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 6 | 1 << 10)             # 11x: 2^16 added to WUT
+    assert t.next_event_ns() == now[0] + 65537 * p
+    wr(t, 0x18, 0)
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 5 | 1 << 10)             # 101: ck_spre, no 2^16
+    assert t.next_event_ns() == now[0] + p
+    # 0xx: (WUT+1) cycles of RTCCLK/16, /8, /4, /2
+    for sel in range(4):
+        wr(t, 0x18, 0)
+        wr(t, 0x14, 1)
+        wr(t, 0x18, sel | 1 << 10)
+        cycles = 2 * (16 >> sel)
+        want = now[0] + (cycles * S + 32767) // 32768
+        assert t.next_event_ns() == want, (sel, want, t.next_event_ns())
+    # RM0436 forbids WUT=0 with WUCKSEL=011; count one 2-cycle period
+    wr(t, 0x18, 0)
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 3 | 1 << 10)
+    assert t.next_event_ns() == now[0] + (2 * S + 32767) // 32768
+    # ck_spre wakeup period at 128 Hz sets WUTF at the derived time
+    wr(t, 0x18, 0)
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 4 | 1 << 10)
+    anchor = now[0]
+    now[0] = anchor + p - 1
+    assert not rd(t, 0x50) & 4
+    now[0] = anchor + p
+    assert rd(t, 0x50) & 4
+
+
+def test_rtc_prer_timer():
+    """U391: the virtual timer follows a non-default PRER rate."""
+    S = 10**9
+    t = bind(mp.Rtc(''))
+    vclock = t.handle._vclock            # pylint: disable=protected-access
+    timer = t.handle._timer              # pylint: disable=protected-access
+    unlock(t)
+    wr(t, 0xC, 1 << 7)
+    wr(t, 0x10, 0x7F00_7F)               # 2 Hz ck_spre: 0.5 s period
+    wr(t, 0x0, 0x23_5958)
+    wr(t, 0x4, 0x26_B225)
+    wr(t, 0xC, 0)
+    # alarm A 00:00:00 from 23:59:58: 2 ck_spre ticks = 1 s
+    wr(t, 0x40, 1 << 31)
+    wr(t, 0x18, 1 << 8 | 1 << 12)
+    assert deadline(t) == S
+    timer[0] = False
+    vclock[0], timer[1] = S, None
+    t.timer_expired()
+    assert t._sr & 1 and irqs(t) == [True, False, False, False]
+    wr(t, 0x5C, 1)
+    # wakeup on ck_spre, WUT=0: 0.5 s period from the enable
+    wr(t, 0x18, 0)
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 4 | 1 << 10 | 1 << 14)
+    assert deadline(t) == S + S // 2
+    timer[0] = False
+    vclock[0], timer[1] = S + S // 2, None
+    t.timer_expired()
+    assert rd(t, 0x50) & 4 and irqs(t)[0]
+    wr(t, 0x5C, 4)
+    assert deadline(t) == 2 * S
+    # INIT pauses the ck_spre wakeup; leaving it restarts at 0.5 s
+    wr(t, 0xC, 1 << 7)
+    assert deadline(t) is None
+    vclock[0] += 10 * S
+    assert not rd(t, 0x50) & 4
+    wr(t, 0xC, 0)
+    assert deadline(t) == vclock[0] + S // 2
 
 
 def test_tamp():
@@ -1064,9 +1413,10 @@ def test_machine_svd():
     assert out['rng'][0] == 1 and all(
         isinstance(v, int) and v for v in out['rng'][1:]), out['rng']
     assert out['rng'][1] != out['rng'][2], out['rng']
-    # RTC: INIT/INITF after the WPR keys; INIT survives (backup domain)
+    # RTC: INIT/INITF after the WPR keys; a system reset clears
+    # INIT/INITF/RSF (RM0436 50.6.4)
     assert out['rtc'] & 0xC0 == 0xC0, out
-    assert out['after']['rtc'] & 0xC0 == 0xC0, out
+    assert out['after']['rtc'] & 0xE0 == 0, out
 
 
 test_machine_svd.machine = True
@@ -1165,6 +1515,39 @@ def test_rtc_events_icount():
 
 
 test_rtc_events_icount.machine = True
+
+
+def test_rtc_prer_events_icount():
+    """U391: a non-default PRER makes the idle alarm/wakeup rise at
+    1 s and 0.5 s of virtual time under icount."""
+    import pyqemu.board  # pylint: disable=C0415
+    p = pyqemu.board.Machine.spawn(
+        MODULE.split('_qemu_', 1)[-1], 'stm32mp1_periph_build:rtc_prer_events',
+        pythonpath=[PKGDIR, TESTS], launch_timeout=120,
+        shutdown_timeout=120, icount='shift=0,sleep=off')
+    S = 10**9
+    try:
+        def first(probe):
+            return xp(p, probe + 8) | xp(p, probe + 12) << 32
+
+        wait_for(lambda: xp(p, pb.PROBE_A + 4) >= 1, 60, 'the alarm')
+        wait_for(lambda: xp(p, pb.PROBE_W + 4) >= 1, 60, 'the wakeup')
+        assert xp(p, pb.PROBE_A + 0x10) == 0
+        a, w = first(pb.PROBE_A), first(pb.PROBE_W)
+        assert (w, a) == (S // 2, S), (w, a)
+        assert xp(p, pb.RTC_BASE + 0x50) & 5 == 5
+        assert xp(p, pb.RTC_BASE + 0x54) == 1
+        assert xp(p, pb.RTC_BASE + 0x58) == 4
+        p.close()
+        assert p.exitcode == 0, (p.exitcode, p.output)
+        assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+            p.output
+        assert 'raised' not in (p.output or ''), p.output
+    finally:
+        p.kill()
+
+
+test_rtc_prer_events_icount.machine = True
 
 
 # --- the HSEM synchronous path, two children over the link ------------------
