@@ -279,6 +279,8 @@ qtests_arm = \
    config_all_devices.has_key('CONFIG_DM163')? ['dm163-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_SDMMC_TEST') ? \
    ['stm32-sdmmc-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_STM32MP1_I2C_TEST') ? \
+   ['stm32-i2c-test'] : []) + \
   ['arm-cpu-features',
    'boot-serial-test'] + \
   (config_all_devices.has_key('CONFIG_ALLWINNER_A10')? ['allwinner-gpio-test'] : []) + \

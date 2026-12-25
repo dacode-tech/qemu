@@ -54,3 +54,7 @@ config PMBUS
 config BCM2835_I2C
     bool
     select I2C
+
+config STM32_I2C_V2
+    bool
+    select I2C

@@ -780,3 +780,10 @@ config STM32MP1_SDMMC_TEST
     default y if TEST_DEVICES
     depends on TCG && ARM
     select STM32_SDMMC
+
+config STM32MP1_I2C_TEST
+    bool
+    default y if TEST_DEVICES
+    depends on TCG && ARM
+    select STM32_I2C_V2
+    select STPMIC1
