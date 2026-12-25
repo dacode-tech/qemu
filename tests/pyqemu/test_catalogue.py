@@ -151,6 +151,27 @@ def toml(entries, version=1):
         toml_entry(e) for e in entries)
 
 
+# Files that may live in pyqemu/machines: metadata, build glue and
+# machine sources.  Anything else, and any file matching a pinned input
+# hash, is vendored input (D22).
+MACHINE_SOURCE_NAMES = frozenset({'catalogue.toml', 'meson.build'})
+MACHINE_SOURCE_SUFFIXES = ('.py', '.S')
+
+
+def machine_source_violations(mdir, pins):
+    bad = []
+    for p in sorted(mdir.iterdir()):
+        if p.name == '__pycache__':
+            continue
+        if not (p.is_file() and
+                (p.name in MACHINE_SOURCE_NAMES or
+                 p.name.endswith(MACHINE_SOURCE_SUFFIXES))):
+            bad.append(p.name)
+        elif hashlib.sha256(p.read_bytes()).hexdigest() in pins:
+            bad.append(p.name)
+    return bad
+
+
 class Fixture(unittest.TestCase):
     """A temp dir with an upstream dir of inputs and a catalogue."""
 
@@ -238,18 +259,36 @@ class CatalogueTest(Fixture):
         self.assertIn('the catalogue pins 5123859', str(cm.exception))
 
     def test_no_svd_vendored(self):
-        # metadata and Python machine files only: no input bytes (D22)
+        # metadata, build glue and sources only: no input bytes (D22)
         mdir = Path(SRCDIR, 'pyqemu', 'machines')
         names = sorted(p.name for p in mdir.iterdir()
                        if p.name != '__pycache__')
         self.assertIn('catalogue.toml', names)
-        self.assertEqual([n for n in names if n != 'catalogue.toml' and
-                          not n.endswith('.py')], [])
+        self.assertIn('meson.build', names)
         pins = {e.sha256 for e in cat.load_catalogue()}
-        for p in mdir.iterdir():
-            if p.is_file():
-                self.assertNotIn(hashlib.sha256(p.read_bytes()).hexdigest(),
-                                 pins, p)
+        self.assertEqual(machine_source_violations(mdir, pins), [])
+
+    def test_no_vendoring_rule(self):
+        mdir = self.tmp / 'machines'
+        mdir.mkdir()
+        for name in ('catalogue.toml', 'meson.build', 'machine.py',
+                     'stub.S'):
+            (mdir / name).write_bytes(b'source\n')
+        pins = {sha(b'vendored svd')}
+        self.assertEqual(machine_source_violations(mdir, pins), [])
+        for name, data in (('STM32.svd', b'<device/>'),
+                           ('firmware.bin', b'\0'),
+                           ('stub.o', b'\x7fELF'),
+                           ('archive.gz', b'\x1f\x8b')):
+            (mdir / name).write_bytes(data)
+        self.assertEqual(machine_source_violations(mdir, pins),
+                         ['STM32.svd', 'archive.gz', 'firmware.bin',
+                          'stub.o'])
+        for name in ('STM32.svd', 'firmware.bin', 'stub.o', 'archive.gz'):
+            (mdir / name).unlink()
+        (mdir / 'machine.py').write_bytes(b'vendored svd')
+        self.assertEqual(machine_source_violations(mdir, pins),
+                         ['machine.py'])
 
     def test_valid(self):
         self.add('a-svd', 'svd', b'<device/>')
