@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 pyqemu.peripheral: the Python side of a Python peripheral (U27, U28,
-U217, U300, U386).
+U217, U300, U386, U393).
 
 The descriptors and error classes of a peripheral implemented in Python
 and hosted by the fork's generic ``pyqemu-peripheral`` sysbus device
@@ -179,6 +179,36 @@ is committed when ``reset()`` returns.  A ``Device.reset`` inside
 A peripheral that never arms it is unchanged.  The timer is in the
 extension's device and goes with it: nothing to release.
 
+Clocks (U393): ``CLOCK_INPUTS`` and ``CLOCK_OUTPUTS`` (tuples of
+names, like ``REGIONS``' names; at most `MAX_CLOCKS` each, unique among
+the clocks and the region names) give the device qdev clock inputs and
+outputs (docs/devel/clocks.rst), ``Device.clock_in(name)`` and
+``Device.clock_out(name)``, the same clock tree a C device uses: a
+Python peripheral distributes a frequency and enable to another
+peripheral (or a C device) and consumes one from it, wired by the
+machine (``Machine.add_peripheral(clocks=)``, an IR ``clock_in``
+`ClockRef`), never by one model reading another's state.  A clock
+carries one value, its frequency in Hz; 0 is a stopped (gated) clock.
+An output starts stopped; ``self.handle.set_clock(name, hz)`` requests
+a frequency, which, as an IRQ level, only changes pure-Python state:
+the extension commits it under the BQL when the current callback
+returns (QEMU's ``clock_update_hz``, which propagates a change to every
+connected input; not before the realize: a request made in
+``realize()`` is committed after the machine-ready reset).
+``self.handle.clock_hz(name)`` is an input's current frequency (or an
+output's last request): the extension refreshes the inputs before
+``realize()`` and every ``reset()``, and on each change it records the
+new value and calls ``clock_changed(name, hz)`` as a callback (BQL and
+GIL held, ``vtime_ns`` set, the IRQ levels, timer and clocks it sets
+committed when it returns), inside the propagation of the source's
+change: an RCC-like model's write callback reaches a consumer's
+``clock_changed`` from its commit, so the consumer re-derives its rates
+and re-arms its timer before the guest's next instruction.  Clock
+values are whole Hz (QEMU's ``clock_update_hz``/``clock_get_hz``; a
+whole-Hz rate round-trips exactly, a fractional rate is truncated by
+its producer).  Clocks are not reset by a device reset (QEMU's clock
+rule): a model sets its outputs' reset values in ``reset()``.
+
 The handle (``self.handle``, a `PeripheralHandle`) is bound by
 ``Machine.add_peripheral`` and cleared when the device releases its
 binding; it is None before and after.  One instance has at most one
@@ -195,7 +225,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 __all__ = ('MEMTX_OK', 'MEMTX_ERROR', 'MEMTX_DECODE_ERROR',
            'MEMTX_ACCESS_ERROR', 'MAX_REGIONS', 'MAX_IRQ_OUTPUTS',
-           'MAX_GPIO_INPUTS',
+           'MAX_GPIO_INPUTS', 'MAX_CLOCKS',
            'MAX_LINK_PORTS', 'MAX_SYNC_DEADLINE_MS', 'PORT_QUEUE_MAX',
            'AccessSize', 'Attrs',
            'Endian', 'LinkPort', 'MMIORegion', 'Peripheral',
@@ -214,6 +244,10 @@ MAX_REGIONS = 32
 MAX_IRQ_OUTPUTS = 64
 # PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS (pyqemu-peripheral.h): a pyqemu limit
 MAX_GPIO_INPUTS = 64
+# PYQEMU_PERIPHERAL_MAX_CLOCKS (pyqemu-peripheral.h): inputs, and outputs
+MAX_CLOCKS = 32
+# QEMU's clock_update_hz() takes an unsigned (32-bit) frequency
+_MAX_HZ = 0xffff_ffff
 # the link ports of one peripheral (a pyqemu limit)
 MAX_LINK_PORTS = 64
 # the operations a child's link port service queues (a pyqemu limit)
@@ -605,6 +639,9 @@ class PeripheralHandle:
       cancel and read the peripheral's one-shot QEMU_CLOCK_VIRTUAL timer
       (module doc); committed after the current (or next) callback, like
       the IRQ levels.
+    - `set_clock`/`clock_hz` (U393): request an output clock's
+      frequency (committed after the current, or next, callback) and
+      read an input's current frequency or an output's last request.
     - `flush_code` (D70): request the explicit code flush of shared RAM
       at a release point (a link event, a release-from-hold GPIO edge,
       a guest's doorbell write): committed by the extension, under the
@@ -623,7 +660,8 @@ class PeripheralHandle:
     """
 
     def __init__(self, name: Optional[str], irqs: int,
-                 ports: tuple, gpio_inputs: int = 0):
+                 ports: tuple, gpio_inputs: int = 0,
+                 clock_inputs: tuple = (), clock_outputs: tuple = ()):
         self.name = name
         # the lists the extension's binding shares: items set or
         # appended and cleared, never replaced
@@ -639,6 +677,12 @@ class PeripheralHandle:
         # U386: [pending, deadline]: the extension arms or cancels the
         # timer when pending after a callback; never replaced
         self._timer: List[Any] = [False, None]
+        # U393: Hz per clock input (set by the extension) and per output
+        # (requested here, committed by the extension); never replaced
+        self._clock_in_names = tuple(clock_inputs)
+        self._clock_out_names = tuple(clock_outputs)
+        self._clock_in: List[int] = [0] * len(self._clock_in_names)
+        self._clock_out: List[int] = [0] * len(self._clock_out_names)
         self._ports: Dict[str, LinkPort] = {p.name: p for p in ports}
         self._service: Any = None
         self._lock = threading.Lock()
@@ -682,6 +726,46 @@ class PeripheralHandle:
         if self._timer[1] != deadline_ns:
             self._timer[1] = deadline_ns
             self._timer[0] = True
+
+    @property
+    def clock_inputs(self) -> tuple:
+        """U393: the clock input names."""
+        return self._clock_in_names
+
+    @property
+    def clock_outputs(self) -> tuple:
+        """U393: the clock output names."""
+        return self._clock_out_names
+
+    def set_clock(self, name: str, hz: int) -> None:
+        """
+        U393: request hz (an int, 0 <= hz < 2**32; 0: stopped) on the
+        clock output name; committed when the current (or next) callback
+        returns, and propagated to the connected inputs if it changed.
+        KeyError for an unknown output.
+        """
+        if not isinstance(name, str):
+            raise TypeError('the clock name must be a str')
+        if name not in self._clock_out_names:
+            raise KeyError(f'no clock output {name!r}')
+        _check_int('hz', hz)
+        if not 0 <= hz <= _MAX_HZ:
+            raise ValueError(f'hz {hz} is out of range')
+        self._clock_out[self._clock_out_names.index(name)] = hz
+
+    def clock_hz(self, name: str) -> int:
+        """
+        U393: the current frequency in Hz of the clock input name, as
+        the extension last handed it over (0 before), or the last
+        request on the clock output name.  KeyError for neither.
+        """
+        if not isinstance(name, str):
+            raise TypeError('the clock name must be a str')
+        if name in self._clock_in_names:
+            return self._clock_in[self._clock_in_names.index(name)]
+        if name in self._clock_out_names:
+            return self._clock_out[self._clock_out_names.index(name)]
+        raise KeyError(f'no clock {name!r}')
 
     def timer_cancel(self) -> None:
         """U386: cancel the timer (committed like `timer_mod_ns`)."""
@@ -842,11 +926,13 @@ class Peripheral:
     The base class of a Python peripheral; see the module docstring.
     A subclass sets ``REGIONS`` (at most `MAX_REGIONS`), optionally
     ``IRQ_OUTPUTS`` (at most `MAX_IRQ_OUTPUTS`), ``GPIO_INPUTS`` (at
-    most `MAX_GPIO_INPUTS`) and ``LINK_PORTS`` (at most
+    most `MAX_GPIO_INPUTS`), ``CLOCK_INPUTS``/``CLOCK_OUTPUTS`` (names,
+    at most `MAX_CLOCKS` each, U393) and ``LINK_PORTS`` (at most
     `MAX_LINK_PORTS` `LinkPort` descriptors), and overrides ``reset``
     and the accessors it implements: the default ``read`` and ``write``
     raise `PeripheralDecodeError`; the default ``realize``,
-    ``unrealize``, ``link_event`` and ``gpio_input`` do nothing.
+    ``unrealize``, ``link_event``, ``gpio_input`` and ``clock_changed``
+    do nothing.
     ``handle`` is the `PeripheralHandle` once ``Machine.add_peripheral``
     bound it.
     """
@@ -854,6 +940,8 @@ class Peripheral:
     REGIONS: tuple = ()
     IRQ_OUTPUTS: int = 0
     GPIO_INPUTS: int = 0
+    CLOCK_INPUTS: tuple = ()
+    CLOCK_OUTPUTS: tuple = ()
     LINK_PORTS: tuple = ()
     handle: Optional[PeripheralHandle] = None
 
@@ -896,6 +984,15 @@ class Peripheral:
         the qemu_set_irq() of the input's driver (BQL and GIL held, no
         QEMU call); the link events it queues are stamped with the
         virtual time of the edge, the IRQ levels it sets are committed
+        when it returns.  An exception is written to stderr and dropped.
+        """
+
+    def clock_changed(self, name: str, hz: int) -> None:
+        """
+        The clock input name changed to hz Hz (0: stopped), U393: a
+        callback run inside the propagation of the source's change (BQL
+        and GIL held, no QEMU call, ``handle.vtime_ns`` set,
+        ``handle.clock_hz(name)`` already hz); what it sets is committed
         when it returns.  An exception is written to stderr and dropped.
         """
 
@@ -955,6 +1052,35 @@ def _gpio_inputs(obj: Any) -> int:
         raise ValueError(f'{type(obj).__name__}: {n} GPIO inputs; at most '
                          f'{MAX_GPIO_INPUTS}')
     return n
+
+
+def _clocks(obj: Any, regions: tuple) -> tuple:
+    """
+    U393: obj's checked (CLOCK_INPUTS, CLOCK_OUTPUTS): TypeError for a
+    bad declaration, ValueError for more than MAX_CLOCKS, an invalid
+    name, or a name used twice (among the clocks and the region names:
+    both are QOM children of the device).
+    """
+    who = type(obj).__name__
+    out = []
+    for what in ('CLOCK_INPUTS', 'CLOCK_OUTPUTS'):
+        names = getattr(obj, what)
+        if not isinstance(names, (tuple, list)) or \
+                not all(isinstance(n, str) for n in names):
+            raise TypeError(f'{who}.{what} must be a tuple of names')
+        names = tuple(names)
+        if len(names) > MAX_CLOCKS:
+            raise ValueError(f'{who}: {len(names)} {what}; at most '
+                             f'{MAX_CLOCKS}')
+        for n in names:
+            if not _NAME.match(n) or n.startswith('sysbus-'):
+                raise ValueError(f'{who}: invalid clock name {n!r}')
+        out.append(names)
+    used = list(out[0]) + list(out[1]) + [r.name for r in regions]
+    if len(set(used)) != len(used):
+        raise ValueError(f'{who}: a clock name is used twice, or is a '
+                         f'region name')
+    return out[0], out[1]
 
 
 def _link_ports(obj: Any, regions: tuple) -> tuple:

@@ -50,6 +50,47 @@ construction (`rcc_init`, D3 SVD reset values) and whose rules are:
 The peripheral is not migratable (D4, as every Python peripheral) and
 drives no IRQ.  A write to ``RCC_MP_GRSTCSETR`` (MPU system reset) is
 stored, not acted on.
+
+The RTC clock (``qemu:U393``, user decision 2026-12-25)
+-------------------------------------------------------
+
+`Rcc` drives the RTC kernel clock ``rtc_ck`` (RM0436 "RTC clock",
+``RCC_BDCR``/``RCC_RTCDIVR``) on its clock output ``rtc_ck``
+(``CLOCK_OUTPUTS``, a qdev clock, `pyqemu.peripheral` U393), which the
+machine connects to the RTC's ``rtc_ck`` clock input: the RTC consumes
+a frequency (0 Hz: gated), it never reads RCC state.  The frequency
+follows every write and reset:
+
+- ``RCC_BDCR.RTCCKEN`` (bit 20) 0, or ``VSWRST`` (bit 31) 1: 0 Hz;
+- ``RTCSRC[1:0]`` (bits 17:16): 0 no clock (0 Hz), 1 LSE (``lse_hz``,
+  32768 Hz on the DK2) while ``RCC_BDCR.LSEON``, 2 LSI (``lsi_hz``,
+  32 kHz typical) while ``RCC_RDLSICR.LSION``, 3 HSE (``hse_hz``,
+  24 MHz on the DK2) divided by ``RCC_RTCDIVR.RTCDIV + 1`` (1 to 64)
+  while ``RCC_OCENSETR.HSEON``; a source whose oscillator is off
+  gives 0 Hz.  The rate is whole Hz (an HSE division that is not
+  whole is truncated, below 1 Hz).
+
+``RTCSRC`` is write-once in RM0436 ("once the RTC clock source has been
+selected, it cannot be changed anymore unless the VSW domain is reset"),
+while ST's SVD v1.7 marks it read-only.  The SVD is kept as it is (D76
+provenance): the `RCC_WRITE_ONCE` rule of this model, not an SVD
+override, makes it writable while it reads 0 (no source selected yet)
+and keeps a non-zero selection until a VSW domain reset; a write of the
+same register that keeps it 0 (e.g. TF-A setting ``LSEON`` first) does
+not consume the selection.  The LSE failure path (``LSECSSD``) that also
+allows a change is not modelled (``LSECSSD`` stays 0).
+
+``RCC_BDCR`` is in the VSW (backup) domain (`RCC_BACKUP`): a system
+reset (`Rcc.reset`) keeps it, so a running RTC keeps its clock over a
+reset as the RTC keeps its calendar; `Rcc.backup_reset` (and the guest
+setting ``VSWRST``, which holds the register at its reset value until
+cleared) restores its reset value 0x20 (``RTCSRC=0``, ``RTCCKEN=0``:
+the RTC clock is off until the firmware programs ``RCC_BDCR``).  The
+other registers, ``RCC_RTCDIVR``, ``RCC_RDLSICR`` and ``RCC_OCENSETR``
+included, take their SVD reset values at a system reset.  Not
+modelled: the PWR ``DBP`` write protection of ``RCC_BDCR``, the RCC
+TrustZone (``RCC_TZCR``) and the VSW domain reset of the RTC and TAMP
+themselves by ``VSWRST`` (their `backup_reset` is separate).
 """
 
 import re
@@ -59,7 +100,8 @@ from ..ir import Access, Register, RegisterBlock, SchemaError
 from ..peripheral import AccessSize, MMIORegion, Peripheral
 
 __all__ = ('mirror_ready', 'Rcc', 'RCC_SIZE', 'RCC_READY',
-           'RCC_ALWAYS_READY', 'rcc_init')
+           'RCC_ALWAYS_READY', 'RCC_WRITE_ONCE', 'RCC_BACKUP', 'RCC_RTC',
+           'HSE_HZ', 'LSE_HZ', 'LSI_HZ', 'rcc_init')
 
 RCC_SIZE = 0x1000
 _U32 = 0xffff_ffff
@@ -81,6 +123,34 @@ RCC_READY = (
 RCC_ALWAYS_READY = (
     ('RCC_OCRDYR', ('HSIDIVRDY', 'MPUCKRDY', 'AXICKRDY')),
 )
+
+#: (register, field) written once per VSW domain reset (RM0436; the SVD
+#: v1.7 says read-only): writable while the field reads 0 (module doc)
+RCC_WRITE_ONCE = (
+    ('RCC_BDCR', 'RTCSRC'),
+)
+
+#: registers of the VSW (backup) domain, kept by a system reset
+RCC_BACKUP = ('RCC_BDCR',)
+
+#: the fields of the rtc_ck rule (module doc): (name, register, field,
+#: lsb, width) as RM0436 places them; `rcc_init` checks them against
+#: the SVD block
+RCC_RTC = (
+    ('lseon', 'RCC_BDCR', 'LSEON', 0, 1),
+    ('rtcsrc', 'RCC_BDCR', 'RTCSRC', 16, 2),
+    ('rtccken', 'RCC_BDCR', 'RTCCKEN', 20, 1),
+    ('vswrst', 'RCC_BDCR', 'VSWRST', 31, 1),
+    ('rtcdiv', 'RCC_RTCDIVR', 'RTCDIV', 0, 6),
+    ('hseon', 'RCC_OCENSETR', 'HSEON', 8, 1),
+    ('lsion', 'RCC_RDLSICR', 'LSION', 0, 1),
+)
+
+#: the STM32MP157C-DK2 oscillators: HSE 24 MHz crystal, LSE 32.768 kHz
+#: crystal; LSI 32 kHz typical (RM0436/datasheet)
+HSE_HZ = 24_000_000
+LSE_HZ = 32_768
+LSI_HZ = 32_000
 
 _PAIRS = re.compile(r'[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*\Z')
 
@@ -114,7 +184,8 @@ def mirror_ready(ctx) -> int:
 # The Rcc init strings: comma-separated records of unsigned hex numbers
 # (digits only: no sign, prefix or separator; at most 8 digits) ("regs":
 # OFF:RESET:WMASK, "setclr": SET:CLR, "w1c": OFF, "ready":
-# SRC:SBIT:DST:DBIT).
+# SRC:SBIT:DST:DBIT, "once": OFF:MASK, "backup": OFF, "rtc":
+# BDCR:RTCDIVR:OCENSETR:RDLSICR, the RCC_RTC registers' offsets).
 
 _HEX = re.compile(r'[0-9a-f]{1,8}\Z')
 
@@ -137,14 +208,20 @@ def _records(text: object, arity: int, what: str) -> list:
 class Rcc(Peripheral):
     """
     The STM32MP15x RCC as a Python peripheral (module doc).  ``regs``,
-    ``setclr``, ``w1c`` and ``ready`` are the `rcc_init` strings.
+    ``setclr``, ``w1c``, ``ready``, ``once``, ``backup`` and ``rtc`` are
+    the `rcc_init` strings; ``hse_hz``, ``lse_hz`` and ``lsi_hz`` the
+    oscillators of the board.  Without ``rtc`` the ``rtc_ck`` output
+    stays stopped.
     """
 
     REGIONS = (MMIORegion('rcc', RCC_SIZE, valid=AccessSize(1, 4),
                           impl=AccessSize(1, 4)),)
+    CLOCK_OUTPUTS = ('rtc_ck',)
 
     def __init__(self, regs: str, setclr: str = '', w1c: str = '',
-                 ready: str = ''):
+                 ready: str = '', once: str = '', backup: str = '',
+                 rtc: str = '', hse_hz: int = HSE_HZ, lse_hz: int = LSE_HZ,
+                 lsi_hz: int = LSI_HZ):
         reset, wmask = {}, {}
         for off, value, mask in _records(regs, 3, 'regs'):
             if off % 4 or off >= RCC_SIZE or off in reset or \
@@ -177,11 +254,77 @@ class Rcc(Peripheral):
         self._set = frozenset(setr)
         self._clr = frozenset(clrr)
         self._w1c = frozenset(w1c_set)
+        once_m = {}
+        for off, mask in _records(once, 2, 'once'):
+            run = mask // (mask & -mask) if mask else 0
+            if off not in reset or off in store or not mask or \
+                    mask > _U32 or run & (run + 1):
+                raise ValueError(f'Rcc once: bad field {off:#x}:{mask:#x}')
+            once_m.setdefault(off, []).append(mask)
+        backup_s = set()
+        for (off,) in _records(backup, 1, 'backup'):
+            if off not in reset or off in store:
+                raise ValueError(f'Rcc backup: bad register {off:#x}')
+            backup_s.add(off)
+        rtc_regs = _records(rtc, 4, 'rtc')
+        if len(rtc_regs) > 1 or any(o not in reset
+                                    for o in (rtc_regs or [()])[0]):
+            raise ValueError(f'Rcc rtc: bad record {rtc!r}')
+        for what, hz in (('hse_hz', hse_hz), ('lse_hz', lse_hz),
+                         ('lsi_hz', lsi_hz)):
+            if isinstance(hz, bool) or not isinstance(hz, int) or \
+                    not 0 <= hz <= _U32:
+                raise ValueError(f'Rcc {what}: expected an int in '
+                                 f'[0, {_U32:#x}]')
         self._ready = {k: tuple(v) for k, v in rules.items()}
+        self._once = {k: tuple(v) for k, v in once_m.items()}
+        self._backup = frozenset(backup_s)
+        self._rtc = rtc_regs[0] if rtc_regs else None
+        self._osc = (hse_hz, lse_hz, lsi_hz)
         self._values = dict(reset)
 
     def reset(self, kind) -> None:
+        """A system reset: every register but the VSW domain's
+        (`RCC_BACKUP`) to its reset value; publish ``rtc_ck``."""
+        kept = {off: self._values[off] for off in self._backup}
         self._values = dict(self._reset)
+        self._values.update(kept)
+        self._publish()
+
+    def backup_reset(self) -> None:
+        """A VSW (backup) domain reset: the `RCC_BACKUP` registers to
+        their reset values; publish ``rtc_ck``."""
+        for off in self._backup:
+            self._values[off] = self._reset[off]
+        self._publish()
+
+    @property
+    def rtc_hz(self) -> int:
+        """The ``rtc_ck`` frequency in Hz the registers select (module
+        doc); 0: no RTC clock."""
+        if self._rtc is None:
+            return 0
+        bdcr_off, div_off, ocen_off, lsi_off = self._rtc
+        bdcr = self._values[bdcr_off]
+        if bdcr >> 31 & 1 or not bdcr >> 20 & 1:
+            return 0
+        hse, lse, lsi = self._osc
+        src = bdcr >> 16 & 3
+        if src == 1:
+            return lse if bdcr & 1 else 0
+        if src == 2:
+            return lsi if self._values[lsi_off] & 1 else 0
+        if src == 3:
+            if not self._values[self._store.get(ocen_off, ocen_off)] >> 8 & 1:
+                return 0
+            return hse // ((self._values[div_off] & 0x3F) + 1)
+        return 0
+
+    def _publish(self) -> None:
+        """Request ``rtc_ck`` at `rtc_hz` (committed by the extension
+        after the callback; nothing without a handle)."""
+        if self.handle is not None:
+            self.handle.set_clock('rtc_ck', self.rtc_hz)
 
     def _word(self, off: int) -> int:
         value = self._values[self._store.get(off, off)]
@@ -212,13 +355,27 @@ class Rcc(Peripheral):
         key = self._store.get(word, word)
         old = self._values[key]
         if word in self._set:
-            self._values[key] = old | bits
+            new = old | bits
         elif word in self._clr:
-            self._values[key] = old & ~bits
+            new = old & ~bits
         elif word in self._w1c:
-            self._values[key] = old & ~bits
+            new = old & ~bits
         else:
-            self._values[key] = (old & ~(lane & self._wmask[word])) | bits
+            new = (old & ~(lane & self._wmask[word])) | bits
+        for mask in self._once.get(key, ()):
+            # writable while 0 (no selection yet), then kept
+            if old & mask:
+                new = (new & ~mask) | (old & mask)
+            elif lane & mask:
+                new = (new & ~mask) | ((value << shift) & lane & mask)
+        if self._rtc is not None and key == self._rtc[0]:
+            # VSWRST holds the VSW domain (the register) in reset
+            if new >> 31 & 1:
+                new = self._reset[key] | (1 << 31)
+            elif old >> 31 & 1:
+                new = self._reset[key]
+        self._values[key] = new
+        self._publish()
 
 
 def _wmask(reg: Register) -> int:
@@ -246,13 +403,29 @@ def _field_bit(regs: Mapping, reg: str, fld: str) -> tuple:
     return r.offset, f.lsb
 
 
-def rcc_init(block: RegisterBlock) -> dict:
+def _field(regs: Mapping, reg: str, fld: str, lsb: int,
+           width: int) -> tuple:
+    r = regs.get(reg)
+    f = None if r is None else next(
+        (x for x in r.fields if x.name == fld), None)
+    if f is None or (f.lsb, f.width) != (lsb, width):
+        raise SchemaError(f'RCC: no field {reg}.{fld}[{lsb + width - 1}:'
+                          f'{lsb}] (RM0436) in the SVD block',
+                          at=f'rcc.{reg}')
+    return r.offset, ((1 << width) - 1) << lsb
+
+
+def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
+             lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ) -> dict:
     """
     The `Rcc` init strings from the SVD RCC ``block``: every 32-bit
     register with its reset value (plus `RCC_ALWAYS_READY`) and write
     mask, the ``xxxSETR``/``xxxCLRR`` pairs, the ``*_RSTSCLRR``
-    write-1-to-clear registers and the `RCC_READY` rules.  A rule naming
-    a register or field the block lacks is `SchemaError`.
+    write-1-to-clear registers, the `RCC_READY` rules, the
+    `RCC_WRITE_ONCE` fields, the `RCC_BACKUP` registers and the
+    `RCC_RTC` registers, plus the oscillator frequencies.  A rule naming
+    a register or field the block lacks (or places elsewhere than
+    RM0436) is `SchemaError`.
     """
     regs = {}
     for r in block.registers:
@@ -282,8 +455,29 @@ def rcc_init(block: RegisterBlock) -> dict:
         src, sbit = _field_bit(regs, sreg, sfld)
         dst, dbit = _field_bit(regs, dreg, dfld)
         ready.append(f'{src:x}:{sbit:x}:{dst:x}:{dbit:x}')
+    once = []
+    for reg, fld in RCC_WRITE_ONCE:
+        r = regs.get(reg)
+        f = None if r is None else next(
+            (x for x in r.fields if x.name == fld), None)
+        if f is None:
+            raise SchemaError(f'RCC: no field {reg}.{fld} in the SVD block',
+                              at=f'rcc.{reg}')
+        once.append(f'{r.offset:x}:{((1 << f.width) - 1) << f.lsb:x}')
+    backup = []
+    for reg in RCC_BACKUP:
+        if reg not in regs:
+            raise SchemaError(f'RCC: no register {reg} in the SVD block',
+                              at=f'rcc.{reg}')
+        backup.append(f'{regs[reg].offset:x}')
+    for _n, reg, fld, lsb, width in RCC_RTC:
+        _field(regs, reg, fld, lsb, width)
+    rtc = ':'.join(f'{regs[r].offset:x}' for r in (
+        'RCC_BDCR', 'RCC_RTCDIVR', 'RCC_OCENSETR', 'RCC_RDLSICR'))
     init = {'regs': table, 'setclr': ','.join(pairs), 'w1c': ','.join(w1c),
-            'ready': ','.join(ready)}
+            'ready': ','.join(ready), 'once': ','.join(once),
+            'backup': ','.join(backup), 'rtc': rtc, 'hse_hz': hse_hz,
+            'lse_hz': lse_hz, 'lsi_hz': lsi_hz}
     try:
         Rcc(**init)
     except ValueError as e:

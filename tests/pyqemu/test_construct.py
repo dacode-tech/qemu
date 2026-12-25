@@ -427,10 +427,17 @@ def test_device_rules():
            contains='sysbus IRQ output index')
     raises(SchemaError, validate_machine,
            with_dev(m, 'counter0', irq_in=(IRQInput('irq', 0),)))
-    raises(SchemaError, validate_machine,
-           with_dev(m, 'counter0', clock_in={'c': ClockRef(clock='sysclk')}))
-    raises(SchemaError, validate_machine,
-           with_dev(m, 'counter0', clock_out={'c': 'C'}))
+    # U393: a Python node has clock ports, checked against its class
+    # (CLOCK_INPUTS/CLOCK_OUTPUTS) when prepare imports it
+    validate_machine(with_dev(m, 'counter0',
+                              clock_in={'c': ClockRef(clock='sysclk')}))
+    validate_machine(with_dev(m, 'counter0', clock_out={'c': 'C'}))
+    raises(SchemaError, prepare,
+           with_dev(m, 'counter0', clock_in={'c': ClockRef(clock='sysclk')}),
+           contains='CLOCK_INPUTS')
+    raises(SchemaError, prepare,
+           with_dev(m, 'counter0', clock_out={'c': 'C'}),
+           contains='CLOCK_OUTPUTS')
     # svd_stub and unimp still have no IRQ output
     for dev_id in ('wdt', 'misc'):
         raises(SchemaError, validate_machine,

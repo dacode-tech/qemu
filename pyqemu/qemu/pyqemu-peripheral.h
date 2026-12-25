@@ -118,10 +118,18 @@ static inline MemTxAttrs pyqemu_mem_attrs(const PyqemuMemAttrs *a)
  *   dropped and counted.  It may re-arm the timer through the wrapper's
  *   commit after it.  NULL: the timer cannot be armed.
  *
+ * - clock_in (U393, optional) is called when clock input @n (see
+ *   pyqemu_peripheral_bind_clocks) changed, after the change
+ *   (ClockUpdate), with its new frequency in Hz (0: stopped or gated),
+ *   from the clock_propagate() of whatever drives it: a C device, a
+ *   machine clock, or the clock commit of another Python peripheral.
+ *   BQL held; only between a successful realize and the retirement;
+ *   needed only when the peripheral has clock inputs.
+ *
  * Lock order: the BQL, then the GIL.  read/write/realize/reset/
- * unrealize/gpio_in/timer take the GIL under the BQL; a thread that
- * holds the GIL never waits for the BQL while a peripheral callback can
- * run.
+ * unrealize/gpio_in/timer/clock_in take the GIL under the BQL; a thread
+ * that holds the GIL never waits for the BQL while a peripheral
+ * callback can run.
  */
 typedef struct PyqemuPeripheralOps {
     MemTxResult (*read)(void *opaque, unsigned region, hwaddr addr,
@@ -137,6 +145,7 @@ typedef struct PyqemuPeripheralOps {
     void (*gpio_in)(void *opaque, unsigned n, bool level);
     bool (*may_block)(void *opaque);
     void (*timer)(void *opaque);
+    void (*clock_in)(void *opaque, unsigned n, uint64_t hz);
 } PyqemuPeripheralOps;
 
 /*
@@ -433,6 +442,47 @@ bool pyqemu_peripheral_timer_mod(DeviceState *dev, int64_t expire_ns);
 bool pyqemu_peripheral_timer_del(DeviceState *dev);
 bool pyqemu_peripheral_timer_info(DeviceState *dev, int64_t *deadline_ns,
                                   uint64_t *fired, uint64_t *dropped);
+
+/* The most clock inputs, and outputs, of one peripheral (U393). */
+#define PYQEMU_PERIPHERAL_MAX_CLOCKS 32
+
+/*
+ * The clocks of a pyqemu-peripheral (U393): qdev clock inputs and
+ * outputs (docs/devel/clocks.rst), so a Python peripheral distributes
+ * or consumes a frequency/enable through QEMU's own clock tree, wired
+ * like a C device's (qdev_connect_clock_in(), Device.clock_in/out).
+ *
+ * pyqemu_peripheral_bind_clocks: after pyqemu_peripheral_bind() and
+ * before realize (qdev clocks are added and connected before realize),
+ * once, with the BQL held: create the @nin input clocks @in_names
+ * (qdev_init_clock_in(), ClockUpdate reaches ops->clock_in, which is
+ * then needed) and the @nout output clocks @out_names
+ * (qdev_init_clock_out(), stopped: period 0).  At most
+ * PYQEMU_PERIPHERAL_MAX_CLOCKS each; the names are QOM child names of
+ * the device and must be distinct from each other, from the region
+ * names and from every existing property.  False with @errp set and
+ * nothing created otherwise.
+ *
+ * pyqemu_peripheral_set_clock: commit @hz (0: stopped) on output clock
+ * @n of a realized (regions initialized), not released @dev, with the
+ * BQL held:
+ * clock_update_hz(), which propagates a change to every connected
+ * input, so it may run another peripheral's clock_in callback; the
+ * caller must not hold the GIL.  False, with nothing done, for another
+ * device, one not realized yet or released, or an output it does not
+ * have.
+ *
+ * pyqemu_peripheral_clock_in_hz: the current frequency of input clock
+ * @n of @dev in *@hz (clock_get_hz(): 0 when stopped or unconnected);
+ * false for another device or an input it does not have.  BQL held.
+ */
+bool pyqemu_peripheral_bind_clocks(DeviceState *dev,
+                                   const char *const *in_names, unsigned nin,
+                                   const char *const *out_names,
+                                   unsigned nout, Error **errp);
+bool pyqemu_peripheral_set_clock(DeviceState *dev, unsigned n, uint32_t hz);
+bool pyqemu_peripheral_clock_in_hz(DeviceState *dev, unsigned n,
+                                   uint64_t *hz);
 
 /*
  * For tests: resettable_reset() of the realized pyqemu-peripheral @dev

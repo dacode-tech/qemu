@@ -53,7 +53,7 @@ from pyqemu.ir import (  # noqa: E402
 )
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines.stm32mp1 import (  # noqa: E402
-    RCC_READY, Rcc, mirror_ready, rcc_init,
+    HSE_HZ, LSE_HZ, LSI_HZ, RCC_READY, Rcc, mirror_ready, rcc_init,
 )
 from pyqemu.machines.stm32mp1_peripherals import PERIPHERALS  # noqa: E402
 from pyqemu.overrides import RegisterDispatcher  # noqa: E402
@@ -135,8 +135,12 @@ def rcc_block():
         *(reg(f'RCC_PLL{i}CR', 0x80 + 0x20 * i, 0,
               fields=(fld('PLLON', 0), fld(f'PLL{i}RDY', 1, RO)))
           for i in range(1, 5)),
+        reg('RCC_RTCDIVR', 0x44, 0, fields=(fld('RTCDIV', 0, width=6),)),
+        # RTCSRC read-only as in ST's SVD v1.7 (U393: RCC_WRITE_ONCE)
         reg('RCC_BDCR', 0x140, 0x20,
-            fields=(fld('LSEON', 0), fld('LSERDY', 2, RO))),
+            fields=(fld('LSEON', 0), fld('LSERDY', 2, RO),
+                    fld('RTCSRC', 16, RO, 2), fld('RTCCKEN', 20),
+                    fld('VSWRST', 31))),
         reg('RCC_RDLSICR', 0x144, 0,
             fields=(fld('LSION', 0), fld('LSIRDY', 1, RO))),
         reg('RCC_BR_RSTSCLRR', 0x400, 0x15),
@@ -207,6 +211,99 @@ def test_rcc_rules():
     p.reset(None)
     assert rd(p, 0x0C) == 0x1 and rd(p, 0xA00) == 0 and \
         rd(p, 0xA0) == 0 and rd(p, 0x400) == 0x15
+    # RCC_BDCR is in the VSW domain: the system reset kept LSEON
+    assert rd(p, 0x140) == 0x25
+    p.backup_reset()
+    assert rd(p, 0x140) == 0x20
+
+
+class FakeHandle:
+    """The clock side of a PeripheralHandle, for a pure Rcc."""
+
+    def __init__(self):
+        self.clocks = {}
+
+    def set_clock(self, name, hz):
+        self.clocks[name] = hz
+
+
+def test_rcc_rtc_clock():
+    """U393: RCC_BDCR/RCC_RTCDIVR select and gate rtc_ck (RM0436)."""
+    init = rcc_init(rcc_block())
+    assert init['once'] == '140:30000' and init['backup'] == '140'
+    assert init['rtc'] == '140:44:c:144'
+    assert (init['hse_hz'], init['lse_hz'], init['lsi_hz']) == \
+        (HSE_HZ, LSE_HZ, LSI_HZ) == (24_000_000, 32_768, 32_000)
+    p = Rcc(**init)
+    h = p.handle = FakeHandle()
+    p.reset(None)
+    # reset 0x20: RTCSRC=0, RTCCKEN=0: no RTC clock
+    assert rd(p, 0x140) == 0x20 and p.rtc_hz == 0
+    assert h.clocks == {'rtc_ck': 0}
+    # RTCCKEN without a source: still none; LSE selected but LSE off:
+    # none; LSEON: 32768 Hz
+    wr(p, 0x140, 0x20 | 1 << 20)
+    assert p.rtc_hz == 0
+    wr(p, 0x140, 0x20 | 1 << 16 | 1 << 20)
+    assert rd(p, 0x140) >> 16 & 3 == 1 and p.rtc_hz == 0
+    wr(p, 0x140, 0x21 | 1 << 16 | 1 << 20)
+    assert p.rtc_hz == 32_768 and h.clocks['rtc_ck'] == 32_768
+    # RTCCKEN gates it off and on
+    wr(p, 0x140, 0x21 | 1 << 16)
+    assert p.rtc_hz == 0 and h.clocks['rtc_ck'] == 0
+    wr(p, 0x140, 0x21 | 1 << 16 | 1 << 20)
+    assert h.clocks['rtc_ck'] == 32_768
+    # RTCSRC is write-once: HSE (3) and none (0) are ignored now
+    for src in (3, 0, 2):
+        wr(p, 0x140, 0x21 | src << 16 | 1 << 20)
+        assert rd(p, 0x140) >> 16 & 3 == 1 and p.rtc_hz == 32_768
+    # a byte write of the other lanes keeps it too
+    wr(p, 0x142, 0x13, 1)
+    assert rd(p, 0x140) >> 16 & 3 == 1
+    # a system reset keeps the VSW domain: the RTC keeps its clock
+    p.reset(None)
+    assert rd(p, 0x140) == 0x25 | 1 << 16 | 1 << 20
+    assert h.clocks['rtc_ck'] == 32_768
+    # VSWRST holds the domain in reset (clock off, selection cleared);
+    # writes while it is set change nothing else
+    wr(p, 0x140, 1 << 31 | 0x21 | 3 << 16 | 1 << 20)
+    assert rd(p, 0x140) == 0x8000_0020 and h.clocks['rtc_ck'] == 0
+    wr(p, 0x140, 0x20)
+    assert rd(p, 0x140) == 0x20
+    # the selection is free again: LSI, gated by LSION
+    wr(p, 0x140, 0x20 | 2 << 16 | 1 << 20)
+    assert rd(p, 0x140) >> 16 & 3 == 2 and p.rtc_hz == 0
+    wr(p, 0x144, 1)
+    assert p.rtc_hz == 32_000 and h.clocks['rtc_ck'] == 32_000
+    wr(p, 0x144, 0)
+    assert h.clocks['rtc_ck'] == 0
+    # HSE / (RTCDIV + 1), gated by HSEON (OCENSETR/OCENCLRR pair)
+    p.backup_reset()
+    assert h.clocks['rtc_ck'] == 0
+    wr(p, 0x140, 0x20 | 3 << 16 | 1 << 20)
+    assert p.rtc_hz == 0                             # HSE off
+    wr(p, 0x0C, 1 << 8)
+    assert p.rtc_hz == 24_000_000
+    for div, hz in ((0, 24_000_000), (1, 12_000_000), (63, 375_000),
+                    (6, 3_428_571), (0x7F, 375_000)):
+        wr(p, 0x44, div)
+        # only RTCDIV[5:0] divides (a stored bit above it does not)
+        assert p.rtc_hz == hz == h.clocks['rtc_ck'], (div, hz)
+    wr(p, 0x10, 1 << 8)                              # HSEON clear
+    assert h.clocks['rtc_ck'] == 0
+    # a system reset clears HSEON and RTCDIV (not VSW domain), so the
+    # HSE-clocked RTC stops until the firmware starts the HSE again
+    wr(p, 0x0C, 1 << 8)
+    assert h.clocks['rtc_ck'] == 375_000
+    p.reset(None)
+    assert rd(p, 0x140) >> 16 & 3 == 3 and h.clocks['rtc_ck'] == 0
+    wr(p, 0x0C, 1 << 8)
+    assert h.clocks['rtc_ck'] == 24_000_000
+    # without the rtc record the output stays stopped
+    q = Rcc(**{**init, 'rtc': ''})
+    q.handle = FakeHandle()
+    wr(q, 0x140, 0x21 | 1 << 16 | 1 << 20)
+    assert q.rtc_hz == 0 and q.handle.clocks == {'rtc_ck': 0}
 
 
 def test_rcc_init_errors():
@@ -220,7 +317,15 @@ def test_rcc_init_errors():
                      ('regs', '0xc:0:0'), ('regs', '1_0:0:0'),
                      ('regs', 'c:100000000:0'), ('regs', ' c:0:0'),
                      ('w1c', '-400'), ('setclr', 'c:-10'),
-                     ('ready', 'c:-1:808:0'), ('ready', 'c:0:808:-1')):
+                     ('ready', 'c:-1:808:0'), ('ready', 'c:0:808:-1'),
+                     # U393: once (contiguous field), backup, rtc
+                     ('once', '140:0'), ('once', '140:50000'),
+                     ('once', '999:1'), ('once', 'c:1'),
+                     ('backup', '999'), ('backup', '10'),
+                     ('rtc', '140:44:c'), ('rtc', '140:44:c:999'),
+                     ('rtc', '140:44:c:144,140:44:c:144'),
+                     ('hse_hz', -1), ('lse_hz', 1 << 32),
+                     ('lsi_hz', True)):
         try:
             Rcc(**{**good, key: bad})
         except ValueError:
@@ -241,6 +346,37 @@ def test_rcc_init_errors():
         assert 'RCC_RDLSICR.LSION' in str(e), e
     else:
         raise AssertionError('a missing ready register accepted')
+    # U393: the RTC clock fields where RM0436 has them
+    for drop, name in (('RCC_RTCDIVR', 'RCC_RTCDIVR.RTCDIV'),
+                       ('RTCSRC', 'RCC_BDCR.RTCSRC')):
+        regs = []
+        for r in blk.registers:
+            if r.name == drop:
+                continue
+            if r.name == 'RCC_BDCR':
+                r = Register(r.name, r.offset, 32, r.access, r.reset,
+                             r.reset_mask, fields=tuple(
+                                 f for f in r.fields if f.name != drop))
+            regs.append(r)
+        try:
+            rcc_init(RegisterBlock('rcc-block', 'rcc', 'little', 32,
+                                   registers=tuple(regs)))
+        except SchemaError as e:
+            assert name in str(e), e
+        else:
+            raise AssertionError(f'{name} missing accepted')
+    moved = RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=tuple(
+        Register(r.name, r.offset, 32, r.access, r.reset, r.reset_mask,
+                 fields=tuple(Field(f.name, 21, 1, f.access)
+                              if f.name == 'RTCCKEN' else f
+                              for f in r.fields))
+        for r in blk.registers))
+    try:
+        rcc_init(moved)
+    except SchemaError as e:
+        assert 'RTCCKEN' in str(e), e
+    else:
+        raise AssertionError('a moved RTCCKEN accepted')
 
 
 def test_ddr_size_checked():
@@ -386,6 +522,17 @@ def check_plan(s):
     rcc.write(0, ocen, 1 << 8, 4, None)
     assert rcc.read(0, ocrdy, 4, None) & (1 << 8)
     assert rcc.read(0, r('rcc', 'RCC_MPCKSELR').offset, 4, None) >> 31
+    # U393: the RCC rtc_ck output drives the RTC's rtc_ck input; the
+    # RTC follows it (no fixed rtcclk_hz)
+    assert dict(devs['rcc'].clock_out) == {'rtc_ck': 'rtc_ck'}
+    if 'rtc' in devs:
+        ref = devs['rtc'].clock_in['rtc_ck']
+        assert (ref.device, ref.output, ref.clock) == \
+            ('rcc', 'rtc_ck', None)
+        assert devs['rtc'].python.init['rtcclk_hz'] is None
+    bdcr = r('rcc', 'RCC_BDCR').offset
+    rcc.write(0, bdcr, 0x21 | 1 << 16 | 1 << 20, 4, None)
+    assert rcc.rtc_hz == 32_768
     assert devs['dbgmcu'].registers.registers[0].reset == dk2.DBGMCU_IDC
     # boot images are W5 placeholders: nothing is loaded yet
     assert [slot for slot, _what in dk2.BOOT_PLACEHOLDERS] == \
@@ -467,6 +614,18 @@ with Machine.local('arm', b, **b.local_options()) as m:
     out['hserdy'] = rd(ns, 0x50000808) >> 8 & 1
     wr(ns, 0x50000000 + 0x10, 1 << 8)
     out['hserdy_off'] = rd(ns, 0x50000808) >> 8 & 1
+    # U393: RCC rtc_ck -> RTC rtc_ck, a qdev clock between the two
+    rtc = c.devices.get('rtc')
+    if rtc is not None:
+        clk = rtc.clock_in('rtc_ck')
+        out['rtc_ck'] = [clk.hz, rtc.peripheral.rtcclk_hz]
+        wr(ns, 0x50000140, 0x21)
+        wr(ns, 0x50000140, 0x21 | 1 << 16 | 1 << 20)
+        out['rtc_ck'] += [clk.hz, rtc.peripheral.rtcclk_hz]
+        m.reset()                           # VSW domain: kept
+        out['rtc_ck'] += [clk.hz, rtc.peripheral.rtcclk_hz]
+        wr(ns, 0x50000140, 0x21 | 1 << 16)  # RTCCKEN off
+        out['rtc_ck'] += [clk.hz, rtc.peripheral.rtcclk_hz]
 print(json.dumps(out))
 """
 
@@ -510,6 +669,9 @@ def run_build(source):
     assert out['ready'] == [1, 0x3600_0000, 1, 1, dk2.DBGMCU_IDC], out
     assert (out['hserdy'], out['hserdy_off']) == (1, 0), out
     assert out['tzc_gk'] == 0x30003, out
+    if source != 'synthetic':
+        assert out['rtc_ck'] == [0, 0, 32768, 32768, 32768, 32768,
+                                 0, 0], out
 
 
 def test_machine_build_synthetic():

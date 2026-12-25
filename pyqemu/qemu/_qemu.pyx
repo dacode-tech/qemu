@@ -321,6 +321,8 @@ cdef extern from "pyqemu-peripheral.h":
         c_bool (*may_block)(void *opaque) noexcept nogil
         # U386: the peripheral's virtual-clock timer expired, BQL held
         void (*timer)(void *opaque) noexcept
+        # U393: a clock input changed (ClockUpdate), BQL held
+        void (*clock_in)(void *opaque, unsigned n, uint64_t hz) noexcept
     ctypedef struct PyqemuRegionSpec:
         const char *name
         uint64_t size
@@ -358,6 +360,7 @@ cdef extern from "pyqemu-peripheral.h":
     enum:
         PYQEMU_PERIPHERAL_MAX_IRQS
         PYQEMU_PERIPHERAL_MAX_GPIO_INPUTS
+        PYQEMU_PERIPHERAL_MAX_CLOCKS
     c_bool pyqemu_peripheral_bind(qdev.DeviceState *dev,
                                   const PyqemuPeripheralOps *ops,
                                   void *opaque,
@@ -399,6 +402,16 @@ cdef extern from "pyqemu-peripheral.h":
     c_bool pyqemu_peripheral_timer_info(qdev.DeviceState *dev,
                                         int64_t *deadline_ns,
                                         uint64_t *fired, uint64_t *dropped)
+    # U393: qdev clock inputs/outputs; the commit runs without the GIL
+    c_bool pyqemu_peripheral_bind_clocks(qdev.DeviceState *dev,
+                                         const char *const *in_names,
+                                         unsigned nin,
+                                         const char *const *out_names,
+                                         unsigned nout, Error **errp)
+    c_bool pyqemu_peripheral_set_clock(qdev.DeviceState *dev, unsigned n,
+                                       uint32_t hz) nogil
+    c_bool pyqemu_peripheral_clock_in_hz(qdev.DeviceState *dev, unsigned n,
+                                         uint64_t *hz)
 
 # The address-space views of the pyqemu-board (D65), after
 # PyqemuMemAttrs (pyqemu-board.h includes pyqemu-peripheral.h).
@@ -2968,6 +2981,15 @@ cdef class _PeripheralBinding:
     committed after that reset unless reset() changed it.  The expiry
     clears the deadline and calls the peripheral's timer_expired() as a
     callback, then commits.
+
+    Clocks (U393): the handle's input list (one Hz value per clock
+    input, set here: refreshed from QEMU before realize and every reset,
+    and at each ClockUpdate before the peripheral's
+    clock_changed(name, hz)) and output list (the Hz the peripheral
+    requests per clock output); the commit after each callback but
+    realize hands every output that changed to
+    pyqemu_peripheral_set_clock() with the GIL released (the propagation
+    may run another peripheral's clock_changed()).
     """
     cdef object _impl
     cdef object _access_error
@@ -2999,6 +3021,12 @@ cdef class _PeripheralBinding:
     cdef object _vclock
     # U386: the handle's [pending, deadline] list; None: no timer shared
     cdef object _timer
+    # U393: the handle's clock lists, items set, never replaced; the
+    # names by index; the output values handed to the shim
+    cdef object _clk_in
+    cdef object _clk_out
+    cdef tuple _clk_in_names
+    cdef list _clk_committed
 
     def __init__(self):
         raise TypeError('_PeripheralBinding comes from _peripheral_bind()')
@@ -3049,7 +3077,75 @@ cdef class _PeripheralBinding:
         except BaseException as e:
             return self._failed(e, 'write')
 
+    cdef void _refresh_clocks(self) noexcept:
+        """
+        U393: copy the current frequency of every clock input into the
+        handle's list, BQL held (a connection or a change while the
+        peripheral was not ready reached no callback).  Raises nothing.
+        """
+        cdef uint64_t hz
+        cdef unsigned i
+        if self._clk_in is None or self._dev == NULL:
+            return
+        try:
+            for i in range(len(self._clk_in)):
+                hz = 0
+                if pyqemu_peripheral_clock_in_hz(self._dev, i, &hz):
+                    self._clk_in[i] = hz
+        except BaseException:
+            pass
+
+    cdef void _clock(self, unsigned n, uint64_t hz) noexcept:
+        """
+        U393: clock input n changed to hz: record it, then
+        clock_changed(name, hz); an exception is recorded like a
+        reset's, and the value stays recorded.
+        """
+        self._set_vclock()
+        try:
+            if self._impl is None or self._clk_in is None:
+                return
+            self._clk_in[n] = hz
+            self._impl.clock_changed(self._clk_in_names[n], hz)
+        except BaseException as e:
+            self._lifecycle_failed(e, 'clock_changed', NULL)
+
+    cdef void _clock_commit(self, qdev.DeviceState *d) noexcept:
+        """
+        U393, from _commit(), BQL and GIL held: hand each clock output
+        whose requested Hz changed to the shim, with the GIL released
+        (clock_update_hz() propagates to the connected inputs, which may
+        be another peripheral's).  Re-entrant as the IRQ commit: the
+        committed value is recorded before the call; a refusal (not
+        realized yet) restores it so the next commit retries.
+        """
+        cdef unsigned i
+        cdef uint32_t hz
+        cdef c_bool ok
+        try:
+            for i in range(len(self._clk_committed)):
+                if self._dev == NULL:
+                    return
+                want = self._clk_out[i]
+                old = self._clk_committed[i]
+                if want == old:
+                    continue
+                if isinstance(want, bool) or not isinstance(want, int) or \
+                        not 0 <= want <= 0xffff_ffff:
+                    self._clk_out[i] = old
+                    raise ValueError(f'clock output {i}: {want!r} Hz '
+                                     f'refused')
+                hz = want
+                self._clk_committed[i] = want
+                with nogil:
+                    ok = pyqemu_peripheral_set_clock(d, i, hz)
+                if not ok and self._clk_committed[i] == want:
+                    self._clk_committed[i] = old
+        except BaseException as e:
+            self._lifecycle_failed(e, 'clock commit', NULL)
+
     cdef c_bool _realize(self, Error **errp) noexcept:
+        self._refresh_clocks()
         try:
             if self._impl is None:
                 raise RuntimeError('the peripheral was released')
@@ -3061,6 +3157,7 @@ cdef class _PeripheralBinding:
 
     cdef void _reset(self, unsigned kind, c_bool keep_timer) noexcept:
         self._set_vclock()
+        self._refresh_clocks()
         try:
             if self._impl is None:
                 return
@@ -3209,6 +3306,8 @@ cdef class _PeripheralBinding:
             self._flush_code()
         if self._timer is not None:
             self._timer_commit(d)
+        if self._clk_committed:
+            self._clock_commit(d)
         if self.nirqs == 0:
             return
         try:
@@ -3396,6 +3495,20 @@ cdef void _pp_timer_cb(void *opaque) noexcept with gil:
     b._commit()
 
 
+cdef void _pp_clock_in_cb(void *opaque, unsigned n,
+                          uint64_t hz) noexcept with gil:
+    # U393: reached from the clock_propagate() of the input's source (a
+    # C device, a machine clock, or another peripheral's clock commit,
+    # which released the GIL for it), BQL held; as _pp_gpio_in_cb.
+    cdef _PeripheralBinding b = <_PeripheralBinding>opaque
+    if not main_loop.bql_locked() or b.released:
+        return
+    pyqemu_pp_enter()
+    b._clock(n, hz)
+    pyqemu_pp_leave()
+    b._commit()
+
+
 cdef void _pp_release_cb(void *opaque) noexcept nogil:
     """
     Drop the device's reference to the binding, and its peripheral.  On
@@ -3432,6 +3545,9 @@ cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
     b._stamp = None
     b._vclock = None
     b._timer = None
+    b._clk_in = None
+    b._clk_out = None
+    b._clk_committed = None
     b._on_release = None
     if hook is not None:
         b._call(hook, ())
@@ -3467,6 +3583,7 @@ _pp_ops.release = _pp_release_cb
 _pp_ops.gpio_in = _pp_gpio_in_cb
 _pp_ops.may_block = _pp_may_block_cb
 _pp_ops.timer = _pp_timer_cb
+_pp_ops.clock_in = _pp_clock_in_cb
 
 # enum device_endian (system/memory.h); the legacy native value is refused
 _ENDIANNESS = {1: 'big', 2: 'little'}
@@ -3477,7 +3594,9 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
                      list irq_levels=None, list unstamped=None, stamp=None,
                      on_release=None, unsigned int gpio_inputs=0,
                      list gpio_levels=None, list flushes=None,
-                     list vclock=None, list timer=None):
+                     list vclock=None, list timer=None,
+                     tuple clock_inputs=(), tuple clock_outputs=(),
+                     list clock_in_hz=None, list clock_out_hz=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -3523,6 +3642,14 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     clears both (the shim cancelled the timer), except the machine-ready
     reset, which keeps both and the armed timer (U392).  Without it the
     timer is never armed (ValueError for another length).
+    clock_inputs and clock_outputs (U393) name the device's qdev clock
+    inputs and outputs (at most PYQEMU_PERIPHERAL_MAX_CLOCKS each),
+    created before realize; clock_in_hz (one int per input, never
+    replaced) receives each input's Hz before realize, every reset and
+    each change, which also calls impl.clock_changed(name, hz) as a
+    callback; clock_out_hz (one int per output) is the Hz the peripheral
+    requests, committed after each callback but realize (ValueError for
+    another length).
     TypeError, ValueError or OverflowError for a bad argument; QEMUError
     if the shim refuses.
     """
@@ -3575,6 +3702,23 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         raise ValueError('vclock must be a one-item list')
     if timer is not None and len(timer) != 2:
         raise ValueError('timer must be a two-item list')
+    if len(clock_inputs) > PYQEMU_PERIPHERAL_MAX_CLOCKS or \
+            len(clock_outputs) > PYQEMU_PERIPHERAL_MAX_CLOCKS:
+        raise ValueError(f'at most {PYQEMU_PERIPHERAL_MAX_CLOCKS} clock '
+                         f'inputs and outputs')
+    for cname in clock_inputs + clock_outputs:
+        if not isinstance(cname, str) or not cname:
+            raise ValueError('a clock needs a name')
+    if clock_in_hz is None:
+        clock_in_hz = [0] * len(clock_inputs)
+    if clock_out_hz is None:
+        clock_out_hz = [0] * len(clock_outputs)
+    if len(clock_in_hz) != len(clock_inputs) or \
+            len(clock_out_hz) != len(clock_outputs):
+        raise ValueError('one clock value per clock input and output')
+    if clock_inputs and not callable(getattr(impl, 'clock_changed', None)):
+        raise TypeError('a peripheral with clock inputs needs '
+                        'clock_changed()')
     # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
     checked = []
     for spec in specs:
@@ -3629,6 +3773,10 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding._flushes = flushes
         binding._vclock = vclock
         binding._timer = timer
+        binding._clk_in = clock_in_hz
+        binding._clk_out = clock_out_hz
+        binding._clk_in_names = clock_inputs
+        binding._clk_committed = [0] * len(clock_outputs)
         binding._on_release = on_release
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)
@@ -3637,9 +3785,48 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
             binding._dev = NULL
             Py_DECREF(binding)
             _raise_error(err)
+        if clock_inputs or clock_outputs:
+            try:
+                _bind_clocks(d, clock_inputs, clock_outputs)
+            except BaseException:
+                # releases the binding (the device's reference) now
+                pyqemu_peripheral_unbind(d, NULL)
+                raise
         return binding
     finally:
         PyMem_Free(cspecs)
+
+
+cdef void _bind_clocks(qdev.DeviceState *d, tuple ins, tuple outs) except *:
+    """
+    U393: create the clocks of the bound, unrealized peripheral d; on a
+    refusal the caller (add_peripheral) unbinds the device.  QEMUError.
+    """
+    cdef const char **cin = NULL
+    cdef const char **cout = NULL
+    cdef Error *err = NULL
+    cdef Py_ssize_t i
+    cdef c_bool ok
+    # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
+    encoded = []
+    for x in ins + outs:
+        encoded.append(x.encode())
+    cin = <const char **>PyMem_Malloc((len(ins) + 1) * sizeof(char *))
+    cout = <const char **>PyMem_Malloc((len(outs) + 1) * sizeof(char *))
+    try:
+        if cin == NULL or cout == NULL:
+            raise MemoryError()
+        for i in range(len(ins)):
+            cin[i] = <bytes>encoded[i]
+        for i in range(len(outs)):
+            cout[i] = <bytes>encoded[len(ins) + i]
+        ok = pyqemu_peripheral_bind_clocks(d, cin, len(ins), cout,
+                                           len(outs), &err)
+        if not ok:
+            _raise_error(err)
+    finally:
+        PyMem_Free(cin)
+        PyMem_Free(cout)
 
 
 def _peripheral_unbind(ObjectHandle dev not None):

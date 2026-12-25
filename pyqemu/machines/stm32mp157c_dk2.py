@@ -56,6 +56,13 @@ Machine
   (`pyqemu.machines.stm32mp1_peripherals.PERIPHERALS`), the ETZPC and
   the TZC, C devices (`SVD_DEVICES`), and the blocks above; DBGMCU,
   absent from the SVD, is a hand-written block (`DBGMCU_IDC`).
+- RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
+  the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
+  qdev clock between the two Python peripherals); the RCC derives it
+  from ``RCC_BDCR``/``RCC_RTCDIVR`` and the board oscillators (HSE
+  24 MHz, LSE 32.768 kHz, LSI 32 kHz), so at reset (``RTCSRC=0``,
+  ``RTCCKEN=0``) the RTC has no clock until the firmware selects and
+  enables one (`pyqemu.machines.stm32mp1`).
 - Ready values and hooks (`ready_overrides`, D74 3(a), G7): DDRCTRL
   STAT=1 (normal mode), DBGCAM=0x36000000 (queues and pipelines
   empty), SWSTAT=1, DDRPHYC PGSR.IDONE=1, SYSCFG CMPCR.READY=1 as
@@ -124,14 +131,15 @@ import os
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..ir import (
-    Access, AddressBlock, DeviceNode, Field, Hook, InterruptController,
+    Access, AddressBlock, ClockRef, DeviceNode, Field, Hook,
+    InterruptController,
     IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode,
     MMIOMapping, Override, Provenance, PythonImpl, Register, RegisterBlock,
     SchemaError, SourceRef, ViewNode,
 )
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
-from .stm32mp1 import rcc_init
+from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, rcc_init
 from .stm32mp1_boot import handoff_boot
 from .stm32mp1_peripherals import PERIPHERALS, python_node
 
@@ -140,7 +148,7 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'DDR_MIN_SIZE', 'MEMORY', 'SECURE_ONLY', 'NOT_MAPPED',
            'ETZPC_BASE', 'ETZPC_TYPE', 'GATE_TYPE', 'TZMA_MEMORY', 'GATED',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
-           'DBGMCU_BASE', 'DBGMCU_IDC',
+           'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
            'secure_overrides', 'prepare_machine', 'boot_handoff', 'build')
 
@@ -187,6 +195,8 @@ ETZPC_TYPE = 'stm32mp1-etzpc'
 TZC_BASE = 0x5C00_6000
 TZC_TYPE = 'tzc400'
 TZC_IRQ = 4
+#: the RTC kernel clock: the RCC's output, the RTC's input (U393)
+RTC_CLOCK = 'rtc_ck'
 #: SVD peripherals replaced by C devices
 SVD_DEVICES = ('ETZPC', 'TZC')
 #: the firewall in front of a DECPROT-gated peripheral or memory
@@ -322,11 +332,16 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
         if p.name == 'RCC':
             devices.append(DeviceNode(
                 did, impl='python', registers=block, mmio=mmio,
+                clock_out={RTC_CLOCK: RTC_CLOCK},
                 python=PythonImpl('pyqemu.machines.stm32mp1:Rcc',
-                                  rcc_init(block)),
+                                  rcc_init(block, hse_hz=HSE_HZ,
+                                           lse_hz=LSE_HZ, lsi_hz=LSI_HZ)),
                 provenance=p.provenance))
         elif p.name in PERIPHERALS:
-            node, links = python_node(did, p, block, mmio, 'gic', spis)
+            clocks = {RTC_CLOCK: ClockRef(device='rcc', output=RTC_CLOCK)} \
+                if p.name == 'RTC' else None
+            node, links = python_node(did, p, block, mmio, 'gic', spis,
+                                      clock_in=clocks)
             devices.append(node)
             wires += links
         else:

@@ -181,6 +181,7 @@ from .peripheral import (
     PeripheralDecodeError,
     PeripheralHandle,
     ResetType,
+    _clocks,
     _gpio_inputs,
     _irq_outputs,
     _link_ports,
@@ -2438,7 +2439,9 @@ class Machine:
                        name: Optional[str] = None,
                        base: Optional[int] = None,
                        priority: Optional[int] = None,
-                       container: Optional[Region] = None) -> Device:
+                       container: Optional[Region] = None,
+                       clocks: Optional[Dict[str, 'Clock']] = None
+                       ) -> Device:
         """
         Host the Python peripheral (an instance of a `Peripheral`
         subclass) in a new pyqemu-peripheral sysbus device: bind it,
@@ -2455,7 +2458,12 @@ class Machine:
         ``<name>.<port>`` on the link of a spawned child.  base= maps
         region 0 at base (with priority=, in container=) as
         ``dev.mmio[0].map(base, priority, container)``; otherwise map
-        the regions through ``dev.mmio``.
+        the regions through ``dev.mmio``.  The device's
+        ``clock_in(name)``/``clock_out(name)`` are the peripheral's
+        CLOCK_INPUTS/CLOCK_OUTPUTS (U393); clocks= maps input names to
+        the `Clock` each is connected to before the realize (a machine
+        clock, or another device's ``clock_out``, e.g. another
+        peripheral's); an input left out stays stopped (0 Hz).
 
         Checked before QEMU is called: TypeError for a non-Peripheral or
         bad REGIONS, IRQ_OUTPUTS, GPIO_INPUTS or LINK_PORTS, ValueError
@@ -2494,6 +2502,14 @@ class Machine:
                              f'per instance; destroy that device first)')
         nirqs = _irq_outputs(peripheral)
         ngpio = _gpio_inputs(peripheral)
+        clk_in, clk_out = _clocks(peripheral, regions)
+        clocks = dict(clocks or {})
+        for cname, src in clocks.items():
+            if cname not in clk_in:
+                raise ValueError(f'{type(peripheral).__name__} has no clock '
+                                 f'input {cname!r}')
+            if not isinstance(src, Clock):
+                raise TypeError(f'clocks[{cname!r}] must be a Clock')
         ports = _link_ports(peripheral, regions)
         if name is not None and (not isinstance(name, str) or
                                  not _NAME.match(name)):
@@ -2520,7 +2536,8 @@ class Machine:
                   r.impl.unaligned, i in proxied)
                  for i, r in enumerate(regions)]
         handle = PeripheralHandle(name, nirqs, tuple(p for p, _ in ports),
-                                  gpio_inputs=ngpio)
+                                  gpio_inputs=ngpio, clock_inputs=clk_in,
+                                  clock_outputs=clk_out)
 
         def released() -> None:
             # the device dropped the binding: the instance is free again
@@ -2537,13 +2554,17 @@ class Machine:
                 unstamped=handle._unstamped, stamp=handle._stamp,
                 on_release=released, gpio_inputs=ngpio,
                 gpio_levels=handle._inputs, flushes=handle._flushes,
-                vclock=handle._vclock, timer=handle._timer)
+                vclock=handle._vclock, timer=handle._timer,
+                clock_inputs=clk_in, clock_outputs=clk_out,
+                clock_in_hz=handle._clock_in, clock_out_hz=handle._clock_out)
         except BaseException:
             dev.close()
             raise
         dev._peripheral = peripheral
         peripheral.handle = handle
         try:
+            for cname, src in clocks.items():
+                dev.clock_in(cname).connect(src)
             self.attach(dev, name=name)
             if base is not None:
                 dev.mmio[0].map(base, priority, container)

@@ -773,3 +773,21 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+
+# The qdev clocks of Python peripherals (U393): a peripheral's clock
+# output driving another's clock input (clock_changed() as a callback
+# inside the propagation, its timer committed), a machine clock driving
+# an input, the refresh before realize/reset, the refusals of
+# add_peripheral and a raising clock_changed(); in a child process.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-peripheral-clock-' + target, python,
+         args: [files('test_peripheral_clock.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach

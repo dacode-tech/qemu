@@ -101,7 +101,10 @@ and the dangling references a delete or a rename left are caught here:
   the lowering's), a ``bus_address`` that the device's bus can lower
   (below), a ``clock_out`` mapping names to names (``qemu:D42``: local
   output name to QOM output clock name); the ports each implementation
-  has: a ``python`` node has no clock port and no ``irq_in``, its
+  has: a ``python`` node has no ``irq_in`` and its clock ports
+  (``qemu:U393``) name its class's ``CLOCK_INPUTS``/``CLOCK_OUTPUTS``
+  (``clock_out`` local name to output name; a ``ClockRef`` may name a
+  ``python`` device's output as a ``qom`` one's), its
   ``irq_out`` (``qemu:D45``) names sysbus IRQ outputs by an int line in
   ``0 .. MAX_IRQ_OUTPUTS - 1`` (a named or ``NAME[N]`` line is
   `SchemaError`), ``svd_stub`` and ``unimp`` have no clock or IRQ port,
@@ -223,7 +226,8 @@ In this order, inside ``build(m)``:
    **props)``; ``python`` as an instance of ``python.class_ref`` (its
    declared ``irq_out`` lines checked against the class's
    ``IRQ_OUTPUTS`` first) with ``python.init`` through
-   ``m.add_peripheral``; ``svd_stub`` through ``m.add_register_block``
+   ``m.add_peripheral``, its ``clock_in`` connected before its
+   realize (``clocks=``, U393); ``svd_stub`` through ``m.add_register_block``
    with the plan's descriptor; ``unimp`` as an ``unimplemented-device``
    through the error-returning ``Device``/``attach`` wrapper (never
    ``create_unimplemented_device``'s ``error_fatal``); then the MMIO
@@ -980,9 +984,12 @@ class _Validator:
             _need(not d.props, SchemaError,
                   f'impl {d.impl!r} takes no props (the lowering sets the '
                   'device\'s own; a Python peripheral takes python.init)', at)
-            _need(not d.clock_in and not d.clock_out and not d.irq_in,
-                  SchemaError, f'impl {d.impl!r} has no clock or IRQ input '
-                  'port', at)
+            _need(not d.irq_in, SchemaError,
+                  f'impl {d.impl!r} has no IRQ input port', at)
+            # U393: a Python peripheral has clock inputs and outputs
+            _need(d.impl == 'python' or (not d.clock_in and
+                                         not d.clock_out), SchemaError,
+                  f'impl {d.impl!r} has no clock port', at)
             if d.impl != 'python':
                 _need(not d.irq_out, SchemaError,
                       f'impl {d.impl!r} has no IRQ output', at)
@@ -1115,7 +1122,7 @@ class _Validator:
         src = self.enabled[ref.device]
         _need(src.id != d.id, SchemaError,
               'a device input clock is not driven by its own output', where)
-        _need(src.impl == 'qom', SchemaError,
+        _need(src.impl in ('qom', 'python'), SchemaError,
               f'device {src.id!r} (impl {src.impl!r}) has no output clock',
               where)
 
@@ -1798,6 +1805,7 @@ def _peripheral_sizes(machine: MachineIR) -> dict:
                   f'class region\'s {size:#x}', at)
             sizes[(d.id, x.region)] = size
         _check_irq_outputs(cls, d, at)
+        _check_clock_ports(cls, d, at)
     return sizes
 
 
@@ -1820,6 +1828,25 @@ def _check_irq_outputs(cls: type, d: DeviceNode, at: str) -> None:
         _need(o.line < n, SchemaError,
               f'irq_out {o.name!r} line {o.line}: {d.python.class_ref} has '
               f'{n} IRQ outputs (IRQ_OUTPUTS)', at)
+
+
+def _check_clock_ports(cls: type, d: DeviceNode, at: str) -> None:
+    """
+    U393: `SchemaError` unless every ``clock_in`` name of the Python
+    node ``d`` is in its class's ``CLOCK_INPUTS`` and every
+    ``clock_out`` value in its ``CLOCK_OUTPUTS`` (class attributes, read
+    before the instance exists, as `_check_irq_outputs`).
+    """
+    ins = getattr(cls, 'CLOCK_INPUTS', ())
+    outs = getattr(cls, 'CLOCK_OUTPUTS', ())
+    for name in d.clock_in:
+        _need(isinstance(ins, tuple) and name in ins, SchemaError,
+              f'clock_in {name!r}: {d.python.class_ref} has no such clock '
+              f'input (CLOCK_INPUTS)', at)
+    for local, qname in d.clock_out.items():
+        _need(isinstance(outs, tuple) and qname in outs, SchemaError,
+              f'clock_out {local!r}: {d.python.class_ref} has no clock '
+              f'output {qname!r} (CLOCK_OUTPUTS)', at)
 
 
 def _descriptor(machine: MachineIR, d: DeviceNode) -> RegBlockDescriptor:
@@ -2312,8 +2339,12 @@ class Construction:
         elif node.impl == 'python':
             cls = _import_class(node.python.class_ref, at)
             _check_irq_outputs(cls, node, at)
+            _check_clock_ports(cls, node, at)
             init = {k: v for k, v in node.python.init.items()}
-            dev = m.add_peripheral(cls(**init), name=node.id)
+            clocks = {name: self._clock(at, ref)
+                      for name, ref in node.clock_in.items()}
+            dev = m.add_peripheral(cls(**init), name=node.id,
+                                   clocks=clocks)
             self.devices[node.id] = dev
             self._map(node, dev)
         elif node.impl == 'svd_stub':

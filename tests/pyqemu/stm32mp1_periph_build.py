@@ -21,6 +21,8 @@
 # - "rtc_prer_events" (U391, no link): the same with PRER PREDIV_A=0x7f,
 #   PREDIV_S=0x7f (2 Hz ck_spre): alarm A at 00:00:02 (1 s) and the
 #   ck_spre wakeup at 0.5 s.
+# - "rtc_rcc_events" (U393, no link): an Rcc whose rtc_ck clock output
+#   drives the clock input of an Rtc that follows it (below).
 #
 # MCU_PROG (llvm-mc -triple=armv7a -mcpu=cortex-a15, at 0): r0 = BASE,
 # r2 = RESULT; RLR3 (one-step lock, LOCK | core 2 expected) at RESULT +
@@ -41,6 +43,7 @@
 import struct
 
 from pyqemu.board import AccessSize, Attrs, MMIORegion, Peripheral
+from pyqemu.machines.stm32mp1 import Rcc, rcc_init
 from pyqemu.machines.stm32mp1_peripherals import Hsem, HsemProxy, Rtc
 
 CPU_TYPE = 'cortex-a15-arm-cpu'
@@ -139,8 +142,8 @@ WFI = struct.pack('<2I', 0xe320f003, 0xeafffffd)
 class CountingRtc(Rtc):
     """An Rtc that counts read/write callbacks once counting is set."""
 
-    def __init__(self, regs):
-        super().__init__(regs)
+    def __init__(self, regs, **kw):
+        super().__init__(regs, **kw)
         self.counting = False
         self.accesses = 0
 
@@ -228,4 +231,95 @@ def rtc_prer_events(m):
                        # CR: WUCKSEL ck_spre, ALRAE, WUTE, ALRAIE, WUTIE
                        (0x18, 4 | 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14)):
         rtc.write(0, off, value, 4, sec)
+    rtc.counting = True
+
+
+# U393: the RCC drives the RTC's clock.  The RCC (synthetic SVD RCC
+# block, tests/pyqemu/stm32mp157_synth.py) at RCC_BASE selects HSE /
+# (RTCDIV + 1) = 24 MHz / 64 = 375 kHz; the Rtc at RTC_BASE follows its
+# rtc_ck input (rtcclk_hz=None) with PRER PREDIV_A=124, PREDIV_S=2999,
+# so ck_spre is 1 Hz only through that clock.  The build programs it
+# through the bus (each RCC write's commit propagates the clock into the
+# Rtc's clock_changed), sets alarm A at 00:00:02 and the secure ck_spre
+# wakeup (WUT=0: 1 s), then gates the clock (RTCCKEN=0) at virtual time
+# ~0.  The machine-ready (system) reset then clears HSEON and RTCDIV
+# but keeps RCC_BDCR (VSW domain) and the RTC (backup domain).
+# RCC_PROG (llvm-mc -triple=armv7a -mcpu=cortex-a15, at 0) counts
+# 250000000 loop iterations (0.5 s under icount shift=0), starts the
+# HSE, sets RTCDIV, writes RCC_BDCR = HSE | RTCCKEN (the selection is
+# write-once: unchanged), then STAMP (which records the virtual time of
+# that write), and idles:
+#   movw r0, #0; movt r0, #0x4006; movw r1, #0xb280; movt r1, #0xee6
+#   1: subs r1, r1, #1; bne 1b
+#   mov r2, #0x100; str r2, [r0, #0xc]; mov r2, #0x3f; str r2, [r0, #0x44]
+#   movw r2, #0x20; movt r2, #0x31; str r2, [r0, #0x140]
+#   movw r3, #0; movt r3, #0x4007; str r2, [r3]
+#   2: wfi; b 2b
+# The calendar and the wakeup counter stand still while the clock is
+# off, so the wakeup rises 1 s and the alarm 2 s after it runs again.
+RCC_BASE = 0x4006_0000
+STAMP = 0x4007_0000
+RCC_PROG = struct.pack(
+    '<18I',
+    0xe3000000, 0xe3440006, 0xe30b1280, 0xe3401ee6,     # 0x00
+    0xe2511001, 0x1afffffd, 0xe3a02c01, 0xe580200c,     # 0x10
+    0xe3a0203f, 0xe5802044, 0xe3002020, 0xe3402031,     # 0x20
+    0xe5802140, 0xe3003000, 0xe3443007, 0xe5832000,     # 0x30
+    0xe320f003, 0xeafffffd)                             # 0x40
+
+
+class StampProbe(Peripheral):
+    """A write records handle.vtime_ns; 0x0/0x4 read it (low/high)."""
+
+    REGIONS = (MMIORegion('stamp', 0x8, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+
+    def __init__(self):
+        self.stamp = 0
+
+    def reset(self, kind):
+        pass
+
+    def read(self, region, offset, size, attrs):
+        return (self.stamp >> (8 * offset)) & 0xffff_ffff
+
+    def write(self, region, offset, value, size, attrs):
+        self.stamp = self.handle.vtime_ns
+
+
+def rtc_rcc_events(m):
+    """An Rcc driving a following Rtc (above); the guest re-enables the
+    gated RTC clock at ~0.5 s."""
+    import stm32mp157_synth  # pylint: disable=import-outside-toplevel
+    _machine(m, RCC_PROG)
+    block = stm32mp157_synth.svd().peripheral('RCC').registers
+    rcc = m.add_peripheral(Rcc(**rcc_init(block)), base=RCC_BASE)
+    rtc = CountingRtc('', rtcclk_hz=None)
+    dev = m.add_peripheral(rtc, base=RTC_BASE,
+                           clocks={'rtc_ck': rcc.clock_out('rtc_ck')})
+    a = m.add_peripheral(EdgeProbe(rtc), base=PROBE_A)
+    w = m.add_peripheral(EdgeProbe(rtc), base=PROBE_W)
+    m.add_peripheral(StampProbe(), base=STAMP)
+    dev.irq_out[0].connect(a.gpio_in(0))
+    dev.irq_out[2].connect(w.gpio_in(0))
+    sec = Attrs(secure=True)
+
+    def wr(addr, value, attrs=None):
+        m.memory.write(addr, value.to_bytes(4, 'little'), attrs=attrs)
+
+    bdcr = RCC_BASE + 0x140
+    wr(RCC_BASE + 0x0C, 1 << 8)                 # HSEON
+    wr(RCC_BASE + 0x44, 0x3F)                   # RTCDIV: HSE / 64
+    wr(bdcr, 0x20 | 3 << 16 | 1 << 20)          # RTCSRC=HSE, RTCCKEN
+    for off, value in ((0x24, 0xCA), (0x24, 0x53),  # WPR
+                       (0xC, 0x80),                 # INIT
+                       (0x10, 124 << 16 | 2999),    # PRER: 1 Hz
+                       (0xC, 0),                    # leave INIT
+                       (0x20, 0xE00B),              # SMCR: WUTDPROT=0
+                       (0x40, 0x8000_0002),         # ALRMAR: 00:00:02
+                       (0x14, 0),                   # WUTR: WUT = 0
+                       # CR: WUCKSEL ck_spre, ALRAE, WUTE, ALRAIE, WUTIE
+                       (0x18, 4 | 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14)):
+        wr(RTC_BASE + off, value, sec)
+    wr(bdcr, 0x20 | 3 << 16)                    # gate the RTC clock
     rtc.counting = True

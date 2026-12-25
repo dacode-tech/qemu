@@ -95,7 +95,9 @@ def svd():
 def bind(p, name='dev'):
     """Bind a handle as add_peripheral would (no link service)."""
     p.handle = PeripheralHandle(name, p.IRQ_OUTPUTS, tuple(p.LINK_PORTS),
-                                gpio_inputs=p.GPIO_INPUTS)
+                                gpio_inputs=p.GPIO_INPUTS,
+                                clock_inputs=p.CLOCK_INPUTS,
+                                clock_outputs=p.CLOCK_OUTPUTS)
     p.reset(None)
     return p
 
@@ -949,6 +951,101 @@ def test_rtc_write_rules():
     assert not rd(t, 0xC) & 0x80
 
 
+def test_rtc_clock_input():
+    """U393: rtcclk_hz=None follows the rtc_ck clock input: no clock
+    (the RCC's reset) stops everything, LSE/LSI/HSE rates and a gate
+    change the calendar rate from the current phase, and the alarm and
+    wakeup timer are re-armed at the new rate's instant."""
+    S = 10**9
+    for bad in (0, -1, True, 1.5):
+        try:
+            mp.Rtc('', rtcclk_hz=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'rtcclk_hz={bad!r} accepted')
+    t = bind(mp.Rtc('', rtcclk_hz=None))
+    assert mp.Rtc.CLOCK_INPUTS == ('rtc_ck',)
+    h = t.handle
+    vclock = h._vclock                   # pylint: disable=protected-access
+    cin = h._clock_in                    # pylint: disable=protected-access
+
+    def feed(hz):
+        # as the extension: record the value, then the callback
+        cin[0] = hz
+        t.clock_changed('rtc_ck', hz)
+
+    assert t.rtcclk_hz == 0
+    # no RTCCLK: registers accessible, INITF stays 0, TR not writable
+    unlock(t)
+    wr(t, 0xC, 1 << 7)
+    assert rd(t, 0xC) & 0xC0 == 0x80
+    wr(t, 0x0, 0x12_3456)
+    assert rd(t, 0x0) == 0
+    wr(t, 0xC, 0)
+    wr(t, 0x40, 0x8080_8010)             # alarm A: ss = 10
+    wr(t, 0x18, 1 << 8 | 1 << 12)        # ALRAE, ALRAIE
+    vclock[0] = 5 * S
+    assert rd(t, 0x0) == 0 and deadline(t) is None
+    assert not rd(t, 0xC) & 0x20         # no shadow copy either
+    # LSE 32768 Hz from 5 s: the calendar counts from there
+    feed(32768)
+    assert t.rtcclk_hz == 32768 and deadline(t) == 15 * S
+    vclock[0] = 7 * S
+    assert rd(t, 0x0) == 0x02 and rd(t, 0xC) & 0x20
+    # LSI 32 kHz at 7 s: 8 * 32768 cycles left to 00:00:10
+    feed(32000)
+    assert deadline(t) == 7 * S + 8_192_000_000
+    # gated at 9 s (RTCCKEN=0): nothing advances, nothing is armed
+    vclock[0] = 9 * S
+    feed(0)
+    assert deadline(t) is None
+    vclock[0] = 20 * S
+    assert rd(t, 0x0) == 0x03            # 2 * 32768 + 2 * 32000 cycles
+    ssr = rd(t, 0x8)
+    vclock[0] = 21 * S
+    assert rd(t, 0x0) == 0x03 and rd(t, 0x8) == ssr
+    # HSE / 64 = 375 kHz at 21 s: 198144 cycles left to the alarm
+    feed(375_000)
+    at = 21 * S + 528_384_000
+    assert deadline(t) == at
+    vclock[0] = at - 1
+    assert rd(t, 0x50) == 0
+    vclock[0] = at
+    t.timer_expired()
+    assert rd(t, 0x50) & 1 and irqs(t)[0] is True
+    assert rd(t, 0x0) == 0x10
+    # wakeup RTCCLK/16, WUT 9 (160 cycles), re-derived mid-period
+    wr(t, 0x5C, 1)                       # clear ALRAF
+    wr(t, 0x18, 0)
+    v = vclock[0] = 30 * S
+    wr(t, 0x14, 9)
+    wr(t, 0x18, 1 << 10 | 1 << 14)       # WUCKSEL 0, WUTE, WUTIE
+    assert deadline(t) == v + 426_667    # ceil(160e9 / 375000)
+    vclock[0] = v + 200_000              # 75 cycles done
+    feed(32768)                          # 85 cycles left
+    assert deadline(t) == v + 200_000 + 2_593_995
+    vclock[0] = v + 200_000 + 2_593_995
+    t.timer_expired()
+    assert rd(t, 0x50) == 4
+    # INIT with a clock: INITF follows, TR writable
+    wr(t, 0xC, 1 << 7)
+    assert rd(t, 0xC) & 0xC0 == 0xC0
+    wr(t, 0x0, 0x12_3456)
+    assert rd(t, 0x0) == 0x12_3456
+    wr(t, 0xC, 0)
+    # a reset takes the input's current value (the extension refreshed
+    # it without a callback); another clock name is ignored
+    cin[0] = 0
+    t.reset(None)
+    assert t.rtcclk_hz == 0
+    t.clock_changed('other', 1000)
+    assert t.rtcclk_hz == 0
+    # a fixed rtcclk_hz ignores the input
+    f = bind(mp.Rtc(''))
+    f.clock_changed('rtc_ck', 0)
+    assert f.rtcclk_hz == 32768
+
+
 def test_rtc_shadow_bypshad():
     """U391: two-RTCCLK RSF/SSR shadow, BYPSHAD and software clear."""
     t = bind(mp.Rtc(''))
@@ -1327,6 +1424,11 @@ with Machine.local('arm', b, **b.local_options()) as m:
         wr(ns, 0x5C004024, 0xCA)
         wr(ns, 0x5C004024, 0x53)
         wr(ns, 0x5C00400C, 0x80)
+        # U393: RCC_BDCR at reset: no RTCCLK, so INITF stays 0
+        out['rtc_gated'] = rd(ns, 0x5C00400C)
+        # LSEON, then RTCSRC=LSE and RTCCKEN: INITF follows INIT
+        wr(ns, 0x50000140, 0x21)
+        wr(ns, 0x50000140, 0x21 | 1 << 16 | 1 << 20)
         out['rtc'] = rd(ns, 0x5C00400C)
     m.reset()
     out['after'] = {
@@ -1415,6 +1517,7 @@ def test_machine_svd():
     assert out['rng'][1] != out['rng'][2], out['rng']
     # RTC: INIT/INITF after the WPR keys; a system reset clears
     # INIT/INITF/RSF (RM0436 50.6.4)
+    assert out['rtc_gated'] & 0xC0 == 0x80, out
     assert out['rtc'] & 0xC0 == 0xC0, out
     assert out['after']['rtc'] & 0xE0 == 0, out
 
@@ -1548,6 +1651,49 @@ def test_rtc_prer_events_icount():
 
 
 test_rtc_prer_events_icount.machine = True
+
+
+def test_rtc_rcc_events_icount():
+    """U393: the RCC's rtc_ck clock drives the RTC in a built machine:
+    HSE/64 with PRER 124/2999 is 1 Hz; gated (RTCCKEN=0, then the
+    system reset's HSEON=0) the calendar and wakeup stand still; the
+    guest's RCC writes at ~0.5 s restart it, and the alarm/wakeup timer
+    is re-armed from that instant, under icount."""
+    import pyqemu.board  # pylint: disable=C0415
+    p = pyqemu.board.Machine.spawn(
+        MODULE.split('_qemu_', 1)[-1], 'stm32mp1_periph_build:rtc_rcc_events',
+        pythonpath=[PKGDIR, TESTS], launch_timeout=120,
+        shutdown_timeout=120, icount='shift=0,sleep=off')
+    S = 10**9
+    try:
+        def first(probe):
+            return xp(p, probe + 8) | xp(p, probe + 12) << 32
+
+        wait_for(lambda: xp(p, pb.PROBE_A + 4) >= 1, 120, 'the alarm')
+        wait_for(lambda: xp(p, pb.PROBE_W + 4) >= 1, 60, 'the wakeup')
+        assert xp(p, pb.PROBE_A + 0x10) == 0          # no RTC access
+        a, w = first(pb.PROBE_A), first(pb.PROBE_W)
+        on = xp(p, pb.STAMP) | xp(p, pb.STAMP + 4) << 32
+        # the clock came back at the BDCR write, a few ns before STAMP
+        assert S // 2 <= on < S, on
+        assert on - 16 <= w - S <= on, (on, w)
+        assert a - w == S, (on, w, a)
+        # RCC_BDCR kept its selection; the RTC counts on 375 kHz
+        assert xp(p, pb.RCC_BASE + 0x140) >> 16 & 0x13 == 0x13
+        assert xp(p, pb.RCC_BASE + 0x44) == 0x3F
+        assert xp(p, pb.RTC_BASE + 0x50) & 5 == 5
+        assert xp(p, pb.RTC_BASE + 0x54) == 1
+        assert xp(p, pb.RTC_BASE + 0x58) == 4
+        p.close()
+        assert p.exitcode == 0, (p.exitcode, p.output)
+        assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+            p.output
+        assert 'raised' not in (p.output or ''), p.output
+    finally:
+        p.kill()
+
+
+test_rtc_rcc_events_icount.machine = True
 
 
 # --- the HSEM synchronous path, two children over the link ------------------

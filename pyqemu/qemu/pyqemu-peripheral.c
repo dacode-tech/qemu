@@ -73,6 +73,14 @@
  * before ops->reset except the machine-ready one (U392: a timer armed
  * or requested before it survives it), and the retirement and finalize
  * cancel it, so no expiry reaches a retired or finalized device.
+ * Clocks (U393, pyqemu-peripheral.h): pyqemu_peripheral_bind_clocks()
+ * creates qdev clock inputs and outputs before realize; an input's
+ * ClockUpdate reaches ops->clock_in through pp_clock_in_cb() (BQL held,
+ * only while realize_ok), an output is driven only by the wrapper's
+ * commit (pyqemu_peripheral_set_clock()), never by Python itself.  The
+ * clocks are QOM children of the device, released by qdev with it; the
+ * inputs' callback opaques are embedded in the device, so they outlive
+ * the clocks.
  * The vmsd is unmigratable, so savevm and migration fail instead of
  * silently skipping the Python state (U227); the type is not
  * hotpluggable (U232b).
@@ -89,6 +97,7 @@
 #include "qom/object.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/resettable.h"
 #include "hw/core/sysbus.h"
 #include "exec/memop.h"
@@ -113,6 +122,13 @@ typedef struct PyqemuRegion {
     /* D71: a synchronous proxy region (pp_sync_read/pp_sync_write) */
     bool sync_proxy;
 } PyqemuRegion;
+
+/* U393: the opaque of input clock @n's callback */
+typedef struct PyqemuClockIn {
+    PyqemuPeripheral *owner;
+    Clock *clk;
+    unsigned index;
+} PyqemuClockIn;
 
 struct PyqemuPeripheralClass {
     SysBusDeviceClass parent_class;
@@ -189,6 +205,17 @@ struct PyqemuPeripheral {
      * reset) ran; until then a reset keeps the timer.  BQL.
      */
     bool timer_ready_reset;
+    /* U393: the clocks (pyqemu_peripheral_bind_clocks()); BQL */
+    /*
+     * Embedded, not allocated: an input's callback opaque must live as
+     * long as the clock, which device_finalize() releases after
+     * instance_finalize; the device memory outlives both.
+     */
+    PyqemuClockIn clk_in[PYQEMU_PERIPHERAL_MAX_CLOCKS];
+    unsigned nclk_in;
+    Clock *clk_out[PYQEMU_PERIPHERAL_MAX_CLOCKS];
+    unsigned nclk_out;
+    bool clocks_bound;
 };
 
 static bool pp_size_ok(unsigned min, unsigned max)
@@ -582,6 +609,147 @@ bool pyqemu_peripheral_timer_info(DeviceState *dev, int64_t *deadline_ns,
                    (int64_t)timer_expire_time_ns(&p->timer) : -1;
     *fired = p->timer_fired;
     *dropped = p->timer_dropped;
+    return true;
+}
+
+/*
+ * U393: the ClockUpdate of input clock @opaque.  Reached from the
+ * clock_propagate() of its source, with the BQL held (clocks are
+ * updated under it, docs/devel/clocks.rst); dropped without it and
+ * while the peripheral is not ready (the wrapper reads the current
+ * frequency before realize and every reset instead).
+ */
+static void pp_clock_in_cb(void *opaque, ClockEvent event)
+{
+    PyqemuClockIn *c = opaque;
+    PyqemuPeripheral *p = c->owner;
+
+    if (!(event & ClockUpdate) || !bql_locked()) {
+        return;
+    }
+    if (!p->bound || !p->realize_ok || p->released || !p->ops->clock_in) {
+        return;
+    }
+    p->ops->clock_in(p->cb_opaque, c->index, clock_get_hz(c->clk));
+}
+
+static bool pp_clock_name_ok(PyqemuPeripheral *p, const char *name,
+                             const char *const *in_names, unsigned nin,
+                             const char *const *out_names, unsigned nout,
+                             unsigned self, Error **errp)
+{
+    unsigned i;
+
+    if (!name || !*name || strchr(name, '/') || strchr(name, '[')) {
+        error_setg(errp, "clock %u: a clock needs a plain name", self);
+        return false;
+    }
+    if (object_property_find(OBJECT(p), name)) {
+        error_setg(errp, "clock %s: the device has a property of that name",
+                   name);
+        return false;
+    }
+    for (i = 0; i < p->nregions; i++) {
+        if (!strcmp(p->regions[i].name, name)) {
+            error_setg(errp, "clock %s: a region has that name", name);
+            return false;
+        }
+    }
+    for (i = 0; i < nin + nout; i++) {
+        const char *other = i < nin ? in_names[i] : out_names[i - nin];
+
+        if (i != self && other && !strcmp(other, name)) {
+            error_setg(errp, "clock %s: the name is used twice", name);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pyqemu_peripheral_bind_clocks(DeviceState *dev,
+                                   const char *const *in_names, unsigned nin,
+                                   const char *const *out_names,
+                                   unsigned nout, Error **errp)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+    unsigned i;
+
+    assert(bql_locked());
+    if (!p) {
+        error_setg(errp, "%s is not a " TYPE_PYQEMU_PERIPHERAL,
+                   object_get_typename(OBJECT(dev)));
+        return false;
+    }
+    if (!p->bound || p->released || dev->realized || p->regions_init ||
+        p->clocks_bound) {
+        error_setg(errp, "the clocks are bound once, after the peripheral "
+                   "and before its realize");
+        return false;
+    }
+    if (nin > PYQEMU_PERIPHERAL_MAX_CLOCKS ||
+        nout > PYQEMU_PERIPHERAL_MAX_CLOCKS ||
+        (nin && !in_names) || (nout && !out_names)) {
+        error_setg(errp, "at most %d clock inputs and %d clock outputs",
+                   PYQEMU_PERIPHERAL_MAX_CLOCKS,
+                   PYQEMU_PERIPHERAL_MAX_CLOCKS);
+        return false;
+    }
+    if (nin && !p->ops->clock_in) {
+        error_setg(errp, "clock inputs need a clock_in callback");
+        return false;
+    }
+    for (i = 0; i < nin + nout; i++) {
+        const char *name = i < nin ? in_names[i] : out_names[i - nin];
+
+        if (!pp_clock_name_ok(p, name, in_names, nin, out_names, nout, i,
+                              errp)) {
+            return false;
+        }
+    }
+    p->nclk_in = nin;
+    for (i = 0; i < nin; i++) {
+        p->clk_in[i].owner = p;
+        p->clk_in[i].index = i;
+        p->clk_in[i].clk = qdev_init_clock_in(dev, in_names[i],
+                                              pp_clock_in_cb, &p->clk_in[i],
+                                              ClockUpdate);
+    }
+    p->nclk_out = nout;
+    for (i = 0; i < nout; i++) {
+        p->clk_out[i] = qdev_init_clock_out(dev, out_names[i]);
+    }
+    p->clocks_bound = true;
+    return true;
+}
+
+bool pyqemu_peripheral_set_clock(DeviceState *dev, unsigned n, uint32_t hz)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+
+    assert(bql_locked());
+    /*
+     * Not before realize: device_set_realized() gives the clocks their
+     * canonical path, which clock_set()'s trace prints.
+     */
+    if (!p || !p->bound || p->released || !p->regions_init ||
+        n >= p->nclk_out) {
+        return false;
+    }
+    /* only a change propagates (clock_update() compares the period) */
+    clock_update_hz(p->clk_out[n], hz);
+    return true;
+}
+
+bool pyqemu_peripheral_clock_in_hz(DeviceState *dev, unsigned n,
+                                   uint64_t *hz)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+
+    assert(bql_locked());
+    if (!p || n >= p->nclk_in) {
+        return false;
+    }
+    *hz = clock_get_hz(p->clk_in[n].clk);
     return true;
 }
 
@@ -1171,6 +1339,11 @@ static void pp_finalize(Object *obj)
     p->gpio_level = NULL;
     p->ngpio_in = 0;
     p->gpio_init = false;
+    /*
+     * U393: the clocks are children of the device, released by qdev;
+     * clk_in is embedded, so a late input callback still finds its
+     * owner, which is not ready any more (realize_ok is false).
+     */
 }
 
 /*

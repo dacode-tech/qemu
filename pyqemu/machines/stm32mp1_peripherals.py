@@ -256,26 +256,31 @@ while the VM runs (under icount and lockstep it is the
 instruction-count time, so it is deterministic) and is not reset by a
 machine reset, so the calendar keeps running over a system reset.
 
-``RTCCLK`` is 32768 Hz (the LSE) in the machine.  The RCC is an
-independent Python peripheral and ``RCC_BDCR``'s
-``RTCSRC``/``RTCCKEN`` clock selection is not wired to the RTC.
-Blockers: Python peripherals have only static IR init values and no
-clock-port or dynamic-clock hook between devices; the generic RCC
-model comes from SVD v1.7, which marks ``RCC_BDCR.RTCSRC[1:0]``
-read-only and resets ``RCC_BDCR`` to 0x20 (``RTCSRC=0`` no clock,
-``RTCCKEN=0``), whereas RM0436 50.7.87 makes ``RTCSRC`` write-once and
-``RTCCKEN`` a clock gate; the HSE/RTCDIV (and LSI) frequencies are not
-modelled in RCC either.  Options for the separate long-term
-clock-distribution task (user decision, tracked as ``qemu:U393``):
-(a) a shared clock/state object wired by a DK2 build hook or a new
-IR/construct relation between the two Python peripherals; (b) a
-gpio/link port carrying ``RTCSRC``/``RTCCKEN`` with IR wiring; or
-(c) an SVD override or RCC semantic hook for the write-once field and
-gate plus a dynamic clock input on `Rtc`.  Until that is decided and
-implemented, the SVD-derived machine construction assumes LSE
-32768 Hz.  ``Rtc``'s optional ``rtcclk_hz`` constructor value (default
-32768) is a static test/future hook for LSI 32000 Hz, HSE/RTCDIV or
-another source, not a dynamic RCC link.
+``RTCCLK`` (``qemu:U393``, user decision 2026-12-25: a real RCC clock
+model, not a fixed clock): `Rtc` has a qdev clock input ``rtc_ck``
+(``CLOCK_INPUTS``, `pyqemu.peripheral` U393).  In the machine it is
+connected to the RCC's ``rtc_ck`` output (`pyqemu.machines.stm32mp1.Rcc`:
+``RCC_BDCR`` ``RTCSRC``/``RTCCKEN``, ``RCC_RTCDIVR``, the oscillators)
+and the RTC is built with ``rtcclk_hz=None``: it follows the input.  At
+reset ``RCC_BDCR`` selects no source and gates the clock, so ``RTCCLK``
+is 0 Hz until the firmware programs the RCC: the registers stay
+accessible, but the calendar, the subsecond counter, the wakeup timer
+and the shadow copy (``RSF``) do not advance, ``INITF`` does not follow
+``INIT`` (the calendar stops on an ``RTCCLK`` edge) and ``TR``/``DR``/
+``PRER`` are not writable (they need ``INITF``), and no alarm or wakeup
+timer is armed.  The model keeps one ``RTCCLK`` phase, in 1e-9 cycles
+(elapsed ns times Hz, exact for a whole-Hz rate): it advances at the
+current rate and, at each change of the input (``clock_changed``:
+source, gate, divider or oscillator), keeps the phase reached and
+continues at the new rate; the calendar, ``SSR``, the wakeup timer and
+the shadow copy are positions on that phase (whole cycles are what
+they count), so after the change they continue from where they were,
+and the alarm/wakeup timer is re-armed at the instant the new rate
+reaches its next event.  With a constant rate this is the elapsed-time
+arithmetic of the fixed clock unchanged.  Pure-model tests and the
+`stm32mp1_periph_build` scenarios keep a fixed ``rtcclk_hz`` (default
+32768, the LSE), which ignores the input; a test of the input path
+calls `Rtc.clock_changed` itself or connects the input.
 
 Alarm and wakeup events without an access (U386): after every callback
 the model arms the peripheral's timer (``handle.timer_mod_ns``) at the
@@ -1063,8 +1068,8 @@ _T_IE = ((0, 12, _T_G_ALRA), (1, 13, _T_G_ALRB), (2, 14, _T_G_WUT),
 _T_PROTECTED = (_T_TR, _T_DR, _T_PRER, _T_WUTR, _T_CR, _T_CALR, _T_SHIFTR,
                 _T_ALRMAR, _T_ALRMASSR, _T_ALRMBR, _T_ALRMBSSR)
 _NS = 1_000_000_000
-#: RTCCLK default (the LSE) in Hz: the machine's fixed clock until RCC
-#: clock selection is wired, or an `Rtc` `rtcclk_hz` value
+#: the fixed RTCCLK an `Rtc` defaults to (the LSE), in Hz; the machine
+#: builds it with ``rtcclk_hz=None`` (the RCC's rtc_ck input, U393)
 _T_RTCCLK = 32768
 #: the days `Rtc` searches for an alarm's next match: a date alarm on
 #: day 31 matches within two months; past a year an alarm never matches
@@ -1150,11 +1155,13 @@ class Rtc(_RegFile):
     The STM32MP15x RTC, backup domain (module doc).  ``clock`` (not an
     IR init value) is a callable giving the time in ns; None (the
     machine's case) uses the virtual clock the extension hands to each
-    callback (``handle.vtime_ns``).
+    callback (``handle.vtime_ns``).  ``rtcclk_hz`` is a fixed RTCCLK in
+    Hz, or None: the ``rtc_ck`` clock input (U393), 0 Hz until driven.
     """
 
     REGIONS = (_region('rtc', 0x400),)
     IRQ_OUTPUTS = 4
+    CLOCK_INPUTS = ('rtc_ck',)
     IRQ_NAMES = ('rtc_wkup_alarm', 'rtc_ts', 'rtc_wkup_alarm_s',
                  'rtc_ts_s')
     LAYOUT = (('RTC_TR', _T_TR), ('RTC_DR', _T_DR), ('RTC_SSR', _T_SSR),
@@ -1180,16 +1187,32 @@ class Rtc(_RegFile):
 
     def __init__(self, regs: str,
                  clock: Optional[Callable[[], int]] = None,
-                 rtcclk_hz: int = _T_RTCCLK):
+                 rtcclk_hz: Optional[int] = _T_RTCCLK):
         super().__init__(regs)
         if clock is not None and not callable(clock):
             raise TypeError('Rtc clock: expected a callable or None')
-        if isinstance(rtcclk_hz, bool) or not isinstance(rtcclk_hz, int) \
-                or rtcclk_hz <= 0:
-            raise ValueError('Rtc rtcclk_hz: expected a positive int')
+        if rtcclk_hz is not None and (
+                isinstance(rtcclk_hz, bool) or
+                not isinstance(rtcclk_hz, int) or rtcclk_hz <= 0):
+            raise ValueError('Rtc rtcclk_hz: expected a positive int or '
+                             'None (the rtc_ck clock input)')
         self._clock = clock
-        self._rtcclk_hz = rtcclk_hz
+        # U393: a fixed RTCCLK (rtcclk_hz), or None: the rtc_ck input,
+        # stopped until the RCC drives it
+        self._fixed_hz = rtcclk_hz
+        self._rtcclk_hz = rtcclk_hz if rtcclk_hz is not None else 0
+        # the RTCCLK phase, in 1e-9 RTCCLK cycles (ns * Hz, exact): the
+        # phase _phase_base at clock time _phase_ns (None: not started;
+        # a free-running counter, not a register: no reset restarts it)
+        self._phase_base = 0
+        self._phase_ns: Optional[int] = None
         self.backup_reset()
+
+    @property
+    def rtcclk_hz(self) -> int:
+        """The RTCCLK frequency in Hz the RTC runs at now (0: no
+        clock): the fixed ``rtcclk_hz``, or the ``rtc_ck`` input's."""
+        return self._rtcclk_hz
 
     def backup_reset(self) -> None:
         """A backup-domain reset: every register to its SVD reset value."""
@@ -1197,22 +1220,26 @@ class Rtc(_RegFile):
         self._init = False
         self._sr = 0
         self._wpr = 0
-        # the wakeup timer: the clock ns it counts from (None: not
+        # the wakeup timer: the RTCCLK phase it counts from (None: not
         # counting), and the periods counted since
         self._wut_anchor: Optional[int] = None
         self._wut_done = 0
-        # calendar ticks applied since the origin, and the RSF/shadow
-        # state (the SVD reset value of RTC_ICSR 0x7 has RSF clear, and
-        # RTC_SSR resets to 0: the shadow counters are not valid until
-        # the first two-RTCCLK copy, or a calendar load leaves INIT)
+        # calendar ticks applied since the origin (an RTCCLK phase), and
+        # the RSF/shadow state (the SVD reset value of RTC_ICSR 0x7 has
+        # RSF clear, and RTC_SSR resets to 0: the shadow counters are
+        # not valid until the first two-RTCCLK copy, or a calendar load
+        # leaves INIT); the two-cycle copies start at an RTCCLK phase
         self._applied_ct = 0
         self._rsf = False
         self._rsf_t0 = 0
         self._ssr_valid = False
         self._shadow_t0 = 0
-        self._origin_ns: Optional[int] = None
+        self._origin_t: Optional[int] = None
         self._restart_run()
         self._drive()
+
+    def realize(self) -> None:
+        self._follow_input()
 
     def reset(self, kind) -> None:
         # backup domain: the registers survive; the protection mechanism
@@ -1221,11 +1248,13 @@ class Rtc(_RegFile):
         # doc); the extension cancelled the timer: arm it again.  A
         # system reset clears ICSR INIT/INITF/RSF (RM0436 50.6.4), and
         # when BYPSHAD is 0 resets the SSR shadow to 0 (RM0436 50.6.3)
-        # while the live calendar keeps running.
+        # while the live calendar keeps running.  U393: first take the
+        # rtc_ck input's current frequency (the extension refreshed it).
+        self._follow_input()
         self._sync()
         if self._init:
             self._set_init(False)
-        now = self._clock_ns()
+        now = self._now_phase()
         now = now if now is not None else 0
         bypshad = bool(self._get(_T_CR) & _T_BYPSHAD)
         self._rsf = False
@@ -1238,6 +1267,41 @@ class Rtc(_RegFile):
                 self.handle.set_irq(n, False)
         self._rearm()
 
+    def clock_changed(self, name: str, hz: int) -> None:
+        """
+        U393: the ``rtc_ck`` input changed (the RCC's RTCSRC/RTCCKEN/
+        RTCDIV, or its oscillator): bring the calendar, the wakeup
+        counter and the shadow copy up to now at the old rate, continue
+        the RTCCLK count at the new one (0: stopped), and re-arm the
+        alarm/wakeup timer.  Ignored with a fixed ``rtcclk_hz``.
+        """
+        if name == 'rtc_ck' and self._fixed_hz is None:
+            self._set_rtcclk(int(hz))
+
+    def _follow_input(self) -> None:
+        handle = self.handle
+        if self._fixed_hz is None and handle is not None:
+            try:
+                hz = handle.clock_hz('rtc_ck')
+            except KeyError:
+                return
+            if hz != self._rtcclk_hz:
+                self._set_rtcclk(hz)
+
+    def _set_rtcclk(self, hz: int) -> None:
+        """Switch RTCCLK to hz at the current clock time (module doc)."""
+        if hz < 0:
+            hz = 0
+        if hz == self._rtcclk_hz:
+            return
+        now = self._clock_ns()
+        if now is not None:
+            self._sync()
+            self._phase_base = self._phase(now)
+            self._phase_ns = now
+        self._rtcclk_hz = hz
+        self._drive()
+
     def _set_init(self, enable: bool) -> None:
         """Enter or leave initialization mode (INIT/INITF, module doc)."""
         if enable == self._init:
@@ -1245,7 +1309,7 @@ class Rtc(_RegFile):
         self._init = enable
         if enable:
             self._rsf = False
-            now = self._clock_ns()
+            now = self._now_phase()
             self._rsf_t0 = now if now is not None else 0
         else:
             self._restart_run()
@@ -1254,8 +1318,8 @@ class Rtc(_RegFile):
 
     def _restart_run(self) -> None:
         """Restart the calendar clock and a ck_spre wakeup from now."""
-        now = self._clock_ns()
-        self._origin_ns = now if now is not None else (
+        now = self._now_phase()
+        self._origin_t = now if now is not None else (
             0 if self._clock is None else None)
         self._applied_ct = 0
         self._rsf = False
@@ -1289,6 +1353,37 @@ class Rtc(_RegFile):
             pass
         return None
 
+    def _phase(self, now: int) -> int:
+        """
+        The RTCCLK phase at clock time now (U393), in 1e-9 RTCCLK
+        cycles (``ns * Hz``, so exact for any whole-Hz rate; whole
+        cycles are ``phase // _NS``): the phase at the last rate change
+        plus the elapsed ns times the current rate.  The virtual
+        clock's phase starts at 0 ns, an injected clock's at its first
+        reading.
+        """
+        if self._phase_ns is None:
+            self._phase_ns = 0 if self._clock is None else now
+        elapsed = now - self._phase_ns
+        if elapsed <= 0:
+            return self._phase_base
+        return self._phase_base + elapsed * self._rtcclk_hz
+
+    def _now_phase(self) -> Optional[int]:
+        now = self._clock_ns()
+        return None if now is None else self._phase(now)
+
+    def _phase_at_ns(self, phase: int) -> Optional[int]:
+        """The first clock time (ns) at which the phase reaches phase,
+        or None while RTCCLK is stopped (no event comes then)."""
+        hz = self._rtcclk_hz
+        if hz <= 0 or self._phase_ns is None:
+            return None
+        ahead = phase - self._phase_base
+        if ahead <= 0:
+            return self._phase_ns
+        return self._phase_ns + (ahead + hz - 1) // hz
+
     def _prescalers(self) -> tuple:
         """The RTC_PRER (PREDIV_A, PREDIV_S) fields (module doc)."""
         prer = self._get(_T_PRER) & _T_PRER_MASK
@@ -1299,10 +1394,6 @@ class Rtc(_RegFile):
         pre_a, pre_s = self._prescalers()
         return (pre_a + 1) * (pre_s + 1)
 
-    def _shadow_period_ns(self) -> int:
-        """Two RTCCLK periods (the shadow register copy interval) in ns."""
-        return (2 * _NS + self._rtcclk_hz - 1) // self._rtcclk_hz
-
     def _ssr_value(self) -> int:
         """The synchronous prescaler counter (RTC_SSR.SS, module doc)."""
         pre_a, pre_s = self._prescalers()
@@ -1311,11 +1402,10 @@ class Rtc(_RegFile):
         cr = self._get(_T_CR)
         if not cr & _T_BYPSHAD and not self._ssr_valid:
             return 0
-        now = self._clock_ns()
-        if now is None or self._origin_ns is None:
+        now = self._now_phase()
+        if now is None or self._origin_t is None:
             return pre_s
-        elapsed = max(0, now - self._origin_ns)
-        rtc_ticks = elapsed * self._rtcclk_hz // _NS
+        rtc_ticks = max(0, now - self._origin_t) // _NS
         phase = rtc_ticks % self._ckspre_div()
         return pre_s - phase // (pre_a + 1)
 
@@ -1335,7 +1425,7 @@ class Rtc(_RegFile):
         return count * self._ckspre_div()
 
     def _wut_restart(self) -> None:
-        self._wut_anchor = self._clock_ns()
+        self._wut_anchor = self._now_phase()
         self._wut_done = 0
 
     def _sync_wakeup(self, now: int) -> None:
@@ -1345,38 +1435,35 @@ class Rtc(_RegFile):
         if self._wut_anchor is None:
             self._wut_restart()
             return
-        elapsed = max(0, now - self._wut_anchor)
-        done = elapsed * self._rtcclk_hz // (cycles * _NS)
+        done = max(0, now - self._wut_anchor) // (cycles * _NS)
         if done > self._wut_done:
             self._wut_done = done
             self._sr |= _T_WUTF
 
     def _sync_shadow(self, now: int) -> None:
-        """The shadow copy timer (every two RTCCLK cycles, BYPSHAD=0)."""
+        """The shadow copy (every two RTCCLK cycles, BYPSHAD=0)."""
         if self._init or self._get(_T_CR) & _T_BYPSHAD:
             return
-        period = self._shadow_period_ns()
-        if not self._ssr_valid and now - self._shadow_t0 >= period:
+        if not self._ssr_valid and now - self._shadow_t0 >= 2 * _NS:
             self._ssr_valid = True
-        if not self._rsf and now - self._rsf_t0 >= period:
+        if not self._rsf and now - self._rsf_t0 >= 2 * _NS:
             self._rsf = True
 
     def _sync(self) -> None:
-        now = self._clock_ns()
+        now = self._now_phase()
         if now is None:
             return
         self._sync_wakeup(now)
         self._sync_shadow(now)
         if self._init:
             return
-        if self._origin_ns is None:
-            self._origin_ns = now
+        if self._origin_t is None:
+            self._origin_t = now
             self._applied_ct = 0
             return
-        elapsed = now - self._origin_ns
+        elapsed = now - self._origin_t
         if elapsed > 0:
-            ticks = elapsed * self._rtcclk_hz // \
-                (self._ckspre_div() * _NS)
+            ticks = elapsed // (self._ckspre_div() * _NS)
             steps = ticks - self._applied_ct
             if steps > 0:
                 self._applied_ct = ticks
@@ -1387,12 +1474,13 @@ class Rtc(_RegFile):
         """
         The clock time in ns (the virtual clock, or the injected clock)
         of the next alarm match or wakeup period end that sets a flag
-        that is clear now, or None: where the timer is armed (U386).
-        Assumes the calendar is synced (every callback syncs first).
+        that is clear now, or None (none, or RTCCLK stopped): where the
+        timer is armed (U386).  Assumes the calendar is synced (every
+        callback syncs first).
         """
         best = None
         cr = self._get(_T_CR)
-        if not self._init and self._origin_ns is not None:
+        if not self._init and self._origin_t is not None:
             try:
                 now = self._now()
             except ValueError:
@@ -1406,17 +1494,17 @@ class Rtc(_RegFile):
                 if nxt is not None:
                     ticks = self._applied_ct + \
                         int((nxt - now).total_seconds())
-                    at = self._origin_ns + (
-                        ticks * div * _NS + self._rtcclk_hz - 1) // \
-                        self._rtcclk_hz
-                    best = at if best is None else min(best, at)
+                    at = self._phase_at_ns(self._origin_t +
+                                           ticks * div * _NS)
+                    if at is not None:
+                        best = at if best is None else min(best, at)
         cycles = self._wut_period()
         if cycles is not None and self._wut_anchor is not None and \
                 not self._sr & _T_WUTF:
-            ticks = (self._wut_done + 1) * cycles
-            at = self._wut_anchor + (
-                ticks * _NS + self._rtcclk_hz - 1) // self._rtcclk_hz
-            best = at if best is None else min(best, at)
+            at = self._phase_at_ns(self._wut_anchor +
+                                   (self._wut_done + 1) * cycles * _NS)
+            if at is not None:
+                best = at if best is None else min(best, at)
         return best
 
     def _rearm(self) -> None:
@@ -1470,7 +1558,9 @@ class Rtc(_RegFile):
         if self._get(_T_DR) >> 16 & 0xFF:
             v |= _T_INITS
         if self._init:
-            return v | _T_INIT | _T_INITF
+            # INITF: the calendar stops on RTCCLK; without it (U393:
+            # rtc_ck gated or no source) INITF stays 0
+            return v | _T_INIT | (_T_INITF if self._rtcclk_hz else 0)
         if self._rsf and not cr & _T_BYPSHAD:
             v |= _T_RSF
         return v
@@ -1530,7 +1620,7 @@ class Rtc(_RegFile):
                 self._set_init(init)
             if lane & _T_RSF and not value & _T_RSF:
                 self._rsf = False
-                now = self._clock_ns()
+                now = self._now_phase()
                 self._rsf_t0 = now if now is not None else 0
         elif off == _T_SCR:
             for flag, _ie, group in _T_IE:
@@ -1539,7 +1629,9 @@ class Rtc(_RegFile):
         elif off in _T_PROTECTED:
             if not unlocked:
                 return
-            if off in (_T_TR, _T_DR, _T_PRER) and not self._init:
+            if off in (_T_TR, _T_DR, _T_PRER) and not (
+                    self._init and self._rtcclk_hz):
+                # writable while INITF (U393: never without RTCCLK)
                 return
             if off in (_T_ALRMAR, _T_ALRMASSR) and not self._init and \
                     cr & _T_ALRAE:
@@ -1582,7 +1674,7 @@ class Rtc(_RegFile):
                 if (cr ^ new_cr) & _T_BYPSHAD:
                     # BYPSHAD clears RSF; leaving it re-synchronises the
                     # shadow registers over two RTCCLK cycles
-                    now = self._clock_ns()
+                    now = self._now_phase()
                     now = now if now is not None else 0
                     self._rsf = False
                     self._rsf_t0 = now
@@ -1777,15 +1869,18 @@ _CLASSES = types.MappingProxyType({
 
 
 def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
-                gic: str, spis: int) -> tuple:
+                gic: str, spis: int, clock_in: dict | None = None) -> tuple:
     """
     The IR node of SVD peripheral ``periph`` (a `PERIPHERALS` key) as
     its Python peripheral, id ``did`` with register ``block`` and
     ``mmio``, and its IRQ links to the GIC device ``gic`` (input line =
     the SVD interrupt's number, below ``spis``): ``(DeviceNode,
-    links)``.  An interrupt the SVD does not list leaves its output
-    unwired (and undeclared); an SVD layout that contradicts the model
-    or an interrupt number outside the GIC is `SchemaError`.
+    links)``.  ``clock_in`` maps the class's clock inputs to
+    `pyqemu.ir.ClockRef`s (U393); an `Rtc` whose ``rtc_ck`` is connected
+    follows it (``rtcclk_hz=None``).  An interrupt the SVD does not list
+    leaves its output unwired (and undeclared); an SVD layout that
+    contradicts the model, an interrupt number outside the GIC or a
+    clock input the class lacks is `SchemaError`.
     """
     name, lines = PERIPHERALS[periph.name]
     cls = _CLASSES[name]
@@ -1793,6 +1888,13 @@ def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
     init: dict = {'regs': regs_init(block, cls.SIZE)}
     if cls is Bsec:
         init['otp'] = otp_text()
+    clock_in = dict(clock_in or {})
+    for cname in clock_in:
+        if cname not in cls.CLOCK_INPUTS:
+            raise SchemaError(f'{did}: {cname!r} is not a clock input of '
+                              f'{name}', at=did)
+    if cls is Rtc and 'rtc_ck' in clock_in:
+        init['rtcclk_hz'] = None
     try:
         cls(**init)
     except (TypeError, ValueError) as e:
@@ -1811,7 +1913,7 @@ def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
         links.append(IRQLink(f'{did}_{out}', IRQRef(did, out),
                              IRQRef(gic, spi), provenance=periph.provenance))
     node = DeviceNode(did, impl='python', registers=block, mmio=mmio,
-                      irq_out=tuple(outs),
+                      irq_out=tuple(outs), clock_in=clock_in,
                       python=PythonImpl(f'{_MODULE}:{name}', init),
                       provenance=periph.provenance)
     return node, tuple(links)
