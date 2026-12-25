@@ -2969,9 +2969,27 @@ cdef class _PeripheralBinding:
     cdef object _flushes
     # called once, with the GIL, when the device drops the binding
     cdef object _on_release
+    # U373: the handle's one-item list, item 0 set to QEMU_CLOCK_VIRTUAL
+    # (ns, clamped to >= 0) before each callback; None: not shared
+    cdef object _vclock
 
     def __init__(self):
         raise TypeError('_PeripheralBinding comes from _peripheral_bind()')
+
+    cdef void _set_vclock(self):
+        """
+        U373: hand QEMU_CLOCK_VIRTUAL to the peripheral, read here under
+        the BQL the trampoline holds, before a callback (the callback
+        itself calls no QEMU function, D44).  Raises nothing.
+        """
+        cdef int64_t now
+        if self._vclock is None:
+            return
+        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+        try:
+            self._vclock[0] = now if now > 0 else 0
+        except BaseException:
+            pass
 
     cdef object _make_attrs(self, const PyqemuMemAttrs *a):
         return self._attrs(secure=a.secure, space=a.space, user=a.user,
@@ -2982,6 +3000,7 @@ cdef class _PeripheralBinding:
 
     cdef uint32_t _read(self, unsigned region, uint64_t addr, unsigned size,
                         const PyqemuMemAttrs *a, uint64_t *data) noexcept:
+        self._set_vclock()
         try:
             value = self._impl.read(region, addr, size, self._make_attrs(a))
             # conversion and masking inside the try: a value that is not
@@ -2996,6 +3015,7 @@ cdef class _PeripheralBinding:
 
     cdef uint32_t _write(self, unsigned region, uint64_t addr, uint64_t data,
                          unsigned size, const PyqemuMemAttrs *a) noexcept:
+        self._set_vclock()
         try:
             self._impl.write(region, addr, data, size, self._make_attrs(a))
             return MEMTX_OK
@@ -3013,6 +3033,7 @@ cdef class _PeripheralBinding:
         return False
 
     cdef void _reset(self, unsigned kind) noexcept:
+        self._set_vclock()
         try:
             if self._impl is None:
                 return
@@ -3036,6 +3057,7 @@ cdef class _PeripheralBinding:
         record it, then gpio_input(n, level); an exception is recorded
         like a reset's, and the edge stays recorded.
         """
+        self._set_vclock()
         try:
             if self._impl is None or self._inputs is None:
                 return
@@ -3159,6 +3181,7 @@ cdef class _PeripheralBinding:
         exceptions recorded like a reset's; 0 if it returned, 2 if it
         raised.
         """
+        self._set_vclock()
         try:
             fn(*args)
             return 0
@@ -3311,6 +3334,7 @@ cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
     b._inputs = None
     b._unstamped = None
     b._stamp = None
+    b._vclock = None
     b._on_release = None
     if hook is not None:
         b._call(hook, ())
@@ -3354,7 +3378,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
                      attrs, reset_type=None, unsigned int irqs=0,
                      list irq_levels=None, list unstamped=None, stamp=None,
                      on_release=None, unsigned int gpio_inputs=0,
-                     list gpio_levels=None, list flushes=None):
+                     list gpio_levels=None, list flushes=None,
+                     list vclock=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -3388,6 +3413,10 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     size), run after each callback by the commit; a binding that shares
     a handle's unstamped list must share its flushes too (ValueError
     otherwise: the handle's flush_code() would never be committed).
+    vclock (U373) is the handle's one-item list whose item 0 the binding
+    sets to QEMU_CLOCK_VIRTUAL in ns (read under the BQL, clamped to
+    >= 0) before every callback: read, write, reset, gpio_input and the
+    link callbacks (never replaced; ValueError for another length).
     TypeError, ValueError or OverflowError for a bad argument; QEMUError
     if the shim refuses.
     """
@@ -3436,6 +3465,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         raise TypeError('unstamped and a callable stamp go together')
     if on_release is not None and not callable(on_release):
         raise TypeError('on_release must be callable or None')
+    if vclock is not None and len(vclock) != 1:
+        raise ValueError('vclock must be a one-item list')
     # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
     checked = []
     for spec in specs:
@@ -3488,6 +3519,7 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding._unstamped = unstamped
         binding._stamp = stamp
         binding._flushes = flushes
+        binding._vclock = vclock
         binding._on_release = on_release
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)

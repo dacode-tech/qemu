@@ -1,0 +1,1064 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The STM32MP15x BSEC, HSEM, IPCC, RNG, RTC and TAMP Python peripherals
+# (E11 W4, U373; pyqemu.machines.stm32mp1_peripherals):
+#
+# - pure Python: each model's registers, reset, IRQ outputs and events
+#   driven through read/write with a bound PeripheralHandle (no QEMU),
+#   the SVD-derived init and the DK2 machine IR's Python nodes and GIC
+#   links (over the pinned ST SVD when it is available, as
+#   test_stm32mp157c_dk2.py);
+# - with a build tree: the DK2 machine built in a fresh child process,
+#   the models reached through the secure/non-secure views (OTP profile,
+#   TAMP backup registers kept over a machine reset, HSEM core ids and
+#   reset, IPCC RX0 pending at its GIC SPI, RNG, RTC), so an svd_stub
+#   left in their place fails;
+# - with a build tree and the link runtime (protobuf, the schema): the
+#   HSEM one-owner synchronous path in two spawned children (D71), the
+#   M4 side's HsemProxy accesses executed by the owner's model with core
+#   id 2 before the next instruction; skipped (77) without them.
+#
+# Run:
+#   tests/pyqemu/test_stm32mp1_peripherals.py
+#   <build>/pyvenv/bin/python3 tests/pyqemu/test_stm32mp1_peripherals.py \
+#       --pkgdir <build>/pyqemu --gendir <build> [--module qemu._qemu_arm] \
+#       [-k NAME] [-x NAME]
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
+
+PKGDIR = os.environ.get('PYQEMU_PKGDIR')
+GENDIR = os.environ.get('PYQEMU_LINK_GENDIR')
+MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
+SVD_ENV = 'PYQEMU_STM32MP157_SVD'
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRCROOT = os.path.dirname(os.path.dirname(TESTS))
+WHEEL = os.path.join(SRCROOT, 'python', 'wheels',
+                     'qemu_qmp-0.0.6-py3-none-any.whl')
+for p in (WHEEL, os.path.join(SRCROOT, 'python'), SRCROOT, TESTS):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+sys.dont_write_bytecode = True
+
+# pylint: disable=wrong-import-position
+from pyqemu.catalogue import InputCache  # noqa: E402
+from pyqemu.ir import (  # noqa: E402
+    Access, Field, ProvenanceError, Register, RegisterBlock, SchemaError,
+)
+from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
+from pyqemu.machines import stm32mp1_peripherals as mp  # noqa: E402
+from pyqemu.peripheral import (  # noqa: E402
+    Attrs, PeripheralBusError, PeripheralDecodeError, PeripheralHandle,
+)
+import stm32mp157_synth as synth  # noqa: E402
+import stm32mp1_periph_build as pb  # noqa: E402
+
+SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
+                     'runtime error:')
+LOCK = 1 << 31
+NS = Attrs()
+SEC = Attrs(secure=True)
+MCU = Attrs(requester_id=mp.HSEM_MCU_REQUESTER)
+_SVD = []
+
+
+def svd():
+    """The imported ST SVD, or None when it is not available locally."""
+    if not _SVD:
+        try:
+            _SVD.append(dk2.load_svd(InputCache.user(allow_fetch=False),
+                                     local=os.environ.get(SVD_ENV) or None))
+        except ProvenanceError as e:
+            _SVD.append(None)
+            print(f'note: no STM32MP157 SVD ({e})')
+    return _SVD[0]
+
+
+def bind(p, name='dev'):
+    """Bind a handle as add_peripheral would (no link service)."""
+    p.handle = PeripheralHandle(name, p.IRQ_OUTPUTS, tuple(p.LINK_PORTS),
+                                gpio_inputs=p.GPIO_INPUTS)
+    p.reset(None)
+    return p
+
+
+def rd(p, off, attrs=NS, size=4):
+    return p.read(0, off, size, attrs)
+
+
+def wr(p, off, value, attrs=NS, size=4):
+    p.write(0, off, value, size, attrs)
+
+
+def irqs(p):
+    return [p.handle.irq(n) for n in range(p.IRQ_OUTPUTS)]
+
+
+# --- pure Python ------------------------------------------------------------
+
+def test_regs_init():
+    """SVD table: reset, field write mask, write-only reads 0, bad shape."""
+    rw, ro, wo = Access.RW, Access.RO, Access.WO
+    # plain registers of an HSEM (offsets it has no behaviour for)
+    block = RegisterBlock('x-block', 'x', 'little', 32, registers=(
+        Register('A', 0x300, 32, rw, 0x5, 0xffff_ffff,
+                 fields=(Field('F', 0, 4, rw), Field('S', 4, 4, ro))),
+        Register('W', 0x304, 32, wo, 0, 0xffff_ffff),
+        Register('K', 0x3F0, 32, ro, 0x21, 0xffff_ffff)))
+    assert mp.regs_init(block, 0x400) == '300:5:ffffff0f:ffffffff,' \
+        '304:0:ffffffff:0,3f0:21:0:ffffffff'
+    r = mp.Hsem(mp.regs_init(block, 0x400))
+    wr(r, 0x300, 0x1_00ff)
+    assert rd(r, 0x300) == 0x1_000f and rd(r, 0x3F0) == 0x21
+    wr(r, 0x301, 0x3, size=1)
+    assert rd(r, 0x300) == 0x1_030f and rd(r, 0x301, size=1) == 3
+    wr(r, 0x304, 0x1234)
+    wr(r, 0x3F0, 0)
+    assert rd(r, 0x304) == 0 and rd(r, 0x3F0) == 0x21
+    assert rd(r, 0x308) == 0                             # outside the table
+    r.reset(None)
+    assert rd(r, 0x300) == 0x5
+    try:
+        mp.regs_init(block, 0x100)
+    except SchemaError:
+        pass
+    else:
+        raise AssertionError('a register outside the block accepted')
+    for bad in ('0:0:0', 'x:0:0:0', '2:0:0:0', '400:0:0:0', '0:0:0:0,0:0:0:0'):
+        try:
+            mp.Hsem(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'regs {bad!r} accepted')
+
+
+def test_bsec():
+    """BSEC: DK2 profile, OTP mode, ops, sticky locks, OTP_LOCK."""
+    b = bind(mp.Bsec('', mp.otp_text()))
+    data = 0x200
+    assert b.mode == mp.BSEC_OPEN
+    assert rd(b, data + 4 * 16) == 0x1000_0000          # package AC
+    assert rd(b, data + 4 * 59, SEC) == 0x1272_2301     # MB1272 C-01
+    assert rd(b, data + 4 * 1) == 0
+    assert rd(b, 0xC) == 1                               # SECURE, no PWRON
+    assert rd(b, 0x14) == 0xE                            # DENABLE: open
+    # no power: no operation
+    wr(b, 0x8, 0x5, SEC)
+    wr(b, 0x4, 0x100 | 70, SEC)
+    assert b.fuse(70) == 0
+    wr(b, 0x0, 0xF, SEC)                                # PWRUP
+    assert rd(b, 0xC) == 1 | 1 << 5                      # PWRON
+    wr(b, 0x4, 0x100 | 70, SEC)                         # program
+    assert b.fuse(70) == 5 and rd(b, data + 4 * 70, SEC) == 0
+    wr(b, 0x4, 70, SEC)                                 # reload shadow
+    assert rd(b, data + 4 * 70, SEC) == 5
+    # SPLOCK: programming refused, PROGFAIL; sticky (a 0 clears nothing)
+    wr(b, 0x6C, 1 << (70 - 64), SEC)
+    wr(b, 0x6C, 0, SEC)
+    assert rd(b, 0x6C) == 1 << 6
+    wr(b, 0x8, 0x8, SEC)
+    wr(b, 0x4, 0x100 | 70, SEC)
+    assert b.fuse(70) == 5 and rd(b, 0xC) & (1 << 4)
+    # SRLOCK: a reload keeps the shadow (write-1-to-set, no key)
+    wr(b, 0x8, 0x7, SEC)
+    wr(b, 0x4, 0x100 | 71, SEC)
+    assert b.fuse(71) == 7 and not rd(b, 0xC) & (1 << 4)
+    wr(b, 0x9C, 1 << (71 - 64), SEC)
+    wr(b, 0x9C, 0, SEC)
+    assert rd(b, 0x9C) == 1 << 7
+    wr(b, 0x4, 71, SEC)
+    assert rd(b, data + 4 * 71, SEC) == 0
+    # SWLOCK: a shadow write is ignored
+    wr(b, data + 4 * 5, 0xAB, SEC)
+    wr(b, 0x7C, 1 << 5, SEC)
+    wr(b, data + 4 * 5, 0xCD, SEC)
+    assert rd(b, data + 4 * 5) == 0xAB
+    # permanent lock (TF-A encoding): word 2 (lock word 0, bits 5:4)
+    wr(b, 0x8, 3 << 4, SEC)
+    wr(b, 0x4, 0x300 | 0, SEC)
+    assert rd(b, 0x4C) == 1 << 2
+    wr(b, 0x8, 1, SEC)
+    wr(b, 0x4, 0x100 | 2, SEC)
+    assert b.fuse(2) == 0 and rd(b, 0xC) & (1 << 4)
+    # upper word 40 (lock word 4 + 0, bit 8)
+    wr(b, 0x8, 1 << 8, SEC)
+    wr(b, 0x4, 0x300 | 4, SEC)
+    assert rd(b, 0x50) == 1 << 8
+    # reset: fuses and permanent locks stay, sticky locks and shadows
+    # are reset/reloaded
+    b.reset(None)
+    assert b.fuse(70) == 5 and rd(b, data + 4 * 70, SEC) == 5
+    assert rd(b, data + 4 * 71, SEC) == 7 and rd(b, data + 4 * 5) == 0
+    assert rd(b, 0x6C) == rd(b, 0x9C) == rd(b, 0x7C) == 0
+    assert rd(b, 0x4C) == 1 << 2 and rd(b, 0xC) == 1
+    assert rd(b, 0x0) == 0xE
+    # byte lanes of a shadow register
+    assert rd(b, data + 4 * 16 + 2, size=2) == 0x1000
+    # a bad profile fails at construction
+    for bad in ('60:1', 'zz:1', '1'):
+        try:
+            mp.Bsec('', bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'otp {bad!r} accepted')
+
+
+def test_bsec_lock_register():
+    """BSEC_OTP_LOCK: sticky; GPLOCK, DENREG, OTP (upper reload)."""
+    b = bind(mp.Bsec('', mp.otp_text()))
+    wr(b, 0x0, 1, SEC)
+    wr(b, 0x14, 0x20, SEC)                              # DENABLE: SPIDEN
+    assert rd(b, 0x14) == 0x20
+    wr(b, 0x10, 1 << 2 | 1 << 4 | 1, SEC)               # DENREG, GPLOCK, OTP
+    wr(b, 0x10, 0, SEC)                                 # sticky
+    assert rd(b, 0x10) == 0x15
+    wr(b, 0x14, 0xE, SEC)                               # DENABLE locked
+    assert rd(b, 0x14) == 0x20
+    wr(b, 0x8, 1, SEC)
+    wr(b, 0x4, 0x100 | 3, SEC)                          # GPLOCK: no program
+    assert b.fuse(3) == 0 and rd(b, 0xC) & (1 << 4)
+    wr(b, 0x4, 0x300 | 0, SEC)                          # nor a lock
+    assert rd(b, 0x4C) == 0
+    wr(b, data_off(59), 0, SEC)                         # shadow write
+    wr(b, 0x4, 59, SEC)                                 # OTP: no reload
+    assert rd(b, data_off(59), SEC) == 0
+    wr(b, 0x4, 16, SEC)                                 # lower reloads
+    assert rd(b, data_off(16)) == 0x1000_0000
+    b.reset(None)
+    assert rd(b, 0x10) == 0 and rd(b, 0x14) == 0xE
+    assert rd(b, data_off(59), SEC) == 0x1272_2301
+
+
+def data_off(word):
+    return 0x200 + 4 * word
+
+
+def test_bsec_trustzone():
+    """BSEC TrustZone (RM0436): NS writes and NS upper reads: SLVERR."""
+    b = bind(mp.Bsec('', mp.otp_text()))
+    for off in (0x0, 0x4, 0x10, 0x14, 0x7C, data_off(3), data_off(40)):
+        bus_error(lambda o=off: wr(b, o, 1))
+        bus_error(lambda o=off: wr(b, o, 1, Attrs(unspecified=True)))
+    assert rd(b, 0x0) == 0xE and rd(b, 0x7C) == 0      # nothing changed
+    assert rd(b, data_off(16)) == 0x1000_0000           # NS lower read
+    bus_error(lambda: rd(b, data_off(59)))              # NS upper read
+    assert rd(b, data_off(59), SEC) == 0x1272_2301
+    # the secure world opens nothing more: the rules are fixed by mode
+    wr(b, 0x10, 0x1F, SEC)
+    bus_error(lambda: wr(b, 0x8, 1))
+    # closed device: same permissions, DENABLE resets to 0
+    c = bind(mp.Bsec('', mp.otp_text(((0, 0x45),))))
+    assert c.mode == mp.BSEC_CLOSED and rd(c, 0x14) == 0 and rd(c, 0xC) == 1
+    # OTP-INVALID: nothing writable, control secure-read only, upper 0
+    v = bind(mp.Bsec('', mp.otp_text(((0, 0x0), (40, 0x99)))))
+    assert v.mode == mp.BSEC_INVALID and rd(v, 0xC, SEC) == 1 << 2
+    bus_error(lambda: rd(v, 0xC))
+    bus_error(lambda: rd(v, data_off(1), SEC))
+    bus_error(lambda: wr(v, 0x0, 1, SEC))
+    assert v._shadow[40] == 0          # pylint: disable=protected-access
+    for cfg0, mode in ((0x05, 'open'), (0x28, 'open'), (0x0C, 'open'),
+                       (0x21, 'open'), (0x65, 'closed'), (0x17, 'open'),
+                       (0x01, 'invalid'), (0x40, 'invalid')):
+        assert mp.otp_mode(cfg0) == mode, (cfg0, mode)
+
+
+def bus_error(fn):
+    try:
+        fn()
+    except PeripheralBusError:
+        return
+    raise AssertionError('no bus error')
+
+
+def test_hsem():
+    """HSEM: core ids, one/two-step lock, unlock, CR clear, IRQs, reset."""
+    h = bind(mp.Hsem(''), 'hsem')
+    assert mp.Hsem.coreid(None) == mp.Hsem.coreid(NS) == 1
+    assert mp.Hsem.coreid(Attrs(unspecified=True)) == 1
+    assert mp.Hsem.coreid(MCU) == 2
+    # one-step lock by the MPU; the MCU's then fails
+    assert rd(h, 0x80) == LOCK | 0x100
+    assert rd(h, 0x80, MCU) == LOCK | 0x100
+    assert h.semaphore(0) == (1, 0)
+    # two-step lock: a COREID other than the master's is ignored
+    wr(h, 0x4, LOCK | 0x100 | 5, MCU)
+    assert rd(h, 0x4) == 0
+    wr(h, 0x4, LOCK | 0x200 | 5, MCU)
+    assert rd(h, 0x4) == LOCK | 0x205 and rd(h, 0x6, size=2) == 0x8000
+    wr(h, 0x4, LOCK | 0x100 | 5)                         # held: no change
+    assert h.semaphore(1) == (2, 5)
+    # unlock: owner COREID and PROCID only
+    wr(h, 0x4, 0x200 | 4, MCU)
+    wr(h, 0x4, 0x200 | 5)                                # MPU: not its core
+    assert h.semaphore(1) == (2, 5)
+    wr(h, 0x100, 1 << 1)                                 # C1IER
+    wr(h, 0x110, 1 << 1)                                 # C2IER
+    assert irqs(h) == [False, False]
+    dropped = h.handle.stats['dropped']
+    wr(h, 0x4, 0x200 | 5, MCU)
+    assert h.semaphore(1) is None
+    assert rd(h, 0x108) == rd(h, 0x118) == 1 << 1        # ISR both cores
+    assert rd(h, 0x10C) == 1 << 1 and irqs(h) == [True, True]
+    # the MCU line went to the mcu_irq link port (no link: dropped)
+    assert h.handle.stats['dropped'] == dropped + 1
+    wr(h, 0x104, 1 << 1)                                 # C1ICR
+    assert rd(h, 0x108) == 0 and rd(h, 0x104) == 0
+    assert irqs(h) == [False, True]
+    wr(h, 0x114, 1 << 1)
+    assert irqs(h) == [False, False]
+    assert h.handle.stats['dropped'] == dropped + 2
+    # HSEM_CR: the key must match HSEM_KEYR
+    wr(h, 0x144, 0x1234_FFFF)
+    assert rd(h, 0x144) == 0x1234_0000
+    assert rd(h, 0x8C, MCU) == LOCK | 0x200
+    wr(h, 0x10, LOCK | 0x200 | 9, MCU)
+    wr(h, 0x140, 0x4321_0200)
+    assert h.semaphore(3) and h.semaphore(4)
+    wr(h, 0x140, 0x1234_0200)
+    assert h.semaphore(3) is None and h.semaphore(4) is None
+    assert h.semaphore(0) == (1, 0)                      # the MPU's stays
+    assert rd(h, 0x140) == 0
+    # SVD-only registers read their table values, reset frees everything
+    wr(h, 0x100, 1)
+    wr(h, 0x0, 0x100)
+    assert irqs(h)[0]
+    h.reset(None)
+    assert all(h.semaphore(n) is None for n in range(32))
+    assert irqs(h) == [False, False] and rd(h, 0x100) == 0
+    assert rd(h, 0x144) == 0
+    # the link ports: the served mcu port's template gives core id 2,
+    # the proxy is a synchronous blocking proxy of the same region
+    ports = {p.name: p for p in mp.Hsem.LINK_PORTS}
+    assert ports['mcu'].serves and ports['mcu'].attrs == MCU
+    assert ports['mcu_irq'].sends and ports['mcu_irq'].kind == 'irq'
+    proxy = {p.name: p for p in mp.HsemProxy.LINK_PORTS}
+    assert proxy['hsem'].sync and proxy['hsem'].region == 'hsem'
+    assert mp.HsemProxy.REGIONS[0].size == mp.Hsem.REGIONS[0].size
+    hp = bind(mp.HsemProxy(), 'hsem')
+    hp.link_event('irq', 0, True, 1, 2)
+    assert irqs(hp) == [True]
+    hp.link_event('irq', 0, False, 1, 2)
+    assert irqs(hp) == [False]
+    for fn in (lambda: rd(hp, 0x80), lambda: wr(hp, 0x0, 1)):
+        try:
+            fn()
+        except PeripheralDecodeError:
+            continue
+        raise AssertionError('a proxied access reached the model')
+
+
+def test_ipcc():
+    """IPCC: set/clear, status, masks, RX-occupied/TX-free IRQs, reset."""
+    c = bind(mp.Ipcc(''))
+    assert rd(c, 0x3F0) & 0xFF == mp.IPCC_CHANNELS
+    assert rd(c, 0x4) == 0xffff_ffff and irqs(c) == [False] * 4
+    wr(c, 0x0, 0x1_0001)                                 # C1: RXOIE, TXFIE
+    assert irqs(c) == [False] * 4                        # all masked
+    wr(c, 0x4, 0)                                        # C1MR: unmask
+    assert irqs(c) == [False, True, False, False]        # TX free
+    wr(c, 0x8, 0x3F << 16)                               # C1 sets ch0-5
+    assert rd(c, 0xC) == 0x3F and rd(c, 0x8) == 0
+    assert irqs(c) == [False, False, False, False]
+    wr(c, 0x10, 0x1)                                     # C2: RXOIE
+    wr(c, 0x14, 0x3E)                                    # C2MR: ch0 only
+    assert irqs(c) == [False, False, True, False]
+    wr(c, 0x18, 1)                                       # C2 clears ch0
+    assert rd(c, 0xC) == 0x3E and irqs(c) == [False, True, False, False]
+    wr(c, 0x18, 1 << 18)                                 # C2 sets ch2
+    assert rd(c, 0x1C) == 0x4 and irqs(c)[0]
+    wr(c, 0x8, 1 << 2)                                   # C1 clears ch2
+    assert rd(c, 0x1C) == 0 and not irqs(c)[0]
+    wr(c, 0xC, 0xFF)                                     # status is RO
+    wr(c, 0x3F0, 0)
+    assert rd(c, 0xC) == 0x3E and rd(c, 0x3F0) & 0xFF == 6
+    c.reset(None)
+    assert rd(c, 0xC) == 0 and rd(c, 0x0) == 0 and irqs(c) == [False] * 4
+
+
+def test_rng():
+    """RNG: host entropy by default, injected source, errors, IE, reset."""
+    r = bind(mp.Rng(''))
+    assert r.source is os.urandom
+    assert rd(r, 0x4) == 0 and rd(r, 0x8) == 0
+    wr(r, 0x0, 1 << 2)
+    assert rd(r, 0x4) == 1
+    seq = [rd(r, 0x8) for _ in range(16)]
+    assert all(seq) and len(set(seq)) == 16              # host data
+    other = mp.Rng('')
+    wr(other, 0x0, 1 << 2)
+    assert [rd(other, 0x8) for _ in range(16)] != seq
+    # an injected source: its bytes, zero words skipped
+    feed = iter([b'\0\0\0\0', b'\x01\x02\x03\x04', b'\xff\0\0\0'])
+    t = bind(mp.Rng('', source=lambda n: next(feed)))
+    wr(t, 0x0, 1 << 2)
+    assert [rd(t, 0x8), rd(t, 0x8)] == [0x0403_0201, 0xff]
+    # the source fails: seed error (SECS, SEIS), DR reads 0, IRQ with IE
+    assert rd(t, 0x8) == 0
+    assert rd(t, 0x4) == (1 << 2) | (1 << 6)
+    wr(t, 0x0, 3 << 2)
+    assert irqs(t) == [True]
+    wr(t, 0x4, 0)                                        # SEIS rc_w0
+    assert rd(t, 0x4) == 1 << 2
+    t.reset(None)
+    assert irqs(t) == [False] and rd(t, 0x0) == 0 and rd(t, 0x4) == 0
+    wr(r, 0x0, 3 << 2)
+    assert irqs(r) == [True]
+    r.reset(None)
+    assert irqs(r) == [False]
+    try:
+        mp.Rng('', source=1)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('a non-callable source accepted')
+
+
+def set_calendar(t, tr, dr, attrs=NS):
+    wr(t, 0x24, 0xCA, attrs)
+    wr(t, 0x24, 0x53, attrs)
+    wr(t, 0xC, 1 << 7, attrs)
+    wr(t, 0x0, tr, attrs)
+    wr(t, 0x4, dr, attrs)
+    wr(t, 0xC, 0, attrs)
+
+
+def test_rtc():
+    """RTC: WPR, init mode, INITS, alarm A event/IRQ, backup domain."""
+    t = bind(mp.Rtc(''))
+    assert rd(t, 0x4) == 0x2101 and rd(t, 0xC) == 0x27   # WF bits, RSF
+    assert rd(t, 0x20) == 0xE00F                         # all unprotected
+    wr(t, 0xC, 1 << 7)                                   # locked: ignored
+    assert not rd(t, 0xC) & (1 << 6)
+    wr(t, 0x24, 0xCA)
+    wr(t, 0x24, 0x53)
+    wr(t, 0x0, 0x23_5958)                                # not in init mode
+    assert rd(t, 0x0) == 0
+    wr(t, 0xC, 1 << 7)
+    assert rd(t, 0xC) & 0xE0 == 0xC0                     # INIT, INITF
+    wr(t, 0x0, 0x23_5958)                                # 23:59:58
+    wr(t, 0x4, 0x26_9231)                                # 2026-12-31 Thu
+    wr(t, 0xC, 0)
+    assert rd(t, 0xC) & 0xF0 == 0x30                     # RSF, INITS
+    assert rd(t, 0x8) == 0xFF                            # SSR: PREDIV_S
+    # alarm A at 00:00:00, any date (MSK4)
+    wr(t, 0x40, 1 << 31)
+    wr(t, 0x18, 1 << 8 | 1 << 12)                        # ALRAE, ALRAIE
+    assert not rd(t, 0xC) & 1                            # ALRAWF drops
+    wr(t, 0x40, 0)                                       # alarm enabled
+    assert rd(t, 0x40) == 1 << 31
+    t.advance(1)
+    assert rd(t, 0x50) == 0 and irqs(t) == [False] * 4
+    t.advance(1)
+    assert rd(t, 0x0) == 0 and rd(t, 0x4) == 0x27_A101   # 2027-01-01 Fri
+    assert rd(t, 0x50) == 1 and rd(t, 0x54) == 1 and rd(t, 0x58) == 0
+    assert irqs(t) == [True, False, False, False]
+    # the level survives a reset: lowered by reset, raised by the next
+    # access (the GIC forgets its input level at its own reset)
+    t.reset(None)
+    assert irqs(t) == [False] * 4
+    assert rd(t, 0x50) == 1 and irqs(t) == [True, False, False, False]
+    wr(t, 0x5C, 1)                                       # SCR
+    assert rd(t, 0x50) == 0 and irqs(t) == [False] * 4
+    # the protection locks again on a wrong key
+    wr(t, 0x24, 0xFF)
+    wr(t, 0x18, 0)
+    assert rd(t, 0x18) == 1 << 8 | 1 << 12
+    # backup domain: a reset keeps the calendar and re-locks
+    wr(t, 0x24, 0xCA)
+    wr(t, 0x24, 0x53)
+    t.reset(None)
+    wr(t, 0x18, 0)
+    assert rd(t, 0x18) == 1 << 8 | 1 << 12 and rd(t, 0x4) >> 16 == 0x27
+    t.backup_reset()
+    assert rd(t, 0x4) == 0x2101 and rd(t, 0x18) == 0 and rd(t, 0x0) == 0
+
+
+def test_rtc_clock():
+    """RTC driven by a clock: the calendar advances, the alarm fires."""
+    now = [5 * 10**9]
+    t = bind(mp.Rtc('', clock=lambda: now[0]))
+    set_calendar(t, 0x12_0000, 0x26_B225)                # 2026-12-25 Fri
+    assert rd(t, 0x0) == 0x12_0000
+    now[0] += 61 * 10**9 + 5
+    assert rd(t, 0x0) == 0x12_0101                       # +61 s
+    # alarm B at 12:02:00 (date masked), enabled
+    wr(t, 0x48, 1 << 31 | 0x12_0200)
+    wr(t, 0x18, 1 << 9 | 1 << 13)
+    now[0] += 58 * 10**9
+    assert rd(t, 0x50) == 0
+    now[0] += 2 * 10**9
+    assert rd(t, 0x50) == 2 and irqs(t) == [True, False, False, False]
+    # init mode stops it, leaving it restarts from the clock
+    wr(t, 0x24, 0xCA)
+    wr(t, 0x24, 0x53)
+    wr(t, 0xC, 1 << 7)
+    now[0] += 3600 * 10**9
+    wr(t, 0xC, 0)
+    assert rd(t, 0x0) == 0x12_0201
+    # a long gap jumps (three days later, same time)
+    now[0] += 3 * 86400 * 10**9
+    assert rd(t, 0x4) == 0x26_3228                       # 2026-12-28 Mon
+    try:
+        mp.Rtc('', clock=3)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('a non-callable clock accepted')
+
+
+def test_rtc_vclock():
+    """The RTC without an injected clock follows handle.vtime_ns."""
+    t = bind(mp.Rtc(''))
+    vclock = t.handle._vclock          # pylint: disable=protected-access
+    assert t.handle.vtime_ns == 0
+    vclock[0] = 3 * 10**9 + 1                            # the extension
+    assert rd(t, 0x0) == 0x03 and t.handle.vtime_ns == vclock[0]
+    set_calendar(t, 0x09_5900, 0x26_B225)                # 09:59:00
+    vclock[0] += 60 * 10**9
+    assert rd(t, 0x0) == 0x10_0000                       # +60 s
+    # a machine reset keeps the calendar running (virtual time goes on)
+    t.reset(None)
+    vclock[0] += 5 * 10**9
+    assert rd(t, 0x0) == 0x10_0005
+    # an unbound RTC without a clock stands still
+    u = mp.Rtc('')
+    u.advance(0)
+    assert rd(u, 0x0) == 0
+
+
+def test_rtc_trustzone():
+    """RTC_SMCR (RM0436): secure-only SMCR, DECPROT, per-feature bits."""
+    t = bind(mp.Rtc(''))
+    # at reset every register is writable by both worlds but SMCR
+    wr(t, 0x20, 0)
+    assert rd(t, 0x20) == 0xE00F
+    set_calendar(t, 0x08_0000, 0x26_B225)
+    assert rd(t, 0x0) == 0x08_0000
+    # ALRADPROT=0: alarm A secure; its flag goes to the secure line
+    wr(t, 0x20, 0xE00E, SEC)
+    assert rd(t, 0x20) == 0xE00E
+    wr(t, 0x40, 1 << 31 | 1 << 23 | 1 << 15 | 0x01)      # NS: ignored
+    assert rd(t, 0x40) == 0
+    wr(t, 0x18, 1 << 8 | 1 << 12 | 1 << 9)               # NS: ALRB only
+    assert rd(t, 0x18) == 1 << 9
+    wr(t, 0x40, 1 << 31 | 1 << 23 | 1 << 15 | 0x01, SEC)
+    wr(t, 0x18, 1 << 8 | 1 << 12 | 1 << 9, SEC)
+    t.advance(1)
+    assert rd(t, 0x50) == 1 and rd(t, 0x54) == 0 and rd(t, 0x58) == 1
+    assert irqs(t) == [False, False, True, False]
+    wr(t, 0x5C, 1)                                       # NS clear: ignored
+    assert rd(t, 0x50) == 1
+    wr(t, 0x5C, 1, SEC)
+    assert rd(t, 0x50) == 0 and irqs(t) == [False] * 4
+    # INITDPROT=0: calendar, WPR and INIT secure
+    wr(t, 0x20, 0xA00F, SEC)
+    wr(t, 0x24, 0xCA)
+    wr(t, 0x24, 0x53)
+    wr(t, 0xC, 1 << 7)
+    assert not rd(t, 0xC) & (1 << 7)
+    # DECPROT=0: everything secure-write, reads still open
+    wr(t, 0x20, 0x600F, SEC)
+    wr(t, 0x28, 1)                                       # CALR
+    assert rd(t, 0x28) == 0 and rd(t, 0x0) == 0x08_0001
+    wr(t, 0x28, 1, SEC)
+    assert rd(t, 0x28) == 1
+    # SMCR is backup domain: a system reset keeps it
+    t.reset(None)
+    assert rd(t, 0x20) == 0x600F
+    t.backup_reset()
+    assert rd(t, 0x20) == 0xE00F
+
+
+def test_tamp():
+    """TAMP: backup registers kept over reset, SMCR, zones, tamper pin."""
+    p = bind(mp.Tamp(''))
+    assert rd(p, 0x0) == 0xFFFF_0000 and rd(p, 0x20) == 0x8000_0000
+    # backup-domain reset: everything open to both worlds but SMCR
+    wr(p, 0x110, 0xCA7F_ACE1)                            # BKP4 magic
+    wr(p, 0x114, 0x2FFC_2500)                            # BKP5 entry
+    wr(p, 0x2C, 0x1)
+    assert rd(p, 0x2C) == 1
+    p.reset(None)
+    assert rd(p, 0x110) == 0xCA7F_ACE1 and rd(p, 0x114) == 0x2FFC_2500
+    # SMCR: secure only; zone 1 = BKP0-4, zone 2 = BKP5-7, TAMPDPROT=0
+    wr(p, 0x20, 0x0008_0005)
+    assert rd(p, 0x20) == 0x8000_0000
+    wr(p, 0x20, 0x0008_0005, SEC)
+    assert rd(p, 0x20) == 0x0008_0005
+    assert rd(p, 0x110) == 0 and rd(p, 0x110, SEC) == 0xCA7F_ACE1
+    wr(p, 0x110, 1)
+    wr(p, 0x114, 2)
+    wr(p, 0x120, 3)
+    assert rd(p, 0x110, SEC) == 0xCA7F_ACE1
+    assert rd(p, 0x114) == 0x2FFC_2500 and rd(p, 0x120) == 3
+    # TAMPDPROT=0: the configuration is secure-write, the IRQ secure
+    wr(p, 0x0, 0x1)
+    assert rd(p, 0x0) == 0xFFFF_0000
+    wr(p, 0x0, 0xFFFF_0001, SEC)
+    # tamper pin 0, rising edge: flag, secure IRQ, backup erase
+    p.gpio_input(0, True)
+    assert rd(p, 0x30) == 1 and rd(p, 0x38) == 1 and rd(p, 0x34) == 0
+    assert irqs(p) == [False, True]
+    assert rd(p, 0x110, SEC) == 0 and rd(p, 0x120) == 0
+    # the pending level survives a reset (lowered, re-raised on access)
+    p.reset(None)
+    assert irqs(p) == [False, False]
+    assert rd(p, 0x30) == 1 and irqs(p) == [False, True]
+    wr(p, 0x3C, 1)                                       # NS: ignored
+    assert rd(p, 0x30) == 1
+    wr(p, 0x3C, 1, SEC)
+    assert rd(p, 0x30) == 0 and irqs(p) == [False, False]
+    # TAMPDPROT=1 again: the interrupt is the non-secure one; NOER keeps
+    # the backup registers; a falling edge does not trigger
+    wr(p, 0x20, 0x8008_0005, SEC)
+    wr(p, 0x4, 0x1)                                      # TAMP1NOER
+    wr(p, 0x120, 7)
+    p.gpio_input(0, False)
+    assert rd(p, 0x30) == 0
+    p.gpio_input(0, True)
+    assert rd(p, 0x34) == 1 and irqs(p) == [True, False]
+    assert rd(p, 0x120) == 7
+    p.gpio_input(1, True)                                # not enabled
+    assert rd(p, 0x30) == 1
+    p.backup_reset()
+    assert rd(p, 0x120) == 0 and rd(p, 0x20) == 0x8000_0000
+    assert irqs(p) == [False, False]
+
+
+def test_layout_checked():
+    """An SVD register at another offset than the model's is refused."""
+    block = RegisterBlock('hsem-block', 'hsem', 'little', 32, registers=(
+        Register('HSEM_CR', 0x150, 32, Access.WO, 0, 0xffff_ffff),))
+    s = synth.svd()
+    periph = s.peripheral('TAMP')
+    try:
+        mp.python_node('hsem', type(periph)(
+            name='HSEM', base=0x4C00_0000, registers=block,
+            interrupts=(), provenance=periph.provenance),
+            block, (), 'gic', 224)
+    except SchemaError as e:
+        assert 'HSEM_CR' in str(e), e
+    else:
+        raise AssertionError('a contradicting layout accepted')
+
+
+def check_nodes(s):
+    """The DK2 IR's Python nodes and GIC links over SVD import ``s``."""
+    plan = dk2.prepare_machine(s)
+    assert not plan.diagnostics, plan.diagnostics
+    m = plan.machine
+    devs = {d.id: d for d in m.devices}
+    present = {p.name for p in s.peripherals}
+    for name, (cls, _lines) in mp.PERIPHERALS.items():
+        if name not in present:
+            continue
+        d = devs[name.lower()]
+        assert d.impl == 'python', d
+        assert d.python.class_ref == f'{mp.__name__}:{cls}'
+    # the U373 devices' GIC links only (U380 adds the TZC's)
+    ours = {n.lower() for n in mp.PERIPHERALS}
+    links = {(x.source.device, x.target.line) for x in m.irq_links
+             if x.target.device == 'gic' and x.source.device in ours}
+    return devs, links
+
+
+def test_ir_synthetic():
+    """The synthetic SVD's BSEC and TAMP become Python peripherals."""
+    devs, links = check_nodes(synth.svd())
+    assert devs['bsec'].impl == devs['tamp'].impl == 'python'
+    assert not links                    # no SVD interrupts there
+    b = mp.Bsec(**devs['bsec'].python.init)
+    assert b.peek(0x200 + 4 * 16) == 0x1000_0000
+
+
+def test_ir_svd():
+    """The ST SVD: nodes, SVD-derived init and the A7 GIC SPIs."""
+    s = svd()
+    devs, links = check_nodes(s)
+    # RM0436 interrupt list, A7 GIC SPIs: HSEM_IT1 125 (the SVD's
+    # HSEM_IT2 number), IPCC RX0/TX0/RX1/TX1, RNG1/2, RTC (non-secure and
+    # secure), TAMP (non-secure and secure)
+    assert links == {('hsem', 125), ('ipcc', 100), ('ipcc', 101),
+                     ('ipcc', 103), ('ipcc', 104), ('rng1', 133),
+                     ('rng2', 134), ('rtc', 3), ('rtc', 41), ('rtc', 198),
+                     ('rtc', 199), ('tamp', 2), ('tamp', 197)}, links
+    assert [(o.name, o.line) for o in devs['hsem'].irq_out] == \
+        [('hsem_it1', 0)]
+    assert [o.line for o in devs['rtc'].irq_out] == [0, 1, 2, 3]
+    assert not devs['bsec'].irq_out
+    assert devs['hsem'].mmio[0].base == 0x4C00_0000
+    assert set(devs['rng1'].python.init) == {'regs'}
+    # SVD reset values: SWLOCK0 bit 0 (OTP0 shadow locked), HSEM_HWCFGR2
+    b = bind(mp.Bsec(**devs['bsec'].python.init))
+    wr(b, 0x200, 0x55, SEC)
+    assert rd(b, 0x200) == 5 and rd(b, 0x7C) == 1
+    assert rd(b, 0xFFC) == 0xA3C5_DD04
+    h = bind(mp.Hsem(**devs['hsem'].python.init))
+    assert rd(h, 0x3EC) == 0x21 and rd(h, 0x3F0) == 0x220
+    c = bind(mp.Ipcc(**devs['ipcc'].python.init))
+    assert rd(c, 0x3F0) == 6 and rd(c, 0x14) == 0xffff_ffff
+    t = bind(mp.Rtc(**devs['rtc'].python.init))
+    assert rd(t, 0x10) == 0x7F_00FF and rd(t, 0x20) == 0xE00F
+    p = bind(mp.Tamp(**devs['tamp'].python.init))
+    assert rd(p, 0x3F0) == 0x009D_1320 and rd(p, 0x14) == 0
+
+
+test_ir_svd.svd = True
+
+
+# --- the machine, built -----------------------------------------------------
+
+CHILD = r"""
+import json, sys
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.peripheral import Attrs
+
+if sys.argv[1] == 'synthetic':
+    import stm32mp157_synth
+    svd = stm32mp157_synth.svd()
+else:
+    svd = dk2.load_svd(local=sys.argv[1] or None)
+names = {p.name for p in svd.peripherals}
+b = IRBuilder(dk2.machine_ir(svd), warn=None)
+SEC, MCU = Attrs(secure=True), Attrs(requester_id=2)
+out = {}
+
+
+def rd(v, a, attrs=None):
+    try:
+        return int.from_bytes(v.read(a, 4, attrs), 'little')
+    except Exception as e:  # pylint: disable=broad-except
+        return type(e).__name__
+
+
+def wr(v, a, x, attrs=None):
+    try:
+        v.write(a, x.to_bytes(4, 'little'), attrs)
+        return 'ok'
+    except Exception as e:  # pylint: disable=broad-except
+        return type(e).__name__
+
+
+with Machine.local('arm', b, **b.local_options()) as m:
+    c = b.result
+    s, ns = c.views['secure'], c.views['nonsecure']
+    out['otp16'] = rd(ns, 0x5C005240)
+    # BSEC TrustZone: a non-secure write and upper-OTP read fail (SLVERR)
+    out['bsec_ns'] = [wr(ns, 0x5C005000, 0xF), rd(ns, 0x5C0052EC),
+                      rd(s, 0x5C0052EC, SEC)]
+    wr(s, 0x5C005000, 0xF, SEC)
+    out['bsec_pwron'] = rd(ns, 0x5C00500C)
+    # TAMP: open to both worlds at its backup-domain reset
+    wr(ns, 0x5C00A128, 0x1234)
+    out['bkp_open'] = rd(ns, 0x5C00A128)
+    wr(s, 0x5C00A110, 0xCA7FACE1, SEC)
+    wr(s, 0x5C00A114, 0xC0100000, SEC)
+    wr(s, 0x5C00A020, 0x80000008, SEC)          # zone 1: BKP0-7
+    out['bkp_ns'] = rd(ns, 0x5C00A110)
+    if 'HSEM' in names:
+        out['hsem'] = [rd(ns, 0x4C000080), rd(ns, 0x4C000084, MCU),
+                       rd(ns, 0x4C000080, MCU)]
+        wr(ns, 0x4C000100, 1)                   # C1IER
+        wr(ns, 0x4C000000, 0x100)               # free semaphore 0
+        out['hsem_isr'] = rd(ns, 0x4C000108)
+    # the IRQ outputs' GIC inputs (the GIC distributor cannot be read
+    # from this thread: it needs a current CPU)
+    out['wires'] = {d: [c.devices[d].props[f'sysbus-irq[{n}]']
+                        for n in range(k)]
+                    for d, k in (('hsem', 1), ('ipcc', 4), ('rtc', 4),
+                                 ('tamp', 2), ('rng1', 1))
+                    if d in c.devices}
+    if 'IPCC' in names:
+        # raise IPCC RX0: the level reaches the GIC input
+        wr(ns, 0x4C001000, 1)                   # C1CR.RXOIE
+        wr(ns, 0x4C001004, 0)                   # C1MR: unmask
+        wr(ns, 0x4C001018, 1 << 16)             # C2 sets channel 0
+        out['ipcc'] = [rd(ns, 0x4C00101C), rd(ns, 0x4C0013F0)]
+    if 'RNG1' in names:
+        # secure: the ETZPC makes RNG1 secure at reset (U380 gate)
+        wr(s, 0x54003000, 4, SEC)
+        out['rng'] = [rd(s, 0x54003004, SEC), rd(s, 0x54003008, SEC),
+                      rd(s, 0x54003008, SEC)]
+    if 'RTC' in names:
+        wr(ns, 0x5C004024, 0xCA)
+        wr(ns, 0x5C004024, 0x53)
+        wr(ns, 0x5C00400C, 0x80)
+        out['rtc'] = rd(ns, 0x5C00400C)
+    m.reset()
+    out['after'] = {
+        'bkp': [rd(s, 0x5C00A110, SEC), rd(s, 0x5C00A114, SEC)],
+        'bsec_pwron': rd(ns, 0x5C00500C),
+        'otp16': rd(ns, 0x5C005240),
+    }
+    if 'HSEM' in names:
+        out['after']['hsem'] = [rd(ns, 0x4C000004), rd(ns, 0x4C000108)]
+    if 'IPCC' in names:
+        out['after']['ipcc'] = rd(ns, 0x4C00101C)
+    if 'RTC' in names:
+        out['after']['rtc'] = rd(ns, 0x5C00400C)
+print(json.dumps(out))
+"""
+
+
+def _skip_machine():
+    if not PKGDIR:
+        return 'PYQEMU_PKGDIR (the <build>/pyqemu directory) is not set'
+    if MODULE.split('_qemu_', 1)[-1] != 'arm':
+        return 'the scenario uses the arm target'
+    return None
+
+
+def run_build(source):
+    """The built-machine checks; ``source`` is 'synthetic' or a path."""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', CHILD, source],
+                          env=env, cwd=PKGDIR, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    assert 'Traceback' not in proc.stderr, proc.stderr
+    return json.loads(proc.stdout.splitlines()[-1])
+
+
+def check_common(out):
+    # BSEC: the DK2 OTP profile and power status (an svd_stub reads 0)
+    assert out['otp16'] == 0x1000_0000, out
+    assert out['bsec_pwron'] == (1 << 5) | 1, out       # PWRON, SECURE
+    assert out['bsec_ns'] == ['MemoryAccessError', 'MemoryAccessError',
+                              0x1272_2301], out
+    assert out['bkp_open'] == 0x1234, out
+    # TAMP: zone 1 hides BKP4 from the non-secure world; the backup
+    # registers survive the machine reset, the BSEC power does not
+    assert out['bkp_ns'] == 0, out
+    after = out['after']
+    assert after['bkp'] == [0xCA7F_ACE1, 0xC010_0000], out
+    assert after['bsec_pwron'] == 1 and after['otp16'] == 0x1000_0000, out
+
+
+def test_machine_synthetic():
+    """BSEC and TAMP in the DK2 machine over the synthetic SVD."""
+    check_common(run_build('synthetic'))
+
+
+test_machine_synthetic.machine = True
+
+
+def test_machine_svd():
+    """All six models in the DK2 machine over the ST SVD."""
+    out = run_build(os.environ.get(SVD_ENV, ''))
+    check_common(out)
+    # HSEM: the A7's one-step lock (core 1), an MCU-requester lock (core
+    # 2) and its failed try; freeing raises the C1 status; reset frees
+    assert out['hsem'] == [LOCK | 0x100, LOCK | 0x200, LOCK | 0x100], out
+    assert out['hsem_isr'] == 1, out
+    assert out['after']['hsem'] == [0, 0], out
+    # IPCC: channel 0 occupied, 6 channels; the A7 lines' GIC inputs
+    assert out['ipcc'] == [1, 6], out
+    gic = '/machine/gic/unnamed-gpio-in[{}]'.format
+    assert out['wires'] == {'hsem': [gic(125)],
+                            'ipcc': [gic(100), gic(101), gic(103),
+                                     gic(104)],
+                            'rtc': [gic(3), gic(41), gic(198), gic(199)],
+                            'tamp': [gic(2), gic(197)],
+                            'rng1': [gic(133)]}, out['wires']
+    assert out['after']['ipcc'] == 0, out
+    # RNG1: DRDY, host data (non-zero, two reads differ)
+    assert out['rng'][0] == 1 and all(
+        isinstance(v, int) and v for v in out['rng'][1:]), out['rng']
+    assert out['rng'][1] != out['rng'][2], out['rng']
+    # RTC: INIT/INITF after the WPR keys; INIT survives (backup domain)
+    assert out['rtc'] & 0xC0 == 0xC0, out
+    assert out['after']['rtc'] & 0xC0 == 0xC0, out
+
+
+test_machine_svd.machine = True
+test_machine_svd.svd = True
+
+
+# --- the virtual clock in callbacks, a running child ------------------------
+
+def test_vclock_running():
+    """handle.vtime_ns and the RTC calendar follow the running VM."""
+    import pyqemu.board  # pylint: disable=C0415
+    p = pyqemu.board.Machine.spawn(
+        MODULE.split('_qemu_', 1)[-1], 'stm32mp1_periph_build:clock',
+        pythonpath=[PKGDIR, TESTS], launch_timeout=120,
+        shutdown_timeout=120)
+    try:
+        def vtime():
+            return xp(p, pb.VPROBE) | xp(p, pb.VPROBE + 4) << 32
+
+        def seconds():
+            tr = xp(p, pb.RTC_BASE)
+            return (tr >> 4 & 7) * 10 + (tr & 0xF) + \
+                ((tr >> 12 & 7) * 10 + (tr >> 8 & 0xF)) * 60
+
+        v0, s0 = vtime(), seconds()
+        wait_for(lambda: seconds() >= s0 + 2, 60, 'the RTC to advance')
+        v1, s1 = vtime(), seconds()
+        assert v1 > v0 and v1 // 10**9 >= s1 - 1, (v0, v1, s0, s1)
+        # stopped, virtual time and the calendar stand still
+        p.qmp('stop')
+        v2, s2 = vtime(), seconds()
+        time.sleep(1.5)
+        assert vtime() == v2 and seconds() == s2
+        p.qmp('cont')
+        p.close()
+        assert p.exitcode == 0, (p.exitcode, p.output)
+        assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+            p.output
+        assert 'raised' not in (p.output or ''), p.output
+    finally:
+        p.kill()
+
+
+test_vclock_running.machine = True
+
+
+# --- the HSEM synchronous path, two children over the link ------------------
+
+def _link_reason():
+    reason = _skip_machine()
+    if reason:
+        return reason
+    try:
+        import google.protobuf  # noqa: F401  pylint: disable=W0611,C0415
+    except ImportError as exc:
+        return f'no protobuf runtime: {exc}'
+    if not GENDIR:
+        return 'PYQEMU_LINK_GENDIR (or --gendir) is not set'
+    import pyqemu.link as link_mod  # pylint: disable=C0415
+    try:
+        link_mod.load_schema(GENDIR)
+    except link_mod.SchemaUnavailable as exc:
+        return f'no schema: {exc}'
+    return None
+
+
+def xp(p, addr):
+    out = p.qmp('human-monitor-command',
+                **{'command-line': f'xp /1wx {addr:#x}'})
+    m = re.search(r':\s*(0x[0-9a-f]+)', out)
+    assert m, out
+    return int(m.group(1), 16)
+
+
+def wait_for(pred, timeout=120, what='condition'):
+    end = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > end:
+            raise AssertionError(f'timeout waiting for {what}')
+        time.sleep(0.02)
+
+
+def test_hsem_sync_path():
+    """The M4 side's proxy accesses run on the owner's HSEM (D71)."""
+    import pyqemu.board  # pylint: disable=C0415
+    import pyqemu.link as link  # pylint: disable=C0415
+    coord = link.Coordinator()
+    coord.connect('mcu', 'hsem.hsem', 'owner', 'hsem.mcu')
+    coord.connect('owner', 'hsem.mcu_irq', 'mcu', 'hsem.irq')
+    procs = []
+
+    def spawn(peer, build):
+        p = pyqemu.board.Machine.spawn(
+            MODULE.split('_qemu_', 1)[-1], f'stm32mp1_periph_build:{build}',
+            link=coord, peer_id=peer, pythonpath=[PKGDIR, TESTS],
+            launch_timeout=120, shutdown_timeout=120)
+        procs.append(p)
+        coord.wait_peer(peer, 10)
+        return p
+
+    try:
+        owner = spawn('owner', 'owner')
+        mcu = spawn('mcu', 'mcu')
+        wait_for(lambda: xp(mcu, pb.RESULT) == pb.MAGIC, what='the guest')
+        assert xp(mcu, pb.RESULT + 4) == LOCK | 0x200      # one-step lock
+        assert xp(mcu, pb.RESULT + 8) == 0                 # freed
+        assert xp(mcu, pb.RESULT + 12) == LOCK | 0x205     # two-step lock
+        base = pb.BASE
+        assert xp(owner, base + 0x10) == LOCK | 0x205
+        assert xp(owner, base + 0xC) == 0
+        assert xp(owner, base + 0x118) == 1 << 3           # C2ISR
+        assert xp(owner, base + 0x11C) == 1 << 3           # C2MISR
+        # the owner's HSEM_IT2 reached the proxy's IRQ output 0 over the
+        # mcu_irq port (D71 event-mirrored line)
+        wait_for(lambda: xp(mcu, pb.PROBE) == 1, 30, 'the mirrored IRQ')
+        assert xp(mcu, pb.PROBE + 4) == 1
+        # the owner's own one-step lock is core 1; the proxy sees it
+        assert xp(owner, base + 0x8C) == LOCK | 0x100
+        assert xp(mcu, base + 0xC) == LOCK | 0x100
+        for p in (mcu, owner):
+            p.close()
+            assert p.exitcode == 0, (p.exitcode, p.output)
+            assert not any(r in (p.output or '')
+                           for r in SANITIZER_REPORTS), p.output
+            assert 'raised' not in (p.output or ''), p.output
+    finally:
+        for p in procs:
+            p.kill()
+        coord.close()
+
+
+test_hsem_sync_path.link = True
+
+
+def main():
+    global PKGDIR, GENDIR, MODULE  # pylint: disable=global-statement
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pkgdir', default=PKGDIR)
+    parser.add_argument('--gendir', default=GENDIR)
+    parser.add_argument('--module', default=MODULE)
+    parser.add_argument('-k', dest='only', default=None,
+                        help='run only the tests whose name has this')
+    parser.add_argument('-x', dest='exclude', default=None,
+                        help='skip the tests whose name has this')
+    args = parser.parse_args()
+    PKGDIR, GENDIR, MODULE = args.pkgdir, args.gendir, args.module
+    failed = ran = skipped = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith('test_') or not callable(fn):
+            continue
+        if args.only is not None and args.only not in name:
+            continue
+        if args.exclude is not None and args.exclude in name:
+            continue
+        reason = None
+        if getattr(fn, 'link', False):
+            reason = _link_reason()
+        elif getattr(fn, 'machine', False):
+            reason = _skip_machine()
+        if reason is None and getattr(fn, 'svd', False) and svd() is None:
+            reason = 'the pinned STM32MP157 SVD is not available locally'
+        if reason:
+            skipped += 1
+            print(f'SKIP {name}: {reason}')
+            continue
+        try:
+            fn()
+            ran += 1
+            print(f'PASS {name}')
+        except Exception:  # pylint: disable=broad-except
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+        sys.stdout.flush()
+    if failed:
+        return 1
+    return 0 if ran else 77
+
+
+if __name__ == '__main__':
+    sys.exit(main())

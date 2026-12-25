@@ -201,7 +201,11 @@ def check_ir(s):
             assert out.line == f'{line}[{n}]', out
             assert (link.target.device, link.target.line) == \
                 (f'{i}-gate', gin)
-    assert len(links) == 9 + 3 * len(gated)       # + the TZC's tzcint
+    # + the TZC's tzcint; the U373 Python peripherals' GIC links on top
+    py = [x for x in links.values()
+          if x.source.device in {'bsec', 'hsem', 'ipcc', 'rng1', 'rng2',
+                                 'rtc', 'tamp'}]
+    assert len(links) == 9 + 3 * len(gated) + len(py)
     # TAMP and BSEC have no DECPROT index: no ETZPC gate; their own
     # registers secure them (U373, user decision 2026-12-25)
     for i in ('tamp', 'bsec'):

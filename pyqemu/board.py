@@ -2536,7 +2536,8 @@ class Machine:
                 reset_type=ResetType, irqs=nirqs, irq_levels=handle._levels,
                 unstamped=handle._unstamped, stamp=handle._stamp,
                 on_release=released, gpio_inputs=ngpio,
-                gpio_levels=handle._inputs, flushes=handle._flushes)
+                gpio_levels=handle._inputs, flushes=handle._flushes,
+                vclock=handle._vclock)
         except BaseException:
             dev.close()
             raise

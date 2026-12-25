@@ -717,3 +717,40 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+
+# The STM32MP15x BSEC, HSEM, IPCC, RNG, RTC and TAMP Python peripherals
+# (E11 W4, U373): the models' registers, reset, IRQs and events in pure
+# Python, and the DK2 machine IR's Python nodes and GIC links over the
+# synthetic SVD (and the pinned ST SVD when available).
+test('pyqemu-stm32mp1-peripherals', python,
+     args: [files('test_stm32mp1_peripherals.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+# The same with the extension: the models in the DK2 machine built in a
+# child process.  The HSEM one-owner synchronous path (D71) in two
+# spawned children over the link is its own test, defined with protoc
+# (the schema) and skipped (77) without the protobuf runtime, as
+# pyqemu-link-sync is.
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu'
+    test('pyqemu-stm32mp1-peripherals-' + target, python,
+         args: [files('test_stm32mp1_peripherals.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module'], '-x', 'hsem_sync_path'],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 600)
+    if pyqemu_protoc.found()
+      test('pyqemu-stm32mp1-hsem-sync-' + target, python,
+           args: [files('test_stm32mp1_peripherals.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--gendir', meson.project_build_root(),
+                  '--module', info['module'], '-k', 'hsem_sync_path'],
+           depends: [info['ext'], pyqemu_link_schema],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 300)
+    endif
+  endif
+endforeach

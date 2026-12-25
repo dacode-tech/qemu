@@ -55,6 +55,7 @@ from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines.stm32mp1 import (  # noqa: E402
     RCC_READY, Rcc, mirror_ready, rcc_init,
 )
+from pyqemu.machines.stm32mp1_peripherals import PERIPHERALS  # noqa: E402
 from pyqemu.overrides import RegisterDispatcher  # noqa: E402
 import stm32mp157_synth as synth  # noqa: E402
 
@@ -293,7 +294,10 @@ def check_plan(s):
     stubs = {i for i, d in devs.items() if d.impl == 'svd_stub'}
     svd_ids = {p.name.lower() for p in s.peripherals
                if p.name not in dk2.NOT_MAPPED}
-    assert stubs == (svd_ids - {'rcc', 'etzpc', 'tzc'}) | {'dbgmcu'}, \
+    # U373: BSEC, HSEM, IPCC, RNG1/2, RTC, TAMP are Python peripherals
+    py_ids = {p.name.lower() for p in s.peripherals
+              if p.name in PERIPHERALS} | {'rcc'}
+    assert stubs == (svd_ids - py_ids - {'etzpc', 'tzc'}) | {'dbgmcu'}, \
         stubs ^ svd_ids
     assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
     # the real TZC-400 (D74, U371) in front of the DDR window
@@ -304,7 +308,7 @@ def check_plan(s):
     assert [(x.region, x.base, x.size) for x in tzc.mmio] == \
         [(0, 0x5C00_6000, 0x1000), (1, 0xC000_0000, 1 << 30)]
     assert set(plan.descriptors) == stubs
-    assert devs['rcc'].impl == 'python'
+    assert {i for i, d in devs.items() if d.impl == 'python'} == py_ids
     assert devs['gic'].qom_type == 'a15mpcore_priv'
     assert 'gicd' not in devs
     for cpu in ('cpu0', 'cpu1'):
@@ -314,7 +318,9 @@ def check_plan(s):
             ('nonsecure', 'secure')
     gates = [i for i in devs if i.endswith('-gate')]
     assert len(gates) == 13, gates
-    assert len(m.irq_links) == 9 + 3 * len(gates)
+    # U373: the Python peripherals' GIC links come on top
+    py_links = [x for x in m.irq_links if x.source.device in py_ids]
+    assert len(m.irq_links) == 9 + 3 * len(gates) + len(py_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in

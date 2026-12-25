@@ -50,16 +50,19 @@ Machine
 - Devices: every SVD peripheral is an ``svd_stub`` register block that
   answers its SVD reset values (Renode ApplySVD-style, G7), except RCC,
   a Python peripheral (`pyqemu.machines.stm32mp1.Rcc`; user decision
-  2026-12-25), the ETZPC and the TZC, C devices (`SVD_DEVICES`), and
-  the blocks above; DBGMCU, absent from the SVD, is a
-  hand-written block (`DBGMCU_IDC`).
+  2026-12-25), BSEC, HSEM, IPCC, RNG1/2, RTC and TAMP, Python
+  peripherals (`pyqemu.machines.stm32mp1_peripherals`, G9, U373) whose
+  A7 interrupts go to the GIC SPIs of RM0436's interrupt list
+  (`pyqemu.machines.stm32mp1_peripherals.PERIPHERALS`), the ETZPC and
+  the TZC, C devices (`SVD_DEVICES`), and the blocks above; DBGMCU,
+  absent from the SVD, is a hand-written block (`DBGMCU_IDC`).
 - Ready values and hooks (`ready_overrides`, D74 3(a), G7): DDRCTRL
   STAT=1 (normal mode), DBGCAM=0x36000000 (queues and pipelines
   empty), SWSTAT=1, DDRPHYC PGSR.IDONE=1, SYSCFG CMPCR.READY=1 as
   read-only reset values; PWR CR2/CR3 ready bits follow their enable
   bits (`pyqemu.machines.stm32mp1.mirror_ready`); the TZC-400 model
   reports its own gate keeper status.
-  TAMP, STGEN and the rest answer their SVD reset values.
+  STGEN and the rest answer their SVD reset values.
 - Static secure map (`secure_overrides`, G11, narrowed by the user on
   2026-12-25): only what is secure-only for good is mapped into the
   ``secure`` view alone, permanently: the boot ROM.  Everything else is
@@ -121,15 +124,16 @@ import os
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..ir import (
-    Access, AddressBlock, DeviceNode, Field, Hook, IRQInput, IRQLink,
-    IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode, MMIOMapping,
-    Override, Provenance, PythonImpl, Register, RegisterBlock, SchemaError,
-    SourceRef, ViewNode,
+    Access, AddressBlock, DeviceNode, Field, Hook, InterruptController,
+    IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode,
+    MMIOMapping, Override, Provenance, PythonImpl, Register, RegisterBlock,
+    SchemaError, SourceRef, ViewNode,
 )
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import rcc_init
 from .stm32mp1_boot import handoff_boot
+from .stm32mp1_peripherals import PERIPHERALS, python_node
 
 __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'GIC_NUM_IRQ', 'DDR_BASE', 'DDR_SIZE', 'DDR_WINDOW',
@@ -307,6 +311,7 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
                          f'[{DDR_MIN_SIZE:#x}, {DDR_WINDOW:#x}]')
     devices, wires = _cpus_and_gic()
     devices = list(devices)
+    spis = GIC_NUM_IRQ - 32
     for p in svd.peripherals:
         if p.name in NOT_MAPPED or p.name in SVD_DEVICES:
             continue
@@ -320,6 +325,10 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
                 python=PythonImpl('pyqemu.machines.stm32mp1:Rcc',
                                   rcc_init(block)),
                 provenance=p.provenance))
+        elif p.name in PERIPHERALS:
+            node, links = python_node(did, p, block, mmio, 'gic', spis)
+            devices.append(node)
+            wires += links
         else:
             devices.append(DeviceNode(did, impl='svd_stub', registers=block,
                                       mmio=mmio, provenance=p.provenance))
@@ -345,6 +354,8 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
         views=(ViewNode('secure', 'system', provenance=_IR),
                ViewNode('nonsecure', 'system', provenance=_IR),
                ViewNode('ddr-bus', None, provenance=_IR)),
+        controllers=(InterruptController('gic-spi', 'gic', spis,
+                                          provenance=_IR),),
         devices=tuple(devices), irq_links=wires,
         overrides=ready_overrides() + secure_overrides(devices))
 

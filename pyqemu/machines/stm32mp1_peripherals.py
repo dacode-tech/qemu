@@ -1,0 +1,1389 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+pyqemu.machines.stm32mp1_peripherals: the STM32MP15x BSEC, HSEM, IPCC,
+RNG, RTC and TAMP as pyqemu Python peripherals (E11 W4, U373; D62, D71,
+D74 G9).
+
+Behaviour follows RM0436 (the STM32MP15x reference manual; RM0441 and
+RM0442 carry the same IP chapters) and the public TF-A/OP-TEE/Linux
+STM32MP1 drivers (register offsets and bit layouts as facts), as
+recorded for the user's private STM32MP1 models (D62, G14); no
+third-party code is copied.  Pure Python: importing this module imports
+no extension and no QEMU code, and it has no module-level mutable state
+(D1): its tables are tuples and read-only mappings
+(`types.MappingProxyType`), and run-time state lives in a peripheral
+instance.
+
+Common rules
+------------
+
+Each peripheral is one little-endian MMIO region (8- to 32-bit
+accesses; a narrower access reads or writes its byte lanes of the
+32-bit register).  Its plain registers come from the SVD block at
+construction (`regs_init`: offset, SVD reset value, write mask from the
+field access, read mask: 0 for a write-only register); the registers
+listed for each device below have the device's behaviour instead, at
+their RM0436 offsets, whether or not the SVD names them (an SVD
+register of the same name at another offset is `SchemaError`).  An
+offset outside the table reads 0 and ignores the write (D3
+warn-not-fault, as the RCC).
+
+Callbacks touch only the instance (no QEMU call, D44); IRQ outputs are
+driven with ``handle.set_irq`` and committed after the callback.  The
+peripherals are not migratable (D4, as every Python peripheral).  An
+access's master is read from its `Attrs`: ``secure`` for the TrustZone
+rules, ``requester_id`` for the HSEM core id; unspecified attributes (a
+debugger, an unconfigured link port) count as non-secure, requester 0
+(D72).  The only exception a guest access can raise is BSEC's
+`PeripheralBusError` (its APB SLVERR, below), which the extension turns
+into MEMTX_ERROR; TAMP and RTC protection is silent, as on the part.
+
+The backup-domain devices (RTC, TAMP) keep their registers over a
+system reset, so a pending interrupt survives it; the extension commits
+only output levels that changed, and the interrupt controller forgets
+its input levels at its own reset, so ``reset()`` lowers the outputs and
+the device's next access (any read or write) raises them again from the
+retained state.
+
+Security at reset (G11 amendment, user decision 2026-12-25)
+-----------------------------------------------------------
+
+The models follow the hardware (RM0436, as RM0441/RM0442 state it) and
+add no reset-time deny policy of their own: TAMP and RTC are open to
+both worlds after a backup-domain reset except for their ``SMCR``
+writes, and secure firmware closes them through ``SMCR``; BSEC in
+OTP-SECURED mode answers a non-secure write or upper-OTP read with
+SLVERR.  The ETZPC has no DECPROT for TAMP or BSEC, so this is all
+their protection (G11 as amended: they are not in the permanent secure
+map).
+
+BSEC (`Bsec`, 4 KiB)
+--------------------
+
+96 OTP words (`BSEC_OTP_WORDS`) with their shadow registers
+``BSEC_OTP_DATAn`` (0x200).  The fuses are the instance's OTP profile
+(`DK2_OTP`, overridable by the ``otp`` init string) and are
+non-volatile: a reset keeps fuses and permanent locks and reloads the
+shadows from the fuses (RM0436 "automatic OTP load on system-reset").
+
+OTP mode, from fuse word 0 bits 6:0 at reset (RM0436 table "OTP modes
+definition"): OTP-SECURED when one of the bit pairs (2, 0), (5, 3),
+(3, 2), (5, 0) is set, closed_device if bit 6 is also set, else
+open_device; any other value is OTP-INVALID (the upper shadows read 0).
+``BSEC_OTP_STATUS.SECURE`` reports OTP-SECURED, ``INVALID`` the
+invalid mode; ``BSEC_DENABLE`` resets to DBGEN|NIDEN|DEVICEEN (0xE) on an
+open device and 0 otherwise (RM0436 table "BSEC_DENABLE default values").
+
+TrustZone (RM0436 "TrustZone awareness", tables "Write/Read access
+permissions"): in OTP-SECURED mode every register is writable by a
+secure access only; the control registers and the lower shadows (0-31)
+are readable by both worlds, the upper shadows (32-95) by a secure
+access only.  In OTP-INVALID mode nothing is writable and only the
+control registers are readable, secure only.  A denied access raises
+`PeripheralBusError` (APB SLVERR); a denied read returns nothing.
+
+``BSEC_OTP_CONFIG.PWRUP`` powers the OTP array and
+``BSEC_OTP_STATUS.PWRON`` follows it; an operation needs power.  A
+write of ``BSEC_OTP_CONTROL`` runs the operation on word ``ADDR`` at
+once (``BUSY`` never reads 1):
+
+- read (``PROG=0``): reload the shadow from the fuse, unless the word's
+  sticky shadow-read lock (``SRLOCK``) is set, or the word is an upper
+  one and ``BSEC_OTP_LOCK.OTP`` is set;
+- program (``PROG=1``): OR ``BSEC_OTP_WRDATA`` into the fuse, unless
+  ``BSEC_OTP_LOCK.GPLOCK`` is set or the word is permanently locked or
+  sticky-programming-locked (``SPLOCK``): then ``STATUS.PROGFAIL`` is
+  set (cleared by the next successful program);
+- permanent lock (``PROG=1, LOCK=1``): ``ADDR`` names a lock word and
+  ``WRDATA`` the words it locks, as the TF-A ``bsec`` driver encodes
+  it: lock words 0-3 hold two bits per lower OTP (0-31, both bits
+  lock), 4-7 one bit per upper OTP (32-95); ``BSEC_OTP_WRLOCKn``
+  reads the locked words.
+
+The sticky registers are write-1-to-set until the next reset (RM0436
+"rs"; a 0 changes nothing, no key): ``BSEC_OTP_SPLOCKn``, ``SWLOCKn``,
+``SRLOCKn`` (their SVD reset values: ``SWLOCK`` bit 0 set) and
+``BSEC_OTP_LOCK`` (``OTP``: no upper reload, ``ROMLOCK``: recorded,
+``DENREG``: ``BSEC_DENABLE`` writes ignored, ``GPLOCK``: no
+programming).  A shadow write is ignored for a ``SWLOCK``-ed word.
+
+The DK2 profile (`DK2_OTP`): OTP 0 (CFG0) 0x5, an open device (the
+pattern 0xxx1x1 of the OTP mode table); OTP 1 (RPN) 0, which with
+DBGMCU DEV_ID 0x500 is part number 0x05000000, STM32MP157C (TF-A
+``STM32MP157C_PART_NB``); OTP 13-15 a synthetic unique id (ASCII
+"PYQEMU" and serial 1: made up here, not read from any board); OTP 16
+package ``AC`` (TFBGA361, bits 29:27 = 2, TF-A ``PKG_AC_TFBGA361``);
+OTP 59 board id 0x12722301 (MB1272 variant 2, revision C, BOM 1, from
+the board marking "MB1272 Var2.0 Rev.C-01" in TF-A's board id
+encoding).  The MAC words (57-58) are 0.
+
+HSEM (`Hsem`, 1 KiB)
+--------------------
+
+32 semaphores, each free or held by (COREID, PROCID).  The core id of
+an access is its master's (`HSEM_COREID_MPU` 1 for both Cortex-A7
+cores, requester 0 or unspecified; `HSEM_COREID_MCU` 2 for an access
+with ``requester_id`` `HSEM_MCU_REQUESTER`, which the ``mcu`` link
+port's attribute template gives every access the M4 instance makes,
+D72).  ``HSEM_HWCFGR2`` reads MASTERID1=1, MASTERID2=2.
+
+- ``HSEM_Rn`` write, two-step lock: a ``COREID`` other than the
+  master's is ignored; ``LOCK=1`` takes a free semaphore with the
+  written ``PROCID``; ``LOCK=0`` frees it if the written COREID and
+  PROCID are the owner's.  A read returns ``LOCK | COREID | PROCID``
+  or 0.
+- ``HSEM_RLRn`` read, one-step lock: takes a free semaphore for the
+  master with PROCID 0, then returns ``HSEM_Rn``.
+- ``HSEM_CR`` write with ``KEY`` equal to ``HSEM_KEYR.KEY`` frees every
+  semaphore that ``COREID`` holds.
+- A semaphore freed sets its bit in ``HSEM_C1ISR`` and ``HSEM_C2ISR``;
+  ``HSEM_CnICR`` is write-1-to-clear (reads 0), ``HSEM_CnMISR`` is
+  ``ISR & IER``.  IRQ output 0 is ``HSEM_IT1``, the MPU's line
+  (``MISR1 != 0``; GIC SPI 125, RM0436 "interrupt list"), output 1
+  ``HSEM_IT2``, the MCU's, also mirrored on the ``mcu_irq`` link port.
+
+One owner, a synchronous path (D71): the A7 instance owns the state;
+the M4 instance (after A7 boot, G9, not wired here) maps `HsemProxy`,
+whose region is a synchronous blocking proxy (``LinkPort(sync=True)``)
+connected to this device's served ``mcu`` port, so its lock read takes
+the semaphore before its next instruction; the proxy drives its IRQ
+output from the ``mcu_irq`` events.  A reset frees every semaphore and
+clears the interrupt state.
+
+IPCC (`Ipcc`, 1 KiB)
+--------------------
+
+Processor 1 is the Cortex-A7 (Linux ``st,proc-id = <0>``), processor 2
+the Cortex-M4; `IPCC_CHANNELS` (6) channels per direction, so
+``IPCC_HWCFGR.CHANNELS`` reads 6 although the SVD v1.7 reset value
+says 2 (RM0436 ``IPCC_HWCFGR`` reset value
+0x0000_0006, twelve channel flags; Linux ``stm32-ipcc`` sizes its
+channels from it and the DK2 device tree uses channels 0-3).
+``CxSCR`` bit n (``CHnC``) clears channel n of the other processor's
+``CyTOCxSR``, bit 16 + n (``CHnS``) sets channel n of ``CxTOCySR``;
+it reads 0.  IRQ outputs: 0 processor 1 RX occupied (``C1CR.RXOIE``
+and a set ``C2TOC1SR`` channel unmasked by ``C1MR.CHnOM``), 1
+processor 1 TX free (``TXFIE`` and a clear ``C1TOC2SR`` channel
+unmasked by ``CHnFM``), 2 and 3 the same for processor 2.  All four
+reach the A7 GIC (RM0436 interrupt list: SPI 100, 101, 103, 104).
+This instance holds both halves; mirroring the M4 half over the link
+(D71 event-mirrored state) is the M4 instance's task.
+
+RNG (`Rng`, 1 KiB)
+------------------
+
+``RNG_CR.RNGEN`` enables it; ``RNG_SR.DRDY`` follows ``RNGEN``; a read
+of ``RNG_DR`` returns the next non-zero 32-bit word of the host's
+entropy source (``os.urandom``, the kernel CSPRNG; user decision
+2026-12-25), or 0 while disabled.  A source that fails sets the seed
+error (``SECS``, ``SEIS``) and reads 0, as a seed error does on the
+part; ``CEIS``/``SEIS`` are write-0-to-clear.  IRQ output 0: ``IE`` and
+(``DRDY`` or an error flag).  A test injects its own source
+(``Rng(regs, source=callable)``).
+
+RTC (`Rtc`, 1 KiB)
+------------------
+
+The write protection (``RTC_WPR`` keys 0xCA then 0x53; any other value
+locks again) guards ``TR``, ``DR``, ``PRER``, ``WUTR``, ``CR``,
+``CALR``, ``SHIFTR``, the alarm registers and ``ICSR.INIT``;
+``TR``/``DR``/``PRER`` are writable in initialization mode only
+(``INITF`` follows ``INIT`` at once), an alarm register only while its
+alarm is disabled, ``WUTR`` while the wakeup timer is.  ``ICSR``:
+``RSF`` reads 1 outside initialization mode, ``INITS`` is a non-zero
+year, ``ALRAWF``/``ALRBWF``/``WUTWF`` follow the enable bits.
+``RTC_SSR`` reads ``PREDIV_S``.  ``RTC_SCR`` clears ``RTC_SR`` flags.
+
+TrustZone (RM0436 "RTC secure protection modes", ``RTC_SMCR``):
+``RTC_SMCR`` is writable by a secure access only and resets (backup
+domain) to 0xE00F, every feature unprotected: at reset both worlds may
+write every other register.  ``DECPROT=0`` makes every register
+secure-write; with ``DECPROT=1`` a cleared ``INITDPROT``,
+``CALDPROT``, ``ALRADPROT``, ``ALRBDPROT``, ``WUTDPROT`` or
+``TSDPROT`` makes its registers and its ``RTC_CR``/``RTC_SCR`` bits
+secure-write.  A non-secure write to a protected register or bit is
+ignored without notification; reads are always allowed.  A protected
+feature's flags go to ``RTC_SMISR`` and the secure outputs, an
+unprotected one's to ``RTC_MISR`` and the non-secure outputs: IRQ
+output 0 ``RTC_WKUP_ALARM`` (alarm/wakeup), 1 ``RTC_TS``, 2
+``RTC_WKUP_ALARM_S``, 3 ``RTC_TS_S``.
+
+Time (user decision 2026-12-25, D5): the calendar runs on the emulated
+timeline.  Before every callback the extension stores QEMU_CLOCK_VIRTUAL
+in ``handle.vtime_ns`` (U373), and every access first brings
+``TR``/``DR`` up to it, one second at a time, setting the enabled
+alarms' flags on the way; initialization mode stops the calendar and
+leaving it restarts it from the current virtual time.  Virtual time
+advances only while the VM runs (under icount and lockstep it is the
+instruction-count time, so it is deterministic) and is not reset by a
+machine reset, so the calendar keeps running over a system reset.  A
+test injects its own ``clock`` (a callable returning ns) instead.
+`Rtc.advance` steps the calendar by
+hand (tests).  The RTC is in the backup domain: a reset keeps its
+registers (and re-locks the write protection); `Rtc.backup_reset`
+restores the SVD reset values, as a backup-domain reset does.
+
+TAMP (`Tamp`, 1 KiB)
+--------------------
+
+32 backup registers ``TAMP_BKPnR`` (0x100; the mask-ROM handoff uses
+BKP4 magic and BKP5 entry, D74) and the tamper registers.  Backup
+domain: a reset keeps every register; `Tamp.backup_reset` restores the
+SVD reset values.
+
+TrustZone (RM0436 "TAMP secure protection modes", ``TAMP_SMCR``):
+``TAMP_SMCR`` is writable by a secure access only; at its backup-domain
+reset (0x80000000) every other register is open to both worlds.
+``TAMPDPROT=0`` makes the tamper configuration and interrupt registers
+(everything but the backup registers) secure-write, hides
+``TAMP_ATOR.PRNG`` from non-secure reads, and moves the tamper
+interrupt to ``TAMP_SMISR`` and the secure output.  The backup
+registers below ``BKPRWDPROT`` are zone 1 (secure read and write), from
+there below ``BKPWDPROT`` zone 2 (secure write), the rest zone 3.  A
+non-secure access to a protected register reads 0 or is ignored,
+without notification.  GPIO inputs 0-2 are the external tamper pins:
+with ``TAMPxE`` an edge to the active level (``TAMPxTRG`` 0: rising,
+1: falling) sets ``TAMPxF`` and, unless ``TAMPxNOER``, erases the
+backup registers.  ``TAMP_SCR`` clears flags.  IRQ output 0 is
+``TAMP`` (non-secure), 1 ``TAMP_S``.  The ETZPC assigns no DECPROT to
+TAMP or BSEC: their own protection is all there is (user decision
+2026-12-25).
+
+Machine wiring
+--------------
+
+`PERIPHERALS` names, per SVD peripheral, the class and, per IRQ output
+this (Cortex-A7) instance wires, the SVD interrupt whose number is the
+GIC SPI; `python_node` builds the IR node and its IRQ links.  The SVD
+numbers are the A7 GIC SPIs of RM0436's interrupt list, except HSEM:
+the SVD's only HSEM interrupt is ``HSEM_IT2`` = 125, the M4 NVIC slot,
+and RM0436 puts the A7's ``HSEM_IT1`` at GIC SPI 125 too, so output 0
+takes that number and ``HSEM_IT2`` stays unwired here.
+"""
+
+import datetime
+import os
+import re
+import types
+from typing import Any, Callable, Optional
+
+from ..ir import (
+    Access, DeviceNode, IRQLink, IRQOutput, IRQRef, PythonImpl,
+    RegisterBlock, SchemaError,
+)
+from ..peripheral import (
+    AccessSize, Attrs, LinkPort, MMIORegion, Peripheral,
+    PeripheralBusError, PeripheralDecodeError,
+)
+
+__all__ = ('BSEC_OTP_WORDS', 'BSEC_OPEN', 'BSEC_CLOSED', 'BSEC_INVALID',
+           'DK2_OTP', 'HSEM_COREID_MPU',
+           'HSEM_COREID_MCU', 'HSEM_MCU_REQUESTER', 'IPCC_CHANNELS',
+           'PERIPHERALS', 'Bsec', 'Hsem', 'HsemProxy', 'Ipcc', 'Rng',
+           'Rtc', 'Tamp', 'regs_init', 'otp_mode', 'otp_text',
+           'python_node')
+
+_U32 = 0xffff_ffff
+_PEEK = Attrs(secure=True)
+_MODULE = 'pyqemu.machines.stm32mp1_peripherals'
+_HEX = re.compile(r'[0-9a-f]{1,8}\Z')
+
+
+def _region(name: str, size: int) -> MMIORegion:
+    return MMIORegion(name, size, valid=AccessSize(1, 4),
+                      impl=AccessSize(1, 4))
+
+
+def _records(text: object, arity: int, what: str) -> list:
+    """Comma-separated ``:``-joined unsigned hex records (as `Rcc`)."""
+    if not isinstance(text, str):
+        raise TypeError(f'{what}: expected a str, got '
+                        f'{type(text).__name__}')
+    if not text:
+        return []
+    out = []
+    for rec in text.split(','):
+        parts = rec.split(':')
+        if len(parts) != arity or not all(_HEX.match(p) for p in parts):
+            raise ValueError(f'{what}: bad record {rec!r}')
+        out.append(tuple(int(p, 16) for p in parts))
+    return out
+
+
+def _secure(attrs: Any) -> bool:
+    return attrs is not None and not attrs.unspecified and \
+        bool(attrs.secure)
+
+
+def _requester(attrs: Any) -> int:
+    if attrs is None or attrs.unspecified:
+        return 0
+    return attrs.requester_id
+
+
+class _RegFile(Peripheral):
+    """
+    A table of 32-bit registers (module doc, common rules): ``regs`` is
+    the `regs_init` string.  Subclasses override ``_read``/``_write``
+    for their special registers and ``_irqs`` for their output levels.
+    """
+
+    SIZE = 0x400
+    REGIONS: tuple = ()
+    #: register name -> RM0436 offset of the special registers
+    LAYOUT: tuple = ()
+    #: (offset, reset, write mask): RM0436 registers the behaviour needs,
+    #: used when the SVD block lacks them
+    DEFAULTS: tuple = ()
+    #: the IR names of the IRQ outputs, by index
+    IRQ_NAMES: tuple = ()
+
+    def __init__(self, regs: str):
+        reset, wmask, rmask = {}, {}, {}
+        who = type(self).__name__
+        for off, value, wm, rm in _records(regs, 4, f'{who} regs'):
+            if off % 4 or off >= self.SIZE or off in reset:
+                raise ValueError(f'{who} regs: bad register {off:#x}')
+            reset[off], wmask[off], rmask[off] = value, wm, rm
+        for off, value, wm in self.DEFAULTS:
+            if off not in reset:
+                reset[off], wmask[off], rmask[off] = value, wm, _U32
+        self._reset_v = reset
+        self._wmask = wmask
+        self._rmask = rmask
+        self._v = dict(reset)
+
+    # the register table
+
+    def _get(self, off: int) -> int:
+        return self._v.get(off, 0)
+
+    def _store(self, off: int, value: int, lane: int) -> None:
+        if off in self._wmask:
+            m = lane & self._wmask[off]
+            self._v[off] = (self._v[off] & ~m) | (value & m)
+
+    def _read(self, off: int, attrs: Any) -> int:
+        return self._v.get(off, 0) & self._rmask.get(off, 0)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        self._store(off, value, lane)
+
+    def _irqs(self) -> tuple:
+        return ()
+
+    def _drive(self) -> None:
+        handle = self.handle
+        if handle is None:
+            return
+        for n, level in enumerate(self._irqs()):
+            handle.set_irq(n, level)
+
+    def _table_reset(self) -> None:
+        self._v = dict(self._reset_v)
+
+    # Peripheral
+
+    def peek(self, offset: int) -> int:
+        """The 32-bit register at ``offset`` as a secure read sees it
+        (with its read side effects: do not peek RLR or RNG_DR)."""
+        return self._read(offset & ~3, _PEEK) & _U32
+
+    def read(self, region: int, offset: int, size: int, attrs) -> int:
+        word, shift = offset & ~3, 8 * (offset & 3)
+        value = self._read(word, attrs)
+        self._drive()
+        return (value >> shift) & ((1 << (8 * size)) - 1)
+
+    def write(self, region: int, offset: int, value: int, size: int,
+              attrs) -> None:
+        word, shift = offset & ~3, 8 * (offset & 3)
+        lane = (((1 << (8 * size)) - 1) << shift) & _U32
+        self._write(word, (value << shift) & lane, lane, attrs)
+        self._drive()
+
+
+def _check_layout(cls: type, block: RegisterBlock) -> None:
+    for name, off in cls.LAYOUT:
+        r = next((x for x in block.registers if x.name == name), None)
+        if r is not None and r.offset != off:
+            raise SchemaError(f'{block.peripheral}: SVD register {name} at '
+                              f'{r.offset:#x}, the model has it at '
+                              f'{off:#x}', at=f'{block.peripheral}.{name}')
+
+
+def _masks(reg) -> tuple:
+    width = (1 << reg.width) - 1
+    writable = (Access.RW, Access.WO, Access.WRITE_ONCE, Access.RW_ONCE)
+    covered = wmask = 0
+    for f in reg.fields:
+        m = ((1 << f.width) - 1) << f.lsb
+        covered |= m
+        if f.access in writable:
+            wmask |= m
+    if reg.access in writable:
+        wmask |= width & ~covered
+    rmask = 0 if reg.access is Access.WO else width
+    return wmask & width, rmask
+
+
+def regs_init(block: RegisterBlock, size: int) -> str:
+    """
+    The ``regs`` init string of a `_RegFile` from the SVD ``block``:
+    ``OFF:RESET:WMASK:RMASK`` records of every register.  A register
+    that is not a 32-bit top-level register inside ``size`` bytes is
+    `SchemaError`.
+    """
+    recs = []
+    for r in sorted(block.registers, key=lambda x: x.offset):
+        if r.width != 32 or r.offset % 4 or r.offset >= size or \
+                r.cluster_path:
+            raise SchemaError(f'{block.peripheral}: register {r.name} is '
+                              f'not a 32-bit top-level register of the '
+                              f'{size:#x}-byte block',
+                              at=f'{block.peripheral}.{r.name}')
+        wm, rm = _masks(r)
+        recs.append(f'{r.offset:x}:{r.reset & _U32:x}:{wm:x}:{rm:x}')
+    return ','.join(recs)
+
+
+# --- BSEC -------------------------------------------------------------------
+
+BSEC_OTP_WORDS = 96
+_B_LOWER = 32
+#: the OTP modes (`Bsec.mode`)
+BSEC_OPEN, BSEC_CLOSED, BSEC_INVALID = 'open', 'closed', 'invalid'
+#: (word, value): the MP157C-DK2 OTP profile (module doc)
+DK2_OTP = (
+    (0, 0x0000_0005),       # CFG0: OTP-SECURED open_device (0xxx1x1)
+    (1, 0x0000_0000),       # RPN: STM32MP157C with DEV_ID 0x500
+    (13, 0x4551_5950),      # UID: synthetic, "PYQE" (little-endian)
+    (14, 0x0000_554D),      # UID: synthetic, "MU"
+    (15, 0x0000_0001),      # UID: synthetic serial 1
+    (16, 0x1000_0000),      # package AC (TFBGA361), bits 29:27 = 2
+    (59, 0x1272_2301),      # board id: MB1272 var 2 rev C BOM 1
+)
+
+_B_CONF, _B_CTRL, _B_WRDATA, _B_STATUS = 0x0, 0x4, 0x8, 0xC
+_B_LOCKR, _B_DEN = 0x10, 0x14
+_B_WRLOCK, _B_SPLOCK, _B_SWLOCK, _B_SRLOCK = 0x4C, 0x64, 0x7C, 0x94
+_B_DATA = 0x200
+_B_PWRUP = 1 << 0
+_B_ADDR, _B_PROG, _B_LOCK = 0x7F, 1 << 8, 1 << 9
+_B_SECURE, _B_INVALID, _B_PROGFAIL, _B_PWRON = 1 << 0, 1 << 2, 1 << 4, \
+    1 << 5
+#: BSEC_OTP_LOCK: OTP (no upper reload), ROMLOCK, DENREG, GPLOCK
+_B_L_OTP, _B_L_DENREG, _B_L_GPLOCK, _B_L_MASK = 1 << 0, 1 << 2, 1 << 4, \
+    0x17
+#: BSEC_DENABLE on an open device: DBGEN, NIDEN, DEVICEEN
+_B_DEN_OPEN, _B_DEN_MASK = 0xE, 0x6FE
+_B_LOCKWORDS = 3
+
+
+def otp_text(profile: tuple = DK2_OTP) -> str:
+    """The `Bsec` ``otp`` init string of ``(word, value)`` pairs."""
+    return ','.join(f'{w:x}:{v:x}' for w, v in profile)
+
+
+def otp_mode(cfg0: int) -> str:
+    """The OTP mode of fuse word 0 (module doc, RM0436 OTP modes)."""
+    b = [cfg0 >> n & 1 for n in range(7)]
+    if (b[2] and b[0]) or (b[5] and b[3]) or (b[3] and b[2]) or \
+            (b[5] and b[0]):
+        return BSEC_CLOSED if b[6] else BSEC_OPEN
+    return BSEC_INVALID
+
+
+class Bsec(_RegFile):
+    """The STM32MP15x BSEC (module doc)."""
+
+    SIZE = 0x1000
+    REGIONS = (_region('bsec', 0x1000),)
+    LAYOUT = (('BSEC_OTP_CONFIG', _B_CONF), ('BSEC_OTP_CONTROL', _B_CTRL),
+              ('BSEC_OTP_WRDATA', _B_WRDATA), ('BSEC_OTP_STATUS', _B_STATUS),
+              ('BSEC_OTP_LOCK', _B_LOCKR), ('BSEC_DENABLE', _B_DEN),
+              ('BSEC_OTP_WRLOCK0', _B_WRLOCK),
+              ('BSEC_OTP_SPLOCK0', _B_SPLOCK),
+              ('BSEC_OTP_SWLOCK0', _B_SWLOCK),
+              ('BSEC_OTP_SRLOCK0', _B_SRLOCK), ('BSEC_OTP_DATA0', _B_DATA))
+    DEFAULTS = ((_B_CONF, 0xE, 0x1FF), (_B_CTRL, 0, 0x37F),
+                (_B_WRDATA, 0, _U32), (0xB4, 0, _U32))
+    _STICKY = (_B_SPLOCK, _B_SWLOCK, _B_SRLOCK)
+
+    def __init__(self, regs: str, otp: str = ''):
+        super().__init__(regs)
+        fuse = [0] * BSEC_OTP_WORDS
+        for word, value in _records(otp, 2, 'Bsec otp'):
+            if word >= BSEC_OTP_WORDS:
+                raise ValueError(f'Bsec otp: no OTP word {word}')
+            fuse[word] = value
+        self._fuse = fuse            # non-volatile: kept across reset
+        self._perm = 0               # permanent locks, one bit per word
+        self.reset(None)
+
+    def reset(self, kind) -> None:
+        self._table_reset()
+        for k in range(_B_LOCKWORDS):
+            for base in self._STICKY:
+                self._v[base + 4 * k] = self._reset_v.get(base + 4 * k, 0)
+        self.mode = otp_mode(self._fuse[0])
+        self._shadow = list(self._fuse)
+        if self.mode == BSEC_INVALID:
+            self._shadow[_B_LOWER:] = [0] * (BSEC_OTP_WORDS - _B_LOWER)
+        self._lockr = 0
+        self._den = _B_DEN_OPEN if self.mode == BSEC_OPEN else 0
+        self._progfail = False
+
+    def _lock_bit(self, base: int, word: int) -> bool:
+        return bool(self._v[base + 4 * (word // 32)] >> (word % 32) & 1)
+
+    def _locked(self, word: int) -> bool:
+        return bool(self._perm >> word & 1)
+
+    @staticmethod
+    def _sticky(off: int) -> bool:
+        return any(b <= off < b + 4 * _B_LOCKWORDS for b in Bsec._STICKY)
+
+    def _deny(self, off: int, write: bool, attrs: Any) -> None:
+        """RM0436 BSEC TrustZone access permissions: SLVERR if denied."""
+        secure = _secure(attrs)
+        shadow = _B_DATA <= off < _B_DATA + 4 * BSEC_OTP_WORDS
+        upper = shadow and off >= _B_DATA + 4 * _B_LOWER
+        if self.mode == BSEC_INVALID:
+            ok = not write and not shadow and secure
+        elif write:
+            ok = secure
+        else:
+            ok = secure or not upper
+        if not ok:
+            raise PeripheralBusError(
+                f'BSEC: {"write" if write else "read"} at {off:#x} denied '
+                f'({"secure" if secure else "non-secure"}, {self.mode})')
+
+    def _read(self, off: int, attrs: Any) -> int:
+        self._deny(off, False, attrs)
+        if off == _B_STATUS:
+            st = _B_INVALID if self.mode == BSEC_INVALID else _B_SECURE
+            if self._get(_B_CONF) & _B_PWRUP:
+                st |= _B_PWRON
+            if self._progfail:
+                st |= _B_PROGFAIL
+            return st
+        if off == _B_LOCKR:
+            return self._lockr
+        if off == _B_DEN:
+            return self._den
+        if _B_DATA <= off < _B_DATA + 4 * BSEC_OTP_WORDS:
+            return self._shadow[(off - _B_DATA) // 4]
+        if _B_WRLOCK <= off < _B_WRLOCK + 4 * _B_LOCKWORDS:
+            return (self._perm >> (8 * (off - _B_WRLOCK))) & _U32
+        if self._sticky(off):
+            return self._v[off]
+        return super()._read(off, attrs)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        self._deny(off, True, attrs)
+        if _B_DATA <= off < _B_DATA + 4 * BSEC_OTP_WORDS:
+            word = (off - _B_DATA) // 4
+            if not self._lock_bit(_B_SWLOCK, word):
+                old = self._shadow[word]
+                self._shadow[word] = (old & ~lane) | value
+            return
+        if self._sticky(off):
+            self._v[off] |= value          # sticky: set only
+            return
+        if off == _B_LOCKR:
+            self._lockr |= value & _B_L_MASK
+            return
+        if off == _B_DEN:
+            if not self._lockr & _B_L_DENREG:
+                self._den = ((self._den & ~lane) | value) & _B_DEN_MASK
+            return
+        if off == _B_STATUS or \
+                _B_WRLOCK <= off < _B_WRLOCK + 4 * _B_LOCKWORDS:
+            return
+        self._store(off, value, lane)
+        if off == _B_CTRL:
+            self._operate(self._get(_B_CTRL))
+
+    def _operate(self, ctrl: int) -> None:
+        if not self._get(_B_CONF) & _B_PWRUP:
+            return
+        addr = ctrl & _B_ADDR
+        data = self._get(_B_WRDATA)
+        if ctrl & _B_PROG and ctrl & _B_LOCK:
+            if self._lockr & _B_L_GPLOCK:
+                self._progfail = True
+            else:
+                self._permanent_lock(addr, data)
+        elif ctrl & _B_PROG:
+            if addr >= BSEC_OTP_WORDS or self._locked(addr) or \
+                    self._lockr & _B_L_GPLOCK or \
+                    self._lock_bit(_B_SPLOCK, addr):
+                self._progfail = True
+            else:
+                self._fuse[addr] |= data
+                self._progfail = False
+        elif not ctrl & _B_LOCK and addr < BSEC_OTP_WORDS and \
+                not self._lock_bit(_B_SRLOCK, addr) and \
+                not (addr >= _B_LOWER and self._lockr & _B_L_OTP):
+            self._shadow[addr] = self._fuse[addr]
+
+    def _permanent_lock(self, addr: int, data: int) -> None:
+        if addr < 4:
+            for j in range(8):
+                if data >> (2 * j) & 3 == 3:
+                    self._perm |= 1 << (8 * addr + j)
+        elif addr < 8:
+            for j in range(16):
+                if data >> j & 1:
+                    self._perm |= 1 << (32 + 16 * (addr - 4) + j)
+        else:
+            self._progfail = True
+
+    def fuse(self, word: int) -> int:
+        """The fused value of OTP ``word`` (not the shadow)."""
+        return self._fuse[word]
+
+
+# --- HSEM -------------------------------------------------------------------
+
+HSEM_SEMAPHORES = 32
+#: HSEM core ids (RM0436 HSEM_HWCFGR2): the MPU (both Cortex-A7 cores)
+#: and the MCU (Cortex-M4)
+HSEM_COREID_MPU = 1
+HSEM_COREID_MCU = 2
+#: the requester_id that marks an MCU access (the ``mcu`` port template)
+HSEM_MCU_REQUESTER = 2
+_H_R, _H_RLR, _H_C1, _H_CR, _H_KEYR = 0x0, 0x80, 0x100, 0x140, 0x144
+_H_IER, _H_ICR, _H_ISR, _H_MISR = 0x0, 0x4, 0x8, 0xC
+_H_LOCK = 1 << 31
+
+
+class Hsem(_RegFile):
+    """The STM32MP15x HSEM, the owner instance (module doc)."""
+
+    REGIONS = (_region('hsem', 0x400),)
+    IRQ_OUTPUTS = 2
+    IRQ_NAMES = ('hsem_it1', 'hsem_it2')
+    LINK_PORTS = (
+        LinkPort('mcu', 'mmio', 'in', region='hsem',
+                 attrs=Attrs(requester_id=HSEM_MCU_REQUESTER)),
+        LinkPort('mcu_irq', 'irq', 'out', 1),
+    )
+    LAYOUT = (('HSEM_R0', _H_R), ('HSEM_RLR0', _H_RLR),
+              ('HSEM_C1IER', _H_C1), ('HSEM_CR', _H_CR),
+              ('HSEM_KEYR', _H_KEYR))
+
+    def __init__(self, regs: str):
+        super().__init__(regs)
+        # the level last sent on mcu_irq: a reset sends the drop
+        self._mcu_level = False
+        self.reset(None)
+
+    def reset(self, kind) -> None:
+        self._table_reset()
+        self._sem = [None] * HSEM_SEMAPHORES
+        self._ier = [0, 0]
+        self._isr = [0, 0]
+        self._key = 0
+        self._drive()
+
+    @staticmethod
+    def coreid(attrs: Any) -> int:
+        """The HSEM core id of an access's master (module doc)."""
+        if _requester(attrs) == HSEM_MCU_REQUESTER:
+            return HSEM_COREID_MCU
+        return HSEM_COREID_MPU
+
+    def _value(self, n: int) -> int:
+        s = self._sem[n]
+        return 0 if s is None else _H_LOCK | s[0] << 8 | s[1]
+
+    def _free(self, n: int) -> None:
+        self._sem[n] = None
+        self._isr[0] |= 1 << n
+        self._isr[1] |= 1 << n
+
+    def _irqs(self) -> tuple:
+        return tuple(bool(self._isr[c] & self._ier[c]) for c in (0, 1))
+
+    def _drive(self) -> None:
+        super()._drive()
+        mcu = self._irqs()[1]
+        if self.handle is not None and mcu != self._mcu_level:
+            self._mcu_level = mcu
+            self.handle.set_level('mcu_irq', 0, mcu)
+
+    def _read(self, off: int, attrs: Any) -> int:
+        if off < _H_RLR:
+            return self._value(off // 4)
+        if off < _H_C1:
+            n = (off - _H_RLR) // 4
+            if self._sem[n] is None:
+                self._sem[n] = (self.coreid(attrs), 0)
+            return self._value(n)
+        if _H_C1 <= off < _H_C1 + 0x20:
+            c, reg = (off - _H_C1) // 0x10, off & 0xF
+            return {_H_IER: self._ier[c], _H_ICR: 0,
+                    _H_ISR: self._isr[c],
+                    _H_MISR: self._isr[c] & self._ier[c]}[reg]
+        if off == _H_CR:
+            return 0
+        if off == _H_KEYR:
+            return self._key
+        return super()._read(off, attrs)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        if off < _H_RLR:
+            n = off // 4
+            core, proc = value >> 8 & 0xF, value & 0xFF
+            if core != self.coreid(attrs):
+                return
+            if value & _H_LOCK:
+                if self._sem[n] is None:
+                    self._sem[n] = (core, proc)
+            elif self._sem[n] == (core, proc):
+                self._free(n)
+        elif _H_C1 <= off < _H_C1 + 0x20:
+            c, reg = (off - _H_C1) // 0x10, off & 0xF
+            if reg == _H_IER:
+                self._ier[c] = (self._ier[c] & ~lane) | value
+            elif reg == _H_ICR:
+                self._isr[c] &= ~value
+        elif off == _H_CR:
+            if value >> 16 == self._key >> 16:
+                core = value >> 8 & 0xF
+                for n, s in enumerate(self._sem):
+                    if s is not None and s[0] == core:
+                        self._free(n)
+        elif off == _H_KEYR:
+            self._key = ((self._key & ~lane) | value) & 0xFFFF_0000
+        elif off >= _H_C1:
+            self._store(off, value, lane)
+
+    def semaphore(self, n: int) -> tuple | None:
+        """(COREID, PROCID) of the owner of semaphore n, or None."""
+        return self._sem[n]
+
+
+class HsemProxy(Peripheral):
+    """
+    The HSEM as a non-owner instance (the M4's, after A7 boot) sees it
+    (module doc): region ``hsem`` is a synchronous blocking proxy of the
+    owner's ``mcu`` port (its accesses never reach ``read``/``write``);
+    IRQ output 0 follows the owner's ``mcu_irq`` events on the ``irq``
+    port.
+    """
+
+    REGIONS = (_region('hsem', 0x400),)
+    IRQ_OUTPUTS = 1
+    LINK_PORTS = (LinkPort('hsem', 'mmio', 'out', region='hsem', sync=True),
+                  LinkPort('irq', 'irq', 'in', 1))
+
+    def reset(self, kind) -> None:
+        pass
+
+    def read(self, region, offset, size, attrs):
+        raise PeripheralDecodeError('the HSEM proxy region reached Python')
+
+    def write(self, region, offset, value, size, attrs):
+        raise PeripheralDecodeError('the HSEM proxy region reached Python')
+
+    def link_event(self, port, line, level, vtime_ns, applied_ns):
+        if port == 'irq' and self.handle is not None:
+            self.handle.set_irq(0, level)
+
+
+# --- IPCC -------------------------------------------------------------------
+
+IPCC_CHANNELS = 6
+_I_CR, _I_MR, _I_SCR, _I_SR, _I_HWCFGR = 0x0, 0x4, 0x8, 0xC, 0x3F0
+_I_CH = (1 << IPCC_CHANNELS) - 1
+_I_RXOIE, _I_TXFIE = 1 << 0, 1 << 16
+
+
+class Ipcc(_RegFile):
+    """The STM32MP15x IPCC, both processors' halves (module doc)."""
+
+    REGIONS = (_region('ipcc', 0x400),)
+    IRQ_OUTPUTS = 4
+    IRQ_NAMES = ('ipcc_rx0', 'ipcc_tx0', 'ipcc_rx1', 'ipcc_tx1')
+    LAYOUT = (('IPCC_C1CR', 0x0), ('IPCC_C1MR', 0x4), ('IPCC_C1SCR', 0x8),
+              ('IPCC_C1TOC2SR', 0xC), ('IPCC_C2CR', 0x10),
+              ('IPCC_C2MR', 0x14), ('IPCC_C2SCR', 0x18),
+              ('IPCC_C2TOC1SR', 0x1C), ('IPCC_HWCFGR', _I_HWCFGR))
+    DEFAULTS = ((_I_CR, 0, 0x0001_0001), (_I_MR, _U32, 0x003F_003F),
+                (_I_CR + 0x10, 0, 0x0001_0001),
+                (_I_MR + 0x10, _U32, 0x003F_003F))
+
+    def __init__(self, regs: str):
+        super().__init__(regs)
+        self.reset(None)
+
+    def reset(self, kind) -> None:
+        self._table_reset()
+        self._flags = [0, 0]         # C1TOC2SR, C2TOC1SR
+        self._drive()
+
+    def _irqs(self) -> tuple:
+        out = []
+        for p in (0, 1):
+            cr, mr = self._get(_I_CR + 0x10 * p), self._get(_I_MR + 0x10 * p)
+            rx = self._flags[1 - p] & ~mr & _I_CH
+            tx = ~self._flags[p] & ~(mr >> 16) & _I_CH
+            out += [bool(cr & _I_RXOIE and rx), bool(cr & _I_TXFIE and tx)]
+        return tuple(out)
+
+    def _read(self, off: int, attrs: Any) -> int:
+        if off in (_I_SCR, _I_SCR + 0x10):
+            return 0
+        if off in (_I_SR, _I_SR + 0x10):
+            return self._flags[off // 0x10]
+        if off == _I_HWCFGR:
+            return (self._get(off) & ~0xFF) | IPCC_CHANNELS
+        return super()._read(off, attrs)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        if off in (_I_SCR, _I_SCR + 0x10):
+            p = off // 0x10
+            self._flags[1 - p] &= ~(value & _I_CH)
+            self._flags[p] |= value >> 16 & _I_CH
+        elif off in (_I_SR, _I_SR + 0x10, _I_HWCFGR):
+            return
+        else:
+            self._store(off, value, lane)
+
+
+# --- RNG --------------------------------------------------------------------
+
+_R_CR, _R_SR, _R_DR = 0x0, 0x4, 0x8
+_R_RNGEN, _R_IE = 1 << 2, 1 << 3
+_R_DRDY, _R_SECS, _R_ERR = 1 << 0, 1 << 2, (1 << 5) | (1 << 6)
+_R_SEIS = 1 << 6
+
+
+class Rng(_RegFile):
+    """The STM32MP15x RNG1/RNG2 over the host's entropy (module doc)."""
+
+    REGIONS = (_region('rng', 0x400),)
+    IRQ_OUTPUTS = 1
+    IRQ_NAMES = ('rng',)
+    LAYOUT = (('RNG_CR', _R_CR), ('RNG_SR', _R_SR), ('RNG_DR', _R_DR))
+    DEFAULTS = ((_R_CR, 0, 0x2C),)
+
+    def __init__(self, regs: str,
+                 source: Optional[Callable[[int], bytes]] = None):
+        super().__init__(regs)
+        if source is not None and not callable(source):
+            raise TypeError('Rng source: expected a callable or None')
+        #: n -> n random bytes; the host's CSPRNG unless injected
+        self.source = os.urandom if source is None else source
+        self.reset(None)
+
+    def reset(self, kind) -> None:
+        self._table_reset()
+        self._err = 0
+        self._secs = False
+        self._drive()
+
+    def _status(self) -> int:
+        st = _R_DRDY if self._get(_R_CR) & _R_RNGEN and not self._secs \
+            else 0
+        return st | (_R_SECS if self._secs else 0) | self._err
+
+    def _irqs(self) -> tuple:
+        return (bool(self._get(_R_CR) & _R_IE and self._status()),)
+
+    def _draw(self) -> int:
+        try:
+            for _ in range(8):
+                data = self.source(4)
+                if not isinstance(data, (bytes, bytearray)) or \
+                        len(data) != 4:
+                    break
+                value = int.from_bytes(data, 'little')
+                if value:
+                    self._secs = False
+                    return value
+        except Exception:  # pylint: disable=broad-except
+            pass
+        # no usable data: a seed error, as on the part
+        self._secs = True
+        self._err |= _R_SEIS
+        return 0
+
+    def _read(self, off: int, attrs: Any) -> int:
+        if off == _R_SR:
+            return self._status()
+        if off == _R_DR:
+            if not self._get(_R_CR) & _R_RNGEN:
+                return 0
+            return self._draw()
+        return super()._read(off, attrs)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        if off == _R_SR:
+            self._err &= value | ~(lane & _R_ERR)
+        elif off != _R_DR:
+            self._store(off, value, lane)
+
+
+# --- RTC --------------------------------------------------------------------
+
+_T_TR, _T_DR, _T_SSR, _T_ICSR, _T_PRER, _T_WUTR, _T_CR = \
+    0x0, 0x4, 0x8, 0xC, 0x10, 0x14, 0x18
+_T_SMCR, _T_WPR, _T_CALR, _T_SHIFTR = 0x20, 0x24, 0x28, 0x2C
+_T_ALRMAR, _T_ALRMASSR, _T_ALRMBR, _T_ALRMBSSR = 0x40, 0x44, 0x48, 0x4C
+_T_SR, _T_MISR, _T_SMISR, _T_SCR = 0x50, 0x54, 0x58, 0x5C
+_T_INIT, _T_INITF, _T_RSF, _T_INITS = 1 << 7, 1 << 6, 1 << 5, 1 << 4
+_T_ALRAE, _T_ALRBE, _T_WUTE = 1 << 8, 1 << 9, 1 << 10
+_T_ALRAF, _T_ALRBF = 1 << 0, 1 << 1
+# RTC_SMCR protection groups (their SMCR bits) and DECPROT; _T_G_DEC
+# stands for what only DECPROT protects
+_T_G_ALRA, _T_G_ALRB, _T_G_WUT, _T_G_TS = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+_T_G_CAL, _T_G_INIT, _T_DECPROT = 1 << 13, 1 << 14, 1 << 15
+_T_G_DEC = 1 << 16
+_T_GROUPS = _T_G_ALRA | _T_G_ALRB | _T_G_WUT | _T_G_TS | _T_G_CAL | \
+    _T_G_INIT
+#: register -> protection group
+_T_REG_GROUP = types.MappingProxyType({
+    _T_TR: _T_G_INIT, _T_DR: _T_G_INIT, _T_PRER: _T_G_INIT,
+    _T_WPR: _T_G_INIT, _T_SHIFTR: _T_G_CAL, _T_CALR: _T_G_CAL,
+    _T_ALRMAR: _T_G_ALRA, _T_ALRMASSR: _T_G_ALRA, _T_ALRMBR: _T_G_ALRB,
+    _T_ALRMBSSR: _T_G_ALRB, _T_WUTR: _T_G_WUT,
+})
+#: (group, RTC_CR bits) of RM0436 "RTC secure protection modes"
+_T_CR_GROUPS = (
+    (_T_G_INIT, 1 << 6),                                    # FMT
+    (_T_G_CAL, (1 << 16) | (1 << 17) | (1 << 4)),           # ADD1H..REFCKON
+    (_T_G_ALRA, (1 << 8) | (1 << 12)),
+    (_T_G_ALRB, (1 << 9) | (1 << 13)),
+    (_T_G_WUT, (1 << 10) | (1 << 14) | 0x7),
+    (_T_G_TS, (1 << 25) | (1 << 24) | (1 << 11) | (1 << 15) | (1 << 3)),
+)
+#: (SR flag bit, CR interrupt enable bit, group)
+_T_IE = ((0, 12, _T_G_ALRA), (1, 13, _T_G_ALRB), (2, 14, _T_G_WUT),
+         (3, 15, _T_G_TS), (4, 15, _T_G_TS), (5, 15, _T_G_TS))
+_T_PROTECTED = (_T_TR, _T_DR, _T_PRER, _T_WUTR, _T_CR, _T_CALR, _T_SHIFTR,
+                _T_ALRMAR, _T_ALRMASSR, _T_ALRMBR, _T_ALRMBSSR)
+#: the longest gap `Rtc.advance` steps second by second (two days);
+#: past it the calendar jumps and only the last second is matched
+_T_STEP_MAX = 2 * 86400
+_NS = 1_000_000_000
+
+
+def _bcd(value: int) -> int:
+    return (value // 10) << 4 | value % 10
+
+
+def _unbcd(value: int) -> int:
+    return (value >> 4) * 10 + (value & 0xF)
+
+
+class Rtc(_RegFile):
+    """
+    The STM32MP15x RTC, backup domain (module doc).  ``clock`` (not an
+    IR init value) is a callable giving the time in ns; None (the
+    machine's case) uses the virtual clock the extension hands to each
+    callback (``handle.vtime_ns``).
+    """
+
+    REGIONS = (_region('rtc', 0x400),)
+    IRQ_OUTPUTS = 4
+    IRQ_NAMES = ('rtc_wkup_alarm', 'rtc_ts', 'rtc_wkup_alarm_s',
+                 'rtc_ts_s')
+    LAYOUT = (('RTC_TR', _T_TR), ('RTC_DR', _T_DR), ('RTC_SSR', _T_SSR),
+              ('RTC_ICSR', _T_ICSR), ('RTC_PRER', _T_PRER),
+              ('RTC_CR', _T_CR), ('RTC_SMCR', _T_SMCR), ('RTC_WPR', _T_WPR),
+              ('RTC_ALRMAR', _T_ALRMAR), ('RTC_ALRMBR', _T_ALRMBR),
+              ('RTC_SR', _T_SR), ('RTC_MISR', _T_MISR),
+              ('RTC_SMISR', _T_SMISR), ('RTC_SCR', _T_SCR))
+    DEFAULTS = ((_T_TR, 0, 0x7F7F7F), (_T_DR, 0x2101, 0xFFFF3F),
+                (_T_PRER, 0x7F00FF, 0x7F7FFF), (_T_WUTR, 0xFFFF, 0xFFFF),
+                (_T_CR, 0, 0x03FF_FF7F), (_T_SMCR, 0xE00F, 0xE00F),
+                (_T_CALR, 0, 0xE1FF),
+                (_T_ALRMAR, 0, _U32), (_T_ALRMBR, 0, _U32))
+
+    def __init__(self, regs: str,
+                 clock: Optional[Callable[[], int]] = None):
+        super().__init__(regs)
+        if clock is not None and not callable(clock):
+            raise TypeError('Rtc clock: expected a callable or None')
+        self._clock = clock
+        self.backup_reset()
+
+    def backup_reset(self) -> None:
+        """A backup-domain reset: every register to its SVD reset value."""
+        self._table_reset()
+        self._init = False
+        self._sr = 0
+        self._wpr = 0
+        # running from now: the injected clock's time, or virtual time 0
+        # (the machine's start) when the virtual clock drives it
+        now = self._clock_s()
+        self._run_s = now if now is not None else (
+            0 if self._clock is None else None)
+        self._drive()
+
+    def reset(self, kind) -> None:
+        # backup domain: the registers survive; the protection re-locks;
+        # the outputs drop and the next access raises them again (module
+        # doc)
+        self._wpr = 0
+        if self.handle is not None:
+            for n in range(self.IRQ_OUTPUTS):
+                self.handle.set_irq(n, False)
+
+    # time
+
+    def _clock_s(self) -> Optional[int]:
+        """The time in whole seconds: the injected clock's, else the
+        virtual clock the extension handed to this callback, else None
+        (unbound, no clock)."""
+        try:
+            if self._clock is not None:
+                return int(self._clock()) // _NS
+            if self.handle is not None:
+                return int(self.handle.vtime_ns) // _NS
+        except Exception:  # pylint: disable=broad-except
+            pass
+        return None
+
+    def _sync(self) -> None:
+        if self._init:
+            return
+        now = self._clock_s()
+        if now is None:
+            return
+        if self._run_s is None:
+            self._run_s = now
+        elif now > self._run_s:
+            steps, self._run_s = now - self._run_s, now
+            self.advance(steps)
+
+    # security
+
+    def _secure_groups(self) -> int:
+        """The protected groups (and _T_G_DEC) per RTC_SMCR."""
+        smcr = self._get(_T_SMCR)
+        if not smcr & _T_DECPROT:
+            return _T_GROUPS | _T_G_DEC
+        return _T_GROUPS & ~smcr
+
+    def _masked(self) -> tuple:
+        cr, secure = self._get(_T_CR), self._secure_groups()
+        misr = smisr = 0
+        for flag, ie, group in _T_IE:
+            if self._sr >> flag & 1 and cr >> ie & 1:
+                if secure & group:
+                    smisr |= 1 << flag
+                else:
+                    misr |= 1 << flag
+        return misr, smisr
+
+    def _irqs(self) -> tuple:
+        misr, smisr = self._masked()
+        return (bool(misr & 0x7), bool(misr & 0x38), bool(smisr & 0x7),
+                bool(smisr & 0x38))
+
+    def _icsr(self) -> int:
+        cr = self._get(_T_CR)
+        v = 0 if cr & _T_ALRAE else 1
+        v |= 0 if cr & _T_ALRBE else 2
+        v |= 0 if cr & _T_WUTE else 4
+        if self._get(_T_DR) >> 16 & 0xFF:
+            v |= _T_INITS
+        return v | (_T_INIT | _T_INITF if self._init else _T_RSF)
+
+    def _read(self, off: int, attrs: Any) -> int:
+        self._sync()
+        if off == _T_ICSR:
+            return self._icsr()
+        if off == _T_SSR:
+            return self._get(_T_PRER) & 0x7FFF
+        if off == _T_SR:
+            return self._sr
+        if off in (_T_MISR, _T_SMISR):
+            return self._masked()[off == _T_SMISR]
+        if off in (_T_SCR, _T_WPR, _T_SHIFTR):
+            return 0
+        return super()._read(off, attrs)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        self._sync()
+        prot = 0 if _secure(attrs) else self._secure_groups()
+        if off == _T_SMCR:
+            if _secure(attrs):
+                self._store(off, value, lane)
+            return
+        # silent: DECPROT=0 protects every register, a group bit its
+        # registers (its RTC_CR and RTC_SCR bits are filtered below)
+        if prot & _T_G_DEC or _T_REG_GROUP.get(off, 0) & prot:
+            return
+        unlocked = self._wpr == 2
+        cr = self._get(_T_CR)
+        if off == _T_WPR:
+            key = value & 0xFF
+            self._wpr = 1 if key == 0xCA else (
+                2 if key == 0x53 and self._wpr == 1 else 0)
+        elif off == _T_ICSR:
+            if unlocked and lane & _T_INIT and not prot & _T_G_INIT:
+                was = self._init
+                self._init = bool(value & _T_INIT)
+                if was and not self._init:
+                    self._run_s = self._clock_s()
+        elif off == _T_SCR:
+            for flag, _ie, group in _T_IE:
+                if value >> flag & 1 and not prot & group:
+                    self._sr &= ~(1 << flag)
+        elif off in _T_PROTECTED:
+            if not unlocked:
+                return
+            if off in (_T_TR, _T_DR, _T_PRER) and not self._init:
+                return
+            if off in (_T_ALRMAR, _T_ALRMASSR) and cr & _T_ALRAE:
+                return
+            if off in (_T_ALRMBR, _T_ALRMBSSR) and cr & _T_ALRBE:
+                return
+            if off == _T_WUTR and cr & _T_WUTE:
+                return
+            if off == _T_CR:
+                for group, bits in _T_CR_GROUPS:
+                    if prot & group:
+                        lane &= ~bits
+            self._store(off, value, lane)
+        elif off not in (_T_SSR, _T_SR, _T_MISR, _T_SMISR):
+            self._store(off, value, lane)
+
+    def _now(self) -> datetime.datetime:
+        tr, dr = self._get(_T_TR), self._get(_T_DR)
+        return datetime.datetime(
+            2000 + _unbcd(dr >> 16 & 0xFF), _unbcd(dr >> 8 & 0x1F),
+            _unbcd(dr & 0x3F), _unbcd(tr >> 16 & 0x3F),
+            _unbcd(tr >> 8 & 0x7F), _unbcd(tr & 0x7F))
+
+    def _set(self, t: datetime.datetime) -> None:
+        self._v[_T_TR] = _bcd(t.hour) << 16 | _bcd(t.minute) << 8 | \
+            _bcd(t.second)
+        self._v[_T_DR] = _bcd(t.year % 100) << 16 | t.isoweekday() << 13 | \
+            _bcd(t.month) << 8 | _bcd(t.day)
+
+    def _alarm(self, alrm: int) -> bool:
+        tr, dr = self._get(_T_TR), self._get(_T_DR)
+        if not alrm >> 7 & 1 and (alrm & 0x7F) != (tr & 0x7F):
+            return False
+        if not alrm >> 15 & 1 and (alrm >> 8 & 0x7F) != (tr >> 8 & 0x7F):
+            return False
+        if not alrm >> 23 & 1 and (alrm >> 16 & 0x3F) != (tr >> 16 & 0x3F):
+            return False
+        if not alrm >> 31 & 1:
+            if alrm >> 30 & 1:
+                return (alrm >> 24 & 0xF) == (dr >> 13 & 0x7)
+            return (alrm >> 24 & 0x3F) == (dr & 0x3F)
+        return True
+
+    def _match(self) -> None:
+        cr = self._get(_T_CR)
+        if cr & _T_ALRAE and self._alarm(self._get(_T_ALRMAR)):
+            self._sr |= _T_ALRAF
+        if cr & _T_ALRBE and self._alarm(self._get(_T_ALRMBR)):
+            self._sr |= _T_ALRBF
+
+    def advance(self, seconds: int) -> None:
+        """
+        Step the calendar by ``seconds`` (one at a time, matching the
+        enabled alarms after each; past `_T_STEP_MAX` one jump, matched
+        once) unless in initialization mode or holding an invalid date.
+        Every access calls it to catch up with the clock (module doc);
+        a test calls it directly, outside a running machine.
+        """
+        if self._init or seconds <= 0:
+            return
+        try:
+            if seconds > _T_STEP_MAX:
+                self._set(self._now() + datetime.timedelta(seconds=seconds))
+                self._match()
+            else:
+                for _ in range(seconds):
+                    self._set(self._now() + datetime.timedelta(seconds=1))
+                    self._match()
+        except (ValueError, OverflowError):
+            pass
+        self._drive()
+
+
+# --- TAMP -------------------------------------------------------------------
+
+TAMP_BACKUP_REGS = 32
+_P_CR1, _P_CR2, _P_FLTCR, _P_ATCR1, _P_ATSEEDR, _P_ATOR = \
+    0x0, 0x4, 0xC, 0x10, 0x14, 0x18
+_P_SMCR, _P_IER, _P_SR, _P_MISR, _P_SMISR, _P_SCR = \
+    0x20, 0x2C, 0x30, 0x34, 0x38, 0x3C
+_P_CFGR, _P_BKP = 0x50, 0x100
+_P_TAMPDPROT = 1 << 31
+_P_PINS = 3
+
+
+class Tamp(_RegFile):
+    """The STM32MP15x TAMP with its backup registers (module doc)."""
+
+    REGIONS = (_region('tamp', 0x400),)
+    IRQ_OUTPUTS = 2
+    IRQ_NAMES = ('tamp', 'tamp_s')
+    GPIO_INPUTS = _P_PINS
+    LAYOUT = (('TAMP_CR1', _P_CR1), ('TAMP_CR2', _P_CR2),
+              ('TAMP_ATOR', _P_ATOR), ('TAMP_SMCR', _P_SMCR),
+              ('TAMP_IER', _P_IER), ('TAMP_SR', _P_SR),
+              ('TAMP_MISR', _P_MISR), ('TAMP_SMISR', _P_SMISR),
+              ('TAMP_SCR', _P_SCR), ('TAMP_BKP0R', _P_BKP))
+    DEFAULTS = ((_P_CR1, 0xFFFF_0000, 0x009F_0007),
+                (_P_CR2, 0, 0x0707_0007),
+                (_P_SMCR, 0x8000_0000, 0x80FF_00FF),
+                (_P_IER, 0, 0x009F_0007)) + tuple(
+                    (_P_BKP + 4 * k, 0, _U32)
+                    for k in range(TAMP_BACKUP_REGS))
+
+    def __init__(self, regs: str):
+        super().__init__(regs)
+        self.backup_reset()
+
+    def backup_reset(self) -> None:
+        """A backup-domain reset: every register to its SVD reset value."""
+        self._table_reset()
+        self._sr = 0
+        self._drive()
+
+    def reset(self, kind) -> None:
+        # backup domain: everything survives a system reset; the outputs
+        # drop and the next access raises them again (module doc)
+        if self.handle is not None:
+            for n in range(self.IRQ_OUTPUTS):
+                self.handle.set_irq(n, False)
+
+    def _protected(self) -> bool:
+        """Whether TAMPDPROT=0 protects the tamper registers."""
+        return not self._get(_P_SMCR) & _P_TAMPDPROT
+
+    def _masked(self) -> tuple:
+        m = self._sr & self._get(_P_IER)
+        return (0, m) if self._protected() else (m, 0)
+
+    def _irqs(self) -> tuple:
+        return tuple(bool(x) for x in self._masked())
+
+    def _zone(self, k: int) -> int:
+        """1: secure read/write, 2: secure write, 3: open."""
+        smcr = self._get(_P_SMCR)
+        rw, w = smcr & 0xFF, smcr >> 16 & 0xFF
+        if k < rw:
+            return 1
+        return 2 if k < w else 3
+
+    def _read(self, off: int, attrs: Any) -> int:
+        secure = _secure(attrs)
+        if _P_BKP <= off < _P_BKP + 4 * TAMP_BACKUP_REGS:
+            if self._zone((off - _P_BKP) // 4) == 1 and not secure:
+                return 0
+            return self._get(off)
+        if off == _P_SR:
+            return self._sr
+        if off in (_P_MISR, _P_SMISR):
+            return self._masked()[off == _P_SMISR]
+        if off == _P_SCR:
+            return 0
+        value = super()._read(off, attrs)
+        if off == _P_ATOR and self._protected() and not secure:
+            value &= ~0xFF                      # PRNG: secure read only
+        return value
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        secure = _secure(attrs)
+        if _P_BKP <= off < _P_BKP + 4 * TAMP_BACKUP_REGS:
+            if self._zone((off - _P_BKP) // 4) < 3 and not secure:
+                return
+        elif off == _P_SMCR:
+            if not secure:
+                return
+        elif self._protected() and not secure:
+            return
+        if off == _P_SCR:
+            self._sr &= ~value
+        elif off not in (_P_SR, _P_MISR, _P_SMISR):
+            self._store(off, value, lane)
+
+    def gpio_input(self, line: int, level: bool) -> None:
+        if not 0 <= line < _P_PINS or not self._get(_P_CR1) >> line & 1:
+            return
+        cr2 = self._get(_P_CR2)
+        if bool(level) == bool(cr2 >> (24 + line) & 1):
+            return
+        self._sr |= 1 << line
+        if not cr2 >> line & 1:
+            for k in range(TAMP_BACKUP_REGS):
+                self._v[_P_BKP + 4 * k] = 0
+        self._drive()
+
+
+# --- Machine wiring ---------------------------------------------------------
+
+#: SVD peripheral -> (class, ((IRQ output, SVD interrupt giving the GIC
+#: SPI), ...)): the Python peripherals of the Cortex-A7 instance and
+#: the lines it wires (module doc; HSEM output 0 is HSEM_IT1 at SPI 125,
+#: the number the SVD gives its HSEM_IT2)
+PERIPHERALS = types.MappingProxyType({
+    'BSEC': ('Bsec', ()),
+    'HSEM': ('Hsem', ((0, 'HSEM_IT2'),)),
+    'IPCC': ('Ipcc', ((0, 'IPCC_RX0'), (1, 'IPCC_TX0'), (2, 'IPCC_RX1'),
+                      (3, 'IPCC_TX1'))),
+    'RNG1': ('Rng', ((0, 'RNG1'),)),
+    'RNG2': ('Rng', ((0, 'RNG2'),)),
+    'RTC': ('Rtc', ((0, 'RTC_WKUP_ALARM'), (1, 'RTC_TS'),
+                    (2, 'RTC_WKUP_ALARM_S'), (3, 'RTC_TS_S'))),
+    'TAMP': ('Tamp', ((0, 'TAMP'), (1, 'TAMP_S'))),
+})
+
+_CLASSES = types.MappingProxyType({
+    'Bsec': Bsec, 'Hsem': Hsem, 'Ipcc': Ipcc, 'Rng': Rng, 'Rtc': Rtc,
+    'Tamp': Tamp})
+
+
+def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
+                gic: str, spis: int) -> tuple:
+    """
+    The IR node of SVD peripheral ``periph`` (a `PERIPHERALS` key) as
+    its Python peripheral, id ``did`` with register ``block`` and
+    ``mmio``, and its IRQ links to the GIC device ``gic`` (input line =
+    the SVD interrupt's number, below ``spis``): ``(DeviceNode,
+    links)``.  An interrupt the SVD does not list leaves its output
+    unwired (and undeclared); an SVD layout that contradicts the model
+    or an interrupt number outside the GIC is `SchemaError`.
+    """
+    name, lines = PERIPHERALS[periph.name]
+    cls = _CLASSES[name]
+    _check_layout(cls, block)
+    init: dict = {'regs': regs_init(block, cls.SIZE)}
+    if cls is Bsec:
+        init['otp'] = otp_text()
+    try:
+        cls(**init)
+    except (TypeError, ValueError) as e:
+        raise SchemaError(f'{did}: {e}', at=did) from e
+    irqs = {i.name: i.value for i in periph.interrupts}
+    outs, links = [], []
+    for line, svd_name in lines:
+        if svd_name not in irqs:
+            continue
+        spi = irqs[svd_name]
+        if not 0 <= spi < spis:
+            raise SchemaError(f'{did}: interrupt {svd_name} {spi} is not a '
+                              f'GIC SPI below {spis}', at=did)
+        out = cls.IRQ_NAMES[line]
+        outs.append(IRQOutput(out, line))
+        links.append(IRQLink(f'{did}_{out}', IRQRef(did, out),
+                             IRQRef(gic, spi), provenance=periph.provenance))
+    node = DeviceNode(did, impl='python', registers=block, mmio=mmio,
+                      irq_out=tuple(outs),
+                      python=PythonImpl(f'{_MODULE}:{name}', init),
+                      provenance=periph.provenance)
+    return node, tuple(links)

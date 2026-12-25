@@ -139,6 +139,17 @@ IRQ outputs and link ports (U217, D44, amending U230 option B):
   realize and once the device was retired (destroyed, the machine
   closing) no edge reaches the instance.
 
+Virtual time (U373): before every callback (``read``, ``write``,
+``reset``, ``gpio_input``, ``link_event`` and the link ``done``
+callbacks) the extension reads QEMU_CLOCK_VIRTUAL under the BQL it holds
+and stores it, in ns, where ``self.handle.vtime_ns`` returns it, so a
+model that keeps time (an RTC, a timer read on access) follows the
+emulated timeline (D5) without calling QEMU itself (D44): under icount
+and lockstep it is the instruction-count time, so it is deterministic.
+The value is the one read for the current callback; outside a callback
+it is the last callback's (0 before the first).  It does not advance
+while the VM is stopped and is not reset by a machine reset.
+
 The handle (``self.handle``, a `PeripheralHandle`) is bound by
 ``Machine.add_peripheral`` and cleared when the device releases its
 binding; it is None before and after.  One instance has at most one
@@ -541,6 +552,8 @@ class PeripheralHandle:
 
     - `set_irq`/`irq`: the pure-Python level of an IRQ output, committed
       to QEMU after the next callback of the device returns.
+    - `vtime_ns` (U373): QEMU_CLOCK_VIRTUAL in ns, as the extension read
+      it under the BQL just before the current (or last) callback.
     - `input_level`: the level last seen on a GPIO input (U300), set by
       the extension before ``gpio_input`` is called.
     - `set_level`: queue a level event on an ``irq``/``gpio`` link port
@@ -586,6 +599,9 @@ class PeripheralHandle:
         # D70: (region path, offset, size) code flushes, committed and
         # cleared by the extension after a callback
         self._flushes: List[tuple] = []
+        # U373: item 0 set by the extension to QEMU_CLOCK_VIRTUAL (ns)
+        # before each callback; never replaced
+        self._vclock: List[int] = [0]
         self._ports: Dict[str, LinkPort] = {p.name: p for p in ports}
         self._service: Any = None
         self._lock = threading.Lock()
@@ -595,6 +611,15 @@ class PeripheralHandle:
     def _count(self, key: str, n: int = 1) -> None:
         with self._lock:
             self.stats[key] += n
+
+    @property
+    def vtime_ns(self) -> int:
+        """
+        QEMU_CLOCK_VIRTUAL in ns, read by the extension under the BQL
+        just before the current callback (outside one: the last one's;
+        0 before the first).  Pure Python: no QEMU call (D44, U373).
+        """
+        return self._vclock[0]
 
     @property
     def irq_outputs(self) -> int:
