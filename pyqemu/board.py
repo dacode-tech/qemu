@@ -2537,7 +2537,7 @@ class Machine:
                 unstamped=handle._unstamped, stamp=handle._stamp,
                 on_release=released, gpio_inputs=ngpio,
                 gpio_levels=handle._inputs, flushes=handle._flushes,
-                vclock=handle._vclock)
+                vclock=handle._vclock, timer=handle._timer)
         except BaseException:
             dev.close()
             raise

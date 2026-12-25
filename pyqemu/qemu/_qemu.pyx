@@ -317,6 +317,8 @@ cdef extern from "pyqemu-peripheral.h":
         # D71: may this thread wait for a sync proxy access (BQL held,
         # no lock taken)
         c_bool (*may_block)(void *opaque) noexcept nogil
+        # U386: the peripheral's virtual-clock timer expired, BQL held
+        void (*timer)(void *opaque) noexcept
     ctypedef struct PyqemuRegionSpec:
         const char *name
         uint64_t size
@@ -388,6 +390,13 @@ cdef extern from "pyqemu-peripheral.h":
     c_bool pyqemu_peripheral_reset(qdev.DeviceState *dev, int type,
                                    Error **errp)
     c_bool pyqemu_peripheral_savevm_blocked(Error **errp)
+    # U386: the one-shot timer on QEMU_CLOCK_VIRTUAL, BQL held
+    c_bool pyqemu_peripheral_timer_mod(qdev.DeviceState *dev,
+                                       int64_t expire_ns)
+    c_bool pyqemu_peripheral_timer_del(qdev.DeviceState *dev)
+    c_bool pyqemu_peripheral_timer_info(qdev.DeviceState *dev,
+                                        int64_t *deadline_ns,
+                                        uint64_t *fired, uint64_t *dropped)
 
 # The address-space views of the pyqemu-board (D65), after
 # PyqemuMemAttrs (pyqemu-board.h includes pyqemu-peripheral.h).
@@ -546,7 +555,8 @@ cdef extern from "Python.h":
 #
 # pyqemu_pp_depth is the number of Python peripheral callbacks
 # (realize, reset, read, write, unrealize, U217's link_event and link
-# done callbacks, and U300's gpio_input) running on this thread: the
+# done callbacks, U300's gpio_input and U386's timer_expired) running on
+# this thread: the
 # wrapper-level in_callback flag of python-peripheral-api.md section 5,
 # read by pyqemu.board before every call it makes (U29).  Thread-local,
 # so a callback on a vCPU thread never marks another thread, and per
@@ -2943,6 +2953,15 @@ cdef class _PeripheralBinding:
     it shares with the handle and calls the peripheral's
     gpio_input(line, level) as a callback, then commits as above, so a
     link event it records is stamped with the virtual time of the edge.
+
+    Timer (U386): the handle's two-item list [pending, deadline]; a
+    callback (or anyone) sets deadline (absolute QEMU_CLOCK_VIRTUAL ns,
+    or None to cancel) and pending; the commit after the next callback
+    clears pending and arms (pyqemu_peripheral_timer_mod()) or cancels
+    the device's timer, under the BQL: Python never calls QEMU (D44).
+    The shim cancels the timer before every reset callback, and _reset()
+    clears the list to match; the expiry clears the deadline and calls
+    the peripheral's timer_expired() as a callback, then commits.
     """
     cdef object _impl
     cdef object _access_error
@@ -2972,6 +2991,8 @@ cdef class _PeripheralBinding:
     # U373: the handle's one-item list, item 0 set to QEMU_CLOCK_VIRTUAL
     # (ns, clamped to >= 0) before each callback; None: not shared
     cdef object _vclock
+    # U386: the handle's [pending, deadline] list; None: no timer shared
+    cdef object _timer
 
     def __init__(self):
         raise TypeError('_PeripheralBinding comes from _peripheral_bind()')
@@ -3037,6 +3058,10 @@ cdef class _PeripheralBinding:
         try:
             if self._impl is None:
                 return
+            # U386: the shim cancelled the timer before this callback
+            if self._timer is not None:
+                self._timer[0] = False
+                self._timer[1] = None
             if self._reset_type is None:
                 self._impl.reset(kind)
             else:
@@ -3065,6 +3090,52 @@ cdef class _PeripheralBinding:
             self._impl.gpio_input(n, bool(level))
         except BaseException as e:
             self._lifecycle_failed(e, 'gpio_input', NULL)
+
+    cdef void _timer_fire(self) noexcept:
+        """
+        U386: the device's timer expired: the deadline is gone (unless a
+        new one is pending already), then timer_expired(); an exception
+        is recorded like a reset's.
+        """
+        self._set_vclock()
+        try:
+            if self._impl is None:
+                return
+            if self._timer is not None and not self._timer[0]:
+                self._timer[1] = None
+            fn = getattr(self._impl, 'timer_expired', None)
+            if fn is not None:
+                fn()
+        except BaseException as e:
+            self._lifecycle_failed(e, 'timer_expired', NULL)
+
+    cdef void _timer_commit(self, qdev.DeviceState *d) noexcept:
+        """
+        U386, from _commit(), BQL and GIL held: arm or cancel the timer
+        as the handle's list requests.  The GIL stays held: neither call
+        runs a callback.  A refused arm of a ready device (a bad
+        deadline) is a recorded error; once retired it is dropped.
+        """
+        cdef int64_t when
+        try:
+            if self._timer is None or not self._timer[0]:
+                return
+            self._timer[0] = False
+            deadline = self._timer[1]
+            if deadline is None:
+                pyqemu_peripheral_timer_del(d)
+                return
+            when = -1
+            if isinstance(deadline, int) and not isinstance(deadline, bool) \
+                    and 0 <= deadline <= 0x7fff_ffff_ffff_ffff:
+                when = deadline
+            if when >= 0 and pyqemu_peripheral_timer_mod(d, when):
+                return
+            self._timer[1] = None
+            if pyqemu_peripheral_flags(d) & PYQEMU_PERIPHERAL_READY:
+                raise ValueError(f'timer deadline {deadline!r} refused')
+        except BaseException as e:
+            self._lifecycle_failed(e, 'timer commit', NULL)
 
     cdef void _lifecycle_failed(self, object exc, str where,
                                 Error **errp) noexcept:
@@ -3129,6 +3200,8 @@ cdef class _PeripheralBinding:
             self._lifecycle_failed(e, 'event stamp', NULL)
         if self._flushes:
             self._flush_code()
+        if self._timer is not None:
+            self._timer_commit(d)
         if self.nirqs == 0:
             return
         try:
@@ -3300,6 +3373,21 @@ cdef void _pp_gpio_in_cb(void *opaque, unsigned n,
     b._commit()
 
 
+cdef void _pp_timer_cb(void *opaque) noexcept with gil:
+    # U386: the device's timer expired, from the timer list that ran it
+    # (the main loop while run() released the GIL, or a vCPU thread under
+    # icount), with the BQL held; the shim never nests it.  As for the
+    # other trampolines: the depth marks the callback, the commit after
+    # it (which may re-arm the timer) runs outside it.
+    cdef _PeripheralBinding b = <_PeripheralBinding>opaque
+    if not main_loop.bql_locked() or b.released:
+        return
+    pyqemu_pp_enter()
+    b._timer_fire()
+    pyqemu_pp_leave()
+    b._commit()
+
+
 cdef void _pp_release_cb(void *opaque) noexcept nogil:
     """
     Drop the device's reference to the binding, and its peripheral.  On
@@ -3335,6 +3423,7 @@ cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
     b._unstamped = None
     b._stamp = None
     b._vclock = None
+    b._timer = None
     b._on_release = None
     if hook is not None:
         b._call(hook, ())
@@ -3369,6 +3458,7 @@ _pp_ops.unrealize = _pp_unrealize_cb
 _pp_ops.release = _pp_release_cb
 _pp_ops.gpio_in = _pp_gpio_in_cb
 _pp_ops.may_block = _pp_may_block_cb
+_pp_ops.timer = _pp_timer_cb
 
 # enum device_endian (system/memory.h); the legacy native value is refused
 _ENDIANNESS = {1: 'big', 2: 'little'}
@@ -3379,7 +3469,7 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
                      list irq_levels=None, list unstamped=None, stamp=None,
                      on_release=None, unsigned int gpio_inputs=0,
                      list gpio_levels=None, list flushes=None,
-                     list vclock=None):
+                     list vclock=None, list timer=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -3417,6 +3507,13 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     sets to QEMU_CLOCK_VIRTUAL in ns (read under the BQL, clamped to
     >= 0) before every callback: read, write, reset, gpio_input and the
     link callbacks (never replaced; ValueError for another length).
+    timer (U386) is the handle's two-item list [pending, deadline]: a
+    true pending makes the commit after the next callback arm the
+    device's QEMU_CLOCK_VIRTUAL timer at deadline (absolute ns) or
+    cancel it (None), and clear pending; at expiry the binding clears
+    deadline and calls impl.timer_expired() as a callback; a reset
+    clears both (the shim cancelled the timer).  Without it the timer is
+    never armed (ValueError for another length).
     TypeError, ValueError or OverflowError for a bad argument; QEMUError
     if the shim refuses.
     """
@@ -3467,6 +3564,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         raise TypeError('on_release must be callable or None')
     if vclock is not None and len(vclock) != 1:
         raise ValueError('vclock must be a one-item list')
+    if timer is not None and len(timer) != 2:
+        raise ValueError('timer must be a two-item list')
     # (no comprehension: Cython's coroutine code trips QEMU's -Wundef)
     checked = []
     for spec in specs:
@@ -3520,6 +3619,7 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding._stamp = stamp
         binding._flushes = flushes
         binding._vclock = vclock
+        binding._timer = timer
         binding._on_release = on_release
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)
@@ -3670,6 +3770,24 @@ def _peripheral_irq_level(ObjectHandle dev not None, unsigned int n):
     _check_bql('_peripheral_irq_level()')
     cdef int level = pyqemu_peripheral_irq_level(_get_device(dev), n)
     return None if level < 0 else bool(level)
+
+
+def _peripheral_timer_info(ObjectHandle dev not None):
+    """
+    U386, for tests: (deadline, fired, dropped) of the timer of the
+    pyqemu-peripheral dev: the armed QEMU_CLOCK_VIRTUAL deadline in ns
+    (None if not armed), the expiries that reached the peripheral and
+    the ones dropped.  Needs the BQL.
+    """
+    _check_bql('_peripheral_timer_info()')
+    cdef int64_t deadline = -1
+    cdef uint64_t fired = 0
+    cdef uint64_t dropped = 0
+    if not pyqemu_peripheral_timer_info(_get_device(dev), &deadline, &fired,
+                                        &dropped):
+        raise TypeError(f'dev must be a pyqemu-peripheral, not '
+                        f'{object_get_typename(dev)}')
+    return (None if deadline < 0 else deadline, fired, dropped)
 
 
 def _peripheral_gpio_in_level(ObjectHandle dev not None, unsigned int n):

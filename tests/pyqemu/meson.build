@@ -754,3 +754,22 @@ foreach target, info : pyqemu_import_tests
     endif
   endif
 endforeach
+
+# The virtual-clock timer of Python peripherals (U386): the handle's
+# timer API in pure Python, and the pyqemu-peripheral's QEMU_CLOCK_VIRTUAL
+# timer in a local machine with an idle guest (expiry callback, IRQ
+# commit, re-arm, raising callback, reset cancel, destroyed and timerless
+# peripherals), once with TCG's clock and once under icount; one child
+# process each.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-peripheral-timer-' + target, python,
+         args: [files('test_peripheral_timer.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach

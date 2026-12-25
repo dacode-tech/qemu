@@ -209,19 +209,43 @@ output 0 ``RTC_WKUP_ALARM`` (alarm/wakeup), 1 ``RTC_TS``, 2
 ``RTC_WKUP_ALARM_S``, 3 ``RTC_TS_S``.
 
 Time (user decision 2026-12-25, D5): the calendar runs on the emulated
-timeline.  Before every callback the extension stores QEMU_CLOCK_VIRTUAL
-in ``handle.vtime_ns`` (U373), and every access first brings
-``TR``/``DR`` up to it, one second at a time, setting the enabled
-alarms' flags on the way; initialization mode stops the calendar and
-leaving it restarts it from the current virtual time.  Virtual time
-advances only while the VM runs (under icount and lockstep it is the
+timeline, one calendar second per second of QEMU_CLOCK_VIRTUAL (the
+1 Hz ``ck_spre`` of the reset ``PRER``; another ``PRER`` does not change
+the rate).  Before every callback the extension stores the virtual
+clock in ``handle.vtime_ns`` (U373), and every access, and every expiry
+of the peripheral's timer, first brings ``TR``/``DR`` up to it: the
+calendar jumps by the elapsed seconds and an enabled alarm whose next
+match (computed from its masks, not by stepping) lies in the gap sets
+its flag.  Initialization mode stops the calendar and leaving it
+restarts it from the current virtual time.  Virtual time advances only
+while the VM runs (under icount and lockstep it is the
 instruction-count time, so it is deterministic) and is not reset by a
-machine reset, so the calendar keeps running over a system reset.  A
-test injects its own ``clock`` (a callable returning ns) instead.
-`Rtc.advance` steps the calendar by
-hand (tests).  The RTC is in the backup domain: a reset keeps its
-registers (and re-locks the write protection); `Rtc.backup_reset`
-restores the SVD reset values, as a backup-domain reset does.
+machine reset, so the calendar keeps running over a system reset.
+
+Alarm and wakeup events without an access (U386): after every callback
+the model arms the peripheral's timer (``handle.timer_mod_ns``) at the
+earliest instant one of them sets a flag that is clear: the next match
+of an enabled alarm (``ALRAF``/``ALRBF``; not in initialization mode)
+and the next period end of the enabled wakeup timer (``WUTF``), and
+cancels it when there is none.  The expiry syncs the calendar and the
+wakeup counter, which set the flags, and drives the outputs, so
+``RTC_WKUP_ALARM`` (or ``RTC_WKUP_ALARM_S``, SPIs 198/199 per
+``RTC_SMCR``) rises when the instant passes, while the guest is idle.
+The wakeup timer (``WUTE``) counts from its enable: a period is
+``WUT + 1`` cycles of ``RTCCLK``/16, /8, /4 or /2 (``WUCKSEL`` 0xx,
+``RTCCLK`` 32768 Hz) or ``ck_spre`` (10x; 11x adds 2^16 to ``WUT``),
+and each period end sets ``WUTF`` (cleared by ``RTC_SCR.CWUTF``);
+periods are counted from the enable without drift.  A ``ck_spre``
+wakeup does not count in initialization mode and restarts at its exit;
+an ``RTCCLK`` one keeps counting.  A test injects its own ``clock`` (a
+callable returning ns) instead of the virtual clock: the timer is then
+not armed, `Rtc.next_event_ns` gives the instant it would be armed at,
+and `Rtc.timer_expired` runs the expiry by hand.  `Rtc.advance` steps
+the calendar by hand (tests).  The RTC is in the backup domain: a reset
+keeps its registers, re-locks the write protection and re-arms the
+timer (the extension cancels it at every reset); `Rtc.backup_reset`
+restores the SVD reset values and stops the wakeup timer, as a
+backup-domain reset does.
 
 TAMP (`Tamp`, 1 KiB)
 --------------------
@@ -280,8 +304,8 @@ __all__ = ('BSEC_OTP_WORDS', 'BSEC_OPEN', 'BSEC_CLOSED', 'BSEC_INVALID',
            'DK2_OTP', 'HSEM_COREID_MPU',
            'HSEM_COREID_MCU', 'HSEM_MCU_REQUESTER', 'IPCC_CHANNELS',
            'PERIPHERALS', 'Bsec', 'Hsem', 'HsemProxy', 'Ipcc', 'Rng',
-           'Rtc', 'Tamp', 'regs_init', 'otp_mode', 'otp_text',
-           'python_node')
+           'Rtc', 'Tamp', 'alarm_next', 'regs_init', 'otp_mode',
+           'otp_text', 'python_node')
 
 _U32 = 0xffff_ffff
 _PEEK = Attrs(secure=True)
@@ -938,7 +962,7 @@ _T_ALRMAR, _T_ALRMASSR, _T_ALRMBR, _T_ALRMBSSR = 0x40, 0x44, 0x48, 0x4C
 _T_SR, _T_MISR, _T_SMISR, _T_SCR = 0x50, 0x54, 0x58, 0x5C
 _T_INIT, _T_INITF, _T_RSF, _T_INITS = 1 << 7, 1 << 6, 1 << 5, 1 << 4
 _T_ALRAE, _T_ALRBE, _T_WUTE = 1 << 8, 1 << 9, 1 << 10
-_T_ALRAF, _T_ALRBF = 1 << 0, 1 << 1
+_T_ALRAF, _T_ALRBF, _T_WUTF = 1 << 0, 1 << 1, 1 << 2
 # RTC_SMCR protection groups (their SMCR bits) and DECPROT; _T_G_DEC
 # stands for what only DECPROT protects
 _T_G_ALRA, _T_G_ALRB, _T_G_WUT, _T_G_TS = 1 << 0, 1 << 1, 1 << 2, 1 << 3
@@ -967,10 +991,12 @@ _T_IE = ((0, 12, _T_G_ALRA), (1, 13, _T_G_ALRB), (2, 14, _T_G_WUT),
          (3, 15, _T_G_TS), (4, 15, _T_G_TS), (5, 15, _T_G_TS))
 _T_PROTECTED = (_T_TR, _T_DR, _T_PRER, _T_WUTR, _T_CR, _T_CALR, _T_SHIFTR,
                 _T_ALRMAR, _T_ALRMASSR, _T_ALRMBR, _T_ALRMBSSR)
-#: the longest gap `Rtc.advance` steps second by second (two days);
-#: past it the calendar jumps and only the last second is matched
-_T_STEP_MAX = 2 * 86400
 _NS = 1_000_000_000
+#: RTCCLK (the LSE) in Hz, the wakeup timer's clock for WUCKSEL 0xx
+_T_RTCCLK = 32768
+#: the days `Rtc` searches for an alarm's next match: a date alarm on
+#: day 31 matches within two months; past a year an alarm never matches
+_T_ALARM_DAYS = 366
 
 
 def _bcd(value: int) -> int:
@@ -979,6 +1005,72 @@ def _bcd(value: int) -> int:
 
 def _unbcd(value: int) -> int:
     return (value >> 4) * 10 + (value & 0xF)
+
+
+def _alarm_values(field: int, masked: bool, limit: int, low: int = 0) -> range:
+    """The values an alarm field matches: all of low..limit-1 when
+    masked, else the BCD field's value if it is one in that range (an
+    invalid field never matches, as the raw comparison on the part)."""
+    if masked:
+        return range(low, limit)
+    v = _unbcd(field)
+    if _bcd(v) != field or not low <= v < limit:
+        return range(0)
+    return range(v, v + 1)
+
+
+def _next_tod(hours: range, minutes: range, seconds: range,
+              lb: tuple) -> Optional[tuple]:
+    """The first (h, m, s) from the ranges at or after lb, or None."""
+    for h in hours:
+        if h < lb[0]:
+            continue
+        for m in minutes:
+            if h == lb[0] and m < lb[1]:
+                continue
+            for sec in seconds:
+                if (h, m) == lb[:2] and sec < lb[2]:
+                    continue
+                return h, m, sec
+    return None
+
+
+def alarm_next(alrm: int, after: datetime.datetime
+               ) -> Optional[datetime.datetime]:
+    """
+    The first calendar second strictly after ``after`` that the
+    ``RTC_ALRMxR`` value ``alrm`` matches (MSK1-4 masks; ``WDSEL``
+    weekday or date; 24-hour), or None within `_T_ALARM_DAYS`: computed
+    from the fields, O(days searched), not by stepping seconds (U386).
+    """
+    secs = _alarm_values(alrm & 0x7F, bool(alrm >> 7 & 1), 60)
+    mins = _alarm_values(alrm >> 8 & 0x7F, bool(alrm >> 15 & 1), 60)
+    hours = _alarm_values(alrm >> 16 & 0x3F, bool(alrm >> 23 & 1), 24)
+    any_day = bool(alrm >> 31 & 1)
+    wdsel = bool(alrm >> 30 & 1)
+    du = alrm >> 24 & (0xF if wdsel else 0x3F)
+    days = None if any_day or wdsel else _alarm_values(du, False, 32, 1)
+    if not secs or not mins or not hours or (days is not None and
+                                             not days):
+        return None
+    try:
+        start = after + datetime.timedelta(seconds=1)
+    except OverflowError:
+        return None
+    day = start.date()
+    for _ in range(_T_ALARM_DAYS):
+        if any_day or (du == day.isoweekday() if wdsel else
+                       day.day in days):
+            lb = (start.hour, start.minute, start.second) \
+                if day == start.date() else (0, 0, 0)
+            tod = _next_tod(hours, mins, secs, lb)
+            if tod is not None:
+                return datetime.datetime(day.year, day.month, day.day, *tod)
+        try:
+            day += datetime.timedelta(days=1)
+        except OverflowError:
+            return None
+    return None
 
 
 class Rtc(_RegFile):
@@ -1019,6 +1111,10 @@ class Rtc(_RegFile):
         self._init = False
         self._sr = 0
         self._wpr = 0
+        # the wakeup timer: the clock ns it counts from (None: not
+        # counting), and the periods counted since
+        self._wut_anchor: Optional[int] = None
+        self._wut_done = 0
         # running from now: the injected clock's time, or virtual time 0
         # (the machine's start) when the virtual clock drives it
         now = self._clock_s()
@@ -1029,38 +1125,135 @@ class Rtc(_RegFile):
     def reset(self, kind) -> None:
         # backup domain: the registers survive; the protection re-locks;
         # the outputs drop and the next access raises them again (module
-        # doc)
+        # doc); the extension cancelled the timer: arm it again
         self._wpr = 0
+        self._sync()
         if self.handle is not None:
             for n in range(self.IRQ_OUTPUTS):
                 self.handle.set_irq(n, False)
+        self._rearm()
+
+    def timer_expired(self) -> None:
+        """
+        The alarm/wakeup instant the timer was armed for passed (U386):
+        bring the calendar and the wakeup counter up to the clock (which
+        sets the flags), drive the outputs, re-arm.
+        """
+        self._sync()
+        self._drive()
 
     # time
 
-    def _clock_s(self) -> Optional[int]:
-        """The time in whole seconds: the injected clock's, else the
-        virtual clock the extension handed to this callback, else None
-        (unbound, no clock)."""
+    def _clock_ns(self) -> Optional[int]:
+        """The time in ns: the injected clock's, else the virtual clock
+        the extension handed to this callback, else None (unbound, no
+        clock)."""
         try:
             if self._clock is not None:
-                return int(self._clock()) // _NS
+                return int(self._clock())
             if self.handle is not None:
-                return int(self.handle.vtime_ns) // _NS
+                return int(self.handle.vtime_ns)
         except Exception:  # pylint: disable=broad-except
             pass
         return None
 
-    def _sync(self) -> None:
+    def _clock_s(self) -> Optional[int]:
+        """The time in whole seconds (see `_clock_ns`)."""
+        now = self._clock_ns()
+        return None if now is None else now // _NS
+
+    def _wut_clock(self) -> Optional[tuple]:
+        """The wakeup timer's (frequency in Hz, period in its cycles) per
+        WUCKSEL and WUTR, or None when it does not count now (disabled,
+        or ck_spre in initialization mode)."""
+        cr = self._get(_T_CR)
+        if not cr & _T_WUTE:
+            return None
+        sel, wut = cr & 7, self._get(_T_WUTR) & 0xFFFF
+        if sel < 4:
+            return _T_RTCCLK, (wut + 1) * (16 >> sel)
         if self._init:
+            return None
+        return 1, wut + 1 + (0x10000 if sel >= 6 else 0)
+
+    def _wut_restart(self) -> None:
+        self._wut_anchor = self._clock_ns()
+        self._wut_done = 0
+
+    def _sync_wakeup(self, now: int) -> None:
+        clk = self._wut_clock()
+        if clk is None:
             return
-        now = self._clock_s()
+        if self._wut_anchor is None:
+            self._wut_restart()
+            return
+        freq, period = clk
+        done = max(0, now - self._wut_anchor) * freq // _NS // period
+        if done > self._wut_done:
+            self._wut_done = done
+            self._sr |= _T_WUTF
+
+    def _sync(self) -> None:
+        now = self._clock_ns()
         if now is None:
             return
+        self._sync_wakeup(now)
+        if self._init:
+            return
+        now //= _NS
         if self._run_s is None:
             self._run_s = now
         elif now > self._run_s:
             steps, self._run_s = now - self._run_s, now
             self.advance(steps)
+
+    def next_event_ns(self) -> Optional[int]:
+        """
+        The clock time in ns (the virtual clock, or the injected clock)
+        of the next alarm match or wakeup period end that sets a flag
+        that is clear now, or None: where the timer is armed (U386).
+        Assumes the calendar is synced (every callback syncs first).
+        """
+        best = None
+        cr = self._get(_T_CR)
+        if not self._init and self._run_s is not None:
+            try:
+                now = self._now()
+            except ValueError:
+                now = None
+            for en, flag, reg in ((_T_ALRAE, _T_ALRAF, _T_ALRMAR),
+                                  (_T_ALRBE, _T_ALRBF, _T_ALRMBR)):
+                if now is None or not cr & en or self._sr & flag:
+                    continue
+                nxt = alarm_next(self._get(reg), now)
+                if nxt is not None:
+                    at = (self._run_s +
+                          int((nxt - now).total_seconds())) * _NS
+                    best = at if best is None else min(best, at)
+        clk = self._wut_clock()
+        if clk is not None and self._wut_anchor is not None and \
+                not self._sr & _T_WUTF:
+            freq, period = clk
+            ticks = (self._wut_done + 1) * period
+            at = self._wut_anchor + (ticks * _NS + freq - 1) // freq
+            best = at if best is None else min(best, at)
+        return best
+
+    def _rearm(self) -> None:
+        """Arm the timer at `next_event_ns`, or cancel it (U386); only
+        on the virtual clock (an injected clock is not QEMU's)."""
+        handle = self.handle
+        if handle is None or self._clock is not None:
+            return
+        at = self.next_event_ns()
+        if at is None:
+            handle.timer_cancel()
+        else:
+            handle.timer_mod_ns(at)
+
+    def _drive(self) -> None:
+        super()._drive()
+        self._rearm()
 
     # security
 
@@ -1133,6 +1326,9 @@ class Rtc(_RegFile):
                 self._init = bool(value & _T_INIT)
                 if was and not self._init:
                     self._run_s = self._clock_s()
+                    # a ck_spre wakeup restarts with the prescalers
+                    if cr & _T_WUTE and cr & 4:
+                        self._wut_restart()
         elif off == _T_SCR:
             for flag, _ie, group in _T_IE:
                 if value >> flag & 1 and not prot & group:
@@ -1153,6 +1349,11 @@ class Rtc(_RegFile):
                     if prot & group:
                         lane &= ~bits
             self._store(off, value, lane)
+            if off == _T_CR and (cr ^ self._get(_T_CR)) & _T_WUTE:
+                # the wakeup counter starts at its enable (U386)
+                self._wut_anchor, self._wut_done = None, 0
+                if self._get(_T_CR) & _T_WUTE:
+                    self._wut_restart()
         elif off not in (_T_SSR, _T_SR, _T_MISR, _T_SMISR):
             self._store(off, value, lane)
 
@@ -1169,45 +1370,28 @@ class Rtc(_RegFile):
         self._v[_T_DR] = _bcd(t.year % 100) << 16 | t.isoweekday() << 13 | \
             _bcd(t.month) << 8 | _bcd(t.day)
 
-    def _alarm(self, alrm: int) -> bool:
-        tr, dr = self._get(_T_TR), self._get(_T_DR)
-        if not alrm >> 7 & 1 and (alrm & 0x7F) != (tr & 0x7F):
-            return False
-        if not alrm >> 15 & 1 and (alrm >> 8 & 0x7F) != (tr >> 8 & 0x7F):
-            return False
-        if not alrm >> 23 & 1 and (alrm >> 16 & 0x3F) != (tr >> 16 & 0x3F):
-            return False
-        if not alrm >> 31 & 1:
-            if alrm >> 30 & 1:
-                return (alrm >> 24 & 0xF) == (dr >> 13 & 0x7)
-            return (alrm >> 24 & 0x3F) == (dr & 0x3F)
-        return True
-
-    def _match(self) -> None:
-        cr = self._get(_T_CR)
-        if cr & _T_ALRAE and self._alarm(self._get(_T_ALRMAR)):
-            self._sr |= _T_ALRAF
-        if cr & _T_ALRBE and self._alarm(self._get(_T_ALRMBR)):
-            self._sr |= _T_ALRBF
-
     def advance(self, seconds: int) -> None:
         """
-        Step the calendar by ``seconds`` (one at a time, matching the
-        enabled alarms after each; past `_T_STEP_MAX` one jump, matched
-        once) unless in initialization mode or holding an invalid date.
-        Every access calls it to catch up with the clock (module doc);
-        a test calls it directly, outside a running machine.
+        Move the calendar ``seconds`` ahead, unless in initialization
+        mode or holding an invalid date, setting the flag of each
+        enabled alarm whose next match (`alarm_next`) lies in
+        ``(now, now + seconds]``: one jump, whatever the gap (U386).
+        Every access calls it to catch up with the clock (module doc); a
+        test calls it directly, outside a running machine.
         """
         if self._init or seconds <= 0:
             return
         try:
-            if seconds > _T_STEP_MAX:
-                self._set(self._now() + datetime.timedelta(seconds=seconds))
-                self._match()
-            else:
-                for _ in range(seconds):
-                    self._set(self._now() + datetime.timedelta(seconds=1))
-                    self._match()
+            old = self._now()
+            new = old + datetime.timedelta(seconds=seconds)
+            cr = self._get(_T_CR)
+            for en, flag, reg in ((_T_ALRAE, _T_ALRAF, _T_ALRMAR),
+                                  (_T_ALRBE, _T_ALRBF, _T_ALRMBR)):
+                if cr & en and not self._sr & flag:
+                    nxt = alarm_next(self._get(reg), old)
+                    if nxt is not None and nxt <= new:
+                        self._sr |= flag
+            self._set(new)
         except (ValueError, OverflowError):
             pass
         self._drive()

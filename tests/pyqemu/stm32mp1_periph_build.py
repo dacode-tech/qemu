@@ -16,6 +16,8 @@
 # - "clock" (U373, no link): a spinning guest, an Rtc at RTC_BASE driven
 #   by the virtual clock the extension hands to its callbacks, and a
 #   VtimeProbe at VPROBE that answers handle.vtime_ns.
+# - "rtc_events" (U386, no link): an idle guest and an Rtc whose alarm
+#   and wakeup flags raise its outputs on virtual time alone (below).
 #
 # MCU_PROG (llvm-mc -triple=armv7a -mcpu=cortex-a15, at 0): r0 = BASE,
 # r2 = RESULT; RLR3 (one-step lock, LOCK | core 2 expected) at RESULT +
@@ -35,7 +37,7 @@
 
 import struct
 
-from pyqemu.board import AccessSize, MMIORegion, Peripheral
+from pyqemu.board import AccessSize, Attrs, MMIORegion, Peripheral
 from pyqemu.machines.stm32mp1_peripherals import Hsem, HsemProxy, Rtc
 
 CPU_TYPE = 'cortex-a15-arm-cpu'
@@ -117,3 +119,85 @@ def clock(m):
     _machine(m, SPIN)
     m.add_peripheral(Rtc(''), base=RTC_BASE)
     m.add_peripheral(VtimeProbe(), base=VPROBE)
+
+
+# U386: the RTC's alarm and wakeup events without a guest access.  The
+# guest idles in WFI and never touches the RTC (CountingRtc counts the
+# accesses after the build); alarm A matches at calendar 00:00:03 of the
+# reset date (virtual time 3 s; RTC_WKUP_ALARM, output 0), the wakeup
+# timer (ck_spre, WUT 0: a 1 s period) is secure per RTC_SMCR
+# (WUTDPROT=0), so WUTF reaches RTC_WKUP_ALARM_S (output 2).  Each
+# output drives an EdgeProbe.
+PROBE_A = 0x4004_0000
+PROBE_W = 0x4005_0000
+WFI = struct.pack('<2I', 0xe320f003, 0xeafffffd)
+
+
+class CountingRtc(Rtc):
+    """An Rtc that counts read/write callbacks once counting is set."""
+
+    def __init__(self, regs):
+        super().__init__(regs)
+        self.counting = False
+        self.accesses = 0
+
+    def read(self, region, offset, size, attrs):
+        self.accesses += self.counting
+        return super().read(region, offset, size, attrs)
+
+    def write(self, region, offset, value, size, attrs):
+        self.accesses += self.counting
+        super().write(region, offset, value, size, attrs)
+
+
+class EdgeProbe(Peripheral):
+    """GPIO input 0: 0x0 level, 0x4 rising edges, 0x8/0xc the virtual
+    time of the first rise (low/high), 0x10 the RTC's accesses."""
+
+    REGIONS = (MMIORegion('edge', 0x20, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    GPIO_INPUTS = 1
+
+    def __init__(self, rtc):
+        self.rtc = rtc
+        self.level = self.rises = self.first = 0
+
+    def reset(self, kind):
+        pass
+
+    def gpio_input(self, line, level):
+        if level and not self.level:
+            self.rises += 1
+            if self.rises == 1:
+                self.first = self.handle.vtime_ns
+        self.level = int(bool(level))
+
+    def read(self, region, offset, size, attrs):
+        if offset == 0:
+            return self.level
+        if offset == 4:
+            return self.rises
+        if offset in (8, 12):
+            return (self.first >> (8 * (offset - 8))) & 0xffff_ffff
+        return self.rtc.accesses
+
+
+def rtc_events(m):
+    """An idle guest; a CountingRtc whose alarm A and secure wakeup
+    timer drive two EdgeProbes (above)."""
+    _machine(m, WFI)
+    rtc = CountingRtc('')
+    dev = m.add_peripheral(rtc, base=RTC_BASE)
+    a = m.add_peripheral(EdgeProbe(rtc), base=PROBE_A)
+    w = m.add_peripheral(EdgeProbe(rtc), base=PROBE_W)
+    dev.irq_out[0].connect(a.gpio_in(0))
+    dev.irq_out[2].connect(w.gpio_in(0))
+    sec = Attrs(secure=True)
+    for off, value in ((0x20, 0xE00B),             # SMCR: WUTDPROT=0
+                       (0x24, 0xCA), (0x24, 0x53),  # WPR
+                       (0x40, 0x80_80_80_03),       # ALRMAR: ss = 03
+                       (0x14, 0),                   # WUTR: WUT = 0
+                       # CR: WUCKSEL ck_spre, ALRAE, WUTE, ALRAIE, WUTIE
+                       (0x18, 4 | 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14)):
+        rtc.write(0, off, value, 4, sec)
+    rtc.counting = True

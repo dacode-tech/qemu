@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 pyqemu.peripheral: the Python side of a Python peripheral (U27, U28,
-U217, U300).
+U217, U300, U386).
 
 The descriptors and error classes of a peripheral implemented in Python
 and hosted by the fork's generic ``pyqemu-peripheral`` sysbus device
@@ -150,6 +150,27 @@ The value is the one read for the current callback; outside a callback
 it is the last callback's (0 before the first).  It does not advance
 while the VM is stopped and is not reset by a machine reset.
 
+Timer (U386): each peripheral has one one-shot timer on
+QEMU_CLOCK_VIRTUAL, so a model can raise a flag or an IRQ when an
+instant of the emulated timeline passes without waiting for a guest
+access.  ``self.handle.timer_mod_ns(deadline_ns)`` arms (or moves) it
+to an absolute virtual time in ns (``handle.vtime_ns`` plus a delay;
+a time already past expires at once), ``self.handle.timer_cancel()``
+cancels it, ``self.handle.timer_deadline_ns`` is the deadline last
+requested (None: not armed).  As IRQ levels, the request only changes
+pure-Python state: the extension commits it, under the BQL, when the
+current callback returns (one made outside a callback, after the next
+callback of the device), so Python never calls QEMU (D44).  When the
+deadline passes, the extension calls ``timer_expired()`` as a callback
+(BQL and GIL held, ``vtime_ns`` set, the IRQ levels it sets and a timer
+it re-arms committed when it returns); it never runs nested, nor while
+the VM is stopped (virtual time stands still), nor before the realize
+or after the retirement.  Every reset of the device cancels the timer
+before ``reset()`` runs: a model that keeps running over a reset (a
+backup-domain RTC) arms it again there.  A peripheral that never arms
+it is unchanged.  The timer is in the extension's device and goes with
+it: nothing to release.
+
 The handle (``self.handle``, a `PeripheralHandle`) is bound by
 ``Machine.add_peripheral`` and cleared when the device releases its
 binding; it is None before and after.  One instance has at most one
@@ -202,6 +223,7 @@ _LINK_DIRS = ('in', 'out', 'inout')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
 _ACCESS_SIZES = (1, 2, 4, 8)
 _UINT64 = (1 << 64) - 1
+_INT64_MAX = (1 << 63) - 1
 
 
 class PeripheralAccessError(Exception):
@@ -571,6 +593,10 @@ class PeripheralHandle:
       exception (a ``pyqemu.link`` error, e.g. ``BusError``, or
       ``LinkDown``).  Once the device was retired (unrealized, or the
       machine closing), ``done`` is not called.
+    - `timer_mod_ns`/`timer_cancel`/`timer_deadline_ns` (U386): arm,
+      cancel and read the peripheral's one-shot QEMU_CLOCK_VIRTUAL timer
+      (module doc); committed after the current (or next) callback, like
+      the IRQ levels.
     - `flush_code` (D70): request the explicit code flush of shared RAM
       at a release point (a link event, a release-from-hold GPIO edge,
       a guest's doorbell write): committed by the extension, under the
@@ -602,6 +628,9 @@ class PeripheralHandle:
         # U373: item 0 set by the extension to QEMU_CLOCK_VIRTUAL (ns)
         # before each callback; never replaced
         self._vclock: List[int] = [0]
+        # U386: [pending, deadline]: the extension arms or cancels the
+        # timer when pending after a callback; never replaced
+        self._timer: List[Any] = [False, None]
         self._ports: Dict[str, LinkPort] = {p.name: p for p in ports}
         self._service: Any = None
         self._lock = threading.Lock()
@@ -620,6 +649,36 @@ class PeripheralHandle:
         0 before the first).  Pure Python: no QEMU call (D44, U373).
         """
         return self._vclock[0]
+
+    @property
+    def timer_deadline_ns(self) -> Optional[int]:
+        """
+        U386: the absolute QEMU_CLOCK_VIRTUAL deadline of the timer, in
+        ns, as last requested (committed or not); None when it is not
+        armed (cancelled, expired, or a reset cancelled it).
+        """
+        return self._timer[1]
+
+    def timer_mod_ns(self, deadline_ns: int) -> None:
+        """
+        U386: arm (or move) the timer to the absolute virtual time
+        deadline_ns (an int, 0 <= deadline_ns < 2**63); committed when
+        the current (or next) callback of the device returns, then
+        ``timer_expired()`` is called once the virtual clock reaches it.
+        """
+        _check_int('deadline_ns', deadline_ns)
+        if not 0 <= deadline_ns <= _INT64_MAX:
+            raise ValueError(f'deadline {deadline_ns} is out of range')
+        # an unchanged deadline is pending or committed already
+        if self._timer[1] != deadline_ns:
+            self._timer[1] = deadline_ns
+            self._timer[0] = True
+
+    def timer_cancel(self) -> None:
+        """U386: cancel the timer (committed like `timer_mod_ns`)."""
+        if self._timer[1] is not None:
+            self._timer[1] = None
+            self._timer[0] = True
 
     @property
     def irq_outputs(self) -> int:
@@ -829,6 +888,16 @@ class Peripheral:
         QEMU call); the link events it queues are stamped with the
         virtual time of the edge, the IRQ levels it sets are committed
         when it returns.  An exception is written to stderr and dropped.
+        """
+
+    def timer_expired(self) -> None:
+        """
+        The timer armed with ``self.handle.timer_mod_ns`` expired (U386):
+        a callback (BQL and GIL held, no QEMU call), ``handle.vtime_ns``
+        is the virtual time of the expiry (at or a little after the
+        deadline); ``handle.timer_deadline_ns`` is None again unless it
+        re-arms.  The IRQ levels it sets and a re-arm are committed when
+        it returns.  An exception is written to stderr and dropped.
         """
 
 

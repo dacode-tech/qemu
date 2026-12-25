@@ -1,7 +1,7 @@
 /*
  * The pyqemu-peripheral device type: the MemoryRegion bridge (U27), the
- * qdev lifecycle (U28), the IRQ outputs (U217, D44) and the GPIO inputs
- * (U300) of a Python peripheral
+ * qdev lifecycle (U28), the IRQ outputs (U217, D44), the GPIO inputs
+ * (U300) and the virtual-clock timer (U386) of a Python peripheral
  *
  * Fork-only, private to the Python extensions: the type lives in the
  * shared core libpyqemu-core.so next to pyqemu-board.c.  This file has
@@ -107,9 +107,18 @@ static inline MemTxAttrs pyqemu_mem_attrs(const PyqemuMemAttrs *a)
  *   holds a lock the link thread needs (the GIL).  It must not take any
  *   lock itself.  NULL means it may.
  *
+ * - timer (U386, optional) is called when the peripheral's one-shot
+ *   timer on QEMU_CLOCK_VIRTUAL expires (see pyqemu_peripheral_timer_mod),
+ *   from the timer list that runs it (the main loop, or a vCPU thread
+ *   under icount), with the BQL held, only between a successful realize
+ *   and the retirement, and never nested: a fire while it runs is
+ *   dropped and counted.  It may re-arm the timer through the wrapper's
+ *   commit after it.  NULL: the timer cannot be armed.
+ *
  * Lock order: the BQL, then the GIL.  read/write/realize/reset/
- * unrealize/gpio_in take the GIL under the BQL; a thread that holds the
- * GIL never waits for the BQL while a peripheral callback can run.
+ * unrealize/gpio_in/timer take the GIL under the BQL; a thread that
+ * holds the GIL never waits for the BQL while a peripheral callback can
+ * run.
  */
 typedef struct PyqemuPeripheralOps {
     MemTxResult (*read)(void *opaque, unsigned region, hwaddr addr,
@@ -124,6 +133,7 @@ typedef struct PyqemuPeripheralOps {
     void (*release)(void *opaque);
     void (*gpio_in)(void *opaque, unsigned n, bool level);
     bool (*may_block)(void *opaque);
+    void (*timer)(void *opaque);
 } PyqemuPeripheralOps;
 
 /*
@@ -381,6 +391,35 @@ bool pyqemu_peripheral_sync_complete(DeviceState *dev, uint64_t seq,
 
 /* D71: the counters of @dev's slot; false for another device. */
 bool pyqemu_peripheral_sync_stats(DeviceState *dev, PyqemuSyncStats *out);
+
+/*
+ * The timer of a pyqemu-peripheral (U386): one one-shot QEMUTimer per
+ * device on QEMU_CLOCK_VIRTUAL, embedded in the device (no allocation),
+ * initialized by realize and armed only through these calls, so a
+ * peripheral that never arms it behaves as before.  When it expires,
+ * ops->timer runs (see PyqemuPeripheralOps).  It is cancelled before
+ * ops->reset at every reset of the device (the reset callback re-arms
+ * it if the model needs to), and at the retirement (unrealize, unbind,
+ * close_all) and finalize; virtual time does not advance while the VM
+ * is stopped, so it does not expire then either.
+ *
+ * pyqemu_peripheral_timer_mod: arm (or move) the timer of @dev to the
+ * absolute QEMU_CLOCK_VIRTUAL time @expire_ns (>= 0; a time already
+ * past expires at the next timer run), with the BQL held.  False, with
+ * nothing done, for another device, a negative time, a device without
+ * ops->timer, or one that is not ready (not realized, retired).
+ *
+ * pyqemu_peripheral_timer_del: cancel it (idempotent), BQL held; false
+ * only for another device.
+ *
+ * pyqemu_peripheral_timer_info: the armed deadline (-1 if none), the
+ * expiries that reached ops->timer and the ones dropped (a nested
+ * fire, or no BQL); false for another device.  BQL held.  For tests.
+ */
+bool pyqemu_peripheral_timer_mod(DeviceState *dev, int64_t expire_ns);
+bool pyqemu_peripheral_timer_del(DeviceState *dev);
+bool pyqemu_peripheral_timer_info(DeviceState *dev, int64_t *deadline_ns,
+                                  uint64_t *fired, uint64_t *dropped);
 
 /*
  * For tests: resettable_reset() of the realized pyqemu-peripheral @dev

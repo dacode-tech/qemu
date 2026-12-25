@@ -1,7 +1,7 @@
 /*
  * The pyqemu-peripheral device type: the MemoryRegion bridge (U27), the
- * qdev lifecycle (U28), the IRQ outputs (U217, D44) and the GPIO inputs
- * (U300) of a Python peripheral
+ * qdev lifecycle (U28), the IRQ outputs (U217, D44), the GPIO inputs
+ * (U300) and the virtual-clock timer (U386) of a Python peripheral
  *
  * One generic sysbus device type, registered once with the shared core;
  * the Python class identity lives in the binding of each instance, not
@@ -65,6 +65,13 @@
  * on its condition until a server thread completes it (mpqemu-style:
  * hw/remote/mpqemu-link.c).  The slot's mutex and condition live from
  * instance_init to finalize; the retirement closes the slot first.
+ * The timer (U386, pyqemu-peripheral.h): one QEMUTimer on
+ * QEMU_CLOCK_VIRTUAL embedded in the device, initialized by realize and
+ * armed only by the wrapper's commit (pyqemu_peripheral_timer_mod()),
+ * never by Python itself; pp_timer_cb() calls ops->timer with the BQL
+ * held, only while realize_ok, never nested.  Every reset cancels it
+ * before ops->reset, and the retirement and finalize cancel it, so no
+ * expiry reaches a retired or finalized device.
  * The vmsd is unmigratable, so savevm and migration fail instead of
  * silently skipping the Python state (U227); the type is not
  * hotpluggable (U232b).
@@ -77,6 +84,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/coroutine.h"
 #include "qemu/thread.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev.h"
@@ -165,6 +173,16 @@ struct PyqemuPeripheral {
     MemTxResult sync_result;
     uint64_t sync_value;
     PyqemuSyncStats sync_stats;
+    /*
+     * U386: the timer, initialized by realize (timer_init); timer_busy
+     * while ops->timer runs; the expiries that reached it and the ones
+     * dropped.  BQL.
+     */
+    QEMUTimer timer;
+    bool timer_init;
+    bool timer_busy;
+    uint64_t timer_fired;
+    uint64_t timer_dropped;
 };
 
 static bool pp_size_ok(unsigned min, unsigned max)
@@ -487,6 +505,80 @@ bool pyqemu_peripheral_sync_stats(DeviceState *dev, PyqemuSyncStats *out)
     return true;
 }
 
+/* U386: cancel the timer of @p, if realize initialized it */
+static void pp_timer_stop(PyqemuPeripheral *p)
+{
+    if (p->timer_init) {
+        timer_del(&p->timer);
+    }
+}
+
+/*
+ * U386: the expiry of the timer.  Timer lists run their callbacks with
+ * the BQL held (the main loop; a vCPU thread under icount); without it,
+ * or nested inside a running ops->timer, the expiry is dropped and
+ * counted rather than run.  ops->timer may re-arm the timer (the
+ * wrapper's commit calls pyqemu_peripheral_timer_mod()), which is
+ * allowed from inside its own callback.
+ */
+static void pp_timer_cb(void *opaque)
+{
+    PyqemuPeripheral *p = opaque;
+
+    if (!p->bound || !p->realize_ok || p->released || !p->ops->timer) {
+        return;
+    }
+    if (!bql_locked() || p->timer_busy) {
+        p->timer_dropped++;
+        return;
+    }
+    p->timer_busy = true;
+    p->timer_fired++;
+    p->ops->timer(p->cb_opaque);
+    p->timer_busy = false;
+}
+
+bool pyqemu_peripheral_timer_mod(DeviceState *dev, int64_t expire_ns)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+
+    assert(bql_locked());
+    if (!p || expire_ns < 0 || !p->timer_init || !p->bound ||
+        !p->realize_ok || p->released || !p->ops->timer) {
+        return false;
+    }
+    timer_mod_ns(&p->timer, expire_ns);
+    return true;
+}
+
+bool pyqemu_peripheral_timer_del(DeviceState *dev)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+
+    assert(bql_locked());
+    if (!p) {
+        return false;
+    }
+    pp_timer_stop(p);
+    return true;
+}
+
+bool pyqemu_peripheral_timer_info(DeviceState *dev, int64_t *deadline_ns,
+                                  uint64_t *fired, uint64_t *dropped)
+{
+    PyqemuPeripheral *p = pp_cast(dev);
+
+    assert(bql_locked());
+    if (!p) {
+        return false;
+    }
+    *deadline_ns = p->timer_init && timer_pending(&p->timer) ?
+                   (int64_t)timer_expire_time_ns(&p->timer) : -1;
+    *fired = p->timer_fired;
+    *dropped = p->timer_dropped;
+    return true;
+}
+
 static bool pp_spec_ok(const PyqemuRegionSpec *s, unsigned i, Error **errp)
 {
     if (!s->name || !*s->name) {
@@ -644,6 +736,7 @@ static void pp_retire(PyqemuPeripheral *p)
 
     p->realize_ok = false;
     pp_sync_shut(p, true);
+    pp_timer_stop(p);
     pp_release(p, was_ready);
 }
 
@@ -850,6 +943,9 @@ static void pp_realize(DeviceState *dev, Error **errp)
         qdev_init_gpio_in(dev, pp_gpio_in, p->ngpio_in);
     }
     p->gpio_init = true;
+    /* U386: initialized only; armed by pyqemu_peripheral_timer_mod() */
+    timer_init_ns(&p->timer, QEMU_CLOCK_VIRTUAL, pp_timer_cb, p);
+    p->timer_init = true;
     /*
      * No unrealize follows a failure here (hw/core/qdev.c): realize_ok
      * stays false, so nothing reaches the peripheral, and the regions
@@ -877,6 +973,8 @@ static void pp_unrealize(DeviceState *dev)
     p->realize_ok = false;
     /* D71: no access waits for a server any more */
     pp_sync_shut(p, true);
+    /* U386: no expiry after this */
+    pp_timer_stop(p);
     if (p->regions_init) {
         /* the wrapper unmaps first; this is the defensive, idempotent net */
         for (i = 0; i < p->nregions; i++) {
@@ -921,6 +1019,8 @@ static void pp_reset_hold(Object *obj, ResetType type)
     if (!bql_locked() || !p->realize_ok || !p->bound || p->released) {
         return;
     }
+    /* U386: a reset cancels the timer; the reset callback may re-arm */
+    pp_timer_stop(p);
     p->ops->reset(p->cb_opaque, pp_reset_kind(type));
 }
 
@@ -1018,6 +1118,7 @@ static void pp_finalize(Object *obj)
      */
     p->realize_ok = false;
     pp_sync_shut(p, true);
+    pp_timer_stop(p);
     pp_release(p, false);
     /*
      * No accessor can be in the slot: it would be inside the dispatch of

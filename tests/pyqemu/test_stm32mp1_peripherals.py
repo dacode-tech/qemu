@@ -14,6 +14,12 @@
 #   TAMP backup registers kept over a machine reset, HSEM core ids and
 #   reset, IPCC RX0 pending at its GIC SPI, RNG, RTC), so an svd_stub
 #   left in their place fails;
+# - U386: the RTC's alarm matching computed from the masks (checked
+#   against stepping), its timer requests (alarm, wakeup/WUTF with each
+#   clock, INIT, reset, backup-domain reset, SMCR routing) through a
+#   bound handle, and, with a build tree, its alarm and secure wakeup
+#   outputs rising in a spawned child whose guest never accesses it
+#   (default clock and icount);
 # - with a build tree and the link runtime (protobuf, the schema): the
 #   HSEM one-owner synchronous path in two spawned children (D71), the
 #   M4 side's HsemProxy accesses executed by the owner's model with core
@@ -26,6 +32,7 @@
 #       [-k NAME] [-x NAME]
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -576,6 +583,185 @@ def test_rtc_trustzone():
     assert rd(t, 0x20) == 0xE00F
 
 
+def _brute_next(alrm, after, limit):
+    """The first second after ``after`` (within ``limit`` s) matching
+    ``alrm``, by stepping and comparing the BCD fields as the part."""
+    t = after
+    for _ in range(limit):
+        t += datetime.timedelta(seconds=1)
+        bcd = mp._bcd                    # pylint: disable=protected-access
+        if not alrm >> 7 & 1 and alrm & 0x7F != bcd(t.second):
+            continue
+        if not alrm >> 15 & 1 and alrm >> 8 & 0x7F != bcd(t.minute):
+            continue
+        if not alrm >> 23 & 1 and alrm >> 16 & 0x3F != bcd(t.hour):
+            continue
+        if not alrm >> 31 & 1:
+            if alrm >> 30 & 1:
+                if alrm >> 24 & 0xF != t.isoweekday():
+                    continue
+            elif alrm >> 24 & 0x3F != bcd(t.day):
+                continue
+        return t
+    return None
+
+
+def test_rtc_alarm_next():
+    """U386: an alarm's next match from its masks, not by stepping."""
+    dt = datetime.datetime
+    start = dt(2026, 12, 31, 23, 58, 30)
+    msk = 1 << 31 | 1 << 23 | 1 << 15 | 1 << 7
+    for alrm in (msk, msk & ~(1 << 7) | 0x30,                 # ss = 30
+                 1 << 31 | 1 << 23 | 0x05_00,                 # mm:ss 05:00
+                 1 << 31 | 0x00_00_00,                        # 00:00:00
+                 1 << 31 | 0x23_59_00,                        # 23:59:00
+                 1 << 31 | 1 << 7 | 0x12_02_00,               # 12:02:xx
+                 0x01_00_00_10):                              # day 1
+        want = _brute_next(alrm, start, 2 * 86400)
+        assert want is not None, hex(alrm)
+        assert mp.alarm_next(alrm, start) == want, (hex(alrm), want)
+    # strictly after: the current second does not match again
+    assert mp.alarm_next(msk, start) == start + datetime.timedelta(seconds=1)
+    # long gaps: day 31 skips the short months, a weekday the week
+    assert mp.alarm_next(0x31_00_00_00, dt(2027, 2, 1)) == \
+        dt(2027, 3, 31)
+    assert mp.alarm_next(0x29_00_00_00, dt(2027, 2, 1)) == \
+        dt(2027, 3, 29)
+    assert mp.alarm_next(1 << 30 | 0x01_08_00_00, dt(2026, 12, 25)) == \
+        dt(2026, 12, 28, 8)                                   # Mon 08:00
+    # invalid BCD fields never match
+    for bad in (msk & ~(1 << 7) | 0x7A, msk & ~(1 << 23) | 0x24 << 16,
+                0x00_00_00_00 | 1 << 23 | 1 << 15 | 1 << 7,
+                1 << 30 | 0x08 << 24 | 1 << 23 | 1 << 15 | 1 << 7):
+        assert mp.alarm_next(bad, start) is None, hex(bad)
+
+
+def unlock(t, attrs=NS):
+    wr(t, 0x24, 0xCA, attrs)
+    wr(t, 0x24, 0x53, attrs)
+
+
+def deadline(t):
+    return t.handle.timer_deadline_ns
+
+
+def test_rtc_timer_requests():
+    """U386: the RTC arms its timer for the next alarm/wakeup event."""
+    S = 10**9
+    t = bind(mp.Rtc(''))
+    vclock = t.handle._vclock          # pylint: disable=protected-access
+    timer = t.handle._timer            # pylint: disable=protected-access
+    assert deadline(t) is None
+    set_calendar(t, 0x23_5958, 0x26_9231)                # 23:59:58
+    # alarm A at 00:00:00, any date: armed 2 s ahead
+    wr(t, 0x40, 1 << 31)
+    wr(t, 0x18, 1 << 8 | 1 << 12)
+    assert deadline(t) == 2 * S and timer[0] is True
+    timer[0] = False                                     # committed
+    # the expiry (the extension sets vtime, clears the deadline)
+    vclock[0], timer[1] = 2 * S, None
+    t.timer_expired()
+    assert t._sr == 1 and irqs(t) == [True, False, False, False]
+    assert deadline(t) is None                           # flag set: idle
+    wr(t, 0x5C, 1)                                       # SCR: next day
+    assert deadline(t) == (2 + 86400) * S
+    # initialization mode stops the calendar and the alarms
+    unlock(t)
+    wr(t, 0xC, 1 << 7)
+    assert deadline(t) is None
+    vclock[0] = 10 * S
+    wr(t, 0xC, 0)                                        # restarts at 10 s
+    assert deadline(t) == (10 + 86400) * S
+    wr(t, 0x18, 0)                                       # disabled
+    assert deadline(t) is None
+    # wakeup on ck_spre, WUT 1: a 2 s period from the enable, no drift
+    v = vclock[0] = 20 * S + 123
+    wr(t, 0x14, 1)
+    wr(t, 0x18, 4 | 1 << 10 | 1 << 14)
+    assert rd(t, 0xC) & 4 == 0                           # WUTWF drops
+    assert deadline(t) == v + 2 * S
+    vclock[0] = v + 2 * S
+    t.timer_expired()
+    assert rd(t, 0x50) == 4 and irqs(t)[0] is True       # WUTF
+    assert deadline(t) is None
+    vclock[0] = v + 3 * S
+    wr(t, 0x5C, 4)                                       # CWUTF
+    assert irqs(t)[0] is False and deadline(t) == v + 4 * S
+    vclock[0] = v + 9 * S + S // 2                       # no callback
+    assert rd(t, 0x50) == 4                              # counted on access
+    wr(t, 0x5C, 4)
+    assert deadline(t) == v + 10 * S
+    # INIT stops a ck_spre wakeup; it restarts when INIT is left
+    wr(t, 0xC, 1 << 7)
+    assert deadline(t) is None
+    vclock[0] = v + 30 * S
+    assert rd(t, 0x50) == 0
+    wr(t, 0xC, 0)
+    assert deadline(t) == v + 32 * S
+    # RTCCLK/2, WUT 0: 2 cycles of 32768 Hz, rounded up to the ns
+    wr(t, 0x18, 0)
+    w = vclock[0] = 40 * S
+    wr(t, 0x14, 0)
+    wr(t, 0x18, 3 | 1 << 10 | 1 << 14)
+    assert deadline(t) == w + 61036                      # 61035.156 ns
+    # ... and it keeps counting in INIT
+    wr(t, 0xC, 1 << 7)
+    assert deadline(t) == w + 61036
+    vclock[0] = w + S
+    assert rd(t, 0x50) == 4
+    wr(t, 0xC, 0)
+    # a system reset: the extension cancelled the timer, reset() re-arms
+    wr(t, 0x5C, 4)
+    armed = deadline(t)
+    assert armed is not None
+    timer[0], timer[1] = False, None
+    t.reset(None)
+    assert deadline(t) == armed and timer[0] is True
+    # a backup-domain reset stops the wakeup timer
+    t.backup_reset()
+    assert deadline(t) is None and rd(t, 0x18) == 0
+
+
+def test_rtc_timer_secure_and_clock():
+    """U386: a secure wakeup's WUTF on the secure output; an injected
+    clock never arms the virtual timer; a long gap flags an alarm."""
+    S = 10**9
+    t = bind(mp.Rtc(''))
+    vclock = t.handle._vclock          # pylint: disable=protected-access
+    wr(t, 0x20, 0xE00B, SEC)                             # WUTDPROT=0
+    unlock(t)
+    wr(t, 0x14, 0)                                       # NS: ignored
+    assert rd(t, 0x14) == 0xFFFF
+    wr(t, 0x14, 0, SEC)
+    wr(t, 0x18, 4 | 1 << 10 | 1 << 14)                   # NS: ignored
+    assert rd(t, 0x18) == 0 and deadline(t) is None
+    wr(t, 0x18, 4 | 1 << 10 | 1 << 14, SEC)
+    assert deadline(t) == S
+    vclock[0] = S
+    t.timer_expired()
+    assert rd(t, 0x58) == 4 and rd(t, 0x54) == 0
+    assert irqs(t) == [False, False, True, False]
+    # an injected clock: next_event_ns in its time, no timer request
+    now = [0]
+    u = bind(mp.Rtc('', clock=lambda: now[0]))
+    set_calendar(u, 0x12_0000, 0x26_B225)                # Fri 12:00:00
+    wr(u, 0x40, 1 << 31 | 0x12_00_30)                    # 12:00:30
+    wr(u, 0x18, 1 << 8 | 1 << 12)
+    assert u.next_event_ns() == 30 * S and deadline(u) is None
+    now[0] = 30 * S
+    u.timer_expired()
+    assert rd(u, 0x50) == 1 and u.next_event_ns() is None
+    # a gap of three days with the alarm in its middle (one jump)
+    wr(u, 0x5C, 1)
+    wr(u, 0x40, 0)
+    wr(u, 0x18, 0)
+    unlock(u)
+    wr(u, 0x40, 0x27_09_00_00)                           # day 27 09:00
+    wr(u, 0x18, 1 << 8)
+    now[0] += 3 * 86400 * S
+    assert rd(u, 0x4) == 0x26_3228 and rd(u, 0x50) == 1
+
+
 def test_tamp():
     """TAMP: backup registers kept over reset, SMCR, zones, tamper pin."""
     p = bind(mp.Tamp(''))
@@ -925,6 +1111,60 @@ def test_vclock_running():
 
 
 test_vclock_running.machine = True
+
+
+# --- U386: RTC alarm and wakeup outputs, an idle guest ----------------------
+
+def _rtc_events(icount):
+    import pyqemu.board  # pylint: disable=C0415
+    opts = {'icount': 'shift=0,sleep=off'} if icount else {}
+    p = pyqemu.board.Machine.spawn(
+        MODULE.split('_qemu_', 1)[-1], 'stm32mp1_periph_build:rtc_events',
+        pythonpath=[PKGDIR, TESTS], launch_timeout=120,
+        shutdown_timeout=120, **opts)
+    S = 10**9
+    try:
+        def first(probe):
+            return xp(p, probe + 8) | xp(p, probe + 12) << 32
+
+        wait_for(lambda: xp(p, pb.PROBE_A + 4) >= 1, 60, 'the alarm')
+        wait_for(lambda: xp(p, pb.PROBE_W + 4) >= 1, 60, 'the wakeup')
+        # no RTC access since the build: the timer raised both lines
+        assert xp(p, pb.PROBE_A + 0x10) == 0
+        a, w = first(pb.PROBE_A), first(pb.PROBE_W)
+        assert xp(p, pb.PROBE_A) == 1 and xp(p, pb.PROBE_W) == 1
+        assert xp(p, pb.PROBE_A + 4) == 1 and xp(p, pb.PROBE_W + 4) == 1
+        if icount:
+            assert (w, a) == (S, 3 * S), (w, a)
+        else:
+            assert S <= w < 3 * S <= a, (w, a)
+        # an access now: SR has WUTF and ALRAF, routed per SMCR
+        assert xp(p, pb.RTC_BASE + 0x50) & 5 == 5
+        assert xp(p, pb.RTC_BASE + 0x54) == 1               # MISR: ALRAF
+        assert xp(p, pb.RTC_BASE + 0x58) == 4               # SMISR: WUTF
+        p.close()
+        assert p.exitcode == 0, (p.exitcode, p.output)
+        assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+            p.output
+        assert 'raised' not in (p.output or ''), p.output
+    finally:
+        p.kill()
+
+
+def test_rtc_events_idle():
+    """The alarm and the secure wakeup rise with the guest idle."""
+    _rtc_events(False)
+
+
+test_rtc_events_idle.machine = True
+
+
+def test_rtc_events_icount():
+    """The same under icount: at exactly 1 s and 3 s of virtual time."""
+    _rtc_events(True)
+
+
+test_rtc_events_icount.machine = True
 
 
 # --- the HSEM synchronous path, two children over the link ------------------
