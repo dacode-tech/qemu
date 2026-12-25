@@ -2,22 +2,36 @@
  * STM32MP15x Extended TrustZone Protection Controller (ETZPC)
  *
  * Register behaviour per RM0436 (ETZPC chapter); see
- * include/hw/misc/stm32mp1_etzpc.h for the QEMU interface.  The device
- * has no realize-time resources beyond its register region and GPIO
- * lists, which live as long as the object, so it needs no unrealize.
+ * include/hw/misc/stm32mp1_etzpc.h for the QEMU interface.  The
+ * register region and the GPIO lists live as long as the object; the
+ * TZMA ports are created by realize and their address spaces freed by
+ * unrealize.  The translate path reads the TZMA configuration without
+ * a lock, as tz-mpc does: a register write runs under the BQL and
+ * unmaps the translations after it.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/host-utils.h"
+#include "qapi/error.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/registerfields.h"
 #include "hw/core/resettable.h"
 #include "migration/vmstate.h"
+#include "system/address-spaces.h"
 #include "hw/misc/stm32mp1_etzpc.h"
+
+/* IOMMU index 0: secure (and unspecified) accesses; 1: non-secure */
+enum {
+    ETZPC_IDX_S,
+    ETZPC_IDX_NS,
+    ETZPC_NUM_INDEXES,
+};
 
 REG32(TZMA0_SIZE, 0x000)
     FIELD(TZMA0_SIZE, R0SIZE, 0, 10)
@@ -62,6 +76,123 @@ static void etzpc_drive(STM32MP1EtzpcState *s, unsigned n)
                  v == STM32MP1_ETZPC_DECPROT_MCU_ISOLATION);
     qemu_set_irq(s->deny_nonsecure_write[n],
                  v != STM32MP1_ETZPC_DECPROT_NS_RW);
+}
+
+/*
+ * The secure size in bytes of TZMA port @i: R0SIZE 4 KiB pages (the
+ * OP-TEE reading; TF-A sp_min writes pages - 1), clamped
+ */
+static uint64_t etzpc_tzma_secure_size(const STM32MP1EtzpcState *s,
+                                       unsigned i)
+{
+    uint64_t r0 = FIELD_EX32(s->tzma[i], TZMA0_SIZE, R0SIZE);
+
+    return MIN(r0 * STM32MP1_ETZPC_TZMA_GRANULE, s->port[i].size);
+}
+
+/* Unmap every translation of TZMA port @i, for both worlds */
+static void etzpc_tzma_invalidate(STM32MP1EtzpcState *s, unsigned i)
+{
+    STM32MP1EtzpcTzma *port = &s->port[i];
+    IOMMUTLBEvent event = {
+        .type = IOMMU_NOTIFIER_UNMAP,
+        .entry = {
+            .target_as = &address_space_memory,
+            .iova = 0,
+            .translated_addr = 0,
+            .addr_mask = pow2ceil(port->size) - 1,
+            .perm = IOMMU_NONE,
+        },
+    };
+    int idx;
+
+    if (!s->ports_init) {
+        return;
+    }
+    for (idx = 0; idx < ETZPC_NUM_INDEXES; idx++) {
+        memory_region_notify_iommu(&port->upstream, idx, event);
+    }
+}
+
+/* A non-secure access to the secure region 0 of a TZMA: a bus error */
+static MemTxResult etzpc_tzma_blocked_read(void *opaque, hwaddr addr,
+                                           uint64_t *data, unsigned size,
+                                           MemTxAttrs attrs)
+{
+    STM32MP1EtzpcTzma *port = opaque;
+
+    qemu_log_mask(LOG_GUEST_ERROR, "stm32mp1-etzpc: TZMA%u: non-secure "
+                  "read of secure offset 0x%" HWADDR_PRIx "\n",
+                  port->index, addr);
+    *data = 0;
+    return MEMTX_ERROR;
+}
+
+static MemTxResult etzpc_tzma_blocked_write(void *opaque, hwaddr addr,
+                                            uint64_t data, unsigned size,
+                                            MemTxAttrs attrs)
+{
+    STM32MP1EtzpcTzma *port = opaque;
+
+    qemu_log_mask(LOG_GUEST_ERROR, "stm32mp1-etzpc: TZMA%u: non-secure "
+                  "write to secure offset 0x%" HWADDR_PRIx "\n",
+                  port->index, addr);
+    return MEMTX_ERROR;
+}
+
+static const MemoryRegionOps etzpc_tzma_blocked_ops = {
+    .read_with_attrs = etzpc_tzma_blocked_read,
+    .write_with_attrs = etzpc_tzma_blocked_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 8,
+};
+
+static IOMMUTLBEntry etzpc_tzma_translate(IOMMUMemoryRegion *iommu,
+                                          hwaddr addr, IOMMUAccessFlags flags,
+                                          int iommu_idx)
+{
+    STM32MP1EtzpcTzma *port = container_of(iommu, STM32MP1EtzpcTzma,
+                                           upstream);
+    AddressSpace *das = qatomic_read(&port->downstream_as);
+    AddressSpace *bas = qatomic_read(&port->blocked_as);
+    IOMMUTLBEntry ret = {
+        .iova = addr & ~(hwaddr)(STM32MP1_ETZPC_TZMA_GRANULE - 1),
+        .translated_addr = addr & ~(hwaddr)(STM32MP1_ETZPC_TZMA_GRANULE - 1),
+        .addr_mask = STM32MP1_ETZPC_TZMA_GRANULE - 1,
+        .perm = IOMMU_RW,
+    };
+
+    if (!das || !bas) {
+        /* no downstream, or a stale flat view after the unrealize */
+        ret.target_as = &address_space_memory;
+        ret.perm = IOMMU_NONE;
+        return ret;
+    }
+    if (iommu_idx == ETZPC_IDX_NS &&
+        addr < etzpc_tzma_secure_size(port->etzpc, port->index)) {
+        ret.target_as = bas;
+    } else {
+        ret.target_as = das;
+    }
+    return ret;
+}
+
+static int etzpc_tzma_attrs_to_index(IOMMUMemoryRegion *iommu,
+                                     MemTxAttrs attrs)
+{
+    /*
+     * unspecified attributes are secure here (unlike the registers and
+     * the DECPROT firewalls): the reset-time image loaders, DMA masters
+     */
+    return (attrs.unspecified || attrs.secure) ? ETZPC_IDX_S : ETZPC_IDX_NS;
+}
+
+static int etzpc_tzma_num_indexes(IOMMUMemoryRegion *iommu)
+{
+    return ETZPC_NUM_INDEXES;
 }
 
 static MemTxResult etzpc_read(void *opaque, hwaddr addr, uint64_t *data,
@@ -126,7 +257,9 @@ static MemTxResult etzpc_write(void *opaque, hwaddr addr, uint64_t data,
 {
     STM32MP1EtzpcState *s = STM32MP1_ETZPC(opaque);
     uint32_t value = data;
+    uint64_t old_size;
     uint32_t *tzma;
+    unsigned i;
 
     if (!attrs.secure) {
         /* write-secure: ignored with a bus error */
@@ -138,11 +271,16 @@ static MemTxResult etzpc_write(void *opaque, hwaddr addr, uint64_t data,
     switch (addr) {
     case A_TZMA0_SIZE:
     case A_TZMA1_SIZE:
-        tzma = &s->tzma[(addr - A_TZMA0_SIZE) / 4];
+        i = (addr - A_TZMA0_SIZE) / 4;
+        tzma = &s->tzma[i];
         if (!FIELD_EX32(*tzma, TZMA0_SIZE, LOCK)) {
             /* the lock bit is set-only and freezes R0SIZE */
+            old_size = etzpc_tzma_secure_size(s, i);
             *tzma = value & (R_TZMA0_SIZE_R0SIZE_MASK |
                              R_TZMA0_SIZE_LOCK_MASK);
+            if (etzpc_tzma_secure_size(s, i) != old_size) {
+                etzpc_tzma_invalidate(s, i);
+            }
         }
         break;
     case A_DECPROT0 ... ETZPC_DECPROT_LAST:
@@ -204,6 +342,17 @@ static void etzpc_reset_enter(Object *obj, ResetType type)
     memset(s->decprot_lock, 0, sizeof(s->decprot_lock));
 }
 
+/* The reset restored the TZMA sizes: drop the old translations */
+static void etzpc_reset_hold(Object *obj, ResetType type)
+{
+    STM32MP1EtzpcState *s = STM32MP1_ETZPC(obj);
+    unsigned i;
+
+    for (i = 0; i < STM32MP1_ETZPC_NUM_TZMA; i++) {
+        etzpc_tzma_invalidate(s, i);
+    }
+}
+
 /*
  * Re-drive every line after the reset: the firewalls driven by
  * this device may have cleared their inputs in their hold phase, and a
@@ -238,6 +387,84 @@ static void etzpc_init(Object *obj)
                              STM32MP1_ETZPC_NUM_PER);
 }
 
+static void etzpc_realize(DeviceState *dev, Error **errp)
+{
+    STM32MP1EtzpcState *s = STM32MP1_ETZPC(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    Object *obj = OBJECT(dev);
+    unsigned i;
+
+    if (s->ports_init) {
+        error_setg(errp, TYPE_STM32MP1_ETZPC " is not realized again");
+        return;
+    }
+    for (i = 0; i < STM32MP1_ETZPC_NUM_TZMA; i++) {
+        uint64_t size = s->port[i].size;
+
+        if (!size || size > (1ULL << 32) ||
+            (size & (STM32MP1_ETZPC_TZMA_GRANULE - 1))) {
+            error_setg(errp, TYPE_STM32MP1_ETZPC ": 'tzma%u-size' must be "
+                       "a non-zero multiple of 4 KiB up to 4 GiB", i);
+            return;
+        }
+    }
+    for (i = 0; i < STM32MP1_ETZPC_NUM_TZMA; i++) {
+        STM32MP1EtzpcTzma *port = &s->port[i];
+        g_autofree char *up = g_strdup_printf("stm32mp1-etzpc-tzma%u", i);
+        g_autofree char *blk = g_strdup_printf("stm32mp1-etzpc-tzma%u-blocked",
+                                               i);
+        g_autofree char *down = g_strdup_printf("stm32mp1-etzpc-tzma%u-"
+                                                "downstream", i);
+
+        port->etzpc = s;
+        port->index = i;
+        memory_region_init_iommu(&port->upstream, sizeof(port->upstream),
+                                 TYPE_STM32MP1_ETZPC_TZMA_IOMMU_MEMORY_REGION,
+                                 obj, up, port->size);
+        sysbus_init_mmio(sbd, MEMORY_REGION(&port->upstream));
+        memory_region_init_io(&port->blocked, obj, &etzpc_tzma_blocked_ops,
+                              port, blk, port->size);
+        if (port->downstream) {
+            port->blocked_as = g_new0(AddressSpace, 1);
+            address_space_init(port->blocked_as, &port->blocked, blk);
+            port->downstream_as = g_new0(AddressSpace, 1);
+            address_space_init(port->downstream_as, port->downstream, down);
+        }
+    }
+    s->ports_init = true;
+}
+
+static void etzpc_unrealize(DeviceState *dev)
+{
+    STM32MP1EtzpcState *s = STM32MP1_ETZPC(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    AddressSpace *as;
+    int i;
+
+    for (i = 0; i < sbd->num_mmio; i++) {
+        MemoryRegion *mr = sbd->mmio[i].memory;
+
+        if (mr && mr->container) {
+            memory_region_del_subregion(mr->container, mr);
+            sbd->mmio[i].addr = -1;
+        }
+    }
+    for (i = 0; i < STM32MP1_ETZPC_NUM_TZMA; i++) {
+        STM32MP1EtzpcTzma *port = &s->port[i];
+
+        as = port->downstream_as;
+        qatomic_set(&port->downstream_as, NULL);
+        if (as) {
+            address_space_destroy_free(as);
+        }
+        as = port->blocked_as;
+        qatomic_set(&port->blocked_as, NULL);
+        if (as) {
+            address_space_destroy_free(as);
+        }
+    }
+}
+
 /*
  * The firewalls migrate their own input levels, so the outputs need no
  * re-drive after an incoming migration.
@@ -257,15 +484,41 @@ static const VMStateDescription etzpc_vmstate = {
     }
 };
 
+static const Property etzpc_properties[] = {
+    DEFINE_PROP_LINK("tzma0-downstream", STM32MP1EtzpcState,
+                     port[0].downstream, TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_LINK("tzma1-downstream", STM32MP1EtzpcState,
+                     port[1].downstream, TYPE_MEMORY_REGION, MemoryRegion *),
+    /* the STM32MP15x ROM (TZMA0) and SYSRAM (TZMA1) sizes */
+    DEFINE_PROP_UINT64("tzma0-size", STM32MP1EtzpcState, port[0].size,
+                       0x20000),
+    DEFINE_PROP_UINT64("tzma1-size", STM32MP1EtzpcState, port[1].size,
+                       0x40000),
+};
+
 static void etzpc_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
     dc->desc = "STM32MP15x Extended TrustZone Protection Controller";
+    dc->realize = etzpc_realize;
+    dc->unrealize = etzpc_unrealize;
     dc->vmsd = &etzpc_vmstate;
+    device_class_set_props(dc, etzpc_properties);
     rc->phases.enter = etzpc_reset_enter;
+    rc->phases.hold = etzpc_reset_hold;
     rc->phases.exit = etzpc_reset_exit;
+}
+
+static void etzpc_tzma_iommu_memory_region_class_init(ObjectClass *oc,
+                                                      const void *data)
+{
+    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(oc);
+
+    imrc->translate = etzpc_tzma_translate;
+    imrc->attrs_to_index = etzpc_tzma_attrs_to_index;
+    imrc->num_indexes = etzpc_tzma_num_indexes;
 }
 
 static const TypeInfo etzpc_types[] = {
@@ -275,6 +528,10 @@ static const TypeInfo etzpc_types[] = {
         .instance_size = sizeof(STM32MP1EtzpcState),
         .instance_init = etzpc_init,
         .class_init = etzpc_class_init,
+    }, {
+        .name = TYPE_STM32MP1_ETZPC_TZMA_IOMMU_MEMORY_REGION,
+        .parent = TYPE_IOMMU_MEMORY_REGION,
+        .class_init = etzpc_tzma_iommu_memory_region_class_init,
     },
 };
 

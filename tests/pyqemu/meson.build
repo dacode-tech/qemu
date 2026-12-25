@@ -661,3 +661,24 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+
+# The STM32MP157C-DK2 secure map (U380, G11): the ROM secure-only for
+# good; SYSRAM behind the ETZPC TZMA1 port, BKPSRAM and the peripherals
+# secure at reset behind pyqemu-attrs-gate firewalls on the ETZPC DECPROT
+# lines; opened by secure ETZPC writes, closed again by a system reset
+# (U361); a guest running from behind a TZMA port.  The pure-Python IR
+# checks always run; each machine in a fresh child process; the pinned
+# ST SVD variants are skipped when the SVD is not available locally.
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu' and \
+     config_target_mak[target].has_key('CONFIG_STM32MP1_ETZPC')
+    test('pyqemu-stm32mp157c-secure-' + target, python,
+         args: [files('test_stm32mp157c_secure.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach

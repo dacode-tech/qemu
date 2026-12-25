@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The STM32MP157C-DK2 secure map (qemu:U380; G11 narrowed on 2026-12-25,
+# D65, G6): the boot ROM is the only permanently secure-only memory;
+# SYSRAM is behind the ETZPC TZMA1 port, and BKPSRAM and the peripherals
+# that the ETZPC makes secure at reset (DECPROT0, indices 0..12) behind
+# pyqemu-attrs-gate firewalls driven by the ETZPC DECPROT lines.
+#
+# - pure Python: the public DECPROT table (pyqemu.machines.
+#   stm32mp15_etzpc) and the IR of the secure map (views, gates, links)
+#   over the synthetic SVD and, when available, the pinned ST SVD;
+# - built machine (child process), over the same SVDs: at reset the ROM
+#   and SYSRAM, BKPSRAM and every gated peripheral refuse non-secure
+#   reads and writes and allow secure ones; secure ETZPC writes open a
+#   peripheral (DECPROT 0b11, and 0b01: non-secure read only), TZMA1
+#   opens the top of SYSRAM page by page, TZMA0 does not open the ROM;
+#   non-secure ETZPC writes are refused; DECPROT and TZMA locks; a
+#   system reset closes everything again (the gates clear their inputs,
+#   the ETZPC re-drives them in its reset exit: U361) and restores
+#   TZMA1, so the TZMA port's translations are dropped;
+# - guest (child process): a secure CPU executes code from a RAM behind
+#   a TZMA port (the IOMMU fast path), a TZMA port without a downstream
+#   answers with a decode error, and the unrealize of an ETZPC with a
+#   linked port under the sanitizers of an ASan/UBSan build.
+# - guest TLB (child process): a secure CPU whose SYSRAM section is
+#   marked non-secure loads from SYSRAM while it writes TZMA1: the
+#   vCPU TLB must see each change (the port unmaps its translations;
+#   without that the second load still faults), and after a PSCI
+#   SYSTEM_RESET the reset size again.
+# - a GATED peripheral missing from the SVD is SchemaError.  TAMP and
+#   BSEC have no DECPROT index and no ETZPC gate: their own registers
+#   secure them (qemu:U373).  Gating every DECPROT index is qemu:U383.
+#
+# Machine.local() initializes QEMU in its process, once, so every
+# machine scenario runs in a fresh child process that reports JSON.
+# Run, with the build tree's pyvenv (on an ASan/UBSan build, with the
+# environment of tests/pyqemu/meson.build):
+#
+#   tests/pyqemu/test_stm32mp157c_secure.py
+#   <build>/pyvenv/bin/python3 tests/pyqemu/test_stm32mp157c_secure.py \
+#       --pkgdir <build>/pyqemu [--module qemu._qemu_arm]
+#
+# Without --pkgdir (or PYQEMU_PKGDIR) the machine scenarios are skipped;
+# without the pinned SVD (PYQEMU_STM32MP157_SVD or the user input cache)
+# its variants are skipped.
+
+import argparse
+import dataclasses
+import json
+import os
+import subprocess
+import sys
+import traceback
+
+PKGDIR = os.environ.get('PYQEMU_PKGDIR')
+MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
+SVD_ENV = 'PYQEMU_STM32MP157_SVD'
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRCROOT = os.path.dirname(os.path.dirname(TESTS))
+WHEEL = os.path.join(SRCROOT, 'python', 'wheels',
+                     'qemu_qmp-0.0.6-py3-none-any.whl')
+for p in (WHEEL, os.path.join(SRCROOT, 'python'), SRCROOT, TESTS):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+sys.dont_write_bytecode = True
+
+# pylint: disable=wrong-import-position
+from pyqemu.catalogue import InputCache  # noqa: E402
+from pyqemu.ir import ProvenanceError, SchemaError  # noqa: E402
+from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
+from pyqemu.machines import stm32mp15_etzpc as etzpc  # noqa: E402
+import stm32mp157_synth as synth  # noqa: E402
+
+SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
+                     'runtime error:')
+_SVD = []
+
+
+def svd():
+    """The imported pinned SVD, or None when it is not available."""
+    if not _SVD:
+        local = os.environ.get(SVD_ENV) or None
+        try:
+            _SVD.append(dk2.load_svd(
+                InputCache.user(allow_fetch=False), local=local))
+        except ProvenanceError as e:
+            _SVD.append(None)
+            print(f'note: no STM32MP157 SVD ({e}); set {SVD_ENV} or seed '
+                  'the user input cache')
+    return _SVD[0]
+
+
+# Pure Python
+
+def test_decprot_table():
+    """The public DECPROT table and its reset-secure set."""
+    ids = [n for n, _ in etzpc.DECPROT]
+    assert ids == sorted(set(ids)) and ids[-1] < etzpc.NUM_PER
+    assert len(etzpc.DECPROT) == 81
+    # indices reserved in the firmware headers
+    for n in (13, 14, 15, 42, 43, 45, 46, 47, 50, 63, 76, 77, 78, 79, 95):
+        assert n not in ids, n
+    assert [name for _, name in etzpc.RESET_SECURE] == [
+        'STGENC', 'BKPSRAM', 'IWDG1', 'USART1', 'SPI6', 'I2C4', 'GPIOZ',
+        'RNG1', 'HASH1', 'CRYP1', 'DDRCTRL', 'DDRPHYC', 'I2C6']
+    assert etzpc.index_of('I2C4') == 5 and etzpc.index_of('TIM2') == 16
+    assert etzpc.reset_secure(15) and not etzpc.reset_secure(16)
+    for bad in (-1, 96):
+        try:
+            etzpc.reset_secure(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    assert 'TAMP' not in {name for _, name in etzpc.DECPROT}
+    assert 'BSEC' not in {name for _, name in etzpc.DECPROT}
+    assert (etzpc.TZMA_ROM, etzpc.TZMA_SYSRAM) == (0, 1)
+    # the table is read-only (no module level mutable state)
+    assert etzpc.svd_name('UART4') == 'USART4'
+    assert etzpc.svd_name('I2C4') == 'I2C4'
+    try:
+        etzpc.SVD_NAME['X'] = 'Y'
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('SVD_NAME is mutable')
+
+
+def test_gated_missing():
+    """A GATED peripheral missing from the machine is SchemaError."""
+    s = synth.svd()
+    for name in ('RNG1', 'DDRCTRL'):
+        cut = dataclasses.replace(s, peripherals=tuple(
+            p for p in s.peripherals if p.name != name))
+        try:
+            dk2.machine_ir(cut)
+        except SchemaError as e:
+            assert name.lower() in str(e) and \
+                e.at == f'devices.{name.lower()}', (e, e.at)
+            continue
+        raise AssertionError(f'{name} missing accepted')
+
+
+def test_svd_names():
+    """Every gated peripheral and SVD_NAME entry is in the pinned SVD."""
+    s = svd()
+    names = {p.name for p in s.peripherals}
+    for _, name in etzpc.RESET_SECURE:
+        assert name == 'BKPSRAM' or name in names, name
+    for svd_name in etzpc.SVD_NAME.values():
+        assert svd_name in names, svd_name
+
+
+test_svd_names.svd = True
+
+
+def check_ir(s):
+    """The secure map of the prepared IR over SVD import ``s``."""
+    plan = dk2.prepare_machine(s)
+    assert not plan.diagnostics, plan.diagnostics
+    m = plan.machine
+    devs = {d.id: d for d in m.devices}
+    mem = {n.id: n for n in m.memory}
+    views = {v.id: v for v in m.views}
+    # only the ROM is in the secure view
+    assert {i for i, n in mem.items() if n.container == 'secure'} == \
+        {'rom'}
+    assert not any(x.container in ('secure', 'nonsecure')
+                   for d in devs.values() for x in d.mmio)
+    # SYSRAM behind the ETZPC TZMA1 port (region 2)
+    e = devs['etzpc']
+    assert (e.impl, e.qom_type) == ('qom', dk2.ETZPC_TYPE)
+    assert (mem['sysram'].container, mem['sysram'].base) == ('sysram-bus', 0)
+    assert views['sysram-bus'].base is None
+    assert e.links['tzma1-downstream'].view == 'sysram-bus'
+    assert [(x.region, x.base, x.size) for x in e.mmio] == \
+        [(0, dk2.ETZPC_BASE, 0x400), (2, 0x2FFC_0000, 0x4_0000)]
+    gated = [(n, i) for n, i in dk2.GATED if i in mem or i in devs]
+    assert ('bkpsram' in dict(gated).values())
+    links = {link.id: link for link in m.irq_links}
+    for n, i in gated:
+        g = devs[f'{i}-gate']
+        assert (g.qom_type, g.links['downstream'].view) == \
+            (dk2.GATE_TYPE, f'{i}-bus'), g
+        if i in mem:
+            base = dict((k, b) for k, _t, b, _s in dk2.MEMORY)[i]
+            assert (mem[i].container, mem[i].base) == (f'{i}-bus', 0)
+        else:
+            base = next(p.base for p in s.peripherals
+                        if p.name.lower() == i)
+            assert [(x.base, x.container) for x in devs[i].mmio] == \
+                [(0, f'{i}-bus')], devs[i].mmio
+        assert g.mmio[0].base == base and g.props['size'] == 0x1000
+        for line, suffix, gin in (('deny-secure', 's', 'deny_s'),
+                                  ('deny-nonsecure-read', 'ns_r',
+                                   'deny_ns_r'),
+                                  ('deny-nonsecure-write', 'ns_w',
+                                   'deny_ns_w')):
+            link = links[f'etzpc_{i}_{suffix}']
+            out = next(o for o in e.irq_out if o.name == link.source.line)
+            assert out.line == f'{line}[{n}]', out
+            assert (link.target.device, link.target.line) == \
+                (f'{i}-gate', gin)
+    assert len(links) == 9 + 3 * len(gated)       # + the TZC's tzcint
+    # TAMP and BSEC have no DECPROT index: no ETZPC gate; their own
+    # registers secure them (U373, user decision 2026-12-25)
+    for i in ('tamp', 'bsec'):
+        if i in devs:
+            assert devs[i].mmio[0].container is None
+            assert f'{i}-gate' not in devs
+    # the report names every secure-map override with its G11 reason
+    paths = [(e.op, e.path, e.reason) for e in plan.report.entries]
+    assert any(p[1] == 'memory.sysram' and 'TZMA1' in p[2] for p in paths)
+    assert any(p[1] == 'memory.bkpsram' and 'DECPROT 1' in p[2]
+               for p in paths)
+    return gated
+
+
+def test_ir_synthetic():
+    """The secure map over the synthetic SVD (pure Python)."""
+    gated = check_ir(synth.svd())
+    assert len(gated) == 13
+
+
+def test_ir():
+    """The secure map over the pinned ST SVD (pure Python)."""
+    gated = check_ir(svd())
+    assert len(gated) == 13
+
+
+test_ir.svd = True
+
+
+# The DK2 machine, built
+
+CHILD = r'''
+import json, sys
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.peripheral import Attrs
+
+if sys.argv[1] == 'synthetic':
+    import stm32mp157_synth
+    svd = stm32mp157_synth.svd()
+else:
+    svd = dk2.load_svd(local=sys.argv[1] or None)
+b = IRBuilder(dk2.machine_ir(svd), warn=None)
+S, NS = Attrs(secure=True), Attrs(secure=False)
+ETZPC = dk2.ETZPC_BASE
+SYSRAM = 0x2FFC_0000
+BKPSRAM = 0x5400_0000
+out = {}
+
+
+def rd(v, a, attrs):
+    try:
+        return int.from_bytes(v.read(a, 4, attrs=attrs), 'little')
+    except m._ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def wr(v, a, x, attrs):
+    try:
+        v.write(a, x.to_bytes(4, 'little'), attrs=attrs)
+        return 'ok'
+    except m._ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+with Machine.local('arm', b, **b.local_options()) as m:
+    c = b.result
+    sv, nv, mem = c.views['secure'], c.views['nonsecure'], m.memory
+    gated = [(n, i) for n, i in dk2.GATED
+             if i in c.devices or i in c.regions]
+    bases = {i: c.devices[f'{i}-gate'].mmio[0].addr for _, i in gated}
+
+    def ereg(off, value=None, attrs=S):
+        if value is None:
+            return rd(mem, ETZPC + off, attrs)
+        return wr(mem, ETZPC + off, value, attrs)
+
+    def access(base, off=0):
+        # [S read ok, S write, NS read, NS write]
+        r = rd(mem, base + off, S)
+        nr = rd(mem, base + off, NS)
+        return [isinstance(r, int), wr(mem, base + off, r, S)
+                if isinstance(r, int) else r,
+                'ok' if isinstance(nr, int) else nr,
+                wr(mem, base + off, 0, NS)]
+
+    def sysram(off):
+        return [rd(sv, SYSRAM + off, S), rd(nv, SYSRAM + off, NS),
+                wr(nv, SYSRAM + off, 0xbad, NS)]
+
+    def state(tag):
+        t = {}
+        t['rom'] = [isinstance(rd(sv, 0, S), int), rd(nv, 0, NS),
+                    rd(mem, 0, S)]
+        t['sysram'] = [sysram(0), sysram(0x3_FFFC)]
+        t['gated'] = {i: access(bases[i]) for _, i in gated}
+        t['etzpc'] = [ereg(0x000), ereg(0x004), ereg(0x010), ereg(0x030)]
+        out[tag] = t
+
+    out['gated'] = [[n, i] for n, i in gated]
+    # SYSRAM and BKPSRAM content, written by the secure world
+    wr(mem, SYSRAM, 0x5ec0_0000, S)
+    wr(mem, SYSRAM + 0x3_FFFC, 0x5ec0_fffc, S)
+    wr(mem, BKPSRAM + 4, 0xb4c0_0004, S)
+    state('reset')
+    # the D74 ready values stay readable by the secure world
+    out['ready'] = [rd(mem, 0x5A003004, S), rd(mem, 0x5A00400C, S),
+                    rd(mem, 0x5A003004, NS)]
+    # non-secure ETZPC writes are bus errors and change nothing
+    out['ns_etzpc'] = [ereg(0x010, 0xffff_ffff, NS), ereg(0x004, 0, NS),
+                       ereg(0x010), ereg(0x004)]
+    # open: every gated index non-secure (0b11) except the one at
+    # index 1 (BKPSRAM) left read-only (0b01); TZMA1 secure size 16
+    # pages; TZMA0 0 (the ROM stays secure-only: no TZMA0 port mapped)
+    v = 0
+    for n, _ in gated:
+        v |= (1 if n == 1 else 3) << (2 * n)
+    out['open_w'] = [ereg(0x010, v), ereg(0x004, 0x10), ereg(0x000, 0)]
+    state('open')
+    out['bkpsram_open'] = [rd(mem, BKPSRAM + 4, NS),
+                           wr(mem, BKPSRAM + 4, 1, NS),
+                           rd(mem, BKPSRAM + 4, S)]
+    out['sysram_edge'] = [sysram(0xFFFC), sysram(0x1_0000),
+                          rd(nv, SYSRAM + 0x3_FFFC, NS)]
+    # lock: TZMA1 (with its new size) and one gated index; later
+    # writes are ignored
+    i0 = gated[-1][0]
+    out['lock'] = [ereg(0x004, 0x8000_0020), ereg(0x004, 0),
+                   ereg(0x004), ereg(0x030, 1 << i0), ereg(0x010, 0),
+                   ereg(0x010) >> (2 * i0) & 3, sysram(0x1_F000)[1:],
+                   sysram(0x2_0000)[1]]
+    # secure again by DECPROT (the unlocked ones), back to 0b00
+    ereg(0x010, 0)
+    out['closed_again'] = {i: access(bases[i])[2:] for _, i in gated}
+    # a system reset: everything closed again (U361), locks released
+    ereg(0x010, v & ~(3 << (2 * i0)))
+    m.reset()
+    state('after_reset')
+    out['contents'] = [rd(mem, SYSRAM, S), rd(mem, SYSRAM + 0x3_FFFC, S),
+                       rd(mem, BKPSRAM + 4, S)]
+print(json.dumps(out))
+'''
+
+
+def _skip_machine():
+    if not PKGDIR:
+        return 'PYQEMU_PKGDIR (the <build>/pyqemu directory) is not set'
+    if MODULE.split('_qemu_', 1)[-1] != 'arm':
+        return 'the scenario uses the arm target'
+    return None
+
+
+def run_child(script, *args, timeout=300):
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', script, *args],
+                          env=env, cwd=PKGDIR, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout)
+    assert proc.returncode == 0, (
+        f'child exited with {proc.returncode}:\n{proc.stderr}')
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), (
+        f'a sanitizer reported an error:\n{proc.stderr}')
+    return json.loads(proc.stdout.splitlines()[-1])
+
+
+ERR = ['err', 1]        # MEMTX_ERROR: a firewall's bus error (SLVERR)
+OK = 'ok'
+CLOSED = [True, OK, ERR, ERR]
+OPEN = [True, OK, OK, OK]
+
+
+def check_state(t, gated, *, opened):
+    # the ROM: secure view only, whatever TZMA0 says; not in the system
+    # memory at all
+    assert t['rom'] == [True, ['err', 2], ['err', 2]], t['rom']
+    for i, acc in t['gated'].items():
+        want = CLOSED
+        if opened:
+            want = [True, OK, OK, ERR] if i == 'bkpsram' else OPEN
+        assert acc == want, (i, acc, t)
+    assert sorted(t['gated']) == sorted(i for _, i in gated)
+
+
+def check_machine(out):
+    gated = out['gated']
+    t = out['reset']
+    check_state(t, gated, opened=False)
+    # SYSRAM all secure at reset: the secure world reads its data
+    assert t['sysram'] == [[0x5ec0_0000, ERR, ERR],
+                           [0x5ec0_fffc, ERR, ERR]], t['sysram']
+    assert t['etzpc'] == [0x3ff, 0x3ff, 0, 0], t['etzpc']
+    assert out['ready'] == [1, 1, ERR], out['ready']
+    assert out['ns_etzpc'] == [ERR, ERR, 0, 0x3ff], out['ns_etzpc']
+    assert out['open_w'] == [OK, OK, OK], out['open_w']
+    t = out['open']
+    check_state(t, gated, opened=True)
+    # TZMA1 0x10: the first 64 KiB secure, the rest of SYSRAM open
+    assert t['sysram'] == [[0x5ec0_0000, ERR, ERR],
+                           [0x5ec0_fffc, 0x5ec0_fffc, OK]], t['sysram']
+    assert t['etzpc'][:2] == [0, 0x10], t['etzpc']
+    # BKPSRAM 0b01: the non-secure read passes, the write is refused
+    assert out['bkpsram_open'] == [0xb4c0_0004, ERR, 0xb4c0_0004], \
+        out['bkpsram_open']
+    # the boundary page by page; the open top was written as 0xbad
+    assert out['sysram_edge'] == [[0, ERR, ERR], [0, 0, OK], 0xbad], \
+        out['sysram_edge']
+    # TZMA1 locked at 0x20 pages (128 KiB); the locked gated index
+    # stays open when DECPROT is rewritten
+    assert out['lock'] == [OK, OK, 0x8000_0020, OK, OK, 3, [ERR, ERR],
+                           0], out['lock']
+    i0 = gated[-1][1]
+    for i, acc in out['closed_again'].items():
+        assert acc == ([OK, OK] if i == i0 else [ERR, ERR]), (i, acc)
+    # U361: after a system reset every gate is closed again (re-driven),
+    # TZMA1 secure again, the locks released
+    t = out['after_reset']
+    check_state(t, gated, opened=False)
+    assert [x[1:] for x in t['sysram']] == [[ERR, ERR]] * 2, t['sysram']
+    assert t['etzpc'] == [0x3ff, 0x3ff, 0, 0], t['etzpc']
+    # a reset does not clear the RAMs
+    assert out['contents'] == [0x5ec0_0000, 0xbad, 0xb4c0_0004], \
+        out['contents']
+
+
+def test_machine_synthetic():
+    """The secure map of the DK2 built over the synthetic SVD."""
+    check_machine(run_child(CHILD, 'synthetic'))
+
+
+test_machine_synthetic.machine = True
+
+
+def test_machine():
+    """The secure map of the DK2 built over the pinned ST SVD."""
+    out = run_child(CHILD, os.environ.get(SVD_ENV, ''))
+    assert len(out['gated']) == 13, out['gated']
+    check_machine(out)
+
+
+test_machine.machine = True
+test_machine.svd = True
+
+
+# A guest executing from behind a TZMA port
+
+GUEST = r'''
+import json, struct, sys
+from pyqemu.board import *
+target = sys.argv[1]
+
+CPU = 'cortex-a15-arm-cpu'
+PSCI_CONDUIT_SMC = 1
+ETZPC = 0x5c00_7000
+SYSRAM = 0x2ffc_0000
+ROMPORT = 0x0010_0000      # TZMA0 port, no downstream
+RESULT = 0x100
+S, NS = Attrs(secure=True), Attrs(secure=False)
+
+
+def movw(rd, imm):
+    return 0xe3000000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def movt(rd, imm):
+    return 0xe3400000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+# at 0 (RAM): jump to SYSRAM
+BOOT = struct.pack('<3I', movw(0, SYSRAM & 0xffff), movt(0, SYSRAM >> 16),
+                   0xe12fff10)                         # bx r0
+# in SYSRAM (secure at reset): store a marker and the word at SYSRAM +
+# 0x100, PSCI SYSTEM_OFF
+CODE = struct.pack('<11I',
+    movw(1, RESULT), movt(1, 0),
+    movw(2, 0x600d), movt(2, 0xc0de),
+    0xe5812000,                         # str r2, [r1]
+    0xe59f3010,                         # ldr r3, [pc, #16] (CODE + 0x2c)
+    0xe5813004,                         # str r3, [r1, #4]
+    movw(0, 0x0008), movt(0, 0x8400),   # r0 = PSCI SYSTEM_OFF
+    0xe1600070,                         # smc #0
+    0xeafffffe)                         # b .
+CODE += struct.pack('<I', 0x5a5a_a5a5)
+keep = {}
+
+
+def build(m):
+    m.add_cpu(CPU, has_el3=True, **{'psci-conduit': PSCI_CONDUIT_SMC})
+    m.add_ram('ram', 0, 0x1_0000)
+    m.memory.write(0, BOOT)
+    bus = m.add_view('sysram-bus', base=None)
+    keep['sysram'] = m.add_ram('sysram', 0, 0x4_0000, container=bus)
+    etzpc = Device('stm32mp1-etzpc', **{'tzma1-downstream': bus})
+    m.attach(etzpc, name='etzpc')
+    etzpc.mmio[0].map(ETZPC)
+    etzpc.mmio[1].map(ROMPORT)
+    etzpc.mmio[2].map(SYSRAM)
+    # the unrealize of an ETZPC with a linked, mapped port
+    extra = Device('stm32mp1-etzpc', **{'tzma1-downstream': bus,
+                                        'tzma1-size': 0x1000})
+    m.attach(extra, name='etzpc_extra')
+    extra.mmio[0].map(0x5d00_0000)
+    extra.mmio[2].map(0x5d10_0000)
+    extra.destroy()
+    keep['bus'] = bus
+
+
+m = Machine.local(target, build)
+ext = m._ext
+
+
+def rd(addr, attrs=S):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+out = {}
+m.memory.write(SYSRAM, CODE, attrs=S)
+out['load'] = [rd(SYSRAM + 0x2c), rd(SYSRAM + 0x2c, NS),
+               int.from_bytes(keep['bus'].read(0x2c, 4), 'little')]
+out['romport'] = [rd(ROMPORT), rd(ROMPORT, NS)]
+# an unspecified access (an image loader) counts as secure on a port
+out['unspecified'] = rd(SYSRAM + 0x2c, None)
+out['status'] = m.run()
+out['guest'] = [rd(RESULT), rd(RESULT + 4)]
+m.close()
+print(json.dumps(out))
+'''
+
+
+def test_guest():
+    """A secure CPU runs from a RAM behind a TZMA port; port edge cases."""
+    out = run_child(GUEST, MODULE.split('_qemu_', 1)[-1])
+    assert out['load'] == [0x5a5a_a5a5, ERR, 0x5a5a_a5a5], out
+    assert out['romport'] == [['err', 2], ['err', 2]], out
+    assert out['unspecified'] == 0x5a5a_a5a5, out
+    assert out['status'] == 0, out
+    assert out['guest'] == [0xc0de_600d, 0x5a5a_a5a5], out
+
+
+test_guest.machine = True
+
+
+# The vCPU TLB sees a TZMA1 reconfiguration
+
+TLB_GUEST = r'''
+import json, struct, sys
+from pyqemu.board import *
+target = sys.argv[1]
+
+CPU = 'cortex-a15-arm-cpu'
+PSCI_CONDUIT_SMC = 1
+ETZPC = 0x5c00_7000
+SYSRAM = 0x2ffc_0000
+TTB = 0x4000
+RESULT = 0x8000            # slot k at RESULT + 8k: [abort flag, value]
+PASS = RESULT + 0x80       # 0 in the first pass, 1 after the reset
+A = SYSRAM + 0x1_0000      # page 16 of SYSRAM
+B = SYSRAM + 0x3_0000      # page 48 of SYSRAM
+S, NS = Attrs(secure=True), Attrs(secure=False)
+
+
+def movw(rd, imm):
+    return 0xe3000000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def movt(rd, imm):
+    return 0xe3400000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def li(rd, imm):
+    return [movw(rd, imm & 0xffff), movt(rd, imm >> 16)]
+
+
+def branch(at, to, cond=0xe):
+    return cond << 28 | 0x0a000000 | ((to - at - 8) >> 2) & 0xffffff
+
+
+HANG = 0xeafffffe
+SMC = 0xe1600070
+
+
+def step(base_reg, slot):
+    # r9 = 0; r3 = 0xdead; ldr r3, [base]; RESULT[slot] = r9, r3
+    return [0xe3a09000, movw(3, 0xdead), 0xe5903000 | base_reg << 16,
+            0xe5819000 | 8 * slot, 0xe5813000 | (8 * slot + 4)]
+
+
+def tzma1(pages):
+    # mov r4, #pages; str r4, [r5, #4] (ETZPC TZMA1_SIZE)
+    return [0xe3a04000 | pages, 0xe5854004]
+
+
+# Secure SVC with the MMU on, SYSRAM mapped by a section with NS = 1,
+# so its loads are non-secure while the CPU stays secure and writes
+# the ETZPC.  Pass 1: A closed (reset), TZMA1 = 16 pages: A open,
+# TZMA1 = 32 pages: A closed again, B open; PSCI SYSTEM_RESET.  Pass 2
+# (TZMA1 0x3FF again): B closed; PSCI SYSTEM_OFF.  A data abort sets
+# r9 and returns to the next instruction.
+words = [0] * 16
+words[0] = branch(0, 0x40)
+for k in range(1, 16):
+    words[k] = HANG
+words[4] = branch(0x10, 0x30)              # data abort vector
+words[12] = 0xe3a09001                     # 0x30: mov r9, #1
+words[13] = 0xe25ef004                     # subs pc, lr, #4
+start = li(0, TTB) + [0xee020f10,          # TTBR0
+                      0xe3a00001, 0xee030f10,   # DACR: domain 0 client
+                      0xee110f10, 0xe3800001, 0xee010f10,  # SCTLR.M
+                      0xf57ff06f]          # isb
+start += li(1, RESULT) + li(5, ETZPC) + li(2, A) + li(6, B)
+start += [0xe5917080, 0xe3570000]          # ldr r7, [r1, #0x80]; cmp
+pass1 = (step(2, 0) + tzma1(0x10) + step(2, 1) + tzma1(0x20) +
+         step(2, 2) + step(6, 3) +
+         [0xe3a08001, 0xe5818080] +         # PASS = 1
+         li(0, 0x8400_0009) + [SMC, HANG])  # PSCI SYSTEM_RESET
+pass2 = step(6, 4) + li(0, 0x8400_0008) + [SMC, HANG]   # SYSTEM_OFF
+bne_at = 0x40 + 4 * len(start)
+pass2_at = bne_at + 4 + 4 * len(pass1)
+code = words + start + [branch(bne_at, pass2_at, 0x1)] + pass1 + pass2
+PROGRAM = struct.pack(f'<{len(code)}I', *code)
+assert len(PROGRAM) < TTB
+SECTION = 0xc02                            # section, AP full access
+TABLE = {0x000: SECTION, 0x2ff: 0x2ff0_0000 | SECTION | 1 << 19,
+         0x5c0: 0x5c00_0000 | SECTION}
+
+
+def build(m):
+    m.add_cpu(CPU, has_el3=True, **{'psci-conduit': PSCI_CONDUIT_SMC})
+    m.add_ram('ram', 0, 0x1_0000)
+    m.memory.write(0, PROGRAM)
+    for idx, desc in TABLE.items():
+        m.memory.write(TTB + 4 * idx, desc.to_bytes(4, 'little'))
+    bus = m.add_view('sysram-bus', base=None)
+    m.add_ram('sysram', 0, 0x4_0000, container=bus)
+    etzpc = Device('stm32mp1-etzpc', **{'tzma1-downstream': bus})
+    m.attach(etzpc, name='etzpc')
+    etzpc.mmio[0].map(ETZPC)
+    etzpc.mmio[2].map(SYSRAM)
+
+
+m = Machine.local(target, build)
+m.memory.write(A, (0xa0a0_a0a0).to_bytes(4, 'little'), attrs=S)
+m.memory.write(B, (0xb0b0_b0b0).to_bytes(4, 'little'), attrs=S)
+out = {'status': m.run()}
+out['slots'] = [list(struct.unpack('<2I', m.memory.read(RESULT + 8 * k, 8)))
+                for k in range(5)]
+out['pass'] = int.from_bytes(m.memory.read(PASS, 4), 'little')
+out['tzma1'] = int.from_bytes(m.memory.read(ETZPC + 4, 4, attrs=S),
+                              'little')
+m.close()
+print(json.dumps(out))
+'''
+
+
+def test_tlb():
+    """The vCPU TLB sees TZMA1 writes and the reset (U380 review)."""
+    out = run_child(TLB_GUEST, MODULE.split('_qemu_', 1)[-1])
+    fault = [1, 0xdead]
+    assert out['status'] == 0 and out['pass'] == 1, out
+    assert out['tzma1'] == 0x3ff, out
+    assert out['slots'] == [
+        fault,                  # reset: A secure
+        [0, 0xa0a0_a0a0],       # TZMA1 16 pages: A open (TLB refilled)
+        fault,                  # TZMA1 32 pages: A secure again
+        [0, 0xb0b0_b0b0],       # B open
+        fault,                  # after the system reset: B secure
+    ], out
+
+
+test_tlb.machine = True
+
+
+def main():
+    global PKGDIR, MODULE  # pylint: disable=global-statement
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pkgdir', default=PKGDIR)
+    parser.add_argument('--module', default=MODULE)
+    args = parser.parse_args()
+    PKGDIR, MODULE = args.pkgdir, args.module
+    failed = ran = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith('test_') or not callable(fn):
+            continue
+        reason = None
+        if getattr(fn, 'machine', False):
+            reason = _skip_machine()
+        if reason is None and getattr(fn, 'svd', False) and svd() is None:
+            reason = 'the pinned STM32MP157 SVD is not available locally'
+        if reason:
+            print(f'SKIP {name}: {reason}')
+            continue
+        try:
+            fn()
+            ran += 1
+            print(f'PASS {name}')
+        except Exception:  # pylint: disable=broad-except
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+    if failed:
+        return 1
+    return 0 if ran else 77
+
+
+if __name__ == '__main__':
+    sys.exit(main())

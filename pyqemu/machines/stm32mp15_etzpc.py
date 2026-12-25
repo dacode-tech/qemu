@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+pyqemu.machines.stm32mp15_etzpc: the STM32MP15x ETZPC securable
+peripheral table (E11 W4, ``qemu:U380``; D65, G6, G11).
+
+The ETZPC (``hw/misc/stm32mp1_etzpc.c``, ``stm32mp1-etzpc``) holds a
+two-bit DECPROT field per securable peripheral index 0..95 and drives,
+per index n, the GPIO lines ``deny-secure[n]``, ``deny-nonsecure-read[n]``
+and ``deny-nonsecure-write[n]``; which peripheral an index protects is
+SoC wiring, recorded here.
+
+Provenance: the index of each peripheral is the RM0436 ETZPC DECPROT
+assignment as published by ST in the public firmware headers, checked
+against both:
+
+- OP-TEE OS, ``core/include/dt-bindings/firewall/stm32mp15-etzpc.h``:
+  all 81 assigned ids of `DECPROT`, the reserved ones marked;
+- Trusted Firmware-A, ``plat/st/stm32mp1/stm32mp1_def.h``
+  (``STM32MP1_ETZPC_<NAME>_ID``, ``STM32MP1_ETZPC_TZMA_ROM`` 0 and
+  ``STM32MP1_ETZPC_TZMA_SYSRAM`` 1): the same ids where it has them;
+  mainline TF-A lists no ``GPIOZ`` id (6), which comes from OP-TEE only.
+
+Only the numbers (facts about the hardware) are used; no code is
+copied.  `DECPROT` uses those firmware names; `SVD_NAME` maps the ones
+whose ST SVD (``stm32mp157-svd``) peripheral name differs.
+
+Reset: DECPROT0 resets to 0 (every index 0..15 secure read/write,
+``0b00``) and DECPROT1..5 to all ones (``0b11``, non-secure), so the
+peripherals secure at reset are those of indices 0..12 (13..15 are
+reserved), `RESET_SECURE`.
+
+TAMP and BSEC have no DECPROT index in either table: they are
+TrustZone-aware peripherals whose secure access rules are their own
+registers (TAMP ``TAMP_SMCR`` and its backup-register zones; the BSEC
+OTP/shadow rules), modelled by those peripherals (``qemu:U373``,
+user decision 2026-12-25), so the ETZPC does not gate them.  The ROM
+and the SYSRAM are the TZMA0 and TZMA1 memories, not DECPROT indices.
+
+Pure data: every table is a tuple or a read-only mapping, so the
+module has no module level mutable state (D1).
+"""
+
+import types
+
+__all__ = ('NUM_PER', 'DECPROT', 'SVD_NAME', 'RESET_SECURE', 'TZMA_ROM',
+           'TZMA_SYSRAM', 'index_of', 'reset_secure', 'svd_name')
+
+#: the number of DECPROT indices of the STM32MP15x ETZPC
+NUM_PER = 96
+
+#: the TZMA ids: TZMA0 is the ROM, TZMA1 the SYSRAM
+TZMA_ROM = 0
+TZMA_SYSRAM = 1
+
+#: (index, firmware name): every assigned DECPROT index (others reserved)
+DECPROT = (
+    (0, 'STGENC'), (1, 'BKPSRAM'), (2, 'IWDG1'), (3, 'USART1'),
+    (4, 'SPI6'), (5, 'I2C4'), (6, 'GPIOZ'), (7, 'RNG1'), (8, 'HASH1'),
+    (9, 'CRYP1'), (10, 'DDRCTRL'), (11, 'DDRPHYC'), (12, 'I2C6'),
+    (16, 'TIM2'), (17, 'TIM3'), (18, 'TIM4'), (19, 'TIM5'), (20, 'TIM6'),
+    (21, 'TIM7'), (22, 'TIM12'), (23, 'TIM13'), (24, 'TIM14'),
+    (25, 'LPTIM1'), (26, 'WWDG1'), (27, 'SPI2'), (28, 'SPI3'),
+    (29, 'SPDIFRX'), (30, 'USART2'), (31, 'USART3'), (32, 'UART4'),
+    (33, 'UART5'), (34, 'I2C1'), (35, 'I2C2'), (36, 'I2C3'), (37, 'I2C5'),
+    (38, 'CEC'), (39, 'DAC'), (40, 'UART7'), (41, 'UART8'), (44, 'MDIOS'),
+    (48, 'TIM1'), (49, 'TIM8'), (51, 'USART6'), (52, 'SPI1'), (53, 'SPI4'),
+    (54, 'TIM15'), (55, 'TIM16'), (56, 'TIM17'), (57, 'SPI5'),
+    (58, 'SAI1'), (59, 'SAI2'), (60, 'SAI3'), (61, 'DFSDM'),
+    (62, 'TT_FDCAN'), (64, 'LPTIM2'), (65, 'LPTIM3'), (66, 'LPTIM4'),
+    (67, 'LPTIM5'), (68, 'SAI4'), (69, 'VREFBUF'), (70, 'DCMI'),
+    (71, 'CRC2'), (72, 'ADC'), (73, 'HASH2'), (74, 'RNG2'), (75, 'CRYP2'),
+    (80, 'SRAM1'), (81, 'SRAM2'), (82, 'SRAM3'), (83, 'SRAM4'),
+    (84, 'RETRAM'), (85, 'OTG'), (86, 'SDMMC3'), (87, 'DLYBSD3'),
+    (88, 'DMA1'), (89, 'DMA2'), (90, 'DMAMUX'), (91, 'FMC'), (92, 'QSPI'),
+    (93, 'DLYBQ'), (94, 'ETH'),
+)
+
+#: firmware name -> ST SVD peripheral name, where they differ and the
+#: SVD has one block for the peripheral (TT_FDCAN, ADC and ETH span
+#: several SVD blocks and are not listed)
+SVD_NAME = types.MappingProxyType({
+    'UART4': 'USART4', 'UART5': 'USART5', 'UART7': 'USART7',
+    'UART8': 'USART8', 'CEC': 'HDMI_CEC', 'DAC': 'DAC1',
+    'DFSDM': 'DFSDM1', 'DMAMUX': 'DMAMUX1', 'QSPI': 'QUADSPI',
+    'DLYBQ': 'DLYBQS',
+})
+
+#: the DECPROT register reset values: DECPROT0 0, the others all ones
+_DECPROT_RESET = (0x0000_0000,) + (0xffff_ffff,) * 5
+
+
+def _reset_field(n: int) -> int:
+    return _DECPROT_RESET[n // 16] >> (2 * (n % 16)) & 3
+
+
+#: (index, firmware name) of the peripherals not non-secure (0b11) at
+#: reset: indices 0..12 (the ones the DK2 machine gates; gating every
+#: index of `DECPROT` is the follow-up ``qemu:U383``)
+RESET_SECURE = tuple((n, name) for n, name in DECPROT if _reset_field(n) != 3)
+
+
+def index_of(name: str) -> int:
+    """The DECPROT index of firmware name ``name``; KeyError if none."""
+    for n, x in DECPROT:
+        if x == name:
+            return n
+    raise KeyError(name)
+
+
+def reset_secure(n: int) -> bool:
+    """Whether DECPROT index ``n`` is secure (not ``0b11``) at reset."""
+    if not 0 <= n < NUM_PER:
+        raise ValueError(f'DECPROT index {n} is not in 0..{NUM_PER - 1}')
+    return _reset_field(n) != 3
+
+
+def svd_name(name: str) -> str:
+    """The ST SVD peripheral name of firmware name ``name``."""
+    return SVD_NAME.get(name, name)

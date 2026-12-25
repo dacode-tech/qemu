@@ -36,29 +36,67 @@ Machine
   drive the CPUs; it wires the CPU timers itself.  The SVD's GICC/GICD/
   GICH/GICV blocks are not mapped, nor the Cortex-M4 NVIC.
 - Memory (`MEMORY`): ROM, SYSRAM, MCU SRAM1-4 and RETRAM at their A7
-  addresses, BKPSRAM, and the DDR (`DDR_SIZE`, 512 MiB on the DK2) at
-  0xC0000000 repeated by aliases over the 1 GiB DDR window, so TF-A's
-  DDR size check sees the aliasing of a real part (D74 3(a)).
+  addresses, BKPSRAM, and the DDR (`DDR_SIZE`, 512 MiB on the DK2)
+  repeated by aliases over the 1 GiB DDR window (the container
+  ``ddr-window`` in the view ``ddr-bus``), so TF-A's DDR size check
+  sees the aliasing of a real part (D74 3(a)).
+- TZC: the DDR window is reached only through the Arm TZC-400
+  (``tzc400``, the C device of ``qemu:U371``, D74, in place of the SVD
+  block): its registers at `TZC_BASE`, its filter 0 port mapped at
+  `DDR_BASE` over the whole window (``base-address`` `DDR_BASE`), its
+  ``tzcint`` on GIC SPI `TZC_IRQ`.  Its gate keeper is closed at reset:
+  until the secure firmware programs it, the DDR answers a DECERR.
+  Filter 1 (the second DDR port of the SoC's masters) is not mapped.
 - Devices: every SVD peripheral is an ``svd_stub`` register block that
   answers its SVD reset values (Renode ApplySVD-style, G7), except RCC,
   a Python peripheral (`pyqemu.machines.stm32mp1.Rcc`; user decision
-  2026-12-25), and the blocks above; DBGMCU, absent from the SVD, is a
+  2026-12-25), the ETZPC and the TZC, C devices (`SVD_DEVICES`), and
+  the blocks above; DBGMCU, absent from the SVD, is a
   hand-written block (`DBGMCU_IDC`).
 - Ready values and hooks (`ready_overrides`, D74 3(a), G7): DDRCTRL
   STAT=1 (normal mode), DBGCAM=0x36000000 (queues and pipelines
   empty), SWSTAT=1, DDRPHYC PGSR.IDONE=1, SYSCFG CMPCR.READY=1 as
-  read-only reset values; PWR CR2/CR3 and TZC GATE_KEEPER ready bits
-  follow their enable bits (`pyqemu.machines.stm32mp1.mirror_ready`).
+  read-only reset values; PWR CR2/CR3 ready bits follow their enable
+  bits (`pyqemu.machines.stm32mp1.mirror_ready`); the TZC-400 model
+  reports its own gate keeper status.
   TAMP, STGEN and the rest answer their SVD reset values.
 - Static secure map (`secure_overrides`, G11, narrowed by the user on
   2026-12-25): only what is secure-only for good is mapped into the
-  ``secure`` view alone, permanently: the boot ROM.  SYSRAM, BKPSRAM,
-  TAMP and BSEC, and the peripherals the ETZPC makes secure at reset
-  (its DECPROT/TZMA reset values), are in the system memory both views
-  show: their reset-time and run-time security is the gate/TZMA devices'
-  work (``qemu:U380``, with the ETZPC/TZC-400 gates of ``qemu:U371``),
-  not a view mapping.  Until U380 lands they are reachable from both
-  worlds.
+  ``secure`` view alone, permanently: the boot ROM.  Everything else is
+  in the system memory both views show, and its security is the ETZPC's
+  (``stm32mp1-etzpc`` at `ETZPC_BASE`, the C device of ``qemu:U371``,
+  in place of the SVD block), set by its reset values and reprogrammed
+  by the secure firmware (``qemu:U380``):
+
+  - SYSRAM sits in its own view ``sysram-bus``, behind the ETZPC's
+    TZMA1 port (sysbus region 2, ``tzma1-downstream``) mapped at the
+    SYSRAM address: the first ``TZMA1_SIZE.R0SIZE`` 4 KiB pages are
+    secure (all of it at reset, R0SIZE 0x3FF), the rest open to both
+    worlds; a non-secure access to the secure part is a bus error.
+  - each peripheral and memory with a DECPROT index that is secure at
+    reset (`pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`: STGENC,
+    BKPSRAM, IWDG1, USART1, SPI6, I2C4, GPIOZ, RNG1, HASH1, CRYP1,
+    DDRCTRL, DDRPHYC, I2C6; `GATED`, SVD names through
+    `pyqemu.machines.stm32mp15_etzpc.svd_name`; a missing one is a
+    `pyqemu.ir.SchemaError`) sits in its own view ``<id>-bus``
+    behind a ``pyqemu-attrs-gate`` ``<id>-gate`` mapped at its address,
+    whose deny inputs the ETZPC drives: ``deny-secure[n]`` on the gate's
+    input 0 (both directions), ``deny-nonsecure-read[n]`` and
+    ``deny-nonsecure-write[n]`` on its named per-direction inputs.  At
+    reset DECPROT 0b00 denies non-secure reads and writes; a secure
+    DECPROT write opens them.  The gate clears its inputs in its reset
+    and the ETZPC re-drives them in its reset exit (U361).
+  - the DECPROT indices non-secure at reset are not gated (gating all
+    81 is the follow-up ``qemu:U383``), nor the ROM by TZMA0
+    (secure-only for good).
+  - TAMP and BSEC have no DECPROT index (user decision 2026-12-25):
+    their security is their own registers (TAMP ``TAMP_SMCR`` and its
+    backup-register zones, the BSEC OTP rules), the work of their
+    peripheral models (``qemu:U373``); they stay in the system memory.
+  - the TZMA1 port counts R0SIZE in 4 KiB pages (OP-TEE); TF-A sp_min
+    writes pages - 1, one secure page less here: a W5 bring-up risk.
+    It treats unspecified attributes as secure (loaders, DMA), an
+    exception to D72 that the gates and the TZC do not make.
 
 The ready and secure overrides are `pyqemu.ir.Override`s in the IR, so
 `prepare` applies them and its merge report names each with its reason.
@@ -79,15 +117,18 @@ from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..ir import (
     Access, AddressBlock, DeviceNode, Field, Hook, IRQInput, IRQLink,
     IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode, MMIOMapping,
-    Override, Provenance, PythonImpl, Register, RegisterBlock, SourceRef,
-    ViewNode,
+    Override, Provenance, PythonImpl, Register, RegisterBlock, SchemaError,
+    SourceRef, ViewNode,
 )
 from ..svd import SvdImport, parse_svd
+from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import rcc_init
 
 __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'GIC_NUM_IRQ', 'DDR_BASE', 'DDR_SIZE', 'DDR_WINDOW',
            'DDR_MIN_SIZE', 'MEMORY', 'SECURE_ONLY', 'NOT_MAPPED',
+           'ETZPC_BASE', 'ETZPC_TYPE', 'GATE_TYPE', 'TZMA_MEMORY', 'GATED',
+           'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
            'DBGMCU_BASE', 'DBGMCU_IDC',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
            'secure_overrides', 'prepare_machine', 'build')
@@ -126,6 +167,27 @@ SECURE_ONLY = ('rom',)
 
 #: SVD peripherals this instance does not map as register blocks
 NOT_MAPPED = ('GICC', 'GICD', 'GICH', 'GICV', 'NVIC')
+
+#: the ETZPC: a C device (U371) instead of its SVD block
+ETZPC_BASE = 0x5C00_7000
+ETZPC_TYPE = 'stm32mp1-etzpc'
+#: the TZC-400 in front of the DDR: a C device (U371, D74) instead of
+#: its SVD block; TZC_IT is SPI 4 (SVD)
+TZC_BASE = 0x5C00_6000
+TZC_TYPE = 'tzc400'
+TZC_IRQ = 4
+#: SVD peripherals replaced by C devices
+SVD_DEVICES = ('ETZPC', 'TZC')
+#: the firewall in front of a DECPROT-gated peripheral or memory
+GATE_TYPE = 'pyqemu-attrs-gate'
+#: memory node id -> TZMA id; the TZMAi port is ETZPC sysbus region 1 + i
+TZMA_MEMORY = (('sysram', etzpc.TZMA_SYSRAM),)
+#: (DECPROT index, node id): what the ETZPC gates (module doc); a memory
+#: node id (MEMORY) or the device id of an SVD peripheral (its SVD name
+#: lower-cased); the reset-secure indices only (all: qemu:U383)
+GATED = tuple((n, etzpc.svd_name(name).lower())
+              for n, name in etzpc.RESET_SECURE)
+_PAGE = 0x1000
 
 #: image slots W5 pins (G1, D74); none is wired yet
 BOOT_PLACEHOLDERS = (
@@ -201,6 +263,7 @@ def _cpus_and_gic() -> tuple:
     gic = DeviceNode('gic', impl='qom', qom_type='a15mpcore_priv',
                      props={'num-cpu': NUM_CPUS, 'num-irq': GIC_NUM_IRQ},
                      mmio=(MMIOMapping(0, GIC_BASE),), irq_out=outs,
+                     irq_in=(IRQInput('spi_tzc', TZC_IRQ),),
                      provenance=_IR)
     wires = tuple(
         IRQLink(f'gic_{n}{i}', IRQRef('gic', f'{n}{i}'),
@@ -212,11 +275,14 @@ def _cpus_and_gic() -> tuple:
 def _memory(ddr_size: int) -> tuple:
     nodes = [MemoryNode(i, k, b, s, provenance=_IR)
              for i, k, b, s in MEMORY]
-    nodes.append(MemoryNode('ddr', 'ram', DDR_BASE, ddr_size,
-                            provenance=_IR))
+    # the DDR window behind the TZC: in a view of its own, at offset 0
+    nodes.append(MemoryNode('ddr-window', 'container', 0, DDR_WINDOW,
+                            container='ddr-bus', provenance=_IR))
+    nodes.append(MemoryNode('ddr', 'ram', 0, ddr_size,
+                            container='ddr-window', provenance=_IR))
     for n in range(1, DDR_WINDOW // ddr_size):
-        nodes.append(MemoryNode(f'ddr.alias{n}', 'alias',
-                                DDR_BASE + n * ddr_size, ddr_size,
+        nodes.append(MemoryNode(f'ddr.alias{n}', 'alias', n * ddr_size,
+                                ddr_size, container='ddr-window',
                                 alias_of='ddr', provenance=_IR))
     return tuple(nodes)
 
@@ -235,7 +301,7 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
     devices, wires = _cpus_and_gic()
     devices = list(devices)
     for p in svd.peripherals:
-        if p.name in NOT_MAPPED:
+        if p.name in NOT_MAPPED or p.name in SVD_DEVICES:
             continue
         did = _dev_id(p.name)
         block = dataclasses.replace(p.registers, id=f'{did}-block',
@@ -251,6 +317,18 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
             devices.append(DeviceNode(did, impl='svd_stub', registers=block,
                                       mmio=mmio, provenance=p.provenance))
     devices.append(_dbgmcu())
+    devices.append(DeviceNode('etzpc', impl='qom', qom_type=ETZPC_TYPE,
+                              mmio=(MMIOMapping(0, ETZPC_BASE, 0x400),),
+                              provenance=_IR))
+    devices.append(DeviceNode(
+        'tzc', impl='qom', qom_type=TZC_TYPE,
+        props={'base-address': DDR_BASE},
+        links={'downstream': LinkRef(memory='ddr-window')},
+        mmio=(MMIOMapping(0, TZC_BASE, 0x1000),
+              MMIOMapping(1, DDR_BASE, DDR_WINDOW)),
+        irq_out=(IRQOutput('tzcint', 0),), provenance=_IR))
+    wires += (IRQLink('tzc_tzcint', IRQRef('tzc', 'tzcint'),
+                      IRQRef('gic', 'spi_tzc'), provenance=_IR),)
     return MachineIR(
         name=NAME, target='arm',
         compatible=('st,stm32mp157c-dk2', 'st,stm32mp157'),
@@ -258,9 +336,10 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
         sources=(SourceRef(SVD_ID, 'svd'),),
         memory=_memory(ddr_size),
         views=(ViewNode('secure', 'system', provenance=_IR),
-               ViewNode('nonsecure', 'system', provenance=_IR)),
+               ViewNode('nonsecure', 'system', provenance=_IR),
+               ViewNode('ddr-bus', None, provenance=_IR)),
         devices=tuple(devices), irq_links=wires,
-        overrides=ready_overrides() + secure_overrides())
+        overrides=ready_overrides() + secure_overrides(devices))
 
 
 def _reset(target: str, value: int, why: str) -> Override:
@@ -294,21 +373,107 @@ def ready_overrides() -> tuple:
                 'G7: backup/retention regulators ready follow enable'),
         _mirror('pwr', 'PWR_CR3', '24:26,28:29,30:31',
                 'G7: USB33/REG18/REG11 ready follow enable'),
-        _mirror('tzc', 'TZC_GATE_KEEPER', '0:16,1:17',
-                'D74: TZC-400 gate keeper status follows the request'),
     )
 
 
-def secure_overrides() -> tuple:
+def _bus(node: str) -> str:
+    return f'{node}-bus'
+
+
+def _window(node: DeviceNode) -> tuple:
     """
-    The G11 permanent secure map: each `SECURE_ONLY` memory node moved
-    into the ``secure`` view (module doc; everything else is gated at
-    run time by U380).
+    (base, size) in bytes of ``node``'s MMIO region 0, the size rounded
+    up to a 4 KiB multiple (at least 4 KiB).
     """
-    why = 'G11: permanently secure-only (boot ROM)'
-    return tuple(Override(f'memory.{name}', 'merge', {'container': 'secure'},
-                          why, _l3('secure_overrides'))
-                 for name in SECURE_ONLY)
+    x = node.mmio[0]
+    size = x.size
+    if size is None and node.registers is not None and \
+            node.registers.address_blocks:
+        size = max(b.base + b.size
+                   for b in node.registers.address_blocks) - x.base
+    size = max(size or 0, _PAGE)
+    return x.base, -(-size // _PAGE) * _PAGE
+
+
+def _gate(node: str, base: int, size: int, prov: Provenance) -> DeviceNode:
+    return DeviceNode(
+        f'{node}-gate', impl='qom', qom_type=GATE_TYPE,
+        props={'size': size}, links={'downstream': LinkRef(view=_bus(node))},
+        mmio=(MMIOMapping(0, base, size),),
+        irq_in=(IRQInput('deny_s', 0),
+                IRQInput('deny_ns_r', 'deny-nonsecure-read[0]'),
+                IRQInput('deny_ns_w', 'deny-nonsecure-write[0]')),
+        provenance=prov)
+
+
+#: (ETZPC list, local suffix, gate input) of the DECPROT wiring (U376)
+_DENY = (('deny-secure', 's', 'deny_s'),
+         ('deny-nonsecure-read', 'ns_r', 'deny_ns_r'),
+         ('deny-nonsecure-write', 'ns_w', 'deny_ns_w'))
+
+
+def secure_overrides(devices: tuple = ()) -> tuple:
+    """
+    The G11 secure map (module doc), in order: each `SECURE_ONLY` memory
+    node moved into the ``secure`` view; each `TZMA_MEMORY` node moved
+    into its own view behind its ETZPC TZMA port; and each `GATED`
+    memory node, and device of ``devices`` (the machine's, before the
+    overrides; a `GATED` device it lacks is skipped), moved into its own
+    view behind a `GATE_TYPE` gate driven by the ETZPC (node ``etzpc``).
+    A `GATED` node that is neither a memory node nor a device of
+    ``devices`` with an MMIO mapping is `SchemaError`.
+    """
+    prov = _l3('secure_overrides')
+    out = [Override(f'memory.{name}', 'merge', {'container': 'secure'},
+                    'G11: permanently secure-only (boot ROM)', prov)
+           for name in SECURE_ONLY]
+    mem = {i: (b, s) for i, _k, b, s in MEMORY}
+    devs = {d.id: d for d in devices}
+    links, mmio, irq_out = {}, [], []
+    for name, tzma in TZMA_MEMORY:
+        why = f'G11: {name} security is the ETZPC TZMA{tzma} (U380)'
+        base, size = mem[name]
+        out += [Override(f'views.{_bus(name)}', 'add',
+                         ViewNode(_bus(name), None, provenance=prov),
+                         why, prov),
+                Override(f'memory.{name}', 'merge',
+                         {'container': _bus(name), 'base': 0}, why, prov)]
+        links[f'tzma{tzma}-downstream'] = LinkRef(view=_bus(name))
+        mmio.append(MMIOMapping(1 + tzma, base, size))
+    for n, name in GATED:
+        why = f'G11: {name} security is ETZPC DECPROT {n} (U380)'
+        if name in mem:
+            base, size = mem[name]
+            moved = Override(f'memory.{name}', 'merge',
+                             {'container': _bus(name), 'base': 0}, why, prov)
+        elif name in devs and devs[name].mmio:
+            base, size = _window(devs[name])
+            moved = Override(name, 'merge', {'mmio': (MMIOMapping(
+                0, 0, container=_bus(name)),)}, why, prov)
+        else:
+            raise SchemaError(f'G11: ETZPC DECPROT {n} gates {name!r}, '
+                              'which the machine has neither as a memory '
+                              'node nor as a mapped device',
+                              at=f'devices.{name}')
+        out += [Override(f'views.{_bus(name)}', 'add',
+                         ViewNode(_bus(name), None, provenance=prov),
+                         why, prov),
+                moved,
+                Override(f'{name}-gate', 'add',
+                         _gate(name, base, size, prov), why, prov)]
+        for line, suffix, gin in _DENY:
+            irq_out.append(IRQOutput(f'{name}_{suffix}', f'{line}[{n}]'))
+            link = IRQLink(f'etzpc_{name}_{suffix}',
+                           IRQRef('etzpc', f'{name}_{suffix}', 'gpio'),
+                           IRQRef(f'{name}-gate', gin, 'gpio'),
+                           provenance=prov)
+            out.append(Override(f'irq_links.{link.id}', 'add', link, why,
+                                prov))
+    out.insert(len(SECURE_ONLY), Override(
+        'etzpc', 'merge', {'links': links, 'mmio': tuple(mmio),
+                           'irq_out': tuple(irq_out)},
+        'G11: the ETZPC TZMA ports and DECPROT lines (U380)', prov))
+    return tuple(out)
 
 
 def prepare_machine(svd: SvdImport | None = None, *,

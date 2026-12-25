@@ -78,6 +78,15 @@ PERIPHERALS = (
     ('TAMP', 0x5C00_A000, 0x400, [('TAMP_CR1', 0x0, 0xFFFF_0000, RW, [])]),
     ('USART2', 0x4000_E000, 0x400, [('USART_CR1', 0x0, 0, RW, [])]),
     ('GICD', 0xA002_1000, 0x1000, [('GICD_CTLR', 0x0, 0, RW, [])]),
+    # the peripherals the ETZPC makes secure at reset (U380), one plain
+    # register each
+    *((name, base, size, [(f'{name}_R0', 0x0, 0, RW, [])])
+      for name, base, size in (
+          ('USART1', 0x5C00_0000, 0x400), ('SPI6', 0x5C00_1000, 0x400),
+          ('I2C4', 0x5C00_2000, 0x400), ('IWDG1', 0x5C00_3000, 0x400),
+          ('STGENC', 0x5C00_8000, 0x1000), ('I2C6', 0x5C00_9000, 0x400),
+          ('CRYP1', 0x5400_1000, 0x400), ('HASH1', 0x5400_2000, 0x400),
+          ('RNG1', 0x5400_3000, 0x400), ('GPIOZ', 0x5400_4000, 0x400))),
 )
 
 

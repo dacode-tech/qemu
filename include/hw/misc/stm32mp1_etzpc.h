@@ -38,6 +38,50 @@
  * bus error (MEMTX_ERROR); reads are allowed to both worlds.  A write
  * to a locked setting is ignored silently.  Reads may be 8, 16 or 32
  * bits wide (firmware reads VERR by byte); writes must be 32 bits.
+ *
+ * TZMA ports: the two TrustZone memory adapters that TZMA0_SIZE (the
+ * ROM) and TZMA1_SIZE (the SYSRAM) configure are modelled in this
+ * device, as filter ports in front of a memory:
+ *
+ *  + sysbus MMIO region 0: the registers (0x400 bytes);
+ *  + sysbus MMIO region 1 + i: the TZMAi port, "tzmai-size" bytes
+ *    (defaults 0x20000 for TZMA0 and 0x40000 for TZMA1, the STM32MP15x
+ *    ROM and SYSRAM sizes), forwarding to the memory region of the
+ *    "tzmai-downstream" link at the same offset.
+ *
+ * The region 0 of a TZMA, from offset 0 up to R0SIZE * 4 KiB (clamped
+ * to the port size), is secure: a non-secure access to it fails with a
+ * bus error (MEMTX_ERROR) and never reaches the memory; the rest of the
+ * port is open to both worlds, and a secure access passes everywhere.
+ * R0SIZE 0 makes the whole port non-secure; the reset value 0x3FF makes
+ * it all secure.  R0SIZE counts 4 KiB pages as the OP-TEE driver reads
+ * it (secure size = R0SIZE * 4 KiB); the Trusted Firmware-A sp_min
+ * setup writes the number of secure pages minus one, so under this
+ * model a TF-A-configured SYSRAM has one secure page less than TF-A
+ * intends (a known bring-up risk, to be checked against firmware).
+ * The ports use the IOMMU memory region pattern of
+ * tz-mpc, with a 4 KiB granule: a permitted access is translated to the
+ * memory itself, so RAM behind a port stays on the fast path and code
+ * runs from it; a TZMAi_SIZE write or a reset that changes the secure
+ * size unmaps the port's translations.
+ *
+ * Unspecified attributes: as in tz-mpc, an access with
+ * MEMTXATTRS_UNSPECIFIED counts as secure on a port, so the image
+ * loaders that write at reset and DMA masters that issue no attributes
+ * reach the memory.  This is an exception: the registers of this
+ * device, its DECPROT firewalls and the TZC-400 treat an unspecified
+ * access as non-secure.
+ *
+ * A port whose downstream link is not set answers every access with a
+ * decode error.  Mapping a port is optional; the sysbus region numbers
+ * do not depend on which ports are used.
+ *
+ * Lifecycle: realize checks the port properties and creates the ports;
+ * unrealize unmaps the sysbus regions and frees the address spaces
+ * after an RCU grace period.  As with tz-mpc, a port that a vCPU has
+ * used holds the vCPU's IOMMU notifier, so the device is not unrealized
+ * once the guest has run (no hot-unplug); unrealize covers the
+ * construction-time teardown.
  */
 
 #ifndef HW_MISC_STM32MP1_ETZPC_H
@@ -48,6 +92,9 @@
 
 #define TYPE_STM32MP1_ETZPC "stm32mp1-etzpc"
 OBJECT_DECLARE_SIMPLE_TYPE(STM32MP1EtzpcState, STM32MP1_ETZPC)
+
+#define TYPE_STM32MP1_ETZPC_TZMA_IOMMU_MEMORY_REGION \
+    "stm32mp1-etzpc-tzma-iommu-memory-region"
 
 #define STM32MP1_ETZPC_NUM_TZMA 2
 #define STM32MP1_ETZPC_NUM_PER 96
@@ -65,12 +112,32 @@ OBJECT_DECLARE_SIMPLE_TYPE(STM32MP1EtzpcState, STM32MP1_ETZPC)
 #define STM32MP1_ETZPC_DENY_NONSECURE_READ  "deny-nonsecure-read"
 #define STM32MP1_ETZPC_DENY_NONSECURE_WRITE "deny-nonsecure-write"
 
+/* The TZMA granule: R0SIZE counts 4 KiB pages */
+#define STM32MP1_ETZPC_TZMA_GRANULE 0x1000
+
+/* One TZMA port (see above) */
+typedef struct STM32MP1EtzpcTzma {
+    IOMMUMemoryRegion upstream;
+    MemoryRegion blocked;
+    /* heap-allocated: an RCU reader may outlive the unrealize */
+    AddressSpace *downstream_as;
+    AddressSpace *blocked_as;
+    STM32MP1EtzpcState *etzpc;
+    unsigned index;
+
+    /* properties */
+    MemoryRegion *downstream;
+    uint64_t size;
+} STM32MP1EtzpcTzma;
+
 struct STM32MP1EtzpcState {
     /*< private >*/
     SysBusDevice parent_obj;
 
     /*< public >*/
     MemoryRegion mmio;
+    STM32MP1EtzpcTzma port[STM32MP1_ETZPC_NUM_TZMA];
+    bool ports_init;
 
     uint32_t tzma[STM32MP1_ETZPC_NUM_TZMA];
     uint32_t decprot[STM32MP1_ETZPC_NUM_DECPROT];

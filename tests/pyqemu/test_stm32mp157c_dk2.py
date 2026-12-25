@@ -5,8 +5,9 @@
 # pyqemu.machines.stm32mp1 (the mirror_ready register hook and the RCC
 # Python peripheral) on synthetic register blocks, then the machine
 # definition pyqemu.machines.stm32mp157c_dk2: machine IR, ready values
-# and hooks, the permanent secure map (G11: the ROM only; SYSRAM,
-# BKPSRAM, TAMP, BSEC are gated at run time by qemu:U380) and
+# and hooks, the permanent secure map (G11: the ROM only; SYSRAM and
+# BKPSRAM are gated at run time by the ETZPC, qemu:U380, whose own
+# tests are test_stm32mp157c_secure.py) and
 # pyqemu.construct's prepare, all pure Python; and, with a build tree,
 # the machine built in a fresh child process (views, DDR aliases, ready
 # values, RCC).  Each runs over a small hand-written SVD
@@ -292,7 +293,16 @@ def check_plan(s):
     stubs = {i for i, d in devs.items() if d.impl == 'svd_stub'}
     svd_ids = {p.name.lower() for p in s.peripherals
                if p.name not in dk2.NOT_MAPPED}
-    assert stubs == (svd_ids - {'rcc'}) | {'dbgmcu'}, stubs ^ svd_ids
+    assert stubs == (svd_ids - {'rcc', 'etzpc', 'tzc'}) | {'dbgmcu'}, \
+        stubs ^ svd_ids
+    assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
+    # the real TZC-400 (D74, U371) in front of the DDR window
+    tzc = devs['tzc']
+    assert (tzc.impl, tzc.qom_type, tzc.props['base-address'],
+            tzc.links['downstream'].memory) == \
+        ('qom', 'tzc400', 0xC000_0000, 'ddr-window'), tzc
+    assert [(x.region, x.base, x.size) for x in tzc.mmio] == \
+        [(0, 0x5C00_6000, 0x1000), (1, 0xC000_0000, 1 << 30)]
     assert set(plan.descriptors) == stubs
     assert devs['rcc'].impl == 'python'
     assert devs['gic'].qom_type == 'a15mpcore_priv'
@@ -302,29 +312,44 @@ def check_plan(s):
         assert d.qom_type == dk2.CPU_TYPE and d.props['cntfrq'] == 24_000_000
         assert (d.links['memory'].view, d.links['secure-memory'].view) == \
             ('nonsecure', 'secure')
-    assert len(m.irq_links) == 8
+    gates = [i for i in devs if i.endswith('-gate')]
+    assert len(gates) == 13, gates
+    assert len(m.irq_links) == 9 + 3 * len(gates)
+    tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
+    assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
+    assert next(x.line for x in devs['gic'].irq_in
+                if x.name == 'spi_tzc') == dk2.TZC_IRQ == 4
     # G11 (narrowed): only the boot ROM is permanently secure-only;
-    # SYSRAM, BKPSRAM, TAMP, BSEC are in the system memory (both views)
-    # until the U380 gates
+    # SYSRAM and BKPSRAM are behind the ETZPC (U380); TAMP and BSEC,
+    # without a DECPROT index, stay in the system memory (both views):
+    # their own registers secure them (U373)
     mem = {n.id: n for n in m.memory}
     secure = {i for i, n in mem.items() if n.container == 'secure'}
     secure |= {i for i, d in devs.items()
-               if any(x.container is not None for x in d.mmio)}
+               if any(x.container == 'secure' for x in d.mmio)}
     assert secure == {'rom'} == set(dk2.SECURE_ONLY), secure
     for i in ('sysram', 'bkpsram'):
-        assert mem[i].container is None, mem[i]
-    assert devs['tamp'].mmio[0].base == 0x5C00A000
-    assert devs['bsec'].mmio[0].base == 0x5C005000
-    # the DDR repeats over the 1 GiB window
+        assert mem[i].container == f'{i}-bus', mem[i]
+    assert 'bkpsram-gate' in gates
+    assert (devs['tamp'].mmio[0].base, devs['tamp'].mmio[0].container) \
+        == (0x5C00A000, None)
+    assert (devs['bsec'].mmio[0].base, devs['bsec'].mmio[0].container) \
+        == (0x5C005000, None)
+    # the DDR repeats over the 1 GiB window, behind the TZC only
     assert mem['ddr'].size == 512 << 20
-    assert mem['ddr.alias1'].base == 0xE000_0000 and \
-        mem['ddr.alias1'].alias_of == 'ddr'
+    assert (mem['ddr'].container, mem['ddr'].base) == ('ddr-window', 0)
+    assert (mem['ddr-window'].container, mem['ddr-window'].size) == \
+        ('ddr-bus', 1 << 30)
+    assert mem['ddr.alias1'].base == 0x2000_0000 and \
+        mem['ddr.alias1'].alias_of == 'ddr' and \
+        mem['ddr.alias1'].container == 'ddr-window'
     # every override is reported with its reason
     entries = [(e.op, e.path) for e in plan.report.entries]
     assert ('merge', 'ddrctrl.registers.DDRCTRL_STAT') in entries
-    assert ('add', 'tzc#tzc_gate_keeper_rdy') in entries
     assert ('merge', 'memory.rom') in entries
-    for path in ('memory.sysram', 'memory.bkpsram', 'tamp', 'bsec'):
+    for path in ('memory.sysram', 'memory.bkpsram'):
+        assert ('merge', path) in entries, path
+    for path in ('tamp', 'bsec'):
         assert ('merge', path) not in entries, path
     assert all(e.reason.startswith(('D74', 'G7', 'G11'))
                for e in plan.report.entries)
@@ -342,11 +367,7 @@ def check_plan(s):
     assert r('ddrctrl', 'DDRCTRL_STAT').access is Access.RO
     # the hooks bind and behave on the final IR
     assert {b.hook.id for b in plan.hooks} == \
-        {'pwr_cr2_rdy', 'pwr_cr3_rdy', 'tzc_gate_keeper_rdy'}
-    tzc = RegisterDispatcher(m, 'tzc')
-    gk = r('tzc', 'TZC_GATE_KEEPER').offset
-    tzc.write(gk, 0x3, 4)
-    assert tzc.read(gk, 4).value == 0x30003
+        {'pwr_cr2_rdy', 'pwr_cr3_rdy'}
     pwr = RegisterDispatcher(m, 'pwr')
     cr3 = r('pwr', 'PWR_CR3').offset
     assert pwr.read(cr3, 4).value == 0xF000_0000
@@ -386,6 +407,7 @@ import json, sys
 from pyqemu.board import Machine
 from pyqemu.construct import IRBuilder
 from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.peripheral import Attrs
 
 if sys.argv[1] == 'synthetic':
     import stm32mp157_synth
@@ -396,36 +418,49 @@ b = IRBuilder(dk2.machine_ir(svd), warn=None)
 out = {}
 
 
-def rd(v, a):
+S, NS = Attrs(secure=True), Attrs(secure=False)
+
+
+def rd(v, a, attrs=None):
     try:
-        return int.from_bytes(v.read(a, 4), 'little')
+        return int.from_bytes(v.read(a, 4, attrs=attrs), 'little')
     except Exception as e:  # pylint: disable=broad-except
         return type(e).__name__
 
 
-def wr(v, a, x):
-    v.write(a, x.to_bytes(4, 'little'))
+def wr(v, a, x, attrs=None):
+    v.write(a, x.to_bytes(4, 'little'), attrs=attrs)
 
 
 with Machine.local('arm', b, **b.local_options()) as m:
     c = b.result
     s, ns = c.views['secure'], c.views['nonsecure']
     out['cpus'] = [cpu.path for cpu in m.cpus]
-    out['secure'] = {n: [rd(s, a), rd(ns, a)] for n, a in (
+    out['secure'] = {n: [rd(s, a, S), rd(ns, a, NS)] for n, a in (
         ('rom', 0), ('sysram', 0x2FFC0000), ('bkpsram', 0x54000000),
         ('tamp', 0x5C00A000), ('bsec', 0x5C005000),
         ('sram1', 0x30000000), ('usart2', 0x4000E000))}
-    wr(ns, 0xC0000000, 0xCAFEF00D)
-    out['ddr_alias'] = rd(ns, 0xE0000000)
-    out['ready'] = [rd(ns, 0x5A003004), rd(ns, 0x5A003308),
-                    rd(ns, 0x5A003324), rd(ns, 0x5A00400C),
+    # the DDR behind the TZC-400: gate keeper closed at reset (DECERR),
+    # then the TF-A early setup: region 0 secure RW, filters open
+    out['ddr_closed'] = [rd(s, 0xC0000000, S), rd(ns, 0xC0000000, NS)]
+    out['tzc_ns_reg'] = rd(ns, 0x5C006008, NS)
+    wr(s, 0x5C006110, 0xC0000003, S)
+    wr(s, 0x5C006008, 3, S)
+    out['tzc_gk'] = rd(s, 0x5C006008, S)
+    wr(s, 0xC0000000, 0xCAFEF00D, S)
+    # a refused access reads zero with OKAY (ACTION 0), then, with
+    # TF-A's ACTION ERR, fails with a DECERR
+    out['ddr_alias'] = [rd(s, 0xE0000000, S), rd(ns, 0xC0000000, NS)]
+    wr(s, 0x5C006004, 1, S)
+    out['ddr_alias'].append(rd(ns, 0xC0000000, NS))
+    # DDRCTRL/DDRPHYC are secure at reset (ETZPC DECPROT, U380)
+    out['ready'] = [rd(s, 0x5A003004, S), rd(s, 0x5A003308, S),
+                    rd(s, 0x5A003324, S), rd(s, 0x5A00400C, S),
                     rd(ns, dk2.DBGMCU_BASE)]
     wr(ns, 0x50000000 + 0xC, 1 << 8)
     out['hserdy'] = rd(ns, 0x50000808) >> 8 & 1
     wr(ns, 0x50000000 + 0x10, 1 << 8)
     out['hserdy_off'] = rd(ns, 0x50000808) >> 8 & 1
-    wr(ns, 0x5C006008, 1)
-    out['tzc_gk'] = rd(s, 0x5C006008)
 print(json.dumps(out))
 """
 
@@ -453,17 +488,22 @@ def run_build(source):
     assert out['cpus'] == ['/machine/cpu[0]', '/machine/cpu[1]'], out
     sec = out['secure']
     # G11 (narrowed): the ROM is secure-only; the non-secure world gets a
-    # bus error
-    assert isinstance(sec['rom'][0], int), sec
-    assert sec['rom'][1] == 'MemoryAccessError', sec
-    # SYSRAM, BKPSRAM, TAMP, BSEC: both worlds until the U380 gates
-    for name in ('sysram', 'bkpsram', 'tamp', 'bsec', 'sram1', 'usart2'):
+    # bus error, as from SYSRAM and BKPSRAM, secure at reset (U380)
+    for name in ('rom', 'sysram', 'bkpsram'):
+        assert isinstance(sec[name][0], int), sec
+        assert sec[name][1] == 'MemoryAccessError', sec
+    # TAMP, BSEC (no DECPROT index), SRAM1, USART2: both worlds
+    for name in ('tamp', 'bsec', 'sram1', 'usart2'):
         assert all(isinstance(v, int) for v in sec[name]), (name, sec)
     assert sec['tamp'] == [0xFFFF_0000] * 2, sec   # TAMP_CR1 SVD reset
-    assert out['ddr_alias'] == 0xCAFEF00D, out
+    # the DDR only through the TZC-400: DECERR while its gate keeper is
+    # closed; its registers secure-only; region 0 secure only
+    assert out['ddr_closed'] == ['MemoryAccessError'] * 2, out
+    assert out['tzc_ns_reg'] == 'MemoryAccessError', out
+    assert out['ddr_alias'] == [0xCAFEF00D, 0, 'MemoryAccessError'], out
     assert out['ready'] == [1, 0x3600_0000, 1, 1, dk2.DBGMCU_IDC], out
     assert (out['hserdy'], out['hserdy_off']) == (1, 0), out
-    assert out['tzc_gk'] == 0x10001, out
+    assert out['tzc_gk'] == 0x30003, out
 
 
 def test_machine_build_synthetic():
