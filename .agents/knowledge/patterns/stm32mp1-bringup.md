@@ -4,7 +4,8 @@ Store: qemu:U342/U344 · Epic: E11 · Decisions: D18-D22, D1, D4, D5,
 D20, D27, D44, D59-D64, D65-D76 · Status: design analysis from
 heavy-explorer report, user-reviewed 2026-12-24; DX1-DX12 signed as
 qemu:D65-D76; W4 landed 2026-12-25 (sections 4.4, 6.2, 8), W5 open;
-W4/W5 review outcomes in section 9.
+W4 follow-up U383 (all 81 DECPROT gates) landed 2026-12-27 (section
+6.2); W4/W5 review outcomes in section 9.
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -239,9 +240,10 @@ for a `cpus`/IR mismatch.
 - Static secure map (G11, 2026-12-24, approved; narrowed by the user
   2026-12-25): only the boot ROM is permanently secure-only, mapped
   into the secure view alone. SYSRAM/BKPSRAM/TAMP/BSEC and the ETZPC
-  reset-default secure peripherals are left to the gate/TZMA devices
-  (`qemu:U380`, landed) and must be openable by firmware; the machine
-  docstring does not derive the map from ETZPC reset defaults.
+  DECPROT peripherals (all 81 assigned indices gated since `qemu:U383`,
+  `bbfbd607b0`) are left to the gate/TZMA devices (`qemu:U380`, landed)
+  and must be openable by firmware; the machine docstring does not
+  derive the map from ETZPC reset defaults.
 - The per-access gate must be C (tz-ppc-like); the config registers
   may be Python. A Python peripheral cannot forward an access because
   callbacks cannot call QEMU (`pyqemu/board.py:1533-1547`). A
@@ -437,8 +439,9 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   file/ROM stub handoff below.
 - W4 machine definition landed (`319cb955ff`, U368; updated by U380
   `7a59d81080`, U373 `3a13c1ea19`, U374 `7576ad5aef`, U393
-  `90541e25be`): `pyqemu/machines/stm32mp157c_dk2.py` builds the
-  Cortex-A7 instance IR from the pinned ST SVD — two `cortex-a7-arm-cpu`
+  `90541e25be`, U383 `bbfbd607b0`):
+  `pyqemu/machines/stm32mp157c_dk2.py` builds the Cortex-A7 instance IR
+  from the pinned ST SVD — two `cortex-a7-arm-cpu`
   with EL3/EL2 and secure/nonsecure views, `a15mpcore_priv` GICv2 (256
   interrupts), ROM/SYSRAM/MCU SRAM/RETRAM/BKPSRAM plus 512 MiB DDR at
   `0xC0000000` with aliases over the 1 GiB window, one `svd_stub` block
@@ -446,7 +449,8 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   peripheral), BSEC/HSEM/IPCC/RNG/RTC/TAMP
   (`pyqemu.machines.stm32mp1_peripherals`, Python peripherals, U373)
   and the ETZPC/TZC-400 C devices, D74 ready hooks, hand-written DBGMCU
-  block, and the narrowed G11 map (ROM only permanent).  The RCC
+  block, and the narrowed G11 map (ROM only permanent; all 81 DECPROT
+  indices gated, U383).  The RCC
   `rtc_ck` clock output drives the RTC `rtc_ck` input through an IR
   `clock_in` `ClockRef` (`qemu:U393`): at reset `RCC_BDCR` selects no
   source and gates it, so firmware must program the RCC before the RTC
@@ -492,11 +496,12 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
 - Static secure map G11 narrowed (user decision 2026-12-25) and
   implemented (`7a59d81080`, U380): only the boot ROM is permanently
   secure-view-only (`SECURE_ONLY = ('rom',)`).  SYSRAM sits behind the
-  ETZPC TZMA1 port, the 13 reset-secure DECPROT indices behind
-  `pyqemu-attrs-gate` driven by the ETZPC, TAMP/BSEC rely on their own
+  ETZPC TZMA1 port, all 81 assigned DECPROT indices behind
+  `pyqemu-attrs-gate` driven by the ETZPC (`U383`, `bbfbd607b0`; 13
+  reset-secure at reset, 3 SVD groups), TAMP/BSEC rely on their own
   register security (no DECPROT index), and the real TZC-400 is in
   front of DDR (DECERR until firmware opens its filters).  See 6.2 for
-  details and W5 risks.
+  details, U395/U396 follow-ups and W5 risks.
 - Direct kernel/initrd/dtb boot remains an optional machine-definition
   mode (D61, D69), not the W5 gate.
 
@@ -740,15 +745,35 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   inputs on reset (tz_ppc_reset precedent) is blocked again after a
   system reset.  `pyqemu/machines/stm32mp15_etzpc.py` is the public
   DECPROT table (81 assigned indices from OP-TEE/TF-A headers, no
-  private names) plus `RESET_SECURE`: the 13 reset-secure indices, each
-  gated by a `pyqemu-attrs-gate` (SVD-name lookup; a missing gated
-  device is a `SchemaError`).  Peripherals non-secure at reset stay
-  ungated: gating all 81 indices is follow-up `qemu:U383`.  TAMP and
-  BSEC have no DECPROT index and keep their own register security (U373
-  user decision).  Tests: `tests/pyqemu/test_stm32mp157c_secure.py`
-  (IR, built machine and guest tests, DECPROT open/locks, reset
-  re-drive, TZMA1 guest TLB invalidation red without invalidate, reset
-  state).
+  private names) with `RESET_SECURE` (the 13 indices secure at reset),
+  `SVD_GROUP` (`:98`) and `svd_names` (`:140`) for the peripherals the
+  ST SVD splits into several blocks: TT_FDCAN (FDCAN1/FDCAN2), ADC
+  (ADC/ADC2/ADC_common) and ETH (ETH_MAC_MMC/ETH_MTL/ETH_DMA).
+  `qemu:U383` (`bbfbd607b0`) gates all 81 assigned DECPROT indices:
+  `GATED` (`pyqemu/machines/stm32mp157c_dk2.py:229`) covers 6 memory
+  nodes, 72 one-block devices and the 3 SVD groups; `GATE_MEMBERS`
+  (`:231`) lists the device blocks behind each gate; one
+  `pyqemu-attrs-gate` per DECPROT index sits over the 4 KiB pages of
+  its memory node or devices, with one shared gate window for each
+  multi-block group (TT_FDCAN `0x4400e000`+`0x2000`, ADC
+  `0x48003000`+`0x1000`, ETH `0x5800a000`+`0x2000`); `_stub_size`
+  (`:459`) gives a moved `svd_stub` its block size; `secure_overrides`
+  (`:491`) follows a skip-if-absent rule for subset SVDs: a GATED target
+  the machine lacks is skipped (no gate, no DECPROT lines), while a
+  present member without exactly one MMIO mapping is still
+  `SchemaError`.  The synthetic test SVD builds 19 gates, the ST SVD 81.
+  TAMP and BSEC have no DECPROT index and keep their own register
+  security (U373 user decision).  The TT_FDCAN CCU and message RAM are
+  not in the SVD (`U396`).  Tests:
+  `tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and
+  guest tests, DECPROT open/locks including USART2 index 30 closing on
+  `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing
+  every index, reset restoring and re-driving, TZMA1 guest TLB
+  invalidation red without invalidate, reset state).  RAM DECPROT
+  targets (SRAM1..4/RETRAM) now sit behind MMIO-only attrs gates: TCG
+  code-fetch slow path, ROM loader silently skips writes and DMA bounce
+  are open in `qemu:U395` (user decision between attrs gate and
+  TZMA-style IOMMU port, related D59/D60).
 - SDMMC2 C qdev: landed in `hw/sd/stm32-sdmmc.c` (`d1ce0b51f4`, U370):
   FIFO, IDMA single-buffer and LLI (ULA/ULS/ABR), DTEN/CMDTRANS Linux
   `mmci-stm32` flow, 32-bit register accesses only, an optional
@@ -818,16 +843,19 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   start, reload, autoend, ADD10 rejection, mid-transfer migration).
   Machine wiring of I2C4/STPMIC1 is W5.
 - Static secure map (G11, approved; narrowed by the user 2026-12-25;
-  implemented `7a59d81080`, U380): only the boot ROM is permanently
-  secure-only in the machine (`SECURE_ONLY = ('rom',)`), mapped into the
-  `secure` view only.  SYSRAM sits behind the ETZPC TZMA1 port, the 13
-  reset-secure DECPROT peripherals (STGENC, BKPSRAM, IWDG1, USART1,
-  SPI6, I2C4, GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6) sit
-  behind `pyqemu-attrs-gate` driven by the ETZPC, TAMP/BSEC keep their
-  own register security, and DDR sits behind the real TZC-400.  All are
-  openable by secure firmware; the machine docstring does not derive the
-  map from ETZPC reset defaults (the old `secure-status` / ETZPC-default
-  wording is superseded).
+  implemented `7a59d81080`, U380; all 81 DECPROT gates `bbfbd607b0`,
+  U383): only the boot ROM is permanently secure-only in the machine
+  (`SECURE_ONLY = ('rom',)`), mapped into the `secure` view only.
+  SYSRAM sits behind the ETZPC TZMA1 port, all 81 assigned DECPROT
+  indices sit behind `pyqemu-attrs-gate` driven by the ETZPC (6 memory
+  nodes, 72 one-block devices and the TT_FDCAN/ADC/ETH SVD groups; 13
+  reset-secure at reset: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
+  GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6), TAMP/BSEC keep
+  their own register security, and DDR sits behind the real TZC-400.
+  All are openable by secure firmware; the machine docstring does not
+  derive the map from ETZPC reset defaults (the old `secure-status` /
+  ETZPC-default wording is superseded).  RAM DECPROT target caveats are
+  in `qemu:U395` and `qemu:U396`.
 
 ### 6.3 SVD provenance (D76)
 
@@ -980,7 +1008,7 @@ heavy implementer roles. Dependent work waits for the next wave.
 | W3 | E7/E8 | heavy | M1 `RAM_FD` plus spawn handoff (done, U356) | `pyqemu-shared-ram-<target>`, `pyqemu-shared-ram-linked-<target>` |
 | W3 | E8 | heavy | M2 sync proxy (hybrid) (done, U358) and per-port `Attrs` template plus initiator gate (D71, D72; D72 done U357) | — (covered by the two-child + doorbell tests); section 3.2 status |
 | W3 | E10 | default | Multi-core icount shift | — (SMP tests under icount RR) |
-| W4 | E6/E11 | — | STM32MP1 `svd_stub` blocks (RCC as Python peripheral, PWR, TAMP, STGEN, DDRCTRL/PHY, SYSCFG, DBGMCU, RSTSCLRR; unlisted -> SVD reset values) with D74 ready hooks; Python ports (BSEC/HSEM/RNG/RTC/IPCC/TAMP) with virtual-time/timer/clock facilities; eMMC hardware partitions, `file(+offset)`, 0xFF erased fill, sparse writes, volatile-backing warning; SDMMC2 C qdev (FIFO, IDMA single+LLI, `STA`/`ICR`/`MASK`); ETZPC/TZC-400 real faults (violation IRQ + bus error, DECPROT -> gate deny, U361 reset re-drive, TZMA ports); minimal I2C v2/STPMIC1; narrowed G11 secure map (ROM permanent; rest gate/TZMA U380); rewritten A32 ROM stub source/blob; C devices in `hw/` — landed 2026-12-25 | device tests added (`test_tz_gates`, `stm32-i2c-test`, `stm32-sdmmc-test`, `emmc-partition-test`, `test_stm32mp157c_dk2`, `test_stm32mp1_boot`, `test_stm32mp1_peripherals`, `test_peripheral_timer`, `test_peripheral_clock`) |
+| W4 | E6/E11 | — | STM32MP1 `svd_stub` blocks (RCC as Python peripheral, PWR, TAMP, STGEN, DDRCTRL/PHY, SYSCFG, DBGMCU, RSTSCLRR; unlisted -> SVD reset values) with D74 ready hooks; Python ports (BSEC/HSEM/RNG/RTC/IPCC/TAMP) with virtual-time/timer/clock facilities; eMMC hardware partitions, `file(+offset)`, 0xFF erased fill, sparse writes, volatile-backing warning; SDMMC2 C qdev (FIFO, IDMA single+LLI, `STA`/`ICR`/`MASK`); ETZPC/TZC-400 real faults (violation IRQ + bus error, DECPROT -> gate deny, U361 reset re-drive, TZMA ports); minimal I2C v2/STPMIC1; narrowed G11 secure map (ROM permanent; rest gate/TZMA U380; all 81 DECPROT gates U383 `bbfbd607b0`, landed 2026-12-27); rewritten A32 ROM stub source/blob; C devices in `hw/` — landed 2026-12-25 | device tests added (`test_tz_gates`, `stm32-i2c-test`, `stm32-sdmmc-test`, `emmc-partition-test`, `test_stm32mp157c_dk2`, `test_stm32mp1_boot`, `test_stm32mp1_peripherals`, `test_peripheral_timer`, `test_peripheral_clock`) |
 | W5 | E11 | — | Boot handoff from FSBL/TF-A -> OP-TEE -> U-Boot -> Linux step by step (D61, D68, D74); D68 firmware view loader, pin exact prebuilt MP157C-DK2 image; machine wiring of SDMMC2/I2C4/STPMIC1 and ROM stub `build()`; RCC programming before boot without TF-A; D69 direct boot optional, not the gate | manual: boot log reaches BL2/BL32, U-Boot, Linux step by step; no direct-boot smoke |
 
 W3 status, D72 part (`qemu:U357`, 2026-12-24, staged on `qemu/u357`):
@@ -1004,14 +1032,16 @@ non-secure read/write lists to the same-named inputs, so DECPROT
 W4/W5 review (2026-12-24): outcomes are in section 9. W4/W5 tasks are
 tracked in the todo-mcp store.
 
-W4 status (final, 2026-12-25, HEAD `90541e25be`): landed — TZC-400 and
+W4 status (final, 2026-12-25, HEAD `90541e25be`; W4 follow-up U383
+`bbfbd607b0`, 2026-12-27): landed — TZC-400 and
 ETZPC C devices with U361 reset re-drive (`21fa7f1ebd`, U371+U361),
 SDMMC2 C qdev (`d1ce0b51f4`, U370), eMMC partition backing
 (`f15cf84a18`, U369), attrs-gate per-direction inputs (`e656f8b2f3`,
 U376), SVD-ALTERNATE-UNRESOLVED warning (`627b748c1e`), ST SVD
 catalogue pin (`ca7fdcaf32`), MP157C-DK2 machine definition
 (`319cb955ff`, U368), I2C v2 + STPMIC1 (`5d0db15dd0`, U372), TZMA
-ports + 13 reset-secure gates + real TZC-400 (`7a59d81080`, U380),
+ports + reset-secure gates + real TZC-400 (`7a59d81080`, U380),
+all-81 DECPROT gates (`bbfbd607b0`, U383),
 A32 ROM stub + handoff (`7576ad5aef`, U374), Python peripherals +
 `vtime_ns` (`3a13c1ea19`, U373), no-vendoring allowlist
 (`4154deb23a`, U389), peripheral timer facility (`158ce870b8`, U386),
@@ -1019,13 +1049,21 @@ machine-ready keep-timer (`44f73a364a`, U392), RTC PRER/write rules
 (`efc6ef50a3`, U391) and clock ports/RCC->RTC (`90541e25be`, U393).
 W4 documentation pass (`79002d1ee4`, U377; this pass).  Open
 follow-ups (store nodes, not closed): `qemu:U381` (U368 low nits),
-`U382` (U372 low), `U383` (gate all 81 DECPROT indices), `U384` (U380
-low), `U385` (U374 low), `U388` (extension reset IRQ re-commit/protobuf
-CI), `U390` (timer facility low and U391 low doc nits), `U394`
-(RCC->RTC low: VSWRST write drops other bits, clock range above ~2 GHz
-doc, tuple/list check, WUTWF gated, rtc_hz constants, `_realize` vtime,
+`U382` (U372 low), `U384` (U380 low; item 4 fixed by `U383`), `U385`
+(U374 low), `U388` (extension reset IRQ re-commit/protobuf CI), `U390`
+(timer facility low and U391 low doc nits), `U394` (RCC->RTC low:
+VSWRST write drops other bits, clock range above ~2 GHz doc, tuple/list
+check, WUTWF gated, rtc_hz constants, `_realize` vtime,
 RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
-DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS).  W5 risks:
+DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS), `U395` (RAM
+DECPROT targets SRAM1..4/RETRAM now behind MMIO-only attrs gates: TCG
+code-fetch slow path, ROM loader silently skips writes, DMA bounce; user
+decision needed between attrs gate and TZMA-style IOMMU port, related
+D59/D60) and `U396` (U383 low review follow-ups: fail-open
+missing-target skip / strict pinned-SVD check, why strings still cite
+U380, TT_FDCAN CCU/message RAM not in SVD, hardcoded 19/81 test pins,
+81-gate startup/remap cost unmeasured, meson comment wrap).  `qemu:U383`
+is closed with `bbfbd607b0`.  W5 risks:
 `auth_status` vs TF-A `AUTH_NO=0`, signed-image checksum tolerance,
 D68 view loader, RCC reset-domain/LSI confirmations, `handoff_boot`
 does not program `RCC_BDCR`, TZMA1 `R0SIZE` TF-A sp_min pages-1.
@@ -1146,7 +1184,8 @@ subsection below.
     reset for ROM/SYSRAM/BKPSRAM/TAMP/BSEC etc., derived from DTS
     `secure-status` + ETZPC reset defaults, recorded in alias/L3
     overrides or DTS `secure-status`. Narrowed 2026-12-25: ROM only
-    permanent; the rest gate/TZMA wiring (`qemu:U380`). D74 note.
+    permanent; the rest gate/TZMA wiring (`qemu:U380`; all 81 assigned
+    DECPROT indices gated since `qemu:U383`, `bbfbd607b0`). D74 note.
 12. **G12.** No recorded answer in this review.
 13. **G13 boot milestone.** No direct-boot Linux smoke run as the first
     milestone (TF-A/OP-TEE services absent, newer kernels hang); step
@@ -1195,7 +1234,8 @@ final W4 additions follow the first six items.
    ETZPC reset-default secure peripherals move to gate/TZMA wiring
    (`qemu:U380`) and must be openable by firmware; the machine
    docstring does not claim a derivation from ETZPC reset defaults
-   (`319cb955ff`).
+   (`319cb955ff`).  All 81 assigned DECPROT indices are gated since
+   `qemu:U383` (`bbfbd607b0`).
 6. **G14 provenance wording** kept unchanged (D62 note).
 7. **Python peripherals and virtual time (U373, D5/D44/D62/D71/D74;
    `3a13c1ea19`).** BSEC, HSEM, IPCC, RNG, RTC and TAMP landed as
@@ -1219,11 +1259,15 @@ final W4 additions follow the first six items.
    TZMA1 fronts SYSRAM at `0x2FFC0000` with R0SIZE in 4 KiB pages as
    OP-TEE reads it (TF-A sp_min writes pages-1: W5 risk); unspecified
    attrs count as secure on the TZMA ports only (D72 exception);
-   13 reset-secure DECPROT indices are gated with `pyqemu-attrs-gate`
-   (gate-all 81 is `qemu:U383`); the real `tzc400` is wired in front of
-   DDR and answers DECERR until firmware opens its filters; TAMP/BSEC
-   have no DECPROT and keep their own register security; TZMA1 TLB
-   invalidation is tested.
+   `qemu:U383` (`bbfbd607b0`) gates all 81 assigned DECPROT indices with
+   `pyqemu-attrs-gate` (13 reset-secure at reset; 6 memory nodes, 72
+   one-block devices, 3 SVD groups TT_FDCAN/ADC/ETH; subset SVDs skip
+   absent targets, synthetic SVD has 19 gates); the real `tzc400` is
+   wired in front of DDR and answers DECERR until firmware opens its
+   filters; TAMP/BSEC have no DECPROT and keep their own register
+   security; TZMA1 TLB invalidation is tested.  TT_FDCAN CCU/message
+   RAM are not in the SVD (`qemu:U396`); RAM behind the attrs gates is
+   `qemu:U395` (user decision needed).
 10. **RTC PRER and write rules (U391, D5/D44/D62/D74; `efc6ef50a3`).**
     `ck_spre` derived from `PREDIV_A`/`PREDIV_S`, exact RTCCLK ticks;
     SSR shadow-valid flag (year-2000 calendar, SSR reset 0); two-RTCCLK
@@ -1257,14 +1301,18 @@ final W4 additions follow the first six items.
     other files/directories and checks allowed files against the pinned
     input sha256s.
 14. **Follow-ups (open store nodes).** `qemu:U381` (U368 low nits),
-    `U382` (U372 low), `U383` (gate all 81 DECPROT indices), `U384`
-    (U380 low), `U385` (U374 low), `U388` (extension reset IRQ
-    re-commit/protobuf CI), `U390` (timer facility low and U391 low doc
-    nits), `U394` (RCC->RTC low: VSWRST write drops other bits, clock
-    range above ~2 GHz doc, tuple/list check, WUTWF gated, rtc_hz
-    constants, `_realize` vtime, RCC_RDLSICR/RTCDIVR reset and LSI
-    confirmation, VSWRST backup regs, DBP/TZCR/LSECSSD, W5 handoff RCC
-    program, MAINTAINERS).
+    `U382` (U372 low), `U384` (U380 low; item 4 fixed by `U383`), `U385`
+    (U374 low), `U388` (extension reset IRQ re-commit/protobuf CI),
+    `U390` (timer facility low and U391 low doc nits), `U394` (RCC->RTC
+    low: VSWRST write drops other bits, clock range above ~2 GHz doc,
+    tuple/list check, WUTWF gated, rtc_hz constants, `_realize` vtime,
+    RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
+    DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS), `U395` (RAM
+    DECPROT targets SRAM1..4/RETRAM behind MMIO-only attrs gates: TCG
+    code-fetch slow path, ROM loader silently skips writes, DMA bounce;
+    user decision needed between attrs gate and TZMA-style IOMMU port,
+    related D59/D60) and `U396` (U383 low review follow-ups).  `U383`
+    (all-81 DECPROT gates) is closed with `bbfbd607b0`.
 15. **W5 risks.** `auth_status` vs TF-A `AUTH_NO=0`, signed-image
     checksum tolerance, D68 view loader, RCC reset-domain/LSI
     confirmations, `handoff_boot` RCC program, TZMA1 `R0SIZE` TF-A
@@ -1277,7 +1325,8 @@ final W4 additions follow the first six items.
   2026-12-23); D65-D76 (signed 2026-12-24, the signed DX1-DX12
   resolutions in store `qemu:D65`-`qemu:D76`) plus the 2026-12-24
   W4/W5 review notes and the 2026-12-25 W4 final-pass notes on D5,
-  D44, D61, D62, D65, D72, D74 and D76
+  D44, D61, D62, D65, D72, D74 and D76, plus the 2026-12-27 W55 note
+  on D65 (`qemu:U383`, `bbfbd607b0`)
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — layering
   (lines 208-263), signed D18-D22, risk register
 - [`machine-definition-schema.md`](machine-definition-schema.md) — IR
