@@ -662,11 +662,13 @@ foreach target, info : pyqemu_import_tests
   endif
 endforeach
 
-# The STM32MP157C-DK2 secure map (U380, G11): the ROM secure-only for
-# good; SYSRAM behind the ETZPC TZMA1 port, BKPSRAM and the peripherals
-# secure at reset behind pyqemu-attrs-gate firewalls on the ETZPC DECPROT
-# lines; opened by secure ETZPC writes, closed again by a system reset
-# (U361); a guest running from behind a TZMA port.  The pure-Python IR
+# The STM32MP157C-DK2 secure map (U380, U383, G11): the ROM secure-only
+# for good; SYSRAM behind the ETZPC TZMA1 port, every peripheral and
+# memory with a DECPROT index behind a pyqemu-attrs-gate firewall on its
+# ETZPC DECPROT lines; opened and closed by secure ETZPC writes (USART2,
+# non-secure at reset, closed and reopened), back to the reset DECPROT
+# values after a system reset (U361); a guest running from behind a TZMA
+# port.  The pure-Python IR
 # checks always run; each machine in a fresh child process; the pinned
 # ST SVD variants are skipped when the SVD is not available locally.
 foreach target, info : pyqemu_import_tests

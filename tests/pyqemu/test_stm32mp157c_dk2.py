@@ -6,8 +6,9 @@
 # Python peripheral) on synthetic register blocks, then the machine
 # definition pyqemu.machines.stm32mp157c_dk2: machine IR, ready values
 # and hooks, the permanent secure map (G11: the ROM only; SYSRAM and
-# BKPSRAM are gated at run time by the ETZPC, qemu:U380, whose own
-# tests are test_stm32mp157c_secure.py) and
+# every DECPROT peripheral and memory are gated at run time by the
+# ETZPC, qemu:U380/U383, whose own tests are test_stm32mp157c_secure.py)
+# and
 # pyqemu.construct's prepare, all pure Python; and, with a build tree,
 # the machine built in a fresh child process (views, DDR aliases, ready
 # values, RCC).  Each runs over a small hand-written SVD
@@ -453,7 +454,14 @@ def check_plan(s):
         assert (d.links['memory'].view, d.links['secure-memory'].view) == \
             ('nonsecure', 'secure')
     gates = [i for i in devs if i.endswith('-gate')]
-    assert len(gates) == 13, gates
+    # one gate per DECPROT index the machine has a target of (U383): all
+    # 81 over the ST SVD; over the synthetic SVD its 13 reset-secure
+    # targets, USART2 and the five SRAM1..4/RETRAM memories
+    mem_ids = {k for k, *_ in dk2.MEMORY}
+    want = [i for _n, i in dk2.GATED if i in mem_ids or
+            any(x in devs for x in dk2.GATE_MEMBERS.get(i, ()))]
+    assert sorted(gates) == sorted(f'{i}-gate' for i in want), gates
+    assert len(gates) in (19, 81), gates
     # U373: the Python peripherals' GIC links come on top
     py_links = [x for x in m.irq_links if x.source.device in py_ids]
     assert len(m.irq_links) == 9 + 3 * len(gates) + len(py_links)
@@ -462,7 +470,8 @@ def check_plan(s):
     assert next(x.line for x in devs['gic'].irq_in
                 if x.name == 'spi_tzc') == dk2.TZC_IRQ == 4
     # G11 (narrowed): only the boot ROM is permanently secure-only;
-    # SYSRAM and BKPSRAM are behind the ETZPC (U380); TAMP and BSEC,
+    # SYSRAM, BKPSRAM, SRAM1..4, RETRAM and USART2 are behind the ETZPC
+    # (U380, U383); TAMP and BSEC,
     # without a DECPROT index, stay in the system memory (both views):
     # their own registers secure them (U373)
     mem = {n.id: n for n in m.memory}
@@ -470,9 +479,12 @@ def check_plan(s):
     secure |= {i for i, d in devs.items()
                if any(x.container == 'secure' for x in d.mmio)}
     assert secure == {'rom'} == set(dk2.SECURE_ONLY), secure
-    for i in ('sysram', 'bkpsram'):
+    for i in ('sysram', 'bkpsram', 'sram1', 'retram'):
         assert mem[i].container == f'{i}-bus', mem[i]
-    assert 'bkpsram-gate' in gates
+    for i in ('bkpsram-gate', 'sram1-gate', 'usart2-gate'):
+        assert i in gates, i
+    assert (devs['usart2'].mmio[0].base,
+            devs['usart2'].mmio[0].container) == (0, 'usart2-bus')
     assert (devs['tamp'].mmio[0].base, devs['tamp'].mmio[0].container) \
         == (0x5C00A000, None)
     assert (devs['bsec'].mmio[0].base, devs['bsec'].mmio[0].container) \
@@ -489,7 +501,8 @@ def check_plan(s):
     entries = [(e.op, e.path) for e in plan.report.entries]
     assert ('merge', 'ddrctrl.registers.DDRCTRL_STAT') in entries
     assert ('merge', 'memory.rom') in entries
-    for path in ('memory.sysram', 'memory.bkpsram'):
+    for path in ('memory.sysram', 'memory.bkpsram', 'memory.sram1',
+                 'usart2'):
         assert ('merge', path) in entries, path
     for path in ('tamp', 'bsec'):
         assert ('merge', path) not in entries, path
@@ -657,7 +670,8 @@ def run_build(source):
     for name in ('rom', 'sysram', 'bkpsram'):
         assert isinstance(sec[name][0], int), sec
         assert sec[name][1] == 'MemoryAccessError', sec
-    # TAMP, BSEC (no DECPROT index), SRAM1, USART2: both worlds
+    # TAMP, BSEC (no DECPROT index), SRAM1 and USART2 (behind ETZPC
+    # gates open at reset, DECPROT 0b11, U383): both worlds
     for name in ('tamp', 'bsec', 'sram1', 'usart2'):
         assert all(isinstance(v, int) for v in sec[name]), (name, sec)
     assert sec['tamp'] == [0xFFFF_0000] * 2, sec   # TAMP_CR1 SVD reset

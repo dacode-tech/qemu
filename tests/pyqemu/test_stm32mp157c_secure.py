@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# The STM32MP157C-DK2 secure map (qemu:U380; G11 narrowed on 2026-12-25,
-# D65, G6): the boot ROM is the only permanently secure-only memory;
-# SYSRAM is behind the ETZPC TZMA1 port, and BKPSRAM and the peripherals
-# that the ETZPC makes secure at reset (DECPROT0, indices 0..12) behind
-# pyqemu-attrs-gate firewalls driven by the ETZPC DECPROT lines.
+# The STM32MP157C-DK2 secure map (qemu:U380, U383; G11 narrowed on
+# 2026-12-25, D65, G6): the boot ROM is the only permanently secure-only
+# memory; SYSRAM is behind the ETZPC TZMA1 port, and every peripheral
+# and memory with an ETZPC DECPROT index (all 81 assigned indices, those
+# secure at reset, DECPROT0 indices 0..12, and those non-secure at reset
+# alike) behind a pyqemu-attrs-gate firewall driven by its DECPROT lines.
 #
 # - pure Python: the public DECPROT table (pyqemu.machines.
-#   stm32mp15_etzpc) and the IR of the secure map (views, gates, links)
-#   over the synthetic SVD and, when available, the pinned ST SVD;
+#   stm32mp15_etzpc) and the IR of the secure map (views, gates, links,
+#   one gate over the SVD blocks of TT_FDCAN, ADC and ETH) over the
+#   synthetic SVD and, when available, the pinned ST SVD; a subset
+#   machine skips the DECPROT targets it lacks, a target without exactly
+#   one MMIO mapping is SchemaError;
 # - built machine (child process), over the same SVDs: at reset the ROM
-#   and SYSRAM, BKPSRAM and every gated peripheral refuse non-secure
-#   reads and writes and allow secure ones; secure ETZPC writes open a
-#   peripheral (DECPROT 0b11, and 0b01: non-secure read only), TZMA1
-#   opens the top of SYSRAM page by page, TZMA0 does not open the ROM;
-#   non-secure ETZPC writes are refused; DECPROT and TZMA locks; a
-#   system reset closes everything again (the gates clear their inputs,
-#   the ETZPC re-drives them in its reset exit: U361) and restores
-#   TZMA1, so the TZMA port's translations are dropped;
+#   and SYSRAM, BKPSRAM and every reset-secure gated peripheral refuse
+#   non-secure reads and writes and allow secure ones, the other gated
+#   targets are open to both worlds; secure ETZPC writes open every
+#   index (DECPROT 0b11, and 0b01: non-secure read only); USART2
+#   (index 30, non-secure at reset) is closed by a secure DECPROT1 write
+#   (0b00), read-only (0b01), closed to both worlds (0b10) and opened
+#   again (0b11), and a non-secure write cannot open it; TZMA1 opens the
+#   top of SYSRAM page by page, TZMA0 does not open the ROM; non-secure
+#   ETZPC writes are refused; DECPROT and TZMA locks; DECPROT1..5
+#   cleared close every other index; a system reset restores the reset
+#   DECPROT values (the gates clear their inputs, the ETZPC re-drives
+#   them in its reset exit: U361), so the reset-secure targets are
+#   closed and the others open again, and restores TZMA1, so the TZMA
+#   port's translations are dropped;
 # - guest (child process): a secure CPU executes code from a RAM behind
 #   a TZMA port (the IOMMU fast path), a TZMA port without a downstream
 #   answers with a decode error, and the unrealize of an ETZPC with a
@@ -28,9 +38,8 @@
 #   vCPU TLB must see each change (the port unmaps its translations;
 #   without that the second load still faults), and after a PSCI
 #   SYSTEM_RESET the reset size again.
-# - a GATED peripheral missing from the SVD is SchemaError.  TAMP and
-#   BSEC have no DECPROT index and no ETZPC gate: their own registers
-#   secure them (qemu:U373).  Gating every DECPROT index is qemu:U383.
+# - TAMP and BSEC have no DECPROT index and no ETZPC gate: their own
+#   registers secure them (qemu:U373).
 #
 # Machine.local() initializes QEMU in its process, once, so every
 # machine scenario runs in a fresh child process that reports JSON.
@@ -118,35 +127,77 @@ def test_decprot_table():
     # the table is read-only (no module level mutable state)
     assert etzpc.svd_name('UART4') == 'USART4'
     assert etzpc.svd_name('I2C4') == 'I2C4'
-    try:
-        etzpc.SVD_NAME['X'] = 'Y'
-    except TypeError:
-        pass
-    else:
-        raise AssertionError('SVD_NAME is mutable')
+    assert etzpc.svd_names('UART4') == ('USART4',)
+    assert etzpc.svd_names('TIM2') == ('TIM2',)
+    assert etzpc.svd_names('ETH') == ('ETH_MAC_MMC', 'ETH_MTL', 'ETH_DMA')
+    assert etzpc.svd_names('TT_FDCAN') == ('FDCAN1', 'FDCAN2')
+    assert etzpc.svd_names('ADC') == ('ADC', 'ADC2', 'ADC_common')
+    for table in (etzpc.SVD_NAME, etzpc.SVD_GROUP):
+        try:
+            table['X'] = 'Y'
+        except TypeError:
+            pass
+        else:
+            raise AssertionError('a table is mutable')
+    # the DK2 gates every assigned index (U383), one gate id each
+    assert [n for n, _ in dk2.GATED] == ids
+    gids = [i for _, i in dk2.GATED]
+    assert len(set(gids)) == 81
+    assert dict(dk2.GATED)[30] == 'usart2' and dict(dk2.GATED)[16] == 'tim2'
+    assert dict(dk2.GATED)[32] == 'usart4'
+    assert dk2.GATE_MEMBERS['eth'] == ('eth_mac_mmc', 'eth_mtl', 'eth_dma')
+    mem = {k for k, *_ in dk2.MEMORY}
+    assert {i for i in gids if i in mem} == {
+        'bkpsram', 'sram1', 'sram2', 'sram3', 'sram4', 'retram'}
+    assert set(dk2.GATE_MEMBERS) == set(gids) - mem
 
 
-def test_gated_missing():
-    """A GATED peripheral missing from the machine is SchemaError."""
+def _ir_gates(m):
+    return {d.id[:-5] for d in m.devices if d.id.endswith('-gate')}
+
+
+def test_gated_subset():
+    """
+    A DECPROT target the machine lacks is skipped (a subset SVD); one
+    the machine has without exactly one MMIO mapping is SchemaError.
+    """
     s = synth.svd()
-    for name in ('RNG1', 'DDRCTRL'):
+    full = _ir_gates(dk2.prepare_machine(s).machine)
+    for name in ('RNG1', 'USART2'):
         cut = dataclasses.replace(s, peripherals=tuple(
             p for p in s.peripherals if p.name != name))
+        plan = dk2.prepare_machine(cut)
+        m = plan.machine
+        assert _ir_gates(m) == full - {name.lower()}, _ir_gates(m)
+        e = next(d for d in m.devices if d.id == 'etzpc')
+        n = etzpc.index_of(name)
+        assert not [o for o in e.irq_out if o.line.endswith(f'[{n}]')]
+        assert f'{name.lower()}-bus' not in {v.id for v in m.views}
+    devices = dk2.machine_ir(s).devices
+    usart2 = next(d for d in devices if d.id == 'usart2')
+    for mmio in ((), usart2.mmio * 2):
+        cut = tuple(dataclasses.replace(d, mmio=mmio) if d is usart2 else d
+                    for d in devices)
         try:
-            dk2.machine_ir(cut)
+            dk2.secure_overrides(cut)
         except SchemaError as e:
-            assert name.lower() in str(e) and \
-                e.at == f'devices.{name.lower()}', (e, e.at)
+            assert 'usart2' in str(e) and e.at == 'devices.usart2', \
+                (e, e.at)
             continue
-        raise AssertionError(f'{name} missing accepted')
+        raise AssertionError(f'usart2 with mmio {mmio} accepted')
 
 
 def test_svd_names():
-    """Every gated peripheral and SVD_NAME entry is in the pinned SVD."""
+    """Every DECPROT peripheral and SVD name is in the pinned SVD."""
     s = svd()
     names = {p.name for p in s.peripherals}
-    for _, name in etzpc.RESET_SECURE:
-        assert name == 'BKPSRAM' or name in names, name
+    mem = {k.upper() for k, *_ in dk2.MEMORY}
+    for _, name in etzpc.DECPROT:
+        if name in mem:
+            assert name not in names, name
+            continue
+        for svd_name in etzpc.svd_names(name):
+            assert svd_name in names, (name, svd_name)
     for svd_name in etzpc.SVD_NAME.values():
         assert svd_name in names, svd_name
 
@@ -175,22 +226,33 @@ def check_ir(s):
     assert e.links['tzma1-downstream'].view == 'sysram-bus'
     assert [(x.region, x.base, x.size) for x in e.mmio] == \
         [(0, dk2.ETZPC_BASE, 0x400), (2, 0x2FFC_0000, 0x4_0000)]
-    gated = [(n, i) for n, i in dk2.GATED if i in mem or i in devs]
-    assert ('bkpsram' in dict(gated).values())
+    # every DECPROT index with a target in the machine has a gate (U383)
+    svd_base = {p.name.lower(): p.base for p in s.peripherals}
+    gated = [(n, i) for n, i in dk2.GATED if i in mem or
+             any(x in svd_base for x in dk2.GATE_MEMBERS[i])]
+    assert {i for _, i in gated} >= {'bkpsram', 'sram1', 'retram'}
+    assert sorted(f'{i}-gate' for _, i in gated) == \
+        sorted(i for i in devs if i.endswith('-gate'))
     links = {link.id: link for link in m.irq_links}
     for n, i in gated:
         g = devs[f'{i}-gate']
         assert (g.qom_type, g.links['downstream'].view) == \
             (dk2.GATE_TYPE, f'{i}-bus'), g
+        assert views[f'{i}-bus'].base is None
         if i in mem:
-            base = dict((k, b) for k, _t, b, _s in dk2.MEMORY)[i]
+            base, size = next((b, z) for k, _t, b, z in dk2.MEMORY if k == i)
+            size = max(size, 0x1000)
             assert (mem[i].container, mem[i].base) == (f'{i}-bus', 0)
         else:
-            base = next(p.base for p in s.peripherals
-                        if p.name.lower() == i)
-            assert [(x.base, x.container) for x in devs[i].mmio] == \
-                [(0, f'{i}-bus')], devs[i].mmio
-        assert g.mmio[0].base == base and g.props['size'] == 0x1000
+            # one gate over the 4 KiB pages of all its SVD blocks
+            members = [x for x in dk2.GATE_MEMBERS[i] if x in svd_base]
+            base = min(svd_base[x] for x in members)
+            for x in members:
+                assert [(y.base, y.container) for y in devs[x].mmio] == \
+                    [(svd_base[x] - base, f'{i}-bus')], devs[x].mmio
+            size = 0x2000 if i in ('eth', 'tt_fdcan') else 0x1000
+        assert (g.mmio[0].base, g.mmio[0].size, g.props['size']) == \
+            (base, size, size), (i, g.mmio)
         for line, suffix, gin in (('deny-secure', 's', 'deny_s'),
                                   ('deny-nonsecure-read', 'ns_r',
                                    'deny_ns_r'),
@@ -217,19 +279,33 @@ def check_ir(s):
     assert any(p[1] == 'memory.sysram' and 'TZMA1' in p[2] for p in paths)
     assert any(p[1] == 'memory.bkpsram' and 'DECPROT 1' in p[2]
                for p in paths)
+    assert any(p[1] == 'usart2' and 'DECPROT 30' in p[2] for p in paths)
+    # USART2 (index 30, non-secure at reset): gated like the others
+    assert 'usart2-gate' in devs
+    assert [(o.name, o.line) for o in e.irq_out
+            if o.name.startswith('usart2_')] == [
+        ('usart2_s', 'deny-secure[30]'),
+        ('usart2_ns_r', 'deny-nonsecure-read[30]'),
+        ('usart2_ns_w', 'deny-nonsecure-write[30]')]
     return gated
 
 
 def test_ir_synthetic():
     """The secure map over the synthetic SVD (pure Python)."""
     gated = check_ir(synth.svd())
-    assert len(gated) == 13
+    # the 13 reset-secure targets, USART2, SRAM1..4 and RETRAM
+    assert len(gated) == 19, gated
+    assert sum(etzpc.reset_secure(n) for n, _ in gated) == 13
 
 
 def test_ir():
     """The secure map over the pinned ST SVD (pure Python)."""
     gated = check_ir(svd())
-    assert len(gated) == 13
+    # every assigned DECPROT index, multi-block ones included (U383)
+    assert len(gated) == 81, len(gated)
+    ids = {i for _, i in gated}
+    assert {'tim2', 'usart2', 'usart4', 'hdmi_cec', 'quadspi', 'rng2',
+            'tt_fdcan', 'adc', 'eth'} <= ids
 
 
 test_ir.svd = True
@@ -275,9 +351,10 @@ def wr(v, a, x, attrs):
 with Machine.local('arm', b, **b.local_options()) as m:
     c = b.result
     sv, nv, mem = c.views['secure'], c.views['nonsecure'], m.memory
-    gated = [(n, i) for n, i in dk2.GATED
-             if i in c.devices or i in c.regions]
+    gated = [(n, i) for n, i in dk2.GATED if f'{i}-gate' in c.devices]
     bases = {i: c.devices[f'{i}-gate'].mmio[0].addr for _, i in gated}
+    # the reset-secure ones (DECPROT0)
+    rs = [(n, i) for n, i in gated if n < 16]
 
     def ereg(off, value=None, attrs=S):
         if value is None:
@@ -304,7 +381,14 @@ with Machine.local('arm', b, **b.local_options()) as m:
         t['sysram'] = [sysram(0), sysram(0x3_FFFC)]
         t['gated'] = {i: access(bases[i]) for _, i in gated}
         t['etzpc'] = [ereg(0x000), ereg(0x004), ereg(0x010), ereg(0x030)]
+        t['decprot'] = [ereg(0x010 + 4 * k) for k in range(6)]
         out[tag] = t
+
+    def usart2(field):
+        # a secure DECPROT1 write of USART2's field (index 30, bits
+        # [29:28]), the others 0b11; then its access
+        r = ereg(0x014, 0xffff_ffff & ~(3 << 28) | field << 28)
+        return [r, ereg(0x014), access(bases['usart2'])]
 
     out['gated'] = [[n, i] for n, i in gated]
     # SYSRAM and BKPSRAM content, written by the secure world
@@ -312,6 +396,19 @@ with Machine.local('arm', b, **b.local_options()) as m:
     wr(mem, SYSRAM + 0x3_FFFC, 0x5ec0_fffc, S)
     wr(mem, BKPSRAM + 4, 0xb4c0_0004, S)
     state('reset')
+    # U383: USART2, non-secure at reset (0b11), is gated: a secure
+    # DECPROT write closes it (0b00), makes it non-secure read-only
+    # (0b01), closes it to both worlds (0b10) and opens it (0b11); a
+    # non-secure DECPROT write cannot open it; USART3 (index 31) stays
+    # open throughout
+    if 'usart2' in bases:
+        out['usart2'] = [usart2(0b00), ereg(0x014, 0xffff_ffff, NS),
+                         ereg(0x014), access(bases['usart2'])]
+        out['usart2'] += [usart2(0b01), usart2(0b10), usart2(0b11)]
+        if 'usart3' in bases:
+            out['usart3'] = access(bases['usart3'])
+        usart2(0b00)
+        out['usart2_closed'] = access(bases['usart2'])
     # the D74 ready values stay readable by the secure world
     out['ready'] = [rd(mem, 0x5A003004, S), rd(mem, 0x5A00400C, S),
                     rd(mem, 0x5A003004, NS)]
@@ -324,7 +421,10 @@ with Machine.local('arm', b, **b.local_options()) as m:
     v = 0
     for n, _ in gated:
         v |= (1 if n == 1 else 3) << (2 * n)
-    out['open_w'] = [ereg(0x010, v), ereg(0x004, 0x10), ereg(0x000, 0)]
+    out['open_w'] = [ereg(0x010, v & 0xffff_ffff), ereg(0x004, 0x10),
+                     ereg(0x000, 0)]
+    out['open_w'] += [ereg(0x010 + 4 * k, v >> (32 * k) & 0xffff_ffff)
+                      for k in range(1, 6)]
     state('open')
     out['bkpsram_open'] = [rd(mem, BKPSRAM + 4, NS),
                            wr(mem, BKPSRAM + 4, 1, NS),
@@ -333,7 +433,7 @@ with Machine.local('arm', b, **b.local_options()) as m:
                           rd(nv, SYSRAM + 0x3_FFFC, NS)]
     # lock: TZMA1 (with its new size) and one gated index; later
     # writes are ignored
-    i0 = gated[-1][0]
+    i0 = rs[-1][0]
     out['lock'] = [ereg(0x004, 0x8000_0020), ereg(0x004, 0),
                    ereg(0x004), ereg(0x030, 1 << i0), ereg(0x010, 0),
                    ereg(0x010) >> (2 * i0) & 3, sysram(0x1_F000)[1:],
@@ -341,8 +441,13 @@ with Machine.local('arm', b, **b.local_options()) as m:
     # secure again by DECPROT (the unlocked ones), back to 0b00
     ereg(0x010, 0)
     out['closed_again'] = {i: access(bases[i])[2:] for _, i in gated}
-    # a system reset: everything closed again (U361), locks released
-    ereg(0x010, v & ~(3 << (2 * i0)))
+    # U383: DECPROT1..5 cleared: every other index secure as well
+    out['all_closed_w'] = [ereg(0x010 + 4 * k, 0) for k in range(1, 6)]
+    out['all_closed'] = {i: access(bases[i])[2:] for _, i in gated}
+    # a system reset: the reset DECPROT values again (U361): the
+    # reset-secure indices closed (the DECPROT0 ones reopened first) and
+    # the others open; locks released
+    ereg(0x010, v & 0xffff_ffff & ~(3 << (2 * i0)))
     m.reset()
     state('after_reset')
     out['contents'] = [rd(mem, SYSRAM, S), rd(mem, SYSRAM + 0x3_FFFC, S),
@@ -380,16 +485,38 @@ CLOSED = [True, OK, ERR, ERR]
 OPEN = [True, OK, OK, OK]
 
 
+RO = [True, OK, OK, ERR]          # DECPROT 0b01: non-secure read only
+DENIED = [False, ERR, ERR, ERR]   # DECPROT 0b10: deny-secure as well
+RESET_DECPROT = [0] + [0xffff_ffff] * 5
+
+
 def check_state(t, gated, *, opened):
     # the ROM: secure view only, whatever TZMA0 says; not in the system
     # memory at all
     assert t['rom'] == [True, ['err', 2], ['err', 2]], t['rom']
+    index = {i: n for n, i in gated}
     for i, acc in t['gated'].items():
-        want = CLOSED
+        # at reset DECPROT0 (0..12) secure, the others non-secure (U383)
+        want = CLOSED if etzpc.reset_secure(index[i]) else OPEN
         if opened:
-            want = [True, OK, OK, ERR] if i == 'bkpsram' else OPEN
+            want = RO if i == 'bkpsram' else OPEN
         assert acc == want, (i, acc, t)
     assert sorted(t['gated']) == sorted(i for _, i in gated)
+
+
+def check_usart2(out):
+    """USART2, non-secure at reset, closed and opened by the ETZPC."""
+    rest = 0xffff_ffff & ~(3 << 28)
+    closed, ns_w, after_ns, acc_ns, ro, denied, opened = out['usart2']
+    assert closed == [OK, rest, CLOSED], closed
+    # a non-secure DECPROT write is a bus error and changes nothing
+    assert (ns_w, after_ns, acc_ns) == (ERR, rest, CLOSED), out['usart2']
+    assert ro == [OK, rest | 1 << 28, RO], ro
+    assert denied == [OK, rest | 2 << 28, DENIED], denied
+    assert opened == [OK, 0xffff_ffff, OPEN], opened
+    if 'usart3' in out:
+        assert out['usart3'] == OPEN, out['usart3']
+    assert out['usart2_closed'] == CLOSED, out['usart2_closed']
 
 
 def check_machine(out):
@@ -400,9 +527,12 @@ def check_machine(out):
     assert t['sysram'] == [[0x5ec0_0000, ERR, ERR],
                            [0x5ec0_fffc, ERR, ERR]], t['sysram']
     assert t['etzpc'] == [0x3ff, 0x3ff, 0, 0], t['etzpc']
+    assert t['decprot'] == RESET_DECPROT, t['decprot']
+    if any(i == 'usart2' for _, i in gated):
+        check_usart2(out)
     assert out['ready'] == [1, 1, ERR], out['ready']
     assert out['ns_etzpc'] == [ERR, ERR, 0, 0x3ff], out['ns_etzpc']
-    assert out['open_w'] == [OK, OK, OK], out['open_w']
+    assert out['open_w'] == [OK] * 8, out['open_w']
     t = out['open']
     check_state(t, gated, opened=True)
     # TZMA1 0x10: the first 64 KiB secure, the rest of SYSRAM open
@@ -419,8 +549,15 @@ def check_machine(out):
     # stays open when DECPROT is rewritten
     assert out['lock'] == [OK, OK, 0x8000_0020, OK, OK, 3, [ERR, ERR],
                            0], out['lock']
-    i0 = gated[-1][1]
+    i0 = [i for n, i in gated if n < 16][-1]
+    index = {i: n for n, i in gated}
     for i, acc in out['closed_again'].items():
+        # DECPROT0 cleared: the others still open (0b11)
+        want = [OK, OK] if i == i0 or index[i] >= 16 else [ERR, ERR]
+        assert acc == want, (i, acc)
+    # DECPROT1..5 cleared: every gated index but the locked one closed
+    assert out['all_closed_w'] == [OK] * 5, out['all_closed_w']
+    for i, acc in out['all_closed'].items():
         assert acc == ([OK, OK] if i == i0 else [ERR, ERR]), (i, acc)
     # U361: after a system reset every gate is closed again (re-driven),
     # TZMA1 secure again, the locks released
@@ -428,6 +565,7 @@ def check_machine(out):
     check_state(t, gated, opened=False)
     assert [x[1:] for x in t['sysram']] == [[ERR, ERR]] * 2, t['sysram']
     assert t['etzpc'] == [0x3ff, 0x3ff, 0, 0], t['etzpc']
+    assert t['decprot'] == RESET_DECPROT, t['decprot']
     # a reset does not clear the RAMs
     assert out['contents'] == [0x5ec0_0000, 0xbad, 0xb4c0_0004], \
         out['contents']
@@ -435,7 +573,9 @@ def check_machine(out):
 
 def test_machine_synthetic():
     """The secure map of the DK2 built over the synthetic SVD."""
-    check_machine(run_child(CHILD, 'synthetic'))
+    out = run_child(CHILD, 'synthetic')
+    assert len(out['gated']) == 19 and 'usart2' in out, out['gated']
+    check_machine(out)
 
 
 test_machine_synthetic.machine = True
@@ -444,7 +584,8 @@ test_machine_synthetic.machine = True
 def test_machine():
     """The secure map of the DK2 built over the pinned ST SVD."""
     out = run_child(CHILD, os.environ.get(SVD_ENV, ''))
-    assert len(out['gated']) == 13, out['gated']
+    assert len(out['gated']) == 81, out['gated']
+    assert 'usart3' in out
     check_machine(out)
 
 

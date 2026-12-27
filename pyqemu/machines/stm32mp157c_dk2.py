@@ -83,22 +83,28 @@ Machine
     SYSRAM address: the first ``TZMA1_SIZE.R0SIZE`` 4 KiB pages are
     secure (all of it at reset, R0SIZE 0x3FF), the rest open to both
     worlds; a non-secure access to the secure part is a bus error.
-  - each peripheral and memory with a DECPROT index that is secure at
-    reset (`pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`: STGENC,
-    BKPSRAM, IWDG1, USART1, SPI6, I2C4, GPIOZ, RNG1, HASH1, CRYP1,
-    DDRCTRL, DDRPHYC, I2C6; `GATED`, SVD names through
-    `pyqemu.machines.stm32mp15_etzpc.svd_name`; a missing one is a
-    `pyqemu.ir.SchemaError`) sits in its own view ``<id>-bus``
-    behind a ``pyqemu-attrs-gate`` ``<id>-gate`` mapped at its address,
-    whose deny inputs the ETZPC drives: ``deny-secure[n]`` on the gate's
-    input 0 (both directions), ``deny-nonsecure-read[n]`` and
-    ``deny-nonsecure-write[n]`` on its named per-direction inputs.  At
-    reset DECPROT 0b00 denies non-secure reads and writes; a secure
-    DECPROT write opens them.  The gate clears its inputs in its reset
-    and the ETZPC re-drives them in its reset exit (U361).
-  - the DECPROT indices non-secure at reset are not gated (gating all
-    81 is the follow-up ``qemu:U383``), nor the ROM by TZMA0
-    (secure-only for good).
+  - each peripheral and memory with a DECPROT index (all 81 assigned
+    ones of `pyqemu.machines.stm32mp15_etzpc.DECPROT`, ``qemu:U383``;
+    `GATED`, SVD names through
+    `pyqemu.machines.stm32mp15_etzpc.svd_names`) sits in its own view
+    ``<id>-bus`` behind a ``pyqemu-attrs-gate`` ``<id>-gate`` mapped
+    over its 4 KiB pages, whose deny inputs the ETZPC drives:
+    ``deny-secure[n]`` on the gate's input 0 (both directions),
+    ``deny-nonsecure-read[n]`` and ``deny-nonsecure-write[n]`` on its
+    named per-direction inputs.  The indices the ST SVD splits into
+    several blocks (TT_FDCAN: FDCAN1/2; ADC: ADC, ADC2, ADC_common; ETH:
+    ETH_MAC_MMC, ETH_MTL, ETH_DMA; `GATE_MEMBERS`) have one gate over
+    the pages of all their blocks, which share its view.  At reset
+    DECPROT0 (indices 0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
+    GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6,
+    `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`) is 0b00, denying
+    non-secure reads and writes, and the other indices are 0b11, open
+    to both worlds; any secure DECPROT write later closes or opens an
+    index, and its gate enforces it.  The gate clears its inputs in its
+    reset and the ETZPC re-drives them in its reset exit (U361).  A
+    machine over a subset SVD gates the DECPROT targets it has
+    (`secure_overrides`).
+  - the ROM is not gated by TZMA0 (secure-only for good).
   - TAMP and BSEC have no DECPROT index (user decision 2026-12-25):
     their security is their own registers (TAMP ``TAMP_SMCR`` and its
     backup-register zones, the BSEC OTP rules), the work of their
@@ -127,6 +133,7 @@ ST images are pinned.
 
 import dataclasses
 import os
+import types
 
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
@@ -147,6 +154,7 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'GIC_NUM_IRQ', 'DDR_BASE', 'DDR_SIZE', 'DDR_WINDOW',
            'DDR_MIN_SIZE', 'MEMORY', 'SECURE_ONLY', 'NOT_MAPPED',
            'ETZPC_BASE', 'ETZPC_TYPE', 'GATE_TYPE', 'TZMA_MEMORY', 'GATED',
+           'GATE_MEMBERS',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
@@ -203,11 +211,26 @@ SVD_DEVICES = ('ETZPC', 'TZC')
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: memory node id -> TZMA id; the TZMAi port is ETZPC sysbus region 1 + i
 TZMA_MEMORY = (('sysram', etzpc.TZMA_SYSRAM),)
-#: (DECPROT index, node id): what the ETZPC gates (module doc); a memory
-#: node id (MEMORY) or the device id of an SVD peripheral (its SVD name
-#: lower-cased); the reset-secure indices only (all: qemu:U383)
-GATED = tuple((n, etzpc.svd_name(name).lower())
-              for n, name in etzpc.RESET_SECURE)
+_MEMORY_IDS = frozenset(i for i, _k, _b, _s in MEMORY)
+
+
+def _gate_id(name: str) -> str:
+    """The gate id of DECPROT firmware name ``name`` (`GATED`)."""
+    if name.lower() in _MEMORY_IDS or name in etzpc.SVD_GROUP:
+        return name.lower()
+    return etzpc.svd_name(name).lower()
+
+
+#: (DECPROT index, gate id): what the ETZPC gates, every assigned index
+#: of `pyqemu.machines.stm32mp15_etzpc.DECPROT` (module doc, U383); the
+#: gate id is a memory node id (MEMORY), the device id of a one-block SVD
+#: peripheral (its SVD name lower-cased) or, for an SVD group, the
+#: firmware name lower-cased (`GATE_MEMBERS`)
+GATED = tuple((n, _gate_id(name)) for n, name in etzpc.DECPROT)
+#: gate id -> the device ids behind it (`GATED`; memory nodes not listed)
+GATE_MEMBERS = types.MappingProxyType({
+    _gate_id(name): tuple(x.lower() for x in etzpc.svd_names(name))
+    for _n, name in etzpc.DECPROT if name.lower() not in _MEMORY_IDS})
 _PAGE = 0x1000
 
 #: image slots W5 pins (G1, D74); none is wired yet
@@ -413,19 +436,39 @@ def _bus(node: str) -> str:
     return f'{node}-bus'
 
 
-def _window(node: DeviceNode) -> tuple:
+def _window(nodes: list) -> tuple:
     """
-    (base, size) in bytes of ``node``'s MMIO region 0, the size rounded
-    up to a 4 KiB multiple (at least 4 KiB).
+    (base, size) in bytes of the 4 KiB pages that hold the MMIO region 0
+    of each device of ``nodes`` (at least the page of its base).
+    """
+    lo = hi = None
+    for node in nodes:
+        x = node.mmio[0]
+        size = x.size
+        if size is None and node.registers is not None and \
+                node.registers.address_blocks:
+            size = max(b.base + b.size
+                       for b in node.registers.address_blocks) - x.base
+        end = x.base + max(size or 0, 1)
+        lo = x.base if lo is None else min(lo, x.base)
+        hi = end if hi is None else max(hi, end)
+    lo -= lo % _PAGE
+    return lo, -(-(hi - lo) // _PAGE) * _PAGE
+
+
+def _stub_size(node: DeviceNode) -> 'int | None':
+    """
+    The region size of ``node``'s MMIO region 0 once it moves into a gate
+    view: its mapping's, else for a register block the extent of its
+    absolute address blocks from its base (the view does not put it at
+    that base any more), else None (a Python peripheral's own size).
     """
     x = node.mmio[0]
-    size = x.size
-    if size is None and node.registers is not None and \
-            node.registers.address_blocks:
-        size = max(b.base + b.size
-                   for b in node.registers.address_blocks) - x.base
-    size = max(size or 0, _PAGE)
-    return x.base, -(-size // _PAGE) * _PAGE
+    if x.size is not None or node.impl != 'svd_stub' or \
+            node.registers is None or not node.registers.address_blocks:
+        return x.size
+    return max(b.base + b.size for b in node.registers.address_blocks) - \
+        x.base
 
 
 def _gate(node: str, base: int, size: int, prov: Provenance) -> DeviceNode:
@@ -449,12 +492,18 @@ def secure_overrides(devices: tuple = ()) -> tuple:
     """
     The G11 secure map (module doc), in order: each `SECURE_ONLY` memory
     node moved into the ``secure`` view; each `TZMA_MEMORY` node moved
-    into its own view behind its ETZPC TZMA port; and each `GATED`
-    memory node, and device of ``devices`` (the machine's, before the
-    overrides; a `GATED` device it lacks is skipped), moved into its own
-    view behind a `GATE_TYPE` gate driven by the ETZPC (node ``etzpc``).
-    A `GATED` node that is neither a memory node nor a device of
-    ``devices`` with an MMIO mapping is `SchemaError`.
+    into its own view behind its ETZPC TZMA port; and, for each `GATED`
+    index, its memory node or the devices of ``devices`` (the machine's,
+    before the overrides) among its `GATE_MEMBERS`, moved into one view
+    ``<gate id>-bus`` behind one `GATE_TYPE` gate ``<gate id>-gate``
+    driven by the ETZPC (node ``etzpc``) and mapped over the 4 KiB pages
+    of those devices.
+
+    Missing targets: a `GATED` index none of whose targets the machine
+    has (no memory node, no member in ``devices``: a machine over a
+    subset SVD) is skipped, so it has no gate and no DECPROT lines; a
+    member the machine has without exactly one MMIO mapping (none, or
+    several the gate would not cover) is `SchemaError`.
     """
     prov = _l3('secure_overrides')
     out = [Override(f'memory.{name}', 'merge', {'container': 'secure'},
@@ -477,21 +526,27 @@ def secure_overrides(devices: tuple = ()) -> tuple:
         why = f'G11: {name} security is ETZPC DECPROT {n} (U380)'
         if name in mem:
             base, size = mem[name]
-            moved = Override(f'memory.{name}', 'merge',
-                             {'container': _bus(name), 'base': 0}, why, prov)
-        elif name in devs and devs[name].mmio:
-            base, size = _window(devs[name])
-            moved = Override(name, 'merge', {'mmio': (MMIOMapping(
-                0, 0, container=_bus(name)),)}, why, prov)
+            moved = [Override(f'memory.{name}', 'merge',
+                              {'container': _bus(name), 'base': 0}, why,
+                              prov)]
         else:
-            raise SchemaError(f'G11: ETZPC DECPROT {n} gates {name!r}, '
-                              'which the machine has neither as a memory '
-                              'node nor as a mapped device',
-                              at=f'devices.{name}')
+            members = [devs[i] for i in GATE_MEMBERS[name] if i in devs]
+            if not members:
+                continue
+            for d in members:
+                if len(d.mmio) != 1:
+                    raise SchemaError(f'G11: ETZPC DECPROT {n} gates '
+                                      f'{d.id!r}, a device with '
+                                      f'{len(d.mmio)} MMIO mappings, not '
+                                      'one', at=f'devices.{d.id}')
+            base, size = _window(members)
+            moved = [Override(d.id, 'merge', {'mmio': (MMIOMapping(
+                0, d.mmio[0].base - base, _stub_size(d),
+                container=_bus(name)),)}, why, prov) for d in members]
         out += [Override(f'views.{_bus(name)}', 'add',
                          ViewNode(_bus(name), None, provenance=prov),
                          why, prov),
-                moved,
+                *moved,
                 Override(f'{name}-gate', 'add',
                          _gate(name, base, size, prov), why, prov)]
         for line, suffix, gin in _DENY:

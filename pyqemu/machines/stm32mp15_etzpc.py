@@ -22,12 +22,17 @@ against both:
 
 Only the numbers (facts about the hardware) are used; no code is
 copied.  `DECPROT` uses those firmware names; `SVD_NAME` maps the ones
-whose ST SVD (``stm32mp157-svd``) peripheral name differs.
+whose ST SVD (``stm32mp157-svd``) peripheral name differs, and
+`SVD_GROUP` the ones the ST SVD splits into several peripheral blocks
+(TT_FDCAN, ADC, ETH); `svd_names` gives the SVD blocks of any name.
+Six names are on-chip memories, not SVD peripherals (BKPSRAM,
+SRAM1..4, RETRAM).
 
 Reset: DECPROT0 resets to 0 (every index 0..15 secure read/write,
 ``0b00``) and DECPROT1..5 to all ones (``0b11``, non-secure), so the
 peripherals secure at reset are those of indices 0..12 (13..15 are
-reserved), `RESET_SECURE`.
+reserved), `RESET_SECURE`; the secure firmware reprograms any index
+later, so a machine gates every one of them (``qemu:U383``).
 
 TAMP and BSEC have no DECPROT index in either table: they are
 TrustZone-aware peripherals whose secure access rules are their own
@@ -42,8 +47,9 @@ module has no module level mutable state (D1).
 
 import types
 
-__all__ = ('NUM_PER', 'DECPROT', 'SVD_NAME', 'RESET_SECURE', 'TZMA_ROM',
-           'TZMA_SYSRAM', 'index_of', 'reset_secure', 'svd_name')
+__all__ = ('NUM_PER', 'DECPROT', 'SVD_NAME', 'SVD_GROUP', 'RESET_SECURE',
+           'TZMA_ROM', 'TZMA_SYSRAM', 'index_of', 'reset_secure',
+           'svd_name', 'svd_names')
 
 #: the number of DECPROT indices of the STM32MP15x ETZPC
 NUM_PER = 96
@@ -77,12 +83,22 @@ DECPROT = (
 
 #: firmware name -> ST SVD peripheral name, where they differ and the
 #: SVD has one block for the peripheral (TT_FDCAN, ADC and ETH span
-#: several SVD blocks and are not listed)
+#: several SVD blocks: `SVD_GROUP`)
 SVD_NAME = types.MappingProxyType({
     'UART4': 'USART4', 'UART5': 'USART5', 'UART7': 'USART7',
     'UART8': 'USART8', 'CEC': 'HDMI_CEC', 'DAC': 'DAC1',
     'DFSDM': 'DFSDM1', 'DMAMUX': 'DMAMUX1', 'QSPI': 'QUADSPI',
     'DLYBQ': 'DLYBQS',
+})
+
+#: firmware name -> the ST SVD peripheral blocks of one DECPROT index
+#: (RM0436 memory map): the FDCAN block (the SVD has the two
+#: controllers, not the CCU or the message RAM), ADC1/ADC2 and their
+#: common registers, and the Ethernet MAC/MTL/DMA
+SVD_GROUP = types.MappingProxyType({
+    'TT_FDCAN': ('FDCAN1', 'FDCAN2'),
+    'ADC': ('ADC', 'ADC2', 'ADC_common'),
+    'ETH': ('ETH_MAC_MMC', 'ETH_MTL', 'ETH_DMA'),
 })
 
 #: the DECPROT register reset values: DECPROT0 0, the others all ones
@@ -94,8 +110,7 @@ def _reset_field(n: int) -> int:
 
 
 #: (index, firmware name) of the peripherals not non-secure (0b11) at
-#: reset: indices 0..12 (the ones the DK2 machine gates; gating every
-#: index of `DECPROT` is the follow-up ``qemu:U383``)
+#: reset: indices 0..12 (every index of `DECPROT` is gated, U383)
 RESET_SECURE = tuple((n, name) for n, name in DECPROT if _reset_field(n) != 3)
 
 
@@ -115,5 +130,13 @@ def reset_secure(n: int) -> bool:
 
 
 def svd_name(name: str) -> str:
-    """The ST SVD peripheral name of firmware name ``name``."""
+    """
+    The ST SVD peripheral name of firmware name ``name``, a name of one
+    SVD block (`svd_names` for the `SVD_GROUP` ones).
+    """
     return SVD_NAME.get(name, name)
+
+
+def svd_names(name: str) -> tuple:
+    """The ST SVD peripheral blocks of firmware name ``name``."""
+    return SVD_GROUP.get(name, (SVD_NAME.get(name, name),))
