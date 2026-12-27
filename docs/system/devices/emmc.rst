@@ -58,25 +58,40 @@ Separate Partition Backing Files
 ================================
 
 Instead of one concatenated image, each eMMC hardware partition can be backed
-by a host file and a byte offset into that file.  The backing files are opened
-as raw images.  Reads past the current end of the backing file return ``0xFF``
-(erased flash), and sparse holes reported by the host block layer are also
-filled with ``0xFF``.
+by a host file and a byte offset into that file.  Files given through the
+per-partition ``*-file`` properties are always opened as raw images.  Reads
+past the current end of the backing file return ``0xFF`` (erased flash), and
+sparse holes reported by the host block layer are also filled with ``0xFF``.
 
-On writes, QEMU performs a read-modify-write at host page granularity for each
-host block touched by the guest write.  Existing file data and reported holes
-in the block are preserved (holes become ``0xFF``), and unwritten bytes around
-the guest data in that host block are filled with ``0xFF`` before the block is
-written back.  If a write extends the file past a pre-existing partial host
-block, the tail of that block is filled with ``0xFF`` before it becomes
-visible.  Thus unwritten neighbours in touched host blocks, including
-non-page-aligned, crossing-EOF, crossing-host-block and exact-sector erase
-operations, read back as ``0xFF``; the erased fill is persisted in the raw
-file.  Writing never preallocates or truncates the backing file to the logical
-partition size and untouched host blocks remain sparse, though touched blocks
-extend the file in host-page units.
+On writes, QEMU performs a read-modify-write of each host page touched by the
+guest write, using the host page size returned by
+``qemu_real_host_page_size()``.  Existing non-hole file data is preserved;
+holes and bytes beyond the previous end of file are filled with ``0xFF``.
+Unwritten bytes around the guest data in the rewritten pages are filled with
+``0xFF`` before the pages are written back.  If a write extends the file past
+a pre-existing partial host page, the tail of that page is filled with
+``0xFF`` before it becomes visible.  Thus unwritten neighbours in touched host
+pages, including non-page-aligned, crossing-EOF, crossing-page and
+exact-sector erase operations, read back as ``0xFF``; the erased fill is
+persisted in the raw file.  Writing never preallocates or truncates the
+backing file to the logical partition size and untouched host pages remain
+sparse, though touched pages extend the file in host-page units.
 
-The guarantee for untouched regions between written host blocks depends on the
+The host filesystem may use an allocation unit larger than the host page, so
+touching one page can allocate storage at the filesystem's coarser granularity.
+If that changes how the block layer reports neighbouring unwritten ranges (for
+example, no longer reporting them as holes), those ranges can read back as
+allocated zeros (``0x00``) rather than ``0xFF``; see the caveat below.
+
+Each guest write rewrites every touched host page, so sequential sub-page
+writes produce repeated read-modify-write cycles of the same page.  Coalescing
+or caching the page buffer across writes is not implemented: a cached buffer
+would need explicit invalidation for interleaved partitions, erase commands and
+external file changes, and the optimisation is deferred until write
+amplification is measured on a real workload.  The current per-write cost is a
+known performance limitation, not a correctness issue.
+
+The guarantee for untouched regions between written host pages depends on the
 host block layer reporting sparse holes: on filesystems that do not reliably
 report holes, or for pre-existing sparse images whose holes or allocated zero
 regions are not reported as holes, those untouched regions may read as zero.
@@ -91,7 +106,12 @@ The following properties select this mode:
     minus ``user-offset``.  If ``user-file`` is omitted, the ``drive`` property
     is used as the user backing (starting at ``user-offset``) when present;
     otherwise ``user-size`` must be set and the user area is backed by volatile
-    memory.  Specifying both ``drive`` and ``user-file`` is rejected.
+    memory.  Specifying both ``drive`` and ``user-file`` is rejected.  A
+    ``drive`` used as user backing in this mode must resolve to a raw format
+    node over protocol/file nodes (filter nodes above it are skipped);
+    non-raw formats, including a raw node wrapping a non-raw format, are
+    rejected because their zero clusters cannot be distinguished from erased
+    holes.
 
 ``boot1-file``, ``boot1-offset``, ``boot2-file``, ``boot2-offset``
     Backing files and offsets for the two boot partitions.  Their logical size
@@ -107,7 +127,9 @@ The following properties select this mode:
 ``gpp1-size`` ... ``gpp4-size``
     Optional general purpose partitions.  If the size is zero it is derived
     from the backing file length minus the offset.  The size must be a
-    multiple of 512K and at most 8G.
+    multiple of 512K and is bounded by the EXT_CSD sector count limit; the
+    24-bit ``GP_SIZE_MULT`` field (in 512K units) can represent the whole
+    allowed range.
 
 Offsets and sizes must fit in the signed 64-bit block layer range and within
 the eMMC EXT_CSD sector count limit.  The user partition must be at least 512K,
@@ -119,10 +141,22 @@ A partition that is present (non-zero partition size) but has no backing file
 is backed by temporary in-memory storage, and QEMU emits a warning that the
 corresponding hardware partition is volatile.  RPMB and GP partitions may thus
 use separate files or volatile memory independently.  Migration is refused
-while any volatile partition is in use; file-backed partition configuration is
-not migrated and must match on the destination.  This mode is enabled as soon
-as any of the properties above is specified; without them the legacy
-concatenated ``drive`` layout described above is used unchanged.
+while any volatile partition is in use.  File-backed partitions do not block
+migration, but the backing files themselves are not migrated and their
+configuration must match on the destination.  RPMB commands always access
+the RPMB partition regardless of the currently selected partition; in the
+legacy concatenated layout that partition starts at the fixed offset after the
+two boot partitions (``2 * boot-partition-size``), while in separate-partition
+mode the ``rpmb-file`` and ``rpmb-offset`` mapping is used.  This mode is
+enabled as soon as any of the properties above is specified; without them the
+legacy concatenated ``drive`` layout described above is used unchanged.
+
+The ``*-file`` properties open private anonymous raw block backends; they are
+not addressable as named block nodes through ``-blockdev`` or QMP, and the
+backing files are not opened through the ``-drive`` property machinery.  This
+is a known limitation relative to upstream QEMU's usual block backend model,
+which would expect each backing to be supplied as a ``drive``/``-blockdev``
+node.
 
 For example, to place BOOT1, BOOT2 and the user area in separate files:
 

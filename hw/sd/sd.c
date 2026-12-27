@@ -40,6 +40,7 @@
 #include "hw/core/registerfields.h"
 #include "system/block-backend.h"
 #include "block/block-io.h"
+#include "block/block_int-io.h"
 #include "qobject/qdict.h"
 #include "hw/sd/sd.h"
 #include "migration/vmstate.h"
@@ -1089,10 +1090,10 @@ static int sd_emmc_file_read_at(SDEmmcPartition *part, uint64_t abs_start,
 
         status = bdrv_block_status(blk_bs(part->blk), abs, chunk,
                                    &pnum, NULL, NULL);
-        if (status < 0 || pnum <= 0) {
-            pnum = chunk;
-            status = 0;
-        } else if (pnum > chunk) {
+        if (status < 0) {
+            return status;
+        }
+        if (pnum <= 0 || pnum > chunk) {
             pnum = chunk;
         }
 
@@ -1163,6 +1164,11 @@ static int sd_emmc_file_write_block(SDEmmcPartition *part, uint64_t pos,
     return blk_pwrite(part->blk, (int64_t)pos, gran, block_buf, 0);
 }
 
+/*
+ * Each call read-modify-writes every touched host page.  Consecutive
+ * sub-page writes therefore rewrite the same page repeatedly; coalescing or
+ * caching the RMW buffer is deferred (see docs/system/devices/emmc.rst).
+ */
 static int sd_emmc_file_write(SDEmmcPartition *part, uint64_t addr,
                               uint32_t len, const void *buf)
 {
@@ -1205,14 +1211,14 @@ static int sd_emmc_file_write(SDEmmcPartition *part, uint64_t addr,
     }
 
     /*
-     * If a write extends past a pre-existing partial host block, fill the
-     * tail of that block with erased fill before it becomes visible.
+     * If a write extends past a pre-existing partial host page, fill the
+     * tail of that page with erased fill before it becomes visible.
      */
     if ((file_len & (gran - 1)) != 0 && abs_end > (uint64_t)file_len) {
-        uint64_t partial_block = (uint64_t)file_len & ~(gran - 1);
+        uint64_t partial_page = (uint64_t)file_len & ~(gran - 1);
 
-        if (abs_start >= partial_block + gran) {
-            ret = sd_emmc_file_write_block(part, partial_block,
+        if (abs_start >= partial_page + gran) {
+            ret = sd_emmc_file_write_block(part, partial_page,
                                            (uint32_t)gran, file_len,
                                            0, 0, buf, block_buf);
             if (ret < 0) {
@@ -3663,6 +3669,12 @@ static BlockBackend *sd_emmc_get_blk(SDState *sd, const char *filename,
         }
     }
 
+    /*
+     * Partition backings are private anonymous raw BlockBackends.  This is
+     * a fork-specific convenience for the per-partition file properties and
+     * differs from -drive/-blockdev semantics: the nodes are raw-only and
+     * are not exposed as named block nodes.
+     */
     options = qdict_new();
     qdict_put_str(options, "driver", "raw");
     blk = blk_new_open(filename, NULL, options,
@@ -3676,6 +3688,12 @@ static BlockBackend *sd_emmc_get_blk(SDState *sd, const char *filename,
         return NULL;
     }
     blk_set_allow_write_beyond_eof(blk, true);
+    /*
+     * The backing is only written from synchronous guest command handling.
+     * At migration switchover the VM is stopped, so allowing inactivation
+     * cannot lose a guest write and lets file-backed partitions migrate.
+     */
+    blk_set_force_allow_inactivate(blk);
 
     sd->emmc_files = g_renew(SDEmmcFile, sd->emmc_files,
                              sd->emmc_file_count + 1);
@@ -3683,6 +3701,37 @@ static BlockBackend *sd_emmc_get_blk(SDState *sd, const char *filename,
     entry->filename = g_strdup(filename);
     entry->blk = blk;
     return blk;
+}
+
+static const char *sd_emmc_drive_format_problem(BlockBackend *blk)
+{
+    BlockDriverState *cur = blk_bs(blk);
+    const char *fmt;
+
+    GRAPH_RDLOCK_GUARD_MAINLOOP();
+
+    if (!cur) {
+        return "none";
+    }
+
+    cur = bdrv_skip_filters(cur);
+    fmt = bdrv_get_format_name(cur);
+    if (!fmt || strcmp(fmt, "raw") != 0) {
+        return fmt ?: "none";
+    }
+
+    /*
+     * A raw node must not wrap another format node: raw over qcow2 would
+     * still expose qcow2 zero clusters as erased holes.
+     */
+    for (cur = bdrv_primary_bs(cur); cur; cur = bdrv_primary_bs(cur)) {
+        cur = bdrv_skip_filters(cur);
+        if (cur->drv && cur->drv->is_format) {
+            fmt = bdrv_get_format_name(cur);
+            return fmt ?: "format";
+        }
+    }
+    return NULL;
 }
 
 static bool sd_emmc_attach_partition(SDState *sd, unsigned int part,
@@ -3772,6 +3821,15 @@ static bool sd_emmc_partition_setup(SDState *sd, Error **errp)
         }
     } else {
         blk = sd->blk;
+        if (blk) {
+            const char *fmt = sd_emmc_drive_format_problem(blk);
+
+            if (fmt) {
+                error_setg(errp, "eMMC partitioned mode requires a raw "
+                           "'drive' user backing, got format '%s'", fmt);
+                return false;
+            }
+        }
     }
     if (!sd_emmc_attach_partition(sd, EMMC_PART_USER, blk,
                                   sd->user_file ?: "drive",
@@ -3882,14 +3940,20 @@ static bool sd_emmc_partition_setup(SDState *sd, Error **errp)
                                       errp)) {
             return false;
         }
+        /*
+         * GP_SIZE_MULT is a 24-bit multiple of EMMC_GPP_UNIT (at most
+         * 8T - 512K), which exceeds EMMC_MAX_PART_SIZE; the EXT_CSD sector
+         * count check in sd_emmc_attach_partition() already bounds the size
+         * so that GP_SIZE_MULT cannot overflow.  Only validate alignment.
+         */
         gpp_size = sd->partitions[part].size;
-        if (!QEMU_IS_ALIGNED(gpp_size, EMMC_GPP_UNIT) ||
-            gpp_size / EMMC_GPP_UNIT > 0xffffff) {
+        if (!QEMU_IS_ALIGNED(gpp_size, EMMC_GPP_UNIT)) {
             error_setg(errp, "Invalid eMMC %s partition size: %" PRIu64,
                        sd_partition_name(part), gpp_size);
             error_append_hint(errp,
                               "The GP partition size must be a multiple of "
-                              "512K and at most 8G.\n");
+                              "512K and not exceed the EXT_CSD sector count "
+                              "limit.\n");
             return false;
         }
     }

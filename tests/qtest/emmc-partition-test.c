@@ -5,6 +5,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <gio/gio.h>
 #include "qemu/units.h"
 #include "qemu/bswap.h"
 #include "crypto/hmac.h"
@@ -211,6 +212,15 @@ static void create_file(const char *path, const uint8_t *data, size_t len)
     close(fd);
 }
 
+static void create_sparse_file(const char *path, size_t len)
+{
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, len), ==, 0);
+    close(fd);
+}
+
 static void write_file_at(const char *path, off_t offset,
                           const uint8_t *data, size_t len)
 {
@@ -399,7 +409,7 @@ static void test_file_offset(void)
     emmc_read_block(qts, 1, block);
     assert_block_fill(block, 0xff);
 
-    /* the touched boot2 host block prefilled its unwritten neighbour */
+    /* the touched boot2 host page prefilled its unwritten neighbours */
     emmc_switch_partition(qts, EMMC_PART_BOOT2);
     emmc_read_block(qts, 1, block);
     assert_block_fill(block, 0xff);
@@ -529,7 +539,7 @@ static void test_nonaligned_sparse_write(void)
 
     emmc_init(qts);
 
-    /* 512B guest write at 2048, not aligned to a host allocation block. */
+    /* 512B guest write at 2048, not aligned to a host page. */
     emmc_write_block(qts, 4, pattern);
 
     emmc_read_block(qts, 0, block);
@@ -995,14 +1005,25 @@ static void test_legacy_image(void)
     uint8_t boot2_data[EMMC_TEST_BLOCK_SIZE];
     uint8_t user_data[EMMC_TEST_BLOCK_SIZE];
     uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    uint8_t key[32];
+    uint8_t rpmb_data[RPMB_DATA_LEN];
+    uint8_t rpmb_read[RPMB_DATA_LEN];
+    uint8_t rpmb_file[RPMB_DATA_LEN];
+    const size_t rpmb_size = EMMC_TEST_BOOT_SIZE;
     const size_t user_size = 2 * MiB;
-    const size_t image_size = user_size + 2 * EMMC_TEST_BOOT_SIZE;
+    const size_t user_offset = 2 * EMMC_TEST_BOOT_SIZE + rpmb_size;
+    const size_t image_size = user_offset + user_size;
     QTestState *qts;
+    unsigned int i;
     int fd;
 
     fill_pattern(boot1_data, 0x13);
     fill_pattern(boot2_data, 0x37);
     fill_pattern(user_data, 0x59);
+    memset(key, 0x11, sizeof(key));
+    for (i = 0; i < sizeof(rpmb_data); i++) {
+        rpmb_data[i] = 0x91 + i;
+    }
 
     fd = g_file_open_tmp("qemu-emmc-legacy-XXXXXX", &image_path, NULL);
     g_assert_cmpint(fd, >=, 0);
@@ -1011,14 +1032,16 @@ static void test_legacy_image(void)
     write_file_at(image_path, 0, boot1_data, sizeof(boot1_data));
     write_file_at(image_path, EMMC_TEST_BOOT_SIZE, boot2_data,
                   sizeof(boot2_data));
-    write_file_at(image_path, 2 * EMMC_TEST_BOOT_SIZE, user_data,
-                  sizeof(user_data));
+    write_file_at(image_path, user_offset, user_data, sizeof(user_data));
 
     qts = qtest_initf(
         "-machine ast2600-evb "
         "-drive if=sd,index=2,file=%s,format=raw,auto-read-only=off "
-        "-global emmc.boot-partition-size=%u",
-        image_path, EMMC_TEST_BOOT_SIZE);
+        "-global emmc.boot-partition-size=%u "
+        "-global emmc.rpmb-partition-size=%u "
+        "-global emmc.auth-key="
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        image_path, EMMC_TEST_BOOT_SIZE, EMMC_TEST_BOOT_SIZE);
 
     emmc_init(qts);
 
@@ -1033,8 +1056,51 @@ static void test_legacy_image(void)
     emmc_read_block(qts, 0, block);
     g_assert_cmpmem(block, sizeof(block), boot2_data, sizeof(boot2_data));
 
+    /* The legacy RPMB path addresses the fixed offset after the boot areas. */
+    emmc_switch_partition(qts, EMMC_PART_RPMB);
+    rpmb_auth_write(qts, key, rpmb_data, 0, 0);
+    rpmb_auth_read(qts, 0, rpmb_read);
+    g_assert_cmpmem(rpmb_read, sizeof(rpmb_read), rpmb_data,
+                    sizeof(rpmb_data));
+    read_file_at(image_path, 2 * EMMC_TEST_BOOT_SIZE, rpmb_file,
+                 sizeof(rpmb_file));
+    g_assert_cmpmem(rpmb_file, sizeof(rpmb_file), rpmb_data,
+                    sizeof(rpmb_data));
+
+    /* The user area follows the RPMB area in the concatenated image. */
+    read_file_at(image_path, user_offset, block, sizeof(block));
+    g_assert_cmpmem(block, sizeof(block), user_data, sizeof(user_data));
+
     qtest_quit(qts);
     unlink(image_path);
+}
+
+#define EMMC_QEMU_FAILURE_TIMEOUT_SECS 10
+
+typedef struct EmmcFailureWait {
+    GMainLoop *loop;
+    GSubprocess *proc;
+    bool timed_out;
+} EmmcFailureWait;
+
+static gboolean emmc_failure_timeout(gpointer opaque)
+{
+    EmmcFailureWait *wait = opaque;
+
+    wait->timed_out = true;
+    g_subprocess_force_exit(wait->proc);
+    return G_SOURCE_REMOVE;
+}
+
+static void emmc_failure_exited(GObject *source, GAsyncResult *res,
+                                gpointer opaque)
+{
+    EmmcFailureWait *wait = opaque;
+    g_autoptr(GError) error = NULL;
+
+    g_subprocess_wait_finish(G_SUBPROCESS(source), res, &error);
+    g_assert_no_error(error);
+    g_main_loop_quit(wait->loop);
 }
 
 static void expect_qemu_failure(const char *extra_args, const char *needle)
@@ -1043,20 +1109,51 @@ static void expect_qemu_failure(const char *extra_args, const char *needle)
     g_autofree char *cmd = g_strdup_printf(
         "%s -machine ast2600-evb -display none -serial none -audio none %s",
         qemu, extra_args);
+    g_autofree char *err_path = NULL;
     g_autofree char *stderr_out = NULL;
     g_auto(GStrv) argv = NULL;
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    g_autoptr(GSubprocess) proc = NULL;
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+    EmmcFailureWait wait = { .loop = loop };
+    g_autoptr(GError) error = NULL;
+    guint timeout_id;
     int argc;
-    int wait_status;
-    GError *error = NULL;
+    int fd;
 
     g_assert_true(g_shell_parse_argv(cmd, &argc, &argv, &error));
     g_assert_no_error(error);
-    g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL,
-                               NULL, NULL, &stderr_out, &wait_status, &error));
+
+    fd = g_file_open_tmp("qemu-emmc-err-XXXXXX", &err_path, &error);
     g_assert_no_error(error);
-    g_assert_cmpint(wait_status, !=, 0);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_NONE);
+    g_subprocess_launcher_set_stderr_file_path(launcher, err_path);
+    proc = g_subprocess_launcher_spawnv(launcher,
+                                        (const gchar * const *)argv, &error);
+    g_assert_no_error(error);
+    wait.proc = proc;
+
+    g_subprocess_wait_async(proc, NULL, emmc_failure_exited, &wait);
+    timeout_id = g_timeout_add_seconds(EMMC_QEMU_FAILURE_TIMEOUT_SECS,
+                                       emmc_failure_timeout, &wait);
+    g_main_loop_run(loop);
+    if (!wait.timed_out) {
+        g_source_remove(timeout_id);
+    }
+    if (wait.timed_out) {
+        g_test_message("QEMU did not fail within %d seconds: %s",
+                       EMMC_QEMU_FAILURE_TIMEOUT_SECS, extra_args);
+    }
+    g_assert_false(wait.timed_out);
+    g_assert_false(g_subprocess_get_successful(proc));
+    g_assert_true(g_file_get_contents(err_path, &stderr_out, NULL, &error));
+    g_assert_no_error(error);
     g_assert_nonnull(strstr(stderr_out, needle));
     g_assert_null(strstr(stderr_out, "LeakSanitizer"));
+    unlink(err_path);
 }
 
 static void test_realize_errors(void)
@@ -1130,8 +1227,557 @@ static void test_realize_errors(void)
         "-global emmc.user-size=2199023255552",
         user_path);
     expect_qemu_failure(args, "exceeds the EXT_CSD sector count limit");
+    g_clear_pointer(&args, g_free);
+
+    args = g_strdup_printf(
+        "-drive if=sd,index=2,file=%s,format=raw,auto-read-only=off "
+        "-global emmc.user-size=%" PRIu64 " "
+        "-global emmc.gpp1-size=2199023255552",
+        user_path, (uint64_t)EMMC_TEST_USER_SIZE);
+    expect_qemu_failure(args, "eMMC gpp1 partition size");
 
     unlink(user_path);
+}
+
+static void test_nonraw_drive(void)
+{
+    g_autofree char *img_path = NULL;
+    g_autofree char *args = NULL;
+    int fd;
+
+    if (!have_qemu_img()) {
+        g_test_skip("qemu-img not available");
+        return;
+    }
+
+    fd = g_file_open_tmp("qemu-emmc-qcow2-XXXXXX", &img_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    g_assert_true(mkimg(img_path, "qcow2", 2));
+
+    args = g_strdup_printf(
+        "-drive if=sd,index=2,file=%s,format=qcow2,auto-read-only=off "
+        "-global emmc.user-size=%u",
+        img_path, (uint32_t)(2 * MiB));
+    expect_qemu_failure(args,
+                        "requires a raw 'drive' user backing, got format "
+                        "'qcow2'");
+    g_clear_pointer(&args, g_free);
+
+    /* A raw node wrapping a non-raw format must also be rejected. */
+    args = g_strdup_printf(
+        "-blockdev driver=file,node-name=qfile0,filename=%s "
+        "-blockdev driver=qcow2,node-name=qcow0,file=qfile0 "
+        "-blockdev driver=raw,node-name=raw0,file=qcow0 "
+        "-device emmc,id=emmc0,drive=raw0,user-size=%u",
+        img_path, (uint32_t)(2 * MiB));
+    expect_qemu_failure(args, "got format 'qcow2'");
+
+    unlink(img_path);
+}
+
+static void test_filtered_raw_drive(void)
+{
+    g_autofree char *user_path = NULL;
+    uint8_t initial[EMMC_TEST_BLOCK_SIZE];
+    uint8_t pattern[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    uint8_t file_block[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    int fd;
+
+    fill_pattern(initial, 0x2f);
+    fill_pattern(pattern, 0x5c);
+    fd = g_file_open_tmp("qemu-emmc-filtered-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, initial, sizeof(initial));
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-blockdev driver=file,node-name=file0,filename=%s "
+        "-blockdev driver=raw,node-name=raw0,file=file0 "
+        "-blockdev driver=copy-on-read,node-name=cor0,file=raw0 "
+        "-device emmc,id=emmc0,drive=cor0,user-size=%u",
+        user_path, (uint32_t)(2 * MiB));
+
+    emmc_init(qts);
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), initial, sizeof(initial));
+    emmc_write_block(qts, 0, pattern);
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), pattern, sizeof(pattern));
+    read_file_at(user_path, 0, file_block, sizeof(file_block));
+    g_assert_cmpmem(file_block, sizeof(file_block), pattern, sizeof(pattern));
+
+    qtest_quit(qts);
+    unlink(user_path);
+}
+
+static void test_gpp_max_size(void)
+{
+    g_autofree char *user_path = NULL;
+    uint8_t initial[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    uint8_t ext_csd[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    const uint64_t max_size = UINT64_C(0x1fffff80000); /* 2T - 512K */
+    uint32_t mult;
+    int fd;
+
+    fill_pattern(initial, 0x2b);
+    fd = g_file_open_tmp("qemu-emmc-gppmax-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, initial, sizeof(initial));
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-drive if=sd,index=2,file=%s,format=raw,auto-read-only=off "
+        "-global emmc.user-size=%u "
+        "-global emmc.gpp1-size=%" PRIu64,
+        user_path, (uint32_t)(2 * MiB), max_size);
+
+    emmc_init(qts);
+    emmc_switch_partition(qts, EMMC_PART_GPP1);
+    emmc_read_block(qts, 0, block);
+    assert_block_fill(block, 0xff);
+
+    emmc_switch_partition(qts, EMMC_PART_USER);
+    emmc_read_ext_csd(qts, ext_csd);
+    mult = ldl_le_p(&ext_csd[EMMC_TEST_EXT_CSD_GP_MULT]);
+    g_assert_cmpuint(mult & 0xffffff, ==, 0x3fffff);
+
+    qtest_quit(qts);
+    unlink(user_path);
+}
+
+static void test_user_file(void)
+{
+    g_autofree char *user_path = NULL;
+    uint8_t initial[EMMC_TEST_BLOCK_SIZE];
+    uint8_t pattern[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    uint8_t file_block[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    const uint64_t offset = EMMC_TEST_BLOCK_SIZE;
+    struct stat st;
+    int fd;
+
+    fill_pattern(initial, 0x33);
+    fill_pattern(pattern, 0x58);
+
+    fd = g_file_open_tmp("qemu-emmc-userfile-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, NULL, 0);
+    write_file_at(user_path, offset, initial, sizeof(initial));
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-device emmc,id=emmc0,user-file=%s,user-offset=%" PRIu64 ","
+        "user-size=%u",
+        user_path, offset, (uint32_t)(2 * MiB));
+
+    emmc_init(qts);
+
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), initial, sizeof(initial));
+    emmc_read_block(qts, EMMC_TEST_BLOCK_SIZE, block);
+    assert_block_fill(block, 0xff);
+
+    emmc_write_block(qts, 0, pattern);
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), pattern, sizeof(pattern));
+    emmc_read_block(qts, EMMC_TEST_BLOCK_SIZE, block);
+    assert_block_fill(block, 0xff);
+    read_file_at(user_path, offset, file_block, sizeof(file_block));
+    g_assert_cmpmem(file_block, sizeof(file_block), pattern,
+                    sizeof(pattern));
+
+    g_assert_cmpint(stat(user_path, &st), ==, 0);
+    g_assert_cmpint(st.st_size, ==, (off_t)qemu_real_host_page_size());
+
+    qtest_quit(qts);
+    unlink(user_path);
+}
+
+static void test_mid_file_hole(void)
+{
+    g_autofree char *user_path = NULL;
+    uint8_t pat0[EMMC_TEST_BLOCK_SIZE];
+    uint8_t pat2[EMMC_TEST_BLOCK_SIZE];
+    uint8_t patw[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    const uint64_t gran = qemu_real_host_page_size();
+    const uint64_t old_len = 3 * gran;
+    const uint64_t write_off = 5 * gran + EMMC_TEST_BLOCK_SIZE;
+    struct stat st;
+    int fd;
+
+    fill_pattern(pat0, 0x2d);
+    fill_pattern(pat2, 0x4e);
+    fill_pattern(patw, 0x69);
+
+    fd = g_file_open_tmp("qemu-emmc-midhole-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_sparse_file(user_path, old_len);
+    write_file_at(user_path, 0, pat0, sizeof(pat0));
+    write_file_at(user_path, 2 * gran, pat2, sizeof(pat2));
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-drive if=sd,index=2,file=%s,format=raw,auto-read-only=off "
+        "-global emmc.user-size=%u",
+        user_path, (uint32_t)(2 * MiB));
+
+    emmc_init(qts);
+
+    emmc_read_block(qts, gran, block);
+    assert_block_fill(block, 0xff);
+
+    emmc_write_block(qts, write_off, patw);
+
+    emmc_read_block(qts, gran, block);
+    assert_block_fill(block, 0xff);
+    emmc_read_block(qts, 3 * gran, block);
+    assert_block_fill(block, 0xff);
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), pat0, sizeof(pat0));
+    emmc_read_block(qts, 2 * gran, block);
+    g_assert_cmpmem(block, sizeof(block), pat2, sizeof(pat2));
+    emmc_read_block(qts, write_off, block);
+    g_assert_cmpmem(block, sizeof(block), patw, sizeof(patw));
+
+    g_assert_cmpint(stat(user_path, &st), ==, 0);
+    g_assert_cmpint(st.st_size, ==, (off_t)(6 * gran));
+
+    qtest_quit(qts);
+    unlink(user_path);
+}
+
+static void test_partial_eof_nonzero_page(void)
+{
+    g_autofree char *user_path = NULL;
+    g_autofree uint8_t *initial = NULL;
+    uint8_t pattern[EMMC_TEST_BLOCK_SIZE];
+    uint8_t expected[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    uint8_t file_block[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    const uint64_t gran = qemu_real_host_page_size();
+    const uint64_t old_len = gran + 768;
+    const uint32_t tail_bytes = 768;
+    const uint32_t data_tail = tail_bytes - EMMC_TEST_BLOCK_SIZE;
+    const uint64_t write_off = 3 * gran;
+    struct stat st;
+    unsigned int i;
+    int fd;
+
+    initial = g_malloc(old_len);
+    for (i = 0; i < old_len; i++) {
+        initial[i] = (uint8_t)(0x40 + (i % 61));
+    }
+    fill_pattern(pattern, 0x73);
+
+    fd = g_file_open_tmp("qemu-emmc-partial-eof-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, initial, old_len);
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-drive if=sd,index=2,file=%s,format=raw,auto-read-only=off "
+        "-global emmc.user-size=%u",
+        user_path, (uint32_t)(2 * MiB));
+
+    emmc_init(qts);
+
+    emmc_read_block(qts, gran, block);
+    g_assert_cmpmem(block, sizeof(block), initial + gran, sizeof(block));
+    memcpy(expected, initial + gran + EMMC_TEST_BLOCK_SIZE, data_tail);
+    memset(expected + data_tail, 0xff, sizeof(expected) - data_tail);
+    emmc_read_block(qts, gran + EMMC_TEST_BLOCK_SIZE, block);
+    g_assert_cmpmem(block, sizeof(block), expected, sizeof(expected));
+
+    emmc_write_block(qts, write_off, pattern);
+
+    /* The partial old-EOF page at a nonzero page keeps erased fill. */
+    emmc_read_block(qts, gran + EMMC_TEST_BLOCK_SIZE, block);
+    g_assert_cmpmem(block, sizeof(block), expected, sizeof(expected));
+    read_file_at(user_path, gran + EMMC_TEST_BLOCK_SIZE, file_block,
+                 sizeof(file_block));
+    g_assert_cmpmem(file_block, sizeof(file_block), expected,
+                    sizeof(expected));
+    emmc_read_block(qts, gran, block);
+    g_assert_cmpmem(block, sizeof(block), initial + gran, sizeof(block));
+    emmc_read_block(qts, 2 * gran, block);
+    assert_block_fill(block, 0xff);
+    emmc_read_block(qts, write_off, block);
+    g_assert_cmpmem(block, sizeof(block), pattern, sizeof(pattern));
+    emmc_read_block(qts, write_off + EMMC_TEST_BLOCK_SIZE, block);
+    assert_block_fill(block, 0xff);
+
+    g_assert_cmpint(stat(user_path, &st), ==, 0);
+    g_assert_cmpint(st.st_size, ==, (off_t)(4 * gran));
+
+    qtest_quit(qts);
+    unlink(user_path);
+}
+
+static void test_multi_page_erase(void)
+{
+    g_autofree char *user_path = NULL;
+    g_autofree uint8_t *initial = NULL;
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    uint8_t file_block[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    const uint64_t gran = qemu_real_host_page_size();
+    const size_t file_len = 4 * gran;
+    struct stat st;
+    unsigned int i;
+    int fd;
+
+    initial = g_malloc(file_len);
+    for (i = 0; i < file_len; i += EMMC_TEST_BLOCK_SIZE) {
+        fill_pattern(initial + i, (uint8_t)(0x11 + (i / EMMC_TEST_BLOCK_SIZE)));
+    }
+
+    fd = g_file_open_tmp("qemu-emmc-multierase-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, initial, file_len);
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-drive if=sd,index=2,file=%s,format=raw,auto-read-only=off "
+        "-global emmc.user-size=%u",
+        user_path, (uint32_t)(2 * MiB));
+
+    emmc_init(qts);
+    emmc_erase_range(qts, gran, gran + 2 * gran - 1);
+
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), initial, sizeof(block));
+    emmc_read_block(qts, gran, block);
+    assert_block_fill(block, 0xff);
+    emmc_read_block(qts, 2 * gran, block);
+    assert_block_fill(block, 0xff);
+    emmc_read_block(qts, 3 * gran - EMMC_TEST_BLOCK_SIZE, block);
+    assert_block_fill(block, 0xff);
+    emmc_read_block(qts, 3 * gran, block);
+    g_assert_cmpmem(block, sizeof(block), initial + 3 * gran, sizeof(block));
+
+    read_file_at(user_path, gran, file_block, sizeof(file_block));
+    assert_block_fill(file_block, 0xff);
+    read_file_at(user_path, 2 * gran, file_block, sizeof(file_block));
+    assert_block_fill(file_block, 0xff);
+    read_file_at(user_path, 3 * gran, file_block, sizeof(file_block));
+    g_assert_cmpmem(file_block, sizeof(file_block), initial + 3 * gran,
+                    sizeof(file_block));
+
+    g_assert_cmpint(stat(user_path, &st), ==, 0);
+    g_assert_cmpint(st.st_size, ==, (off_t)file_len);
+
+    qtest_quit(qts);
+    unlink(user_path);
+}
+
+static void test_shared_host_page_partitions(void)
+{
+    g_autofree char *part_path = NULL;
+    g_autofree char *user_path = NULL;
+    uint8_t boot1_old[EMMC_TEST_BLOCK_SIZE];
+    uint8_t boot2_old[EMMC_TEST_BLOCK_SIZE];
+    uint8_t boot1_new[EMMC_TEST_BLOCK_SIZE];
+    uint8_t boot2_new[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    uint8_t user_data[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    const uint64_t gran = qemu_real_host_page_size();
+    const uint64_t boot_size = EMMC_TEST_BOOT_SIZE;
+    const uint64_t boot1_off = EMMC_TEST_BLOCK_SIZE;
+    const uint64_t boot2_off = boot1_off + boot_size;
+    int fd;
+
+    fill_pattern(boot1_old, 0x15);
+    fill_pattern(boot2_old, 0x36);
+    fill_pattern(boot1_new, 0x57);
+    fill_pattern(boot2_new, 0x78);
+    fill_pattern(user_data, 0x2a);
+
+    fd = g_file_open_tmp("qemu-emmc-sharedpage-XXXXXX", &part_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(part_path, NULL, 0);
+    write_file_at(part_path,
+                  boot1_off + boot_size - EMMC_TEST_BLOCK_SIZE,
+                  boot1_old, sizeof(boot1_old));
+    write_file_at(part_path, boot2_off, boot2_old, sizeof(boot2_old));
+
+    fd = g_file_open_tmp("qemu-emmc-shared-user-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, user_data, sizeof(user_data));
+
+    g_assert_cmpuint(
+        (boot1_off + boot_size - EMMC_TEST_BLOCK_SIZE) / gran,
+        ==, boot2_off / gran);
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-drive if=sd,index=2,file=%s,format=raw,auto-read-only=off "
+        "-global emmc.user-size=%u "
+        "-global emmc.boot-partition-size=%" PRIu64 " "
+        "-global emmc.boot1-file=%s "
+        "-global emmc.boot1-offset=%" PRIu64 " "
+        "-global emmc.boot2-file=%s "
+        "-global emmc.boot2-offset=%" PRIu64,
+        user_path, (uint32_t)(2 * MiB), boot_size, part_path, boot1_off,
+        part_path, boot2_off);
+
+    emmc_init(qts);
+    emmc_switch_partition(qts, EMMC_PART_BOOT1);
+    emmc_read_block(qts, boot_size - EMMC_TEST_BLOCK_SIZE, block);
+    g_assert_cmpmem(block, sizeof(block), boot1_old, sizeof(boot1_old));
+
+    emmc_switch_partition(qts, EMMC_PART_BOOT2);
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), boot2_old, sizeof(boot2_old));
+
+    /* Rewriting BOOT1's last block must preserve BOOT2's first block. */
+    emmc_switch_partition(qts, EMMC_PART_BOOT1);
+    emmc_write_block(qts, boot_size - EMMC_TEST_BLOCK_SIZE, boot1_new);
+    emmc_switch_partition(qts, EMMC_PART_BOOT2);
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), boot2_old, sizeof(boot2_old));
+    read_file_at(part_path, boot2_off, block, sizeof(block));
+    g_assert_cmpmem(block, sizeof(block), boot2_old, sizeof(boot2_old));
+    read_file_at(part_path, boot1_off + boot_size - EMMC_TEST_BLOCK_SIZE,
+                 block, sizeof(block));
+    g_assert_cmpmem(block, sizeof(block), boot1_new, sizeof(boot1_new));
+
+    /* Rewriting BOOT2's first block must preserve BOOT1's last block. */
+    emmc_switch_partition(qts, EMMC_PART_BOOT2);
+    emmc_write_block(qts, 0, boot2_new);
+    emmc_switch_partition(qts, EMMC_PART_BOOT1);
+    emmc_read_block(qts, boot_size - EMMC_TEST_BLOCK_SIZE, block);
+    g_assert_cmpmem(block, sizeof(block), boot1_new, sizeof(boot1_new));
+    read_file_at(part_path, boot2_off, block, sizeof(block));
+    g_assert_cmpmem(block, sizeof(block), boot2_new, sizeof(boot2_new));
+
+    qtest_quit(qts);
+    unlink(part_path);
+    unlink(user_path);
+}
+
+static void test_hot_unrealize_blocker(void)
+{
+    g_autofree char *user_path = NULL;
+    g_autoptr(QDict) resp = NULL;
+    uint8_t initial[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    QTestState *qts;
+    int fd;
+
+    fill_pattern(initial, 0x27);
+    fd = g_file_open_tmp("qemu-emmc-hotunreal-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, initial, sizeof(initial));
+
+    qts = qtest_initf(
+        "-machine ast2600-evb "
+        "-device emmc,id=emmc0,user-file=%s,user-offset=0,"
+        "user-size=%u,boot-partition-size=%u",
+        user_path, (uint32_t)(2 * MiB), EMMC_TEST_BOOT_SIZE);
+
+    emmc_init(qts);
+    emmc_read_block(qts, 0, block);
+    g_assert_cmpmem(block, sizeof(block), initial, sizeof(initial));
+
+    resp = qtest_qmp_assert_failure_ref(
+        qts, "{ 'execute': 'migrate', 'arguments': { 'uri': 'exec:true' } }");
+
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'qom-set', 'arguments': { "
+        "'path': '/machine/peripheral/emmc0', 'property': 'realized', "
+        "'value': false } }");
+
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'migrate', 'arguments': { 'uri': 'exec:true' } }");
+
+    qtest_quit(qts);
+    unlink(user_path);
+}
+
+static void test_migration_file_backed(void)
+{
+    g_autofree char *user_path = NULL;
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *sock = NULL;
+    g_autofree char *uri = NULL;
+    uint8_t initial[EMMC_TEST_BLOCK_SIZE];
+    uint8_t pattern[EMMC_TEST_BLOCK_SIZE];
+    uint8_t block[EMMC_TEST_BLOCK_SIZE];
+    QTestState *src;
+    QTestState *dst;
+    GError *err = NULL;
+    int fd;
+
+    fill_pattern(initial, 0x1d);
+    fill_pattern(pattern, 0x62);
+
+    fd = g_file_open_tmp("qemu-emmc-mig-XXXXXX", &user_path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    create_file(user_path, initial, sizeof(initial));
+
+    tmpdir = g_dir_make_tmp("qemu-emmc-migdir-XXXXXX", &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(tmpdir);
+    sock = g_build_filename(tmpdir, "mig.sock", NULL);
+    uri = g_strdup_printf("unix:%s", sock);
+
+    src = qtest_initf(
+        "-machine ast2600-evb -m 256M "
+        "-device emmc,id=emmc0,user-file=%s,user-offset=0,"
+        "user-size=%u",
+        user_path, (uint32_t)(2 * MiB));
+    emmc_init(src);
+    emmc_read_block(src, 0, block);
+    g_assert_cmpmem(block, sizeof(block), initial, sizeof(initial));
+    emmc_write_block(src, EMMC_TEST_BLOCK_SIZE, pattern);
+
+    dst = qtest_initf(
+        "-machine ast2600-evb -m 256M "
+        "-device emmc,id=emmc0,user-file=%s,user-offset=0,"
+        "user-size=%u -incoming %s",
+        user_path, (uint32_t)(2 * MiB), uri);
+
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(src, "STOP");
+    qtest_qmp_eventwait(dst, "RESUME");
+
+    emmc_init(dst);
+    emmc_read_block(dst, 0, block);
+    g_assert_cmpmem(block, sizeof(block), initial, sizeof(initial));
+    emmc_read_block(dst, EMMC_TEST_BLOCK_SIZE, block);
+    g_assert_cmpmem(block, sizeof(block), pattern, sizeof(pattern));
+
+    fill_pattern(pattern, 0x7e);
+    emmc_write_block(dst, EMMC_TEST_BLOCK_SIZE, pattern);
+    emmc_read_block(dst, EMMC_TEST_BLOCK_SIZE, block);
+    g_assert_cmpmem(block, sizeof(block), pattern, sizeof(pattern));
+
+    qtest_quit(src);
+    qtest_quit(dst);
+    unlink(user_path);
+    unlink(sock);
+    g_rmdir(tmpdir);
 }
 
 int main(int argc, char **argv)
@@ -1155,6 +1801,20 @@ int main(int argc, char **argv)
     g_test_add_func("/emmc/gpp-wp-erase-bounds", test_gpp_wp_erase_bounds);
     g_test_add_func("/emmc/legacy-image", test_legacy_image);
     g_test_add_func("/emmc/realize-errors", test_realize_errors);
+    g_test_add_func("/emmc/nonraw-drive", test_nonraw_drive);
+    g_test_add_func("/emmc/filtered-raw-drive", test_filtered_raw_drive);
+    g_test_add_func("/emmc/gpp-max-size", test_gpp_max_size);
+    g_test_add_func("/emmc/user-file", test_user_file);
+    g_test_add_func("/emmc/mid-file-hole", test_mid_file_hole);
+    g_test_add_func("/emmc/partial-eof-nonzero-page",
+                    test_partial_eof_nonzero_page);
+    g_test_add_func("/emmc/multi-page-erase", test_multi_page_erase);
+    g_test_add_func("/emmc/shared-host-page-partitions",
+                    test_shared_host_page_partitions);
+    g_test_add_func("/emmc/hot-unrealize-blocker",
+                    test_hot_unrealize_blocker);
+    g_test_add_func("/emmc/migration-file-backed",
+                    test_migration_file_backed);
 
     return g_test_run();
 }
