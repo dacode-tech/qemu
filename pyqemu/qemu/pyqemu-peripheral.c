@@ -32,7 +32,9 @@
  * - reset: resettable hold chained after the parent's; calls ops->reset
  *   only while realize_ok.  The hold phase may drive the IRQ outputs
  *   (docs/devel/reset.rst): the wrapper commits the levels the Python
- *   reset set when the callback returns.
+ *   reset set when the callback returns.  The exit phase drives every
+ *   output again at its committed level (U388): a receiver that forgot
+ *   its input levels in its own reset sees them again.
  * - unrealize (also after a failure later in device_set_realized()):
  *   stop dispatching, unmap the regions, ops->unrealize if realize had
  *   succeeded, release the binding once.
@@ -48,7 +50,9 @@
  * a callback sets pure-Python levels, and the Cython trampoline commits
  * the changed ones with pyqemu_peripheral_set_irq() under the BQL once
  * the callback returned.  The committed level of each line is kept
- * here, so only a change reaches qemu_set_irq().
+ * here, so a callback's commit reaches qemu_set_irq() only for a change;
+ * the reset exit phase (pp_reset_exit(), U388) drives every line again
+ * at its committed level, changed or not.
  * GPIO inputs (U300, D44): bind gives their count; realize registers
  * them with qdev_init_gpio_in() after the outputs, so they are
  * Device.gpio_in(0..n-1).  The handler keeps the last level of each
@@ -1213,6 +1217,36 @@ static void pp_reset_hold(Object *obj, ResetType type)
     p->ops->reset(p->cb_opaque, pp_reset_kind(type), keep_timer);
 }
 
+/*
+ * U388: drive every IRQ output again at its committed level, changed or
+ * not.  The hold commit only reaches qemu_set_irq() for a level the
+ * reset callback changed, but the input a line drives may forget its
+ * level in its own reset (the GIC clears its irq_state), so a level held
+ * across the reset (a pending backup-domain RTC/TAMP flag) or set in the
+ * hold phase before the receiver's own hold would be lost.  The exit
+ * phase runs after every hold phase of the reset group; the receivers
+ * (C devices, or Python peripherals, whose inputs filter repeats) see
+ * the current level once more.  qemu_set_irq() may run another
+ * peripheral's gpio_input(), which may commit this device's levels, so
+ * each level is read when it is driven.
+ */
+static void pp_reset_exit(Object *obj, ResetType type)
+{
+    PyqemuPeripheralClass *ppc = PYQEMU_PERIPHERAL_GET_CLASS(obj);
+    PyqemuPeripheral *p = PYQEMU_PERIPHERAL(obj);
+    unsigned i;
+
+    if (ppc->parent_phases.exit) {
+        ppc->parent_phases.exit(obj, type);
+    }
+    if (!bql_locked() || !p->irqs_init) {
+        return;
+    }
+    for (i = 0; i < p->nirqs && p->realize_ok; i++) {
+        qemu_set_irq(p->irqs[i], p->irq_level[i]);
+    }
+}
+
 bool pyqemu_peripheral_reset(DeviceState *dev, int type, Error **errp)
 {
     assert(bql_locked());
@@ -1370,8 +1404,8 @@ static void pp_class_init(ObjectClass *oc, const void *data)
     dc->hotpluggable = false;
     /* the generic shim is created through Machine.add_peripheral only */
     dc->user_creatable = false;
-    resettable_class_set_parent_phases(rc, NULL, pp_reset_hold, NULL,
-                                       &ppc->parent_phases);
+    resettable_class_set_parent_phases(rc, NULL, pp_reset_hold,
+                                       pp_reset_exit, &ppc->parent_phases);
 }
 
 static const TypeInfo pp_info = {

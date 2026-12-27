@@ -1844,6 +1844,33 @@ changes.
   RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup
   registers, DBP/TZCR/LSECSSD, W5 handoff RCC programming, MAINTAINERS).
 
+### U388 implementation notes (2026-12-28, W57)
+
+- **Reset re-drive.** `pyqemu-peripheral` has a reset exit phase
+  (`pp_reset_exit`) that calls `qemu_set_irq()` on every IRQ output at
+  its committed level, changed or not, while the device is ready.  The
+  hold-phase commit still sends only changed levels; the exit phase
+  runs after every hold phase of the reset group, so a receiver that
+  cleared its input levels in its own reset (the GIC's `irq_state`,
+  `pyqemu-attrs-gate` deny lines) sees a level held across the reset.
+  Same shape as the ETZPC's U361 exit re-drive.  Python receivers
+  filter the repeat (`gpio_level`), so no extra `gpio_input()` call.
+- **Models.** `Rtc.reset()` and `Tamp.reset()` now drive the retained
+  flag levels (`_drive()`) instead of lowering their outputs until the
+  next access.
+- **Changed expectations.** `test_link_port` and `test_tz_gates`
+  (`test_gate_directions`): a Python driver holding a deny line high
+  denies again right after a system reset (it used to need a re-drive).
+- **Test.** `test_reset_irq_redrive` in `test_stm32mp1_peripherals.py`:
+  one A15 plus `a15mpcore_priv`, RTC alarm/wakeup and TAMP tamper
+  pending, `m.reset()`, the three SPIs are pending in `GICD_ISPENDR1`
+  with no RTC/TAMP access.  It fails without the exit phase.
+- **protobuf.** The HSEM two-child test (`pyqemu-stm32mp1-hsem-sync-*`)
+  still skips (77) without the runtime.  The skip reason now names
+  `meson compile pyvenv_pyqemu_group` (D33, existing opt-in).
+- The RTC alarm scan is already analytic (U386 `alarm_next`, one
+  calendar jump); nothing left to change.
+
 ## Pitfalls
 
 - Do not register one QOM type per Python class; QOM types are

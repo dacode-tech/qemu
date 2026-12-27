@@ -732,7 +732,9 @@ test('pyqemu-stm32mp1-peripherals', python,
 # child process.  The HSEM one-owner synchronous path (D71) in two
 # spawned children over the link is its own test, defined with protoc
 # (the schema) and skipped (77) without the protobuf runtime, as
-# pyqemu-link-sync is.
+# pyqemu-link-sync is; "meson compile pyvenv_pyqemu_group" installs the
+# runtime (D33, may use PyPI), so a CI job that wants it to run builds
+# that target before "meson test".
 foreach target, info : pyqemu_import_tests
   if target == 'arm-softmmu'
     test('pyqemu-stm32mp1-peripherals-' + target, python,

@@ -36,7 +36,8 @@
 # - U376, test_gate_directions: the per-direction deny inputs of
 #   pyqemu-attrs-gate driven by a Python peripheral (each direction and
 #   world, or-ed with a world-only input, raz-wi with a direction
-#   denied, a reset that clears them until re-driven);
+#   denied, a reset that clears them, after which the extension
+#   re-drives the peripheral's lines (U388, as the ETZPC does));
 # - U376, test_gate_migration: an ETZPC with an exact (per-direction)
 #   and a world-only (strict) gate, migrated over QMP to a file and into
 #   a destination whose reset drove the deny lines high: the gates'
@@ -677,7 +678,7 @@ d['raz_wi'] = [wr(GR + 0x20, 0x77, S), wr(GR + 0x20, 0x99, NS),
                rd(GR + 0x20, NS), gr.props['blocked']]
 drive(5, False)
 # a reset clears the levels; the driver's committed level stays high
-# until it re-drives the line
+# and the extension drives it again after the hold phase (U388)
 m.reset()
 d['after_reset'] = acc(GP) + [
     ext._peripheral_irq_level(keep['d'].handle, 3)]
@@ -710,9 +711,9 @@ def test_gate_directions():
     assert d['or_world'] == [ok, ok, err, err], d
     assert d['or_dir'] == [ok, ok, ok, err], d
     assert d['raz_wi'] == [ok, ok, 0x77, 1], d
-    assert d['after_reset'] == [ok, ok, ok, ok, True], d
+    assert d['after_reset'] == [ok, ok, ok, err, True], d
     assert d['redriven'] == [ok, ok, ok, err], d
-    assert d['released'] == [ok, ok, ok, ok, 12, 37], d
+    assert d['released'] == [ok, ok, ok, ok, 13, 36], d
 
 
 test_gate_directions.machine = True

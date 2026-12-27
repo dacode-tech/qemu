@@ -52,9 +52,11 @@
  * configuration (hw/misc/tz-ppc.c, tz_ppc_reset): after a reset nothing
  * is denied until the controller drives a deny line high again.  A
  * controller that wants a world or a direction denied across a reset
- * must re-drive the line after the gate's reset (a pyqemu-peripheral
- * output commits only a change of its level, so such a controller lowers
- * and raises it, or raises it from a state where it was low).
+ * must re-drive the line after the gate's reset hold phase: the C ETZPC
+ * does so in its reset exit phase (U361), and a pyqemu-peripheral
+ * drives every IRQ output again at its committed level in its reset
+ * exit phase (U388), so a deny line its Python model keeps high denies
+ * again as soon as the reset ends, with no change of level.
  *
  * Migration: the levels of the unnamed inputs are always sent (the
  * stream of the first version, unchanged); those of the named inputs in

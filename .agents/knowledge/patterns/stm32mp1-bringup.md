@@ -1323,7 +1323,7 @@ final W4 additions follow the first six items.
     analytically.  U392 (`44f73a364a`): the machine-ready reset keeps a
     pre-reset timer/request (`ops->reset keep_timer`,
     `timer_ready_reset`); `Device.reset` in `build` and later resets
-    cancel.  Reset-time IRQ re-drive stays open (`qemu:U388`).
+    cancel.  Reset-time IRQ re-drive: `qemu:U388` (exit-phase re-drive).
 12. **RCC->RTC clock ports (U393, D5/D44/D62/D71/D74;
     `90541e25be`).** Python peripheral `CLOCK_INPUTS`/`CLOCK_OUTPUTS`,
     `set_clock`/`clock_hz`/`clock_changed`, `add_peripheral(clocks=)`

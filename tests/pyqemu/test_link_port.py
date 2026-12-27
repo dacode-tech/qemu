@@ -808,14 +808,17 @@ def test_port_attrs_and_gate_local():
     #   queued on the "bus" port; an allowed one is forwarded and queues
     #   it.  The deny inputs, driven by a Python peripheral's IRQ
     #   output, block a world at run time and release it again; a
-    #   system reset clears them (the driver must re-drive the line);
+    #   system reset clears them in the gate's hold phase and the
+    #   driver's still-high line is driven again in its exit phase
+    #   (U388), so the world is denied again right after the reset;
     # - U376: the per-direction deny inputs (named "deny-secure-read",
     #   "deny-secure-write", "deny-nonsecure-read",
     #   "deny-nonsecure-write") of another gate: a non-secure write
     #   denied while non-secure reads pass (a "read non-secure, write
     #   secure only" firewall configuration), both directions, the
-    #   secure ones, or-ed with the world-only input, and a reset that
-    #   clears them until re-driven (the same rules without the link,
+    #   secure ones, or-ed with the world-only input, and a reset after
+    #   which the driver's still-high line denies again (U388 exit-phase
+    #   re-drive; the same rules without the link,
     #   plus raz-wi with a direction denied and a migration, are
     #   test_tz_gates.py's test_gate_directions/test_gate_migration);
     # - the teardown (Device.destroy of a gate, Machine.close); the
@@ -967,9 +970,9 @@ g['raz_wi'] = [cmd(GR, S), rd(GR + 0x14, S), win.raddr, queued(),
 rec.handle.set_irq(0, True)
 m.memory.read(lb.BASE + 0xc, 4)
 g['deny_s'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS), gd.props['blocked']]
-# a system reset clears the gate's deny levels (the tz-ppc precedent),
-# although the driver's committed level stays high; the controller must
-# re-drive the line (a change of the level) to deny again
+# a system reset clears the gate's deny levels (the tz-ppc precedent);
+# the driver's committed level stays high and the extension drives it
+# again after the hold phase (U388), so the gate denies again at once
 m.reset()
 g['after_reset'] = [rd(GD + 0x10, S), rd(GD + 0x10, NS),
                     gd.props['blocked'],
@@ -1028,7 +1031,7 @@ drive(5, True)
 drive(6, False)
 d['or_dir'] = acc(GP)
 # a reset clears the per-direction levels too; the driver's committed
-# level stays high until it re-drives the line
+# level stays high and is driven again after the hold phase (U388)
 m.reset()
 d['after_reset'] = acc(GP) + [
     ext._peripheral_irq_level(st['rec'].handle, 5)]
@@ -1082,11 +1085,12 @@ print(json.dumps(out))
     # raz-wi: writes ignored, reads zero, nothing forwarded or queued
     assert g['raz_wi'] == [['ok'] * 3, 0, 0, [], 0, 4], g
     assert g['deny_s'] == ['err', 0, 1], g
-    # reset cleared deny-secure; the driver still holds its line high
-    assert g['after_reset'] == [0, 0, 1, True], g
-    assert g['redriven'] == ['err', 0, 2], g
-    assert g['deny_ns'] == [0, 'err', 3], g
-    assert g['released'] == [0, 0, 3], g
+    # reset cleared deny-secure; the driver still holds its line high,
+    # and the extension drove it again after the hold phase (U388)
+    assert g['after_reset'] == ['err', 0, 2, True], g
+    assert g['redriven'] == ['err', 0, 3], g
+    assert g['deny_ns'] == [0, 'err', 4], g
+    assert g['released'] == [0, 0, 4], g
     d = out['dir']
     ok, err = 'ok', 'err'
     assert d['idle'] == [ok, ok, ok, ok, 0], d
@@ -1100,9 +1104,9 @@ print(json.dumps(out))
     assert d['or_both'] == [ok, ok, err, err], d
     assert d['or_world'] == [ok, ok, err, err], d
     assert d['or_dir'] == [ok, ok, ok, err], d
-    assert d['after_reset'] == [ok, ok, ok, ok, True], d
+    assert d['after_reset'] == [ok, ok, ok, err, True], d
     assert d['redriven'] == [ok, ok, ok, err], d
-    assert d['released'] == [ok, ok, ok, ok, 12, 36], d
+    assert d['released'] == [ok, ok, ok, ok, 13, 35], d
     # the port's template reaches the callbacks; no template: unspecified
     # ([secure, user, unspecified, requester_id])
     assert out['served'] == [

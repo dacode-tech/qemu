@@ -39,11 +39,10 @@ debugger, an unconfigured link port) count as non-secure, requester 0
 into MEMTX_ERROR; TAMP and RTC protection is silent, as on the part.
 
 The backup-domain devices (RTC, TAMP) keep their registers over a
-system reset, so a pending interrupt survives it; the extension commits
-only output levels that changed, and the interrupt controller forgets
-its input levels at its own reset, so ``reset()`` lowers the outputs and
-the device's next access (any read or write) raises them again from the
-retained state.
+system reset, so a pending interrupt survives it: ``reset()`` drives
+the outputs at the retained level, and the extension drives every
+output again after the hold phase of the reset (U388), so the interrupt
+controller, which forgets its input levels at its own reset, sees it.
 
 Security at reset (G11 amendment, user decision 2026-12-25)
 -----------------------------------------------------------
@@ -1244,8 +1243,8 @@ class Rtc(_RegFile):
     def reset(self, kind) -> None:
         # backup domain: the registers survive; the protection mechanism
         # (WPR) is not affected by a system reset (RM0436 50.3.9); the
-        # outputs drop and the next access raises them again (module
-        # doc); the extension cancelled the timer: arm it again.  A
+        # outputs keep the retained flags' level (module doc, U388);
+        # the extension cancelled the timer: arm it again.  A
         # system reset clears ICSR INIT/INITF/RSF (RM0436 50.6.4), and
         # when BYPSHAD is 0 resets the SSR shadow to 0 (RM0436 50.6.3)
         # while the live calendar keeps running.  U393: first take the
@@ -1262,10 +1261,7 @@ class Rtc(_RegFile):
         self._shadow_t0 = now
         if not bypshad:
             self._ssr_valid = False
-        if self.handle is not None:
-            for n in range(self.IRQ_OUTPUTS):
-                self.handle.set_irq(n, False)
-        self._rearm()
+        self._drive()
 
     def clock_changed(self, name: str, hz: int) -> None:
         """
@@ -1776,10 +1772,8 @@ class Tamp(_RegFile):
 
     def reset(self, kind) -> None:
         # backup domain: everything survives a system reset; the outputs
-        # drop and the next access raises them again (module doc)
-        if self.handle is not None:
-            for n in range(self.IRQ_OUTPUTS):
-                self.handle.set_irq(n, False)
+        # keep the retained flags' level (module doc, U388)
+        self._drive()
 
     def _protected(self) -> bool:
         """Whether TAMPDPROT=0 protects the tamper registers."""

@@ -24,6 +24,9 @@
 #   rates), WUCKSEL choices with a non-default PRER, RTC_CR/PRER/ICSR
 #   write rules and SVD reset values, an injected RTCCLK, and with a
 #   build tree the idle alarm/wakeup timing at a non-default PRER;
+# - U388, with a build tree: RTC alarm/wakeup and TAMP tamper interrupts
+#   pending across a machine reset are pending at their GIC SPIs again
+#   after it, with no access to the RTC or TAMP;
 # - with a build tree and the link runtime (protobuf, the schema): the
 #   HSEM one-owner synchronous path in two spawned children (D71), the
 #   M4 side's HsemProxy accesses executed by the owner's model with core
@@ -475,10 +478,10 @@ def test_rtc():
     assert rd(t, 0x0) == 0 and rd(t, 0x4) == 0x27_A101   # 2027-01-01 Fri
     assert rd(t, 0x50) == 1 and rd(t, 0x54) == 1 and rd(t, 0x58) == 0
     assert irqs(t) == [True, False, False, False]
-    # the level survives a reset: lowered by reset, raised by the next
-    # access (the GIC forgets its input level at its own reset)
+    # the level survives a reset: reset() keeps driving it (U388); the
+    # GIC side is test_reset_irq_redrive
     t.reset(None)
-    assert irqs(t) == [False] * 4
+    assert irqs(t) == [True, False, False, False]
     assert rd(t, 0x50) == 1 and irqs(t) == [True, False, False, False]
     wr(t, 0x5C, 1)                                       # SCR
     assert rd(t, 0x50) == 0 and irqs(t) == [False] * 4
@@ -1239,9 +1242,9 @@ def test_tamp():
     assert rd(p, 0x30) == 1 and rd(p, 0x38) == 1 and rd(p, 0x34) == 0
     assert irqs(p) == [False, True]
     assert rd(p, 0x110, SEC) == 0 and rd(p, 0x120) == 0
-    # the pending level survives a reset (lowered, re-raised on access)
+    # the pending level survives a reset (driven by reset, U388)
     p.reset(None)
-    assert irqs(p) == [False, False]
+    assert irqs(p) == [False, True]
     assert rd(p, 0x30) == 1 and irqs(p) == [False, True]
     wr(p, 0x3C, 1)                                       # NS: ignored
     assert rd(p, 0x30) == 1
@@ -1526,6 +1529,139 @@ test_machine_svd.machine = True
 test_machine_svd.svd = True
 
 
+# --- U388: a pending RTC/TAMP interrupt survives a system reset -------------
+
+# One A15 and an a15mpcore_priv (one CPU: its GIC distributor is read
+# from the main thread); RTC_WKUP_ALARM (output 0) and RTC_WKUP_ALARM_S
+# (output 2) on SPI 0 and 1, TAMP's non-secure tamp (output 0) on SPI 2;
+# a PinDriver output drives TAMP tamper pin 0.  The RTC runs on an
+# injected clock (no QEMU time needed): alarm A at second 3 and the
+# secure ck_spre wakeup (WUT 0).  After the flags are pending, a machine
+# reset: the GIC forgets its input levels in its own reset; the RTC and
+# TAMP keep the flags (backup domain) and their outputs, and the
+# extension drives them again after the hold phase, so the three SPIs
+# are pending again with no RTC or TAMP access after the reset.
+RESET_CHILD = r"""
+import json
+from pyqemu.board import AccessSize, Device, Machine, MMIORegion, Peripheral
+from pyqemu.machines.stm32mp1_peripherals import Rtc, Tamp
+from pyqemu.peripheral import Attrs
+
+GIC, RTC, TAMP, PIN = 0x4800_0000, 0x4002_0000, 0x4003_0000, 0x4004_0000
+SEC = Attrs(secure=True)
+S = 10**9
+now = [0]
+
+
+class PinDriver(Peripheral):
+    REGIONS = (MMIORegion('pin', 0x4, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    IRQ_OUTPUTS = 1
+
+    def __init__(self):
+        self.level = 0
+
+    def reset(self, kind):
+        self.handle.set_irq(0, bool(self.level))
+
+    def read(self, region, offset, size, attrs):
+        return self.level
+
+    def write(self, region, offset, value, size, attrs):
+        self.level = value & 1
+        self.handle.set_irq(0, bool(self.level))
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu')
+    m.add_ram('sram', 0, 0x1_0000)
+    m.memory.write(0, (0xeafffffe).to_bytes(4, 'little'))
+    mpcore = Device('a15mpcore_priv', **{'num-irq': 64})
+    m.attach(mpcore, name='mpcore')
+    mpcore.mmio[0].map(GIC)
+    rtc = m.add_peripheral(Rtc('', clock=lambda: now[0]), base=RTC)
+    tamp = m.add_peripheral(Tamp(''), base=TAMP)
+    pin = m.add_peripheral(PinDriver(), base=PIN)
+    rtc.irq_out[0].connect(mpcore.gpio_in(0))
+    rtc.irq_out[2].connect(mpcore.gpio_in(1))
+    tamp.irq_out[0].connect(mpcore.gpio_in(2))
+    pin.irq_out[0].connect(tamp.gpio_in(0))
+
+
+def rd(m, a, attrs=SEC):
+    return int.from_bytes(m.memory.read(a, 4, attrs), 'little')
+
+
+def wr(m, a, x, attrs=SEC):
+    m.memory.write(a, x.to_bytes(4, 'little'), attrs)
+
+
+def spis(m):
+    # GICD_ISPENDR1: SPI n is bit n (interrupt 32 + n)
+    return rd(m, GIC + 0x1000 + 0x204) & 7
+
+
+out = {}
+with Machine.local('arm', build) as m:
+    out['idle'] = spis(m)
+    for off, value in ((0x20, 0xE00B),             # SMCR: WUTDPROT=0
+                       (0x24, 0xCA), (0x24, 0x53),  # WPR
+                       (0x40, 0x80_80_80_03),       # ALRMAR: ss = 03
+                       (0x14, 0),                   # WUTR: WUT = 0
+                       # CR: WUCKSEL ck_spre, ALRAE, WUTE, ALRAIE, WUTIE
+                       (0x18, 4 | 1 << 8 | 1 << 10 | 1 << 12 | 1 << 14)):
+        wr(m, RTC + off, value)
+    wr(m, TAMP + 0x0, 0xFFFF_0001)                  # CR1: TAMP1E
+    wr(m, TAMP + 0x2C, 1)                           # IER: TAMP1IE
+    now[0] = 4 * S
+    out['rtc_sr'] = rd(m, RTC + 0x50)
+    wr(m, PIN, 1)
+    out['tamp_sr'] = rd(m, TAMP + 0x30)
+    out['before'] = spis(m)
+    m.reset()
+    # no RTC or TAMP access before this read
+    out['after'] = spis(m)
+    out['after_sr'] = [rd(m, RTC + 0x50), rd(m, TAMP + 0x30)]
+    # a second reset of the same state is as good
+    m.reset()
+    out['again'] = spis(m)
+    # the flags cleared: the lines drop, a reset keeps them low
+    wr(m, RTC + 0x5C, 0x7F)                         # RTC_SCR
+    wr(m, TAMP + 0x3C, 1)                           # TAMP_SCR
+    out['cleared'] = spis(m)
+    m.reset()
+    out['cleared_reset'] = spis(m)
+print(json.dumps(out))
+"""
+
+
+def test_reset_irq_redrive():
+    """U388: RTC/TAMP IRQs pending across a machine reset reach the GIC
+    again (the extension re-drives every output after the hold phase)."""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', RESET_CHILD],
+                          env=env, cwd=PKGDIR, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    assert 'Traceback' not in proc.stderr, proc.stderr
+    assert 'raised' not in proc.stderr, proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    assert out['idle'] == 0, out
+    assert out['rtc_sr'] & 5 == 5 and out['tamp_sr'] == 1, out
+    assert out['before'] == 7, out
+    assert out['after'] == 7, out
+    assert out['after_sr'][0] & 5 == 5 and out['after_sr'][1] == 1, out
+    assert out['again'] == 7, out
+    assert out['cleared'] == 0 and out['cleared_reset'] == 0, out
+
+
+test_reset_irq_redrive.machine = True
+
+
 # --- the virtual clock in callbacks, a running child ------------------------
 
 def test_vclock_running():
@@ -1705,7 +1841,11 @@ def _link_reason():
     try:
         import google.protobuf  # noqa: F401  pylint: disable=W0611,C0415
     except ImportError as exc:
-        return f'no protobuf runtime: {exc}'
+        # D33: not installed by the test; "meson compile
+        # pyvenv_pyqemu_group" puts it in the build's pyvenv
+        return (f'no protobuf runtime: {exc}; install it into the '
+                f'build pyvenv with "meson compile pyvenv_pyqemu_group" '
+                f'(pythondeps.toml [pyqemu])')
     if not GENDIR:
         return 'PYQEMU_LINK_GENDIR (or --gendir) is not set'
     import pyqemu.link as link_mod  # pylint: disable=C0415

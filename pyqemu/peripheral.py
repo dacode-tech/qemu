@@ -66,7 +66,14 @@ IRQ outputs and link ports (U217, D44, amending U230 option B):
   that changed with QEMU's ``qemu_set_irq()``, under the BQL, so Python
   itself never calls QEMU.  ``reset()`` runs in the hold phase of the
   reset, where driving outputs is allowed (docs/devel/reset.rst): a
-  model lowers its lines there.  A level set outside a callback (in
+  model sets its lines' reset levels there.  The exit phase of the reset
+  drives every output again at its committed level (U388), so an input
+  that forgot its level in its own reset (a GIC) sees a level held
+  across the reset.  That calls ``qemu_set_irq()`` on every output at
+  every reset, low lines included: a level receiver (GIC, NVIC,
+  pyqemu-attrs-gate, a Python peripheral's GPIO input) ignores the
+  repeat, but a C receiver that counts calls or treats a high call as
+  an event sees one more.  A level set outside a callback (in
   ``build`` after ``add_peripheral`` returned, or from another thread)
   and a level set in ``realize()`` are committed after the device's
   next callback returns; inside ``build`` that is the machine-ready
