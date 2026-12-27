@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Pinned DTS/SVD inputs of pyqemu machine definitions (D22, D9, OC10).
+# Pinned DTS/SVD/firmware inputs of pyqemu machine definitions (D22, D9,
+# OC10).
 # Metadata only: no input file is vendored into the QEMU tree.  Inputs
 # are fetched from the pinned URL into a cache outside the tree and
 # checked against size and sha256 by pyqemu.catalogue.  Each entry is
@@ -38,4 +39,128 @@ copyright = "Copyright (c) 2024 STMicroelectronics"
 provenance = "Official ST STM32MP1 SVD archive https://www.st.com/resource/en/svd/stm32mp1-svd.zip (zip sha256 f758a3f2f8c734812850086e0894035efdea39a9ff2266a6c8996d16970a6897, 1257897 bytes), member STM32MP1_svd/STM32MP1_svd_v1.1/STM32MP157x.svd (ST SVD version 1.7); this entry pins the extracted member (D76)"
 reviewed_by = "user"
 reviewed_date = "2026-12-24"
-notes = "Downloaded manually by the user (the ST URL is not fetchable from the build environment).  The url is the archive, while sha256/size pin the extracted member: pyqemu.catalogue does not extract archive members, so an automatic fetch of this url fails the hash check.  Seed the cache with the extracted file (<cache>/inputs/sha256/<sha256>/STM32MP157x.svd) or pass it as a local input outside the QEMU tree; never committed (D22, D76)."
+notes = "Downloaded manually by the user (the ST URL is not fetchable from the build environment).  The url is the archive, while sha256/size pin the extracted member: pyqemu.catalogue extracts archive members only for firmware entries, never for svd entries, so an automatic fetch of this url fails the hash check.  Seed the cache with the extracted file (<cache>/inputs/sha256/<sha256>/STM32MP157x.svd) or pass it as a local input outside the QEMU tree; never committed (D22, D76)."
+
+[[inputs]]
+id = "stm32mp1-openstlinux"
+kind = "firmware"
+url = "https://www.st.com/cloudfront/publish/STM32MP1_OpenSTLinux_Starter_Package/7.0.0/en/FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz"
+revision = "OpenSTLinux Starter Package 7.0.0 for STM32MP1 (openstlinux-6.18-yocto-wrynose-mpu-v26.11.06: Yocto wrynose, Linux 6.18.37, st-image-weston)"
+sha256 = "4f70ec442d8e5caf13c56c906fd115ebd127c06862e2535658f3b840d3a09b38"
+size = 1174220502
+path = "FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz"
+licence = "STMicroelectronics OpenSTLinux licensing: a top-level ST software licence agreement (SLA) for the package plus the per-component licences listed on the licence_source page; not reviewed clause by clause here; metadata only, do not vendor (D22)"
+licence_source = "https://wiki.st.com/stm32mpu/wiki/OpenSTLinux_licenses"
+copyright = "STMicroelectronics and the respective component copyright holders"
+provenance = "STMicroelectronics STM32MP1 OpenSTLinux Starter Package 7.0.0, archive FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz; members are the SD-card boot set for STM32MP157C-DK2 (OP-TEE) under images/stm32mp1/"
+reviewed_by = "user"
+reviewed_date = "2026-12-28"
+notes = "Downloaded manually by the user: the ST site requires a login, so an automatic fetch of the url does not return the archive and fails the hash check.  Seed the user state cache with the archive (<cache>/inputs/sha256/<sha256>/FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz) or pass it as a local input outside the QEMU tree; members are extracted into their own hash-keyed cache slots by pyqemu.catalogue.InputCache.member.  Never committed (D22)."
+
+[[inputs.members]]
+role = "fsbl"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/arm-trusted-firmware/tf-a-stm32mp157c-dk2-optee-sdcard.stm32"
+sha256 = "dd2f3a8a64e8beac6a45796d8ecb3bde092f04e18f0dcb5ef9ac3a288babba81"
+size = 229835
+
+[[inputs.members]]
+role = "fw-config"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/arm-trusted-firmware/fwconfig/stm32mp157c-dk2-fw-config-optee-sdcard.dtb"
+sha256 = "45683213db5fe8a66fb6670279101720f5bd07137402846d2ab8a8ee49df8358"
+size = 490
+
+[[inputs.members]]
+role = "fip"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/fip/fip-stm32mp157c-dk2-optee-sdcard.bin"
+sha256 = "7da57045756ec2a793499e66277eedcfdce81b122b0d4a5af198085e0d9168dc"
+size = 2037510
+
+[[inputs.members]]
+role = "fip-manifest"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/fip/fip-stm32mp157c-dk2-optee-sdcard.txt"
+sha256 = "40f67e4c126c0750b625833b7077dd6b9b4ee4c6bcda4ca04c2a8f411167188e"
+size = 1041
+
+[[inputs.members]]
+role = "optee-header"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/optee/tee-header_v2-stm32mp157c-dk2-optee.bin"
+sha256 = "791e75b1f07beb11894f00e9626f3f1defb4c2c1cbe222093423e82fca6575c8"
+size = 44
+
+[[inputs.members]]
+role = "optee-pager"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/optee/tee-pager_v2-stm32mp157c-dk2-optee.bin"
+sha256 = "3c08927184cf2809598c70fc68c7ce68c27fd85605e3307a64a9a2b7fe9a5cc2"
+size = 94232
+
+[[inputs.members]]
+role = "optee-pageable"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/optee/tee-pageable_v2-stm32mp157c-dk2-optee.bin"
+sha256 = "90a9d0611b2faee645ac174d8bf7b61eb7401c6c24cf600b869c9cf3df2e16ef"
+size = 487424
+
+[[inputs.members]]
+role = "uboot"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/u-boot/u-boot-nodtb-stm32mp15-default.bin"
+sha256 = "15ef4e3efb0d19bce1aa3c3f274c9d3a38618081c85a0f8b3a7c1c1eb2fa70fb"
+size = 1330824
+
+[[inputs.members]]
+role = "uboot-dtb"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/u-boot/u-boot-stm32mp157c-dk2-default.dtb"
+sha256 = "21154beb9c7547f02ba690f5c56665420894ef123d0d6ff7a3da1580260a25a3"
+size = 124200
+
+[[inputs.members]]
+role = "kernel"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/kernel/uImage"
+sha256 = "60bc344871d43a79b3a50f5577ea3106271322385ea002be38775e043d1c11ce"
+size = 9744960
+
+[[inputs.members]]
+role = "kernel-zimage"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/kernel/zImage"
+sha256 = "8a1a2d7319d5db7296f2bd2881558fecc6b6585118271f88cf43d49a08065c92"
+size = 9744896
+
+[[inputs.members]]
+role = "dtb"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/kernel/stm32mp157c-dk2.dtb"
+sha256 = "b46c35a808bc248cda64c8cca6bf76ac0500050f97f2e7d3f937f972d7b27554"
+size = 122737
+
+[[inputs.members]]
+role = "metadata"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/metadata/metadata.bin"
+sha256 = "9e09f19235656770a70528845c2a728f6a9cc79a786fe86bbe29772caa89c901"
+size = 120
+
+[[inputs.members]]
+role = "flashlayout"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/flashlayout_st-image-weston/optee/FlashLayout_sdcard_stm32mp157c-dk2-optee.tsv"
+sha256 = "50c1f4b793eeaa829e09bd5a9e84c124420fb56df0255611d0373f2f0d206d34"
+size = 1173
+
+[[inputs.members]]
+role = "bootfs"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/st-image-weston-openstlinux-weston-stm32mp1.splitted-bootfs.ext4"
+sha256 = "eb0e4ecee6d3561dbb95d1edc40a6e6d0a4b5a291ce2085f96f1d736a080399b"
+size = 67108864
+
+[[inputs.members]]
+role = "vendorfs"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/st-image-weston-openstlinux-weston-stm32mp1.splitted-vendorfs.ext4"
+sha256 = "74ccdf8e7ea08d289e23cb189f79680980eed906da7e0f63dfd7ede23d4ea068"
+size = 16777216
+
+[[inputs.members]]
+role = "rootfs"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/st-image-weston-openstlinux-weston-stm32mp1.splitted-rootfs.ext4"
+sha256 = "daac9bb086488a27fbd3883ef825c7153d54d99394f21431e61e47ed78ea97f2"
+size = 557473792
+
+[[inputs.members]]
+role = "userfs"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/st-image-weston-openstlinux-weston-stm32mp1.splitted-userfs.ext4"
+sha256 = "a18a0a296de5cdb0bb95d5c2fd3c64fe239c37bc68c74e8bb7b9c6fb6bd3a35a"
+size = 62939136

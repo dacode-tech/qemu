@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-pyqemu.catalogue: pinned SVD/DTS inputs, their hash checks and caches.
+pyqemu.catalogue: pinned SVD/DTS/firmware inputs, hash checks and caches.
 
 The OC4 resolve/hash/cache stage of the machine-definition pipeline
 (.agents/knowledge/patterns/machine-definition-schema.md sections 3.3,
@@ -19,7 +19,7 @@ QEMU tree (D22).  It is a TOML file, by default
 
     [[inputs]]
     id = "stm32f405-svd"        # [a-z0-9][a-z0-9._-]*, unique
-    kind = "svd"                # "svd" | "dts" | "overlay"
+    kind = "svd"                # "svd" | "dts" | "overlay" | "firmware"
     url = "https://..."         # pinned URL: http, https or file
     revision = "<commit or tag>"
     sha256 = "<64 lowercase hex>"
@@ -37,11 +37,25 @@ QEMU tree (D22).  It is a TOML file, by default
     includes = ["other-id", ...]        # dts/overlay only: kind "dts"
     overlays = ["overlay-id", ...]      # dts only: kind "overlay"
 
+A ``firmware`` input is a tar archive (any compression `tarfile` reads:
+gzip, bzip2, xz or none), for example a vendor's prebuilt boot images.
+``sha256``/``size`` pin the archive itself, and the entry must list the
+archive members it uses, each pinned on its own; ``members`` is
+required and non-empty for ``firmware`` and refused for other kinds::
+
+    [[inputs.members]]
+    role = "fsbl"               # [a-z0-9][a-z0-9._-]*, unique in the entry
+    path = "dir/images/tf-a.stm32"  # the member name in the archive;
+                                    # relative, no "." or "..", unique
+    sha256 = "<64 lowercase hex>"   # of the member's bytes
+    size = 229835                   # bytes, > 0
+
 `load_catalogue` validates it into an immutable `Catalogue` of
 `CatalogueEntry` values; any missing or malformed field, an unknown
-field, a duplicate id or a dangling ``includes``/``overlays`` reference
-is a `ProvenanceError` (OC10: no input without a verified hash and a
-per-file licence/provenance record).
+field, a duplicate id, role or member path, or a dangling
+``includes``/``overlays`` reference is a `ProvenanceError` (OC10: no
+input without a verified hash and a per-file licence/provenance
+record).
 
 Cache
 -----
@@ -57,7 +71,8 @@ example to check the cache in) or the per-user state cache
 inside ``source_root`` (by default the QEMU tree this package runs from,
 see `qemu_source_root`) is refused with `ProvenanceError`.  Layout::
 
-    <root>/inputs/sha256/<sha256>/<basename>   pinned input bytes
+    <root>/inputs/sha256/<sha256>/<basename>   pinned input bytes, and
+                                               extracted archive members
     <root>/svd/<id>/<processor>/<key>/artifact     pre-processed SVD
     <root>/svd/<id>/<processor>/<key>/record.json  its record
     <root>/dtb/<id>/<key>/out.dtb              compiled DTB
@@ -81,7 +96,38 @@ size or sha256 mismatch is a `ProvenanceError` (it is never silently
 replaced).  An absent input is fetched from the pinned URL with
 ``urllib`` (http, https, file), checked against the pinned size and
 sha256 and installed in the cache; a fetch failure or a mismatch is a
-`ProvenanceError`.
+`ProvenanceError`.  For a ``firmware`` archive (often a GiB or more)
+`InputCache.resolve` hashes files and downloads in 1 MiB chunks, so its
+memory use does not grow with the archive; `InputCache.resolve_bytes`
+returns the whole input in memory and is refused for ``firmware``.
+
+Archive members (`InputCache.member`, `InputCache.members`,
+`InputCache.member_bytes`): a
+member of a ``firmware`` entry, named by role or by archive path, lives
+in the same hash-keyed slot as any input,
+``<root>/inputs/sha256/<member sha256>/<member basename>``.  A present
+slot file is hashed against the member pin and used as is (a mismatch
+is a `ProvenanceError`, never silently replaced); the archive is not
+touched then.  Otherwise the archive is resolved and verified as above
+(local, source directory, cache, then a fetch if allowed), read as a
+stream (``tarfile`` mode ``r|*``: one sequential pass, nothing seeks
+back or loads the archive in memory) up to the first entry whose name,
+less a leading ``./``, equals the pinned path.  That entry must be a
+regular file of the pinned size; its bytes are copied in 1 MiB chunks
+into a temporary file in the slot directory while being hashed, and
+only a matching sha256 renames it into the slot.  Nothing is extracted
+by name from the archive (no ``extract``/``extractall``), so absolute
+or ``..`` names, links and devices in the archive are never written;
+a pinned path matching a link, a directory or a device is a
+`ProvenanceError`, as is a member the archive does not contain; a
+failure to write the slot is a `ProvenanceError` naming the slot.  A
+failed install removes its temporary file but keeps the (possibly
+shared) slot directory.  Large members (a root file system image of
+hundreds of MiB) therefore cost constant memory and one cache file;
+`member_bytes` reads a member into memory only below a size limit.
+`InputCache.members` extracts several members in one archive pass (one
+archive hash, one decompression), so loading a whole boot set does not
+re-read a GiB archive per member.
 
 Pre-processed SVD (`InputCache.svd_artifact`): the caller supplies the
 processor (U22/U24), a callable ``processor(data: bytes) -> bytes | str``
@@ -109,6 +155,7 @@ stderr.  Reading the DTB into IR is the DTS/DTB importer's work
 (`pyqemu.dts`: its FDT reader and `import_dtb`), not this module's.
 """
 
+import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -118,10 +165,12 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,15 +180,16 @@ from .ir import DtsCompileError, FrozenMap, Provenance, ProvenanceError
 
 __all__ = (
     'CATALOGUE_VERSION', 'CACHE_FORMAT', 'CPP_BASE_FLAGS', 'FDT_MAGIC',
-    'CatalogueEntry', 'Catalogue', 'load_catalogue', 'parse_catalogue',
+    'MEMBER_BYTES_LIMIT', 'ArchiveMember', 'CatalogueEntry', 'Catalogue',
+    'load_catalogue', 'parse_catalogue',
     'default_catalogue_path', 'qemu_source_root', 'user_state_root',
     'ResolvedInput', 'CachedArtifact', 'ToolIdentity', 'DtsTools',
-    'DtbArtifact', 'InputCache',
+    'DtbArtifact', 'ResolvedMember', 'InputCache',
 )
 
 CATALOGUE_VERSION = 1
 CACHE_FORMAT = 1
-KINDS = ('svd', 'dts', 'overlay')
+KINDS = ('svd', 'dts', 'overlay', 'firmware')
 CPP_BASE_FLAGS = ('-nostdinc', '-undef', '-D__DTS__',
                   '-x', 'assembler-with-cpp')
 FDT_MAGIC = b'\xd0\x0d\xfe\xed'
@@ -153,7 +203,10 @@ _URL_SCHEMES = ('http', 'https', 'file')
 _REQUIRED = ('id', 'kind', 'url', 'revision', 'sha256', 'size', 'licence',
              'licence_source', 'copyright', 'provenance', 'reviewed_by',
              'reviewed_date')
-_OPTIONAL = ('notes', 'path', 'includes', 'overlays')
+_OPTIONAL = ('notes', 'path', 'includes', 'overlays', 'members')
+_MEMBER_FIELDS = ('role', 'path', 'sha256', 'size')
+_CHUNK = 1 << 20
+MEMBER_BYTES_LIMIT = 64 << 20
 _TOP_NAME = '.pyqemu-top.dts'
 _DEPS_TARGET = 'pyqemu-dts'
 _DEFAULT = object()
@@ -162,17 +215,39 @@ _DEFAULT = object()
 # Catalogue
 
 @dataclass(frozen=True)
+class ArchiveMember:
+    """
+    One pinned member of a ``firmware`` archive.
+
+    ``role`` names what the member is for (``"fsbl"``, ``"rootfs"``,
+    ...), ``path`` is its name in the archive, ``sha256`` and ``size``
+    pin its bytes.
+    """
+
+    role: str
+    path: str
+    sha256: str
+    size: int
+
+    @property
+    def name(self) -> str:
+        """The basename the member is cached under."""
+        return self.path.rsplit('/', 1)[-1]
+
+
+@dataclass(frozen=True)
 class CatalogueEntry:
     """
     One pinned input with its per-file licence/provenance record (D9).
 
     ``path`` is the relative name the input is installed and staged
     under (the URL's basename unless the catalogue gives one);
-    ``includes`` and ``overlays`` are catalogue ids (DTS inputs only).
+    ``includes`` and ``overlays`` are catalogue ids (DTS inputs only);
+    ``members`` are the pinned members of a ``firmware`` archive.
     """
 
     id: str
-    kind: Literal['svd', 'dts', 'overlay']
+    kind: Literal['svd', 'dts', 'overlay', 'firmware']
     url: str
     revision: str
     sha256: str
@@ -187,6 +262,18 @@ class CatalogueEntry:
     notes: str | None = None
     includes: tuple[str, ...] = ()
     overlays: tuple[str, ...] = ()
+    members: tuple[ArchiveMember, ...] = ()
+
+    def member(self, key: str) -> ArchiveMember:
+        """
+        The member whose role or archive path is ``key``; an unknown key
+        is a `ProvenanceError`.
+        """
+        for m in self.members:
+            if key in (m.role, m.path):
+                return m
+        raise ProvenanceError(f'{self.id}: no archive member {key!r} in the '
+                              'catalogue', at=self.id)
 
 
 @dataclass(frozen=True)
@@ -241,6 +328,62 @@ def _check_relpath(value: str, at: str) -> str:
     return value
 
 
+def _check_size(value: Any, at: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ProvenanceError(f'{at}: size must be a positive integer', at=at)
+    return value
+
+
+def _check_members(value: Any, at: str) -> tuple[ArchiveMember, ...]:
+    """The ``members`` array of a ``firmware`` entry (module doc)."""
+    if not isinstance(value, list) or not value:
+        raise ProvenanceError(f'{at}: a firmware input needs a non-empty '
+                              'members array of tables', at=at)
+    out: list[ArchiveMember] = []
+    roles: set[str] = set()
+    paths: set[str] = set()
+    for i, rec in enumerate(value):
+        where = f'{at}.members[{i}]'
+        if not isinstance(rec, Mapping):
+            raise ProvenanceError(f'{where}: expected a table', at=where)
+        unknown = sorted(set(rec) - set(_MEMBER_FIELDS))
+        if unknown:
+            raise ProvenanceError(f'{where}: unknown field(s) '
+                                  f'{", ".join(unknown)}', at=where)
+        missing = [k for k in _MEMBER_FIELDS if k not in rec]
+        if missing:
+            raise ProvenanceError(f'{where}: missing field(s) '
+                                  f'{", ".join(missing)}', at=where)
+        for key in ('role', 'path', 'sha256'):
+            _check_str(rec, key, where)
+        if not _ID_RE.match(rec['role']):
+            raise ProvenanceError(f'{where}: bad role {rec["role"]!r}',
+                                  at=where)
+        if not _SHA_RE.match(rec['sha256']):
+            raise ProvenanceError(f'{where}: sha256 must be 64 lowercase hex '
+                                  'digits', at=where)
+        path = _check_relpath(rec['path'], where)
+        size = _check_size(rec['size'], where)
+        if rec['role'] in roles:
+            raise ProvenanceError(f'{where}: duplicate role '
+                                  f'{rec["role"]!r}', at=where)
+        if path in paths:
+            raise ProvenanceError(f'{where}: duplicate path {path!r}',
+                                  at=where)
+        roles.add(rec['role'])
+        paths.add(path)
+        out.append(ArchiveMember(rec['role'], path, rec['sha256'], size))
+    # `CatalogueEntry.member` looks a key up as a role or a path: a role
+    # spelled like another member's (single-segment) path is ambiguous
+    for m in out:
+        for other in out:
+            if other is not m and m.role == other.path:
+                raise ProvenanceError(f'{at}: member role {m.role!r} is '
+                                      f'also the path of member '
+                                      f'{other.role!r}', at=at)
+    return tuple(out)
+
+
 def _check_entry(rec: Any, at: str) -> CatalogueEntry:
     if not isinstance(rec, Mapping):
         raise ProvenanceError(f'{at}: expected a table', at=at)
@@ -268,9 +411,7 @@ def _check_entry(rec: Any, at: str) -> CatalogueEntry:
     if not _SHA_RE.match(rec['sha256']):
         raise ProvenanceError(f'{at}: sha256 must be 64 lowercase hex '
                               'digits', at=at)
-    size = rec['size']
-    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-        raise ProvenanceError(f'{at}: size must be a positive integer', at=at)
+    size = _check_size(rec['size'], at)
     try:
         if not _DATE_RE.match(rec['reviewed_date']):
             raise ValueError('not YYYY-MM-DD')
@@ -297,18 +438,25 @@ def _check_entry(rec: Any, at: str) -> CatalogueEntry:
         if not isinstance(value, list) or \
                 not all(isinstance(v, str) for v in value):
             raise ProvenanceError(f'{at}: {key} must be a list of ids', at=at)
-        if value and (rec['kind'] == 'svd' or
+        if value and (rec['kind'] in ('svd', 'firmware') or
                       (key == 'overlays' and rec['kind'] != 'dts')):
             raise ProvenanceError(f'{at}: a {rec["kind"]} input has no '
                                   f'{key}', at=at)
         refs[key] = tuple(value)
+    if rec['kind'] == 'firmware':
+        members = _check_members(rec.get('members'), at)
+    elif 'members' in rec:
+        raise ProvenanceError(f'{at}: a {rec["kind"]} input has no members '
+                              '(firmware archives only)', at=at)
+    else:
+        members = ()
     return CatalogueEntry(
         id=entry_id, kind=rec['kind'], url=rec['url'],
         revision=rec['revision'], sha256=rec['sha256'], size=size,
         licence=rec['licence'], licence_source=rec['licence_source'],
         copyright=rec['copyright'], provenance=rec['provenance'],
         reviewed_by=rec['reviewed_by'], reviewed_date=rec['reviewed_date'],
-        path=path, notes=notes, **refs)
+        path=path, notes=notes, members=members, **refs)
 
 
 def parse_catalogue(text: str, *, origin: str = '<string>') -> Catalogue:
@@ -428,6 +576,127 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
+def _check_pin(label: str, where: str, size: int, digest: str | None,
+               pin_size: int, pin_sha: str) -> None:
+    """
+    `ProvenanceError` unless ``size``/``digest`` equal the pin; the size
+    is checked first, so ``digest`` may be None when it already differs.
+    """
+    if size != pin_size:
+        raise ProvenanceError(f'{label}: {where} has {size} bytes, the '
+                              f'catalogue pins {pin_size}', at=where)
+    if digest != pin_sha:
+        raise ProvenanceError(f'{label}: {where} has sha256 {digest}, the '
+                              f'catalogue pins {pin_sha}', at=where)
+
+
+def _copy_hashed(src: Any, write: Callable[[bytes], Any] | None,
+                 limit: int) -> tuple[int, str]:
+    """
+    Read at most ``limit`` bytes from file object ``src`` in `_CHUNK`
+    pieces, passing each to ``write`` unless it is None; the byte count
+    and sha256 of what was read.  Memory use is one chunk.  A read error
+    of ``src`` propagates unchanged, so the caller can name the source.
+    """
+    h = hashlib.sha256()
+    n = 0
+    while n < limit:
+        chunk = src.read(min(_CHUNK, limit - n))
+        if not chunk:
+            break
+        h.update(chunk)
+        n += len(chunk)
+        if write is not None:
+            write(chunk)
+    return n, h.hexdigest()
+
+
+def _verify_file(label: str, path: Path, pin_size: int, pin_sha: str
+                 ) -> bool:
+    """
+    Hash the file at ``path`` in chunks against the pin: True when it
+    matches, False when it does not exist, `ProvenanceError` when it
+    differs or cannot be read.
+    """
+    try:
+        f = open(path, 'rb')
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise ProvenanceError(f'{label}: cannot read {path}: {e}',
+                              at=str(path)) from e
+    with f:
+        try:
+            size = os.fstat(f.fileno()).st_size
+            if size != pin_size:
+                _check_pin(label, str(path), size, None, pin_size, pin_sha)
+            n, digest = _copy_hashed(f, None, pin_size + 1)
+        except OSError as e:
+            raise ProvenanceError(f'{label}: cannot read {path}: {e}',
+                                  at=str(path)) from e
+    _check_pin(label, str(path), n, digest, pin_size, pin_sha)
+    return True
+
+
+@contextlib.contextmanager
+def _slot_errors(label: str, dest: Path) -> Iterator[None]:
+    """Report an `OSError` writing cache slot ``dest`` as such."""
+    try:
+        yield
+    except OSError as e:
+        raise ProvenanceError(f'{label}: cannot write cache slot {dest}: '
+                              f'{e}', at=str(dest)) from e
+
+
+def _install_stream(label: str, where: str, src: Any, dest: Path,
+                    pin_size: int, pin_sha: str) -> None:
+    """
+    Copy file object ``src`` into ``dest`` atomically, checking it
+    against the pin on the way (`_copy_hashed`): a temporary file in
+    ``dest``'s directory is renamed over ``dest`` only when it matches.
+
+    A read error of ``src`` propagates as is (the caller names the
+    archive or URL); a write error of the slot (``ENOSPC``, ``EACCES``,
+    ...) is a `ProvenanceError` naming ``dest``.  On any failure the
+    temporary file is removed and ``dest`` is left as it was.  The slot
+    directories this call may have created are kept: another process
+    filling the same slot may be using them, and an empty directory is
+    harmless (a later call reuses it).
+    """
+    tmp = None
+    try:
+        with _slot_errors(label, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix='.tmp-')
+            f = os.fdopen(fd, 'wb')
+
+        def write(chunk: bytes) -> None:
+            with _slot_errors(label, dest):
+                f.write(chunk)
+
+        try:
+            n, digest = _copy_hashed(src, write, pin_size + 1)
+            _check_pin(label, where, n, digest, pin_size, pin_sha)
+            with _slot_errors(label, dest):
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            try:
+                f.close()
+            except OSError:
+                pass    # flushed and synced above, or already failing
+        with _slot_errors(label, dest):
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dest)
+    except BaseException:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        raise
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -499,10 +768,60 @@ class ResolvedInput:
         return self.entry.sha256
 
     def provenance(self, location: str = '/') -> Provenance:
-        """An IR `Provenance` naming this input (D22)."""
+        """
+        An IR `Provenance` naming this input (D22).  The IR has no
+        firmware source kind, so a ``firmware`` input is a
+        `ProvenanceError` rather than mislabelled.
+        """
+        if self.entry.kind == 'firmware':
+            raise ProvenanceError(f'{self.entry.id}: the IR has no '
+                                  'provenance kind for a firmware input',
+                                  at=self.entry.id)
         kind = 'svd' if self.entry.kind == 'svd' else 'dts'
         return Provenance(kind, self.entry.id, location,
                           catalog_sha256=self.entry.sha256)
+
+
+@dataclass(frozen=True)
+class ResolvedMember:
+    """
+    A ``firmware`` archive member in its cache slot, verified this run.
+
+    ``path`` is ``<root>/inputs/sha256/<member sha256>/<basename>``;
+    ``origin`` is ``"cache"`` (the slot already held the pinned bytes,
+    the archive was not read and ``archive`` is None) or ``"extracted"``
+    (this call extracted it from the verified ``archive``).  The slot may
+    be replaced by another process sharing the cache, so re-read it with
+    `read_bytes`, which checks the pin again.
+    """
+
+    entry: CatalogueEntry
+    member: ArchiveMember
+    path: Path
+    origin: Literal['cache', 'extracted']
+    archive: ResolvedInput | None = None
+
+    @property
+    def sha256(self) -> str:
+        """The verified (pinned) sha256 of the member."""
+        return self.member.sha256
+
+    def read_bytes(self) -> bytes:
+        """
+        The member bytes from ``path``, checked against the member pin
+        (`ProvenanceError` on a mismatch).  This holds the whole member
+        in memory; for a large one, use ``path`` instead.
+        """
+        try:
+            data = self.path.read_bytes()
+        except OSError as e:
+            raise ProvenanceError(f'{self.entry.id}: cannot read '
+                                  f'{self.path}: {e}',
+                                  at=str(self.path)) from e
+        _check_pin(f'{self.entry.id}:{self.member.role}', str(self.path),
+                   len(data), _sha256(data), self.member.size,
+                   self.member.sha256)
+        return data
 
 
 @dataclass(frozen=True)
@@ -750,15 +1069,22 @@ class InputCache:
 
     @staticmethod
     def _verify(entry: CatalogueEntry, data: bytes, where: str) -> None:
-        if len(data) != entry.size:
-            raise ProvenanceError(f'{entry.id}: {where} has {len(data)} '
-                                  f'bytes, the catalogue pins {entry.size}',
-                                  at=where)
-        digest = _sha256(data)
-        if digest != entry.sha256:
-            raise ProvenanceError(f'{entry.id}: {where} has sha256 {digest},'
-                                  f' the catalogue pins {entry.sha256}',
-                                  at=where)
+        size = len(data)
+        _check_pin(entry.id, where, size,
+                   _sha256(data) if size == entry.size else None,
+                   entry.size, entry.sha256)
+
+    def _candidates(self, entry: CatalogueEntry,
+                    local: 'str | os.PathLike | None'
+                    ) -> list[tuple[Path, Literal['local', 'cache'], bool]]:
+        """Where `resolve` looks, in order: (path, origin, required)."""
+        if local is not None:
+            return [(_guard(Path(local), self.source_root, 'input'),
+                     'local', True)]
+        candidates: list = [(d / entry.path, 'local', False)
+                            for d in self.source_dirs]
+        candidates.append((self.input_path(entry), 'cache', False))
+        return candidates
 
     def _fetch(self, entry: CatalogueEntry) -> bytes:
         if not self.allow_fetch:
@@ -782,14 +1108,11 @@ class InputCache:
         reads exactly what was hashed.
         """
         entry = self._entry(entry)
-        if local is not None:
-            candidates = [(_guard(Path(local), self.source_root, 'input'),
-                           'local', True)]
-        else:
-            candidates = [(d / entry.path, 'local', False)
-                          for d in self.source_dirs]
-            candidates.append((self.input_path(entry), 'cache', False))
-        for path, origin, required in candidates:
+        if entry.kind == 'firmware':
+            raise ProvenanceError(f'{entry.id}: a firmware archive is not '
+                                  'read into memory; use resolve() or '
+                                  'member()', at=entry.id)
+        for path, origin, required in self._candidates(entry, local):
             try:
                 data = path.read_bytes()
             except FileNotFoundError:
@@ -816,9 +1139,175 @@ class InputCache:
         directories, then the cache are searched, and an absent input is
         fetched from its pinned URL into the cache.  Every present file
         is hashed; a size/sha256 mismatch or a fetch failure is a
-        `ProvenanceError`.
+        `ProvenanceError`.  A ``firmware`` archive is hashed and fetched
+        in chunks (`_resolve_stream`) and never held in memory.
         """
+        entry = self._entry(entry)
+        if entry.kind == 'firmware':
+            return self._resolve_stream(entry, local)
         return self.resolve_bytes(entry, local=local)[0]
+
+    def _resolve_stream(self, entry: CatalogueEntry,
+                        local: 'str | os.PathLike | None') -> ResolvedInput:
+        """`resolve` in constant memory: chunked hashing and download."""
+        for path, origin, required in self._candidates(entry, local):
+            if _verify_file(entry.id, path, entry.size, entry.sha256):
+                return ResolvedInput(entry, path, origin)
+            if required:
+                raise ProvenanceError(f'{entry.id}: {path} does not exist',
+                                      at=str(path))
+        if not self.allow_fetch:
+            raise ProvenanceError(f'{entry.id}: not available locally and '
+                                  'fetching is disabled', at=entry.url)
+        path = self.input_path(entry)
+        try:
+            with urllib.request.urlopen(entry.url,
+                                        timeout=self.fetch_timeout) as resp:
+                _install_stream(entry.id, entry.url, resp, path, entry.size,
+                                entry.sha256)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise ProvenanceError(f'{entry.id}: cannot fetch {entry.url}: '
+                                  f'{e}', at=entry.url) from e
+        return ResolvedInput(entry, path, 'fetched')
+
+    # Firmware archive members
+
+    def _firmware(self, entry: 'CatalogueEntry | str', key: str
+                  ) -> tuple[CatalogueEntry, ArchiveMember]:
+        entry = self._entry(entry)
+        if entry.kind != 'firmware':
+            raise ProvenanceError(f'{entry.id}: a {entry.kind} input has no '
+                                  'archive members', at=entry.id)
+        return entry, entry.member(key)
+
+    def member_path(self, entry: 'CatalogueEntry | str', key: str) -> Path:
+        """
+        Where the cache keeps member ``key`` (role or archive path) of
+        ``firmware`` entry ``entry``: the hash-keyed input slot
+        ``<root>/inputs/sha256/<member sha256>/<basename>``.
+        """
+        m = self._firmware(entry, key)[1]
+        return self.root / 'inputs' / 'sha256' / m.sha256 / m.name
+
+    def member(self, entry: 'CatalogueEntry | str', key: str, *,
+               local: 'str | os.PathLike | None' = None) -> ResolvedMember:
+        """
+        Member ``key`` (its role or archive path) of ``firmware`` input
+        ``entry``, verified against its pin and installed in its cache
+        slot (`member_path`); see the module doc and `members`.
+
+        A slot already holding the pinned bytes is returned without
+        reading the archive.  Otherwise the archive is resolved
+        (`resolve`: ``local``, source directories, cache, then a fetch
+        when ``allow_fetch``) and read as a stream to the first entry
+        named ``member.path`` (a leading ``./`` ignored), which must be
+        a regular file of the pinned size; its bytes are hashed while
+        being copied into the slot and installed only when they match.
+        Memory use is constant, whatever the member size.  A missing
+        archive or member, a non-regular member, a size or sha256
+        mismatch or an unreadable archive is a `ProvenanceError`, and
+        leaves the slot as it was.  To extract several members, use
+        `members`: it reads the archive once for all of them.
+        """
+        self._firmware(entry, key)
+        return self.members(entry, (key,), local=local)[0]
+
+    def members(self, entry: 'CatalogueEntry | str', keys: Iterable[str],
+                *, local: 'str | os.PathLike | None' = None
+                ) -> tuple[ResolvedMember, ...]:
+        """
+        Several members of ``firmware`` input ``entry`` at once, in the
+        order of ``keys`` (roles or archive paths; a member named twice
+        is returned twice).  Each member follows the `member` rules, but
+        the archive is resolved and verified at most once and read in a
+        single streaming pass that stops after the last missing member:
+        members whose slot already holds the pinned bytes are not
+        extracted, and when all are cached the archive is not touched.
+        On an error, members installed before it stay installed (each is
+        verified on its own); the `ProvenanceError` names the failing
+        one, or every member the archive lacks.
+        """
+        entry = self._entry(entry)
+        if entry.kind != 'firmware':
+            raise ProvenanceError(f'{entry.id}: a {entry.kind} input has no '
+                                  'archive members', at=entry.id)
+        if isinstance(keys, (str, bytes)):
+            raise TypeError('keys must be a sequence of member roles or '
+                            'paths')
+        wanted = [self._firmware(entry, k)[1] for k in keys]
+        found: dict[str, ResolvedMember] = {}
+        todo: dict[str, ArchiveMember] = {}
+        for m in wanted:
+            if m.role in found or m.path in todo:
+                continue
+            slot = self.member_path(entry, m.role)
+            if _verify_file(f'{entry.id}:{m.role}', slot, m.size, m.sha256):
+                found[m.role] = ResolvedMember(entry, m, slot, 'cache')
+            else:
+                todo[m.path] = m
+        if todo:
+            found.update(self._extract(entry, todo, local))
+        return tuple(found[m.role] for m in wanted)
+
+    def _extract(self, entry: CatalogueEntry, todo: dict[str, ArchiveMember],
+                 local: 'str | os.PathLike | None'
+                 ) -> dict[str, ResolvedMember]:
+        """
+        One streaming pass over the verified archive installing the
+        members in ``todo`` (keyed by archive path; consumed).
+        """
+        archive = self.resolve(entry, local=local)
+        out: dict[str, ResolvedMember] = {}
+        try:
+            with tarfile.open(archive.path, mode='r|*') as tar:
+                for info in tar:
+                    m = todo.pop(info.name.removeprefix('./'), None)
+                    if m is None:
+                        continue
+                    label = f'{entry.id}:{m.role}'
+                    where = f'{archive.path}:{m.path}'
+                    if not info.isreg():
+                        raise ProvenanceError(f'{label}: {where} is not a '
+                                              'regular file', at=where)
+                    if info.size != m.size:
+                        _check_pin(label, where, info.size, None, m.size,
+                                   m.sha256)
+                    slot = self.member_path(entry, m.role)
+                    _install_stream(label, where, tar.extractfile(info),
+                                    slot, m.size, m.sha256)
+                    out[m.role] = ResolvedMember(entry, m, slot,
+                                                 'extracted', archive)
+                    if not todo:
+                        break
+        except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+            raise ProvenanceError(f'{entry.id}: cannot read archive '
+                                  f'{archive.path}: {e}',
+                                  at=str(archive.path)) from e
+        if todo:
+            roles = ', '.join(m.role for m in todo.values())
+            raise ProvenanceError(f'{entry.id}:{roles}: archive '
+                                  f'{archive.path} has no member '
+                                  f'{", ".join(todo)}',
+                                  at=str(archive.path))
+        return out
+
+    def member_bytes(self, entry: 'CatalogueEntry | str', key: str, *,
+                     local: 'str | os.PathLike | None' = None,
+                     limit: int = MEMBER_BYTES_LIMIT
+                     ) -> tuple[ResolvedMember, bytes]:
+        """
+        `member`, also returning the verified member bytes, so a consumer
+        reads exactly what was hashed.  A member pinned larger than
+        ``limit`` bytes is a `ValueError` before anything is read: use
+        `member` and its ``path`` for it.
+        """
+        m = self._firmware(entry, key)[1]
+        if m.size > limit:
+            raise ValueError(f'member {m.role} has {m.size} bytes, more than '
+                             f'the {limit} byte limit; use member() and its '
+                             'path')
+        resolved = self.member(entry, key, local=local)
+        return resolved, resolved.read_bytes()
 
     # Pre-processed SVD
 

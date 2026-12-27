@@ -416,6 +416,31 @@ whose per-file licence is `data/STMicro/License.html` (STMicroelectronics
 End User License Agreement v1.0: use/copy to develop tools for ST
 devices, no redistribution grant). The user approved recording the
 metadata only, with no vendoring.
+Note (2026-12-28, user, choice A; `qemu:U398` for W5 `qemu:U375`): the
+catalogue gains a `firmware` kind for vendor tar archives: the entry
+pins the archive (URL, revision, sha256, size, licence record) and a
+required `members` list pins each used member by role, archive path,
+sha256 and size; `pyqemu.catalogue.InputCache.member` verifies the
+archive, streams the one member out of it and installs it, checked
+against its pin, in its own hash-keyed cache slot
+(`<cache>/inputs/sha256/<member sha256>/<basename>`), and
+`InputCache.members` extracts a set in one archive pass; nothing is
+extracted into the tree. First entry `stm32mp1-openstlinux`: ST
+OpenSTLinux Starter Package 7.0.0 for STM32MP1 (Yocto wrynose, Linux
+6.18.37, st-image-weston), URL
+`https://www.st.com/cloudfront/publish/STM32MP1_OpenSTLinux_Starter_Package/7.0.0/en/FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz`,
+archive sha256
+`4f70ec442d8e5caf13c56c906fd115ebd127c06862e2535658f3b840d3a09b38`,
+1174220502 bytes, with the 18-member STM32MP157C-DK2 OP-TEE SD-card
+boot set (TF-A FSBL, fw-config, FIP and manifest, OP-TEE header/pager/
+pageable, U-Boot and DTB, uImage/zImage, kernel DTB, metadata,
+FlashLayout and the bootfs/vendorfs/rootfs/userfs images). Licence
+record: `https://wiki.st.com/stm32mpu/wiki/OpenSTLinux_licenses` (the
+top-level ST SLA plus a per-component licence list). The ST site needs
+a login, so the user downloaded the archive manually and it is seeded
+in the user state cache at
+`~/.local/state/qemu/inputs/sha256/4f70ec44.../FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz`;
+never committed.
 
 ## D23 — U33 shared-library shape: C1 (shared TI core plus per-target modules)
 Store: qemu:D23
@@ -1601,6 +1626,22 @@ Note (2026-12-25, W4 final pass): remaining W4 work landed and the
 - W5 risks: `auth_status` vs TF-A `AUTH_NO=0`, signed-image checksum
   tolerance, D68 view loader, RCC reset-domain/LSI confirmations,
   `handoff_boot` RCC program, TZMA1 `R0SIZE` TF-A sp_min pages-1.
+Note (2026-12-28, user, choice A; `qemu:U398` for W5 `qemu:U375`): the
+W5 prebuilt image (G1) is pinned: ST OpenSTLinux Starter Package 7.0.0
+for STM32MP1 (`FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz`,
+Yocto wrynose, Linux 6.18.37, st-image-weston; sha256
+`4f70ec442d8e5caf13c56c906fd115ebd127c06862e2535658f3b840d3a09b38`,
+1174220502 bytes; licence record
+`https://wiki.st.com/stm32mpu/wiki/OpenSTLinux_licenses`). It is the
+`firmware` catalogue entry `stm32mp1-openstlinux` with the
+STM32MP157C-DK2 OP-TEE SD-card boot set as pinned members (roles
+`fsbl`, `fw-config`, `fip`, `fip-manifest`, `optee-header`,
+`optee-pager`, `optee-pageable`, `uboot`, `uboot-dtb`, `kernel`,
+`kernel-zimage`, `dtb`, `metadata`, `flashlayout`, `bootfs`,
+`vendorfs`, `rootfs`, `userfs`); W5 takes the images from
+`InputCache.members`/`member` (D22 note of the same date). The archive was
+downloaded manually (ST login) and is seeded in the user state cache;
+not vendored. The W5 risks above are to be checked against this image.
 
 ## D75 — Multi-core lockstep icount shift: declare(..., cores=N) total-rate shift now, adaptive later (DX11)
 Store: qemu:D75

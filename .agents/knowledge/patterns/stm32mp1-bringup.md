@@ -483,8 +483,9 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   as the first milestone: TF-A/OP-TEE services are absent and newer
   kernels hang.
 - Target board is MP157C-DK2; BL32 is OP-TEE; prebuilt ST images are
-  used (the exact OpenSTLinux/TF-A release and source are still to be
-  selected/pinned when the W5 image is chosen) (G1).
+  used (G1); pinned 2026-12-28 to the ST OpenSTLinux Starter Package
+  7.0.0 archive, catalogue entry `stm32mp1-openstlinux` (section 6.3,
+  SVD and firmware provenance).
 - TF-A auth (`TRUSTED_BOARD_BOOT`) can be disabled at build time
   (**U**). The ROM header signature check is skipped because the ROM
   is not emulated.
@@ -857,7 +858,7 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   ETZPC-default wording is superseded).  RAM DECPROT target caveats are
   in `qemu:U395` and `qemu:U396`.
 
-### 6.3 SVD provenance (D76)
+### 6.3 SVD and firmware provenance (D76, D22, D74)
 
 - The official ST STM32MP157 SVD zip is the chosen source for now;
   URL `https://www.st.com/resource/en/svd/stm32mp1-svd.zip` (G10,
@@ -901,6 +902,43 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   sha256
   `b92adf02c84a767a27ac1f7bbfe571ea970a291a289050095fe4a01bff18fdbb`,
   and is rejected in favour of v1.7. D62 covers the user's own models.
+- W5 boot images (2026-12-28, user choice A; `qemu:U398` for
+  `qemu:U375`; D22 and D74 notes): ST OpenSTLinux Starter Package
+  7.0.0 for STM32MP1, archive
+  `FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz`
+  (Yocto wrynose, Linux 6.18.37, st-image-weston) from
+  `https://www.st.com/cloudfront/publish/STM32MP1_OpenSTLinux_Starter_Package/7.0.0/en/`,
+  sha256 `4f70ec442d8e5caf13c56c906fd115ebd127c06862e2535658f3b840d3a09b38`,
+  1174220502 bytes; licence record
+  `https://wiki.st.com/stm32mpu/wiki/OpenSTLinux_licenses` (top-level
+  ST SLA plus per-component licences). Catalogue entry
+  `stm32mp1-openstlinux`, kind `firmware`: the archive pin plus 18
+  pinned members under
+  `stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/`
+  (the MP157C-DK2 OP-TEE SD-card set: `fsbl`, `fw-config`, `fip`,
+  `fip-manifest`, `optee-header`/`-pager`/`-pageable`, `uboot`,
+  `uboot-dtb`, `kernel` (uImage), `kernel-zimage`, `dtb`, `metadata`,
+  `flashlayout`, and the `bootfs`/`vendorfs`/`rootfs`/`userfs` ext4
+  images; rootfs is 557473792 bytes). `InputCache.member(entry, role)`
+  verifies the archive (constant-memory chunked hash), streams the
+  member out (`tarfile` `r|*`, no `extract`), checks size and sha256
+  and installs it in `<cache>/inputs/sha256/<member sha256>/<basename>`;
+  a verified slot is reused without reading the archive (otherwise one
+  extraction takes several seconds on the 1.17 GB archive).
+  `InputCache.members(entry, roles)` extracts a whole set in one
+  archive pass (one archive hash, one decompression; cached slots are
+  skipped and an all-cached set never opens the archive), which is the
+  W5 path for the boot set; a failed slot write is reported as a cache
+  slot error, and a role may not be spelled like another member's
+  path.  `member_bytes` returns small members in memory (64 MiB
+  limit). The
+  ST site needs a login: the archive was downloaded manually and is
+  seeded in the user state cache
+  (`~/.local/state/qemu/inputs/sha256/4f70ec44.../`); never committed.
+  `tests/pyqemu/test_catalogue.py` covers the pin and the extraction
+  with synthetic tar archives; the opt-in `SeededOpenSTLinuxTest`
+  (`PYQEMU_OSTL_TEST=1`, skipped unless the archive is seeded in the
+  user cache) extracts all 18 real members into the user cache.
 
 ### 6.4 Link mapping for the M4 second instance (D59/D60)
 
@@ -1137,7 +1175,9 @@ subsection below.
 
 1. **G1 target.** Board MP157C-DK2; BL32 = OP-TEE; prebuilt ST images
    (exact OpenSTLinux/TF-A release and source still to be
-   selected/pinned when the W5 image is chosen). D74 note.
+   selected/pinned when the W5 image is chosen). D74 note.  Pinned
+   2026-12-28: ST OpenSTLinux Starter Package 7.0.0, catalogue entry
+   `stm32mp1-openstlinux`; see the W5 boot image pin subsection below.
 2. **G2 ROM stub.** Keep the small rewritten A32 ROM stub for secondary
    CPU bring-up / SMP (source in tree, build rule emits the
    machine-file blob); machine file parses the STM32 header, patches
@@ -1317,6 +1357,22 @@ final W4 additions follow the first six items.
     checksum tolerance, D68 view loader, RCC reset-domain/LSI
     confirmations, `handoff_boot` RCC program, TZMA1 `R0SIZE` TF-A
     sp_min pages-1.
+
+### W5 boot image pin (2026-12-28, user)
+
+User choice A for `qemu:U375` (implemented by `qemu:U398`; D22 and D74
+notes): the G1 prebuilt images come from the ST OpenSTLinux Starter
+Package 7.0.0 for STM32MP1 (archive sha256 `4f70ec44...a09b38`,
+1174220502 bytes, Linux 6.18.37, st-image-weston), pinned as the
+`firmware` catalogue entry `stm32mp1-openstlinux` with its 18 SD-card
+boot-set members and the licence record
+`https://wiki.st.com/stm32mpu/wiki/OpenSTLinux_licenses`. W5 loads
+the FSBL/FIP/OP-TEE/U-Boot/kernel/DTB/file-system images through
+`InputCache.members` (one archive pass for the set) or
+`InputCache.member` from the seeded user cache (section 6.3). Still
+open for W5: the boot media wiring (SDMMC2/eMMC image layout from the
+FlashLayout TSV), the D68 view loader and the W5 risks listed in the
+2026-12-25 subsection, item 15, to be checked against this image.
 
 ## References
 
