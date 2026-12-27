@@ -73,6 +73,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(STM32MP1SDMMCState, STM32MP1_SDMMC)
 #define DCTRL_DTDIR          (1u << 1)
 #define DCTRL_FIFORST        (1u << 13)
 #define DCTRL_MASK           0x3fff
+/* FIFORST is write-only and never stored in the register state. */
+#define DCTRL_STATE_MASK     (DCTRL_MASK & ~DCTRL_FIFORST)
 
 /* DLENR */
 #define DLEN_MASK            0x1ffffff
@@ -714,7 +716,7 @@ static void stm32_sdmmc_write(void *opaque, hwaddr offset,
              */
             break;
         }
-        s->dctrl = val & DCTRL_MASK & ~DCTRL_FIFORST;
+        s->dctrl = val & DCTRL_STATE_MASK;
         if (s->dctrl & DCTRL_DTEN) {
             stm32_sdmmc_start_data(s);
         }
@@ -829,9 +831,42 @@ static int stm32_sdmmc_post_load(void *opaque, int version_id)
     if (s->fifo_len > STM32_SDMMC_FIFO_BYTES ||
         s->dlen > DLEN_MASK ||
         s->data_host_done > s->dlen ||
-        s->data_card_done > s->dlen) {
+        s->data_card_done > s->dlen ||
+        (s->idmactrl & ~IDMACTRL_MASK) ||
+        (s->dctrl & ~DCTRL_STATE_MASK) ||
+        (s->idmabsize & ~IDMABSIZE_MASK) ||
+        (s->idmabase & ~IDMABASER_MASK) ||
+        (s->idmalar & ~IDMALAR_MASK) ||
+        (s->idmabar & ~IDMABAR_MASK)) {
         return -EINVAL;
     }
+
+    if (s->data_active) {
+        if (s->dlen == 0) {
+            return -EINVAL;
+        }
+        /*
+         * DCNTR tracks the host side of the active transfer; it is stale
+         * while idle because DLENR can be rewritten between transfers.
+         */
+        if (s->dcnt != s->dlen - s->data_host_done) {
+            return -EINVAL;
+        }
+        /*
+         * fifo_len is the bytes in the FIFO, so it plus the bytes already
+         * moved to/from the host or card must match the other side.
+         */
+        if (s->data_read) {
+            if (s->data_card_done != s->data_host_done + s->fifo_len) {
+                return -EINVAL;
+            }
+        } else if (s->data_host_done != s->data_card_done + s->fifo_len) {
+            return -EINVAL;
+        }
+    } else if (s->fifo_len != 0) {
+        return -EINVAL;
+    }
+
     stm32_sdmmc_update_irq(s);
     return 0;
 }

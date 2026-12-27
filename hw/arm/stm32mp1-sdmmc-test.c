@@ -39,6 +39,7 @@ struct STM32MP1SDMMCTestMachineState {
     MemoryRegion dma_mem;
     MemoryRegion ram_alias;
     uint32_t irq_level;
+    bool use_dma_mem;
 };
 
 static void irq_latch_set(void *opaque, int n, int level)
@@ -100,20 +101,47 @@ static void stm32mp1_sdmmc_test_init(MachineState *machine)
     memory_region_add_subregion(get_system_memory(), IRQ_LATCH_BASE,
                                 &s->irq_latch);
 
-    /* A separate DMA address space containing only the test RAM. */
-    memory_region_init(&s->dma_mem, OBJECT(machine), "dma-mem", 0x20000000);
-    if (machine->ram) {
-        memory_region_add_subregion(&s->dma_mem, RAM_BASE, machine->ram);
+    if (s->use_dma_mem) {
+        /*
+         * A separate DMA address space containing only the test RAM.  The
+         * container must cover RAM_BASE plus the configured RAM size so
+         * larger -m values do not overflow it.
+         */
+        memory_region_init(&s->dma_mem, OBJECT(machine), "dma-mem",
+                           RAM_BASE + machine->ram_size);
+        if (machine->ram) {
+            memory_region_add_subregion(&s->dma_mem, RAM_BASE,
+                                        machine->ram);
+        }
     }
 
     dev = qdev_new(TYPE_STM32MP1_SDMMC);
     sbd = SYS_BUS_DEVICE(dev);
-    object_property_set_link(OBJECT(dev), "dma-memory", OBJECT(&s->dma_mem),
-                             &error_fatal);
+    if (s->use_dma_mem) {
+        object_property_set_link(OBJECT(dev), "dma-memory",
+                                 OBJECT(&s->dma_mem), &error_fatal);
+    }
     irq = qemu_allocate_irq(irq_latch_set, s, 0);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, SDMMC2_BASE);
     sysbus_connect_irq(sbd, 0, irq);
+}
+
+static bool stm32mp1_sdmmc_test_get_dma_memory(Object *obj, Error **errp)
+{
+    STM32MP1SDMMCTestMachineState *s =
+        STM32MP1_SDMMC_TEST_MACHINE(obj);
+
+    return s->use_dma_mem;
+}
+
+static void stm32mp1_sdmmc_test_set_dma_memory(Object *obj, bool value,
+                                               Error **errp)
+{
+    STM32MP1SDMMCTestMachineState *s =
+        STM32MP1_SDMMC_TEST_MACHINE(obj);
+
+    s->use_dma_mem = value;
 }
 
 static void stm32mp1_sdmmc_test_machine_init(MachineClass *mc)
@@ -123,6 +151,11 @@ static void stm32mp1_sdmmc_test_machine_init(MachineClass *mc)
         NULL
     };
 
+    /*
+     * This TEST_DEVICES machine, like stm32mp1-i2c-test, is visible in
+     * arm-softmmu -M help.  Hiding test machines needs a separate
+     * MachineClass change and is deferred until the STM32MP1 board lands.
+     */
     mc->desc = "STM32MP1 SDMMC qtest machine (test harness only)";
     mc->init = stm32mp1_sdmmc_test_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a7");
@@ -136,7 +169,37 @@ static void stm32mp1_sdmmc_test_machine_init(MachineClass *mc)
     mc->no_cdrom = 1;
 }
 
-DEFINE_MACHINE_EXTENDED("stm32mp1-sdmmc-test", MACHINE,
-                        STM32MP1SDMMCTestMachineState,
-                        stm32mp1_sdmmc_test_machine_init,
-                        false, false, NULL)
+static void stm32mp1_sdmmc_test_instance_init(Object *obj)
+{
+    STM32MP1SDMMCTestMachineState *s =
+        STM32MP1_SDMMC_TEST_MACHINE(obj);
+
+    s->use_dma_mem = true;
+}
+
+static void stm32mp1_sdmmc_test_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    stm32mp1_sdmmc_test_machine_init(mc);
+    object_class_property_add_bool(oc, "dma-memory",
+                                   stm32mp1_sdmmc_test_get_dma_memory,
+                                   stm32mp1_sdmmc_test_set_dma_memory);
+    object_class_property_set_description(oc, "dma-memory",
+        "Connect the controller dma-memory link to the test DMA space");
+}
+
+static const TypeInfo stm32mp1_sdmmc_test_machine_info = {
+    .name = MACHINE_TYPE_NAME("stm32mp1-sdmmc-test"),
+    .parent = TYPE_MACHINE,
+    .class_init = stm32mp1_sdmmc_test_class_init,
+    .instance_init = stm32mp1_sdmmc_test_instance_init,
+    .instance_size = sizeof(STM32MP1SDMMCTestMachineState),
+};
+
+static void stm32mp1_sdmmc_test_register_types(void)
+{
+    type_register_static(&stm32mp1_sdmmc_test_machine_info);
+}
+
+type_init(stm32mp1_sdmmc_test_register_types)

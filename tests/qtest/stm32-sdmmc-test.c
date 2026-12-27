@@ -300,6 +300,20 @@ static void fill_pattern(uint8_t *buf, size_t len, unsigned seed)
     }
 }
 
+static char *make_temp_image(const char *template)
+{
+    char *path = NULL;
+    GError *err = NULL;
+    int fd;
+
+    fd = g_file_open_tmp(template, &path, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, IMAGE_SIZE), ==, 0);
+    close(fd);
+    return path;
+}
+
 static void test_registers_and_reset(void)
 {
     QTestState *qts = qtest_init("-M stm32mp1-sdmmc-test -m 16M");
@@ -436,6 +450,38 @@ static void test_registers_and_reset(void)
     g_assert_cmphex(qtest_readl(qts, IRQ_LATCH_BASE), ==, 0);
 
     qtest_quit(qts);
+}
+
+static void test_large_ram(void)
+{
+    const uint32_t dma_addr = 0x21000000;
+    const uint32_t view_addr = RAM_VIEW_BASE + (dma_addr - RAM_BASE);
+    g_autofree char *path = NULL;
+    QTestState *qts;
+    uint8_t pattern[512], got[512];
+
+    path = make_temp_image("stm32-sdmmc-XXXXXX");
+    qts = qtest_initf("-M stm32mp1-sdmmc-test -m 320M "
+                      "-drive id=drive0,if=none,file=%s,format=raw,"
+                      "auto-read-only=off "
+                      "-device emmc,drive=drive0", path);
+    emmc_init(qts);
+
+    /*
+     * The old fixed 0x20000000 dma_mem container silently clipped RAM above
+     * that boundary.  Exercise IDMA in both directions past it.
+     */
+    fill_pattern(pattern, sizeof(pattern), 0x5a);
+    qtest_bufwrite(qts, view_addr, pattern, sizeof(pattern));
+    idma_single_write(qts, 1024, dma_addr);
+    memset(got, 0, sizeof(got));
+    qtest_bufwrite(qts, view_addr, got, sizeof(got));
+    idma_single_read(qts, 17, 1024, dma_addr);
+    qtest_bufread(qts, view_addr, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), pattern, sizeof(pattern));
+
+    qtest_quit(qts);
+    unlink(path);
 }
 
 static void test_fifo_and_idma_transfers(void)
@@ -603,6 +649,43 @@ static void test_fifo_and_idma_transfers(void)
     test_read_ram(qts, RAM_BASE + 0x3700, got, 256);
     g_assert_cmpmem(got, 256, pattern1 + 256, 256);
 
+    /*
+     * ULS=1: the next descriptor changes the buffer size from the initial
+     * 128-byte IDMABSIZER to 384 bytes.  Ignoring ULS would keep 128 and
+     * abort the transfer after the second 128-byte chunk.
+     */
+    desc_addr = RAM_BASE + 0x2a00;
+    lar0 = 12 | IDMALAR_ULA | IDMALAR_ULS | IDMALAR_ABR;
+    lar1 = 24 | IDMALAR_ULA | IDMALAR_ABR;
+    write_lli_desc(qts, desc_addr, lar0, RAM_BASE + 0x3800, 128);
+    write_lli_desc(qts, desc_addr + 12, lar1, RAM_BASE + 0x3900, 384);
+    memset(got, 0, sizeof(got));
+    test_write_ram(qts, RAM_BASE + 0x3800, got, 128);
+    test_write_ram(qts, RAM_BASE + 0x3900, got, 384);
+    clear_status(qts);
+    qtest_writel(qts, REG(SDMMC_IDMABAR), desc_addr);
+    qtest_writel(qts, REG(SDMMC_IDMALAR), lar0);
+    qtest_writel(qts, REG(SDMMC_IDMABASER), RAM_BASE + 0x3800);
+    qtest_writel(qts, REG(SDMMC_IDMABSIZER), 128);
+    qtest_writel(qts, REG(SDMMC_IDMACTRLR), IDMACTRL_IDMAEN | IDMACTRL_LLI);
+    qtest_writel(qts, REG(SDMMC_DLENR), 512);
+    qtest_writel(qts, REG(SDMMC_DCTRL),
+                 DCTRL_DTDIR | DCTRL_BLKSIZE_512);
+    sta = sdmmc_cmd(qts, 17, 512, 1, true);
+    g_assert_cmphex(sta & (STA_CMDREND | STA_DATAEND | STA_DBCKEND |
+                           STA_IDMABTC),
+                    ==, STA_CMDREND | STA_DATAEND | STA_DBCKEND |
+                    STA_IDMABTC);
+    g_assert_cmphex(sta & (STA_DPSMACT | STA_DATA_ERRORS), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_IDMABSIZER)), ==, 384);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_IDMALAR)), ==, lar1);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_IDMABASER)),
+                    ==, RAM_BASE + 0x3900);
+    test_read_ram(qts, RAM_BASE + 0x3800, got, 128);
+    g_assert_cmpmem(got, 128, pattern1, 128);
+    test_read_ram(qts, RAM_BASE + 0x3900, got, 384);
+    g_assert_cmpmem(got, 384, pattern1 + 128, 384);
+
     /* Next linked-list item with ABR=0 is an IDMA transfer error. */
     desc_addr = RAM_BASE + 0x2800;
     lar0 = 12 | IDMALAR_ULA | IDMALAR_ULS;
@@ -638,6 +721,22 @@ static void test_fifo_and_idma_transfers(void)
     sta = sdmmc_cmd(qts, 17, 0, 1, true);
     g_assert_cmphex(sta & (STA_CMDREND | STA_IDMATE | STA_RXOVERR),
                     ==, STA_CMDREND | STA_IDMATE | STA_RXOVERR);
+    g_assert_cmphex(sta & (STA_DATAEND | STA_DPSMACT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCNTR)), ==, 512);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_IDMACTRLR)) &
+                    IDMACTRL_IDMAEN, ==, 0);
+
+    /* Write-path IDMA bus fault reports TXUNDERR. */
+    emmc_init(qts);
+    clear_status(qts);
+    qtest_writel(qts, REG(SDMMC_IDMACTRLR), IDMACTRL_IDMAEN);
+    qtest_writel(qts, REG(SDMMC_IDMABASER), 0x20000000);
+    qtest_writel(qts, REG(SDMMC_DTIMER), 0xffffffff);
+    qtest_writel(qts, REG(SDMMC_DLENR), 512);
+    qtest_writel(qts, REG(SDMMC_DCTRL), DCTRL_BLKSIZE_512);
+    sta = sdmmc_cmd(qts, 24, 0, 1, true);
+    g_assert_cmphex(sta & (STA_CMDREND | STA_IDMATE | STA_TXUNDERR),
+                    ==, STA_CMDREND | STA_IDMATE | STA_TXUNDERR);
     g_assert_cmphex(sta & (STA_DATAEND | STA_DPSMACT), ==, 0);
     g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCNTR)), ==, 512);
     g_assert_cmphex(qtest_readl(qts, REG(SDMMC_IDMACTRLR)) &
@@ -682,9 +781,248 @@ static void test_fifo_and_idma_transfers(void)
     g_assert_cmphex(sta & (STA_DATAEND | STA_DPSMACT), ==, 0);
     g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCTRL)) & DCTRL_DTEN, ==, 0);
 
+    /*
+     * A CMDR write while DCTRL.DTEN is active must be suppressed: no command
+     * is sent and CPSMEN is cleared.  Send CMD17 without CMDTRANS so the card
+     * enters sending-data state, then start the transfer with DTEN alone.
+     */
+    emmc_init(qts);
+    clear_status(qts);
+    sdmmc_send_cmd(qts, 17, 512, 1, false, STA_CMDREND);
+    qtest_writel(qts, REG(SDMMC_IDMACTRLR), 0);
+    qtest_writel(qts, REG(SDMMC_DTIMER), 0xffffffff);
+    qtest_writel(qts, REG(SDMMC_DLENR), 512);
+    qtest_writel(qts, REG(SDMMC_DCTRL),
+                 DCTRL_DTDIR | DCTRL_DTEN | DCTRL_BLKSIZE_512);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_DPSMACT | STA_RXFIFOHF),
+                    ==, STA_DPSMACT | STA_RXFIFOHF);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCTRL)) & DCTRL_DTEN,
+                    ==, DCTRL_DTEN);
+    clear_status(qts);
+    qtest_writel(qts, REG(SDMMC_CMDR), CMDR_CPSMEN);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CMDSENT | STA_CMDREND | STA_CTIMEOUT |
+                           STA_CCRCFAIL), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_CMDR)) & CMDR_CPSMEN, ==, 0);
+    g_assert_cmphex(sta & STA_DPSMACT, ==, STA_DPSMACT);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCTRL)) & DCTRL_DTEN,
+                    ==, DCTRL_DTEN);
+    qtest_system_reset(qts);
+
     qtest_quit(qts);
     unlink(path);
     g_free(path);
+}
+
+/* Offsets in the stm32mp1-sdmmc VMState section after the id string. */
+#define SDMMC_VMS_OFF_DLEN            40
+#define SDMMC_VMS_OFF_DCTRL           44
+#define SDMMC_VMS_OFF_DCNTR           48
+#define SDMMC_VMS_OFF_IDMACTRL        64
+#define SDMMC_VMS_OFF_IDMABSIZE       68
+#define SDMMC_VMS_OFF_IDMABASE        72
+#define SDMMC_VMS_OFF_IDMALAR         76
+#define SDMMC_VMS_OFF_IDMABAR         80
+#define SDMMC_VMS_OFF_FIFO_LEN        84
+#define SDMMC_VMS_OFF_DATA_ACTIVE     152
+#define SDMMC_VMS_OFF_DATA_READ       153
+#define SDMMC_VMS_OFF_DATA_HOST_DONE  154
+#define SDMMC_VMS_OFF_DATA_CARD_DONE  158
+
+#define SDMMC_MIGRATION_TIMEOUT_US    (30 * G_USEC_PER_SEC)
+
+typedef struct SDMMCPatch {
+    size_t off;
+    unsigned width;
+    uint32_t val;
+} SDMMCPatch;
+
+typedef struct SDMMCMalformedCase {
+    const char *name;
+    SDMMCPatch patches[5];
+} SDMMCMalformedCase;
+
+static const SDMMCMalformedCase sdmmc_malformed_cases[] = {
+    { "fifo-len-overflow",
+      { { SDMMC_VMS_OFF_FIFO_LEN, 4, 65 } } },
+    { "dlen-overflow",
+      { { SDMMC_VMS_OFF_DLEN, 4, 0x2000000 } } },
+    { "host-done-overflow",
+      { { SDMMC_VMS_OFF_DATA_HOST_DONE, 4, 513 } } },
+    { "card-done-overflow",
+      { { SDMMC_VMS_OFF_DATA_CARD_DONE, 4, 513 } } },
+    { "active-zero-dlen",
+      { { SDMMC_VMS_OFF_DLEN, 4, 0 },
+        { SDMMC_VMS_OFF_DATA_ACTIVE, 1, 1 } } },
+    { "active-dcnt-mismatch",
+      { { SDMMC_VMS_OFF_DATA_ACTIVE, 1, 1 },
+        { SDMMC_VMS_OFF_DCNTR, 4, 100 } } },
+    { "idmactrl-reserved",
+      { { SDMMC_VMS_OFF_IDMACTRL, 4, 4 } } },
+    { "idmabsize-reserved",
+      { { SDMMC_VMS_OFF_IDMABSIZE, 4, 1 } } },
+    { "idmabase-reserved",
+      { { SDMMC_VMS_OFF_IDMABASE, 4, 1 } } },
+    { "idmalar-reserved",
+      { { SDMMC_VMS_OFF_IDMALAR, 4, IDMALAR_ABR | 1 } } },
+    { "idmabar-reserved",
+      { { SDMMC_VMS_OFF_IDMABAR, 4, 1 } } },
+    { "dctrl-reserved",
+      { { SDMMC_VMS_OFF_DCTRL, 4, DCTRL_BLKSIZE_512 | (1u << 14) } } },
+    { "dctrl-fiforst",
+      { { SDMMC_VMS_OFF_DCTRL, 4, DCTRL_BLKSIZE_512 | DCTRL_FIFORST } } },
+    { "fifo-read-mismatch",
+      { { SDMMC_VMS_OFF_DATA_ACTIVE, 1, 1 },
+        { SDMMC_VMS_OFF_DATA_READ, 1, 1 },
+        { SDMMC_VMS_OFF_FIFO_LEN, 4, 50 },
+        { SDMMC_VMS_OFF_DATA_CARD_DONE, 4, 100 } } },
+    { "fifo-write-mismatch",
+      { { SDMMC_VMS_OFF_DATA_ACTIVE, 1, 1 },
+        { SDMMC_VMS_OFF_FIFO_LEN, 4, 50 },
+        { SDMMC_VMS_OFF_DATA_HOST_DONE, 4, 100 } } },
+    { "inactive-fifo",
+      { { SDMMC_VMS_OFF_FIFO_LEN, 4, 1 } } },
+};
+
+static void sdmmc_migration_wait(QTestState *qts, const char *expected)
+{
+    gint64 deadline = g_get_monotonic_time() + SDMMC_MIGRATION_TIMEOUT_US;
+    g_autofree char *last_status = g_strdup("none");
+
+    while (true) {
+        QDict *ret = qtest_qmp_assert_success_ref(qts,
+                                                 "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(ret, "status");
+        const char *err = qdict_get_try_str(ret, "error-desc");
+
+        if (status && g_str_equal(status, expected)) {
+            qobject_unref(ret);
+            return;
+        }
+        if (status && (g_str_equal(status, "completed") ||
+                       g_str_equal(status, "failed") ||
+                       g_str_equal(status, "cancelled"))) {
+            g_printerr("Migration status is %s, expected %s%s%s\n",
+                       status, expected,
+                       err ? ", error: " : "", err ? err : "");
+            qobject_unref(ret);
+            g_assert_not_reached();
+        }
+        g_free(last_status);
+        last_status = g_strdup(status ? status : "none");
+        qobject_unref(ret);
+        if (g_get_monotonic_time() >= deadline) {
+            g_printerr("Timed out waiting for migration status '%s' "
+                       "(last status: '%s')\n", expected, last_status);
+            g_assert_not_reached();
+        }
+        g_usleep(5000);
+    }
+}
+
+static void sdmmc_migration_assert_post_load_failed(QTestState *qts)
+{
+    QDict *ret;
+    const char *desc;
+
+    ret = qtest_qmp_assert_success_ref(qts, "{ 'execute': 'query-migrate' }");
+    g_assert(qdict_haskey(ret, "error-desc"));
+    desc = qdict_get_str(ret, "error-desc");
+    g_assert_nonnull(strstr(desc,
+                            "post load hook failed for: stm32mp1-sdmmc"));
+    qobject_unref(ret);
+}
+
+/* Locate the binary device section, not the VMState description text. */
+static char *sdmmc_stream_find_device(char *stream, gsize len,
+                                      const char *name)
+{
+    gsize name_len = strlen(name);
+    gsize i;
+
+    if (len < name_len + 8) {
+        return NULL;
+    }
+    for (i = 0; i + name_len + 8 <= len; i++) {
+        if (memcmp(stream + i, name, name_len) == 0 &&
+            memcmp(stream + i + name_len + 4, "\0\0\0\1", 4) == 0) {
+            return stream + i;
+        }
+    }
+
+    return NULL;
+}
+
+static void test_migration_malformed(void)
+{
+    QTestState *src, *dst;
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    g_autofree char *stream = NULL;
+    char *fields;
+    gsize len;
+    GError *err = NULL;
+    size_t i, p;
+    int fd;
+
+    fd = g_file_open_tmp("stm32-sdmmc-stream-XXXXXX", &path, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    src = qtest_init("-M stm32mp1-sdmmc-test -m 16M");
+    qtest_writel(src, REG(SDMMC_DLENR), 512);
+    qtest_writel(src, REG(SDMMC_DCTRL), DCTRL_BLKSIZE_512);
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(src, "STOP");
+    sdmmc_migration_wait(src, "completed");
+    qtest_quit(src);
+
+    g_assert(g_file_get_contents(path, &stream, &len, NULL));
+    fields = sdmmc_stream_find_device(stream, len, "stm32mp1-sdmmc");
+    g_assert_nonnull(fields);
+    fields += strlen("stm32mp1-sdmmc") + 8;
+    g_assert_cmpuint((gsize)(fields - stream) + 162, <=, len);
+    g_assert_cmphex(ldl_be_p(fields + SDMMC_VMS_OFF_DLEN), ==, 512);
+    g_assert_cmphex(ldl_be_p(fields + SDMMC_VMS_OFF_DCTRL), ==,
+                    DCTRL_BLKSIZE_512);
+    g_assert_cmphex(ldl_be_p(fields + SDMMC_VMS_OFF_DCNTR), ==, 0);
+    g_assert_cmphex(ldl_be_p(fields + SDMMC_VMS_OFF_FIFO_LEN), ==, 0);
+    g_assert_cmphex((uint8_t)fields[SDMMC_VMS_OFF_DATA_ACTIVE], ==, 0);
+    g_assert_cmphex((uint8_t)fields[SDMMC_VMS_OFF_DATA_READ], ==, 0);
+    g_assert_cmphex(ldl_be_p(fields + SDMMC_VMS_OFF_DATA_HOST_DONE), ==, 0);
+    g_assert_cmphex(ldl_be_p(fields + SDMMC_VMS_OFF_DATA_CARD_DONE), ==, 0);
+
+    for (i = 0; i < G_N_ELEMENTS(sdmmc_malformed_cases); i++) {
+        const SDMMCMalformedCase *c = &sdmmc_malformed_cases[i];
+        g_autofree char *mut = g_memdup2(stream, len);
+
+        g_test_message("malformed stream case: %s", c->name);
+        for (p = 0; p < G_N_ELEMENTS(c->patches) && c->patches[p].width;
+             p++) {
+            char *at = mut + (size_t)(fields - stream) + c->patches[p].off;
+
+            if (c->patches[p].width == 1) {
+                *at = c->patches[p].val;
+            } else {
+                stl_be_p(at, c->patches[p].val);
+            }
+        }
+        g_assert(g_file_set_contents(path, mut, len, NULL));
+
+        dst = qtest_init("-M stm32mp1-sdmmc-test -m 16M -incoming defer");
+        qtest_qmp_assert_success(dst, "{ 'execute': 'migrate-incoming', "
+                                 "'arguments': { 'uri': %s, "
+                                 "'exit-on-error': false } }", uri);
+        sdmmc_migration_wait(dst, "failed");
+        sdmmc_migration_assert_post_load_failed(dst);
+        qtest_quit(dst);
+    }
+
+    unlink(path);
 }
 
 static void test_migration(void)
@@ -749,7 +1087,151 @@ static void test_migration(void)
     g_rmdir(tmpdir);
 }
 
-static void test_teardown_active(void)
+static void migrate_active_fifo(bool is_read)
+{
+    g_autofree char *src_path = NULL;
+    g_autofree char *dst_path = NULL;
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *sock = NULL;
+    g_autofree char *uri = NULL;
+    QTestState *src, *dst;
+    uint8_t pattern[512];
+    uint32_t sta;
+    GError *err = NULL;
+    unsigned i;
+
+    src_path = make_temp_image("stm32-sdmmc-src-XXXXXX");
+    dst_path = make_temp_image("stm32-sdmmc-dst-XXXXXX");
+    src = qtest_initf("-M stm32mp1-sdmmc-test -m 16M "
+                      "-drive id=drive0,if=none,file=%s,format=raw,"
+                      "auto-read-only=off "
+                      "-device emmc,drive=drive0", src_path);
+    emmc_init(src);
+    fill_pattern(pattern, sizeof(pattern), is_read ? 0x37 : 0x6b);
+
+    clear_status(src);
+    qtest_writel(src, REG(SDMMC_IDMACTRLR), 0);
+    qtest_writel(src, REG(SDMMC_DTIMER), 0xffffffff);
+    if (is_read) {
+        fifo_write_block(src, 0, pattern);
+        clear_status(src);
+        qtest_writel(src, REG(SDMMC_DLENR), 1024);
+        qtest_writel(src, REG(SDMMC_DCTRL),
+                     DCTRL_DTDIR | DCTRL_BLKSIZE_512);
+        sta = sdmmc_cmd(src, 18, 0, 1, true);
+        g_assert_cmphex(sta & (STA_CMDREND | STA_DPSMACT | STA_RXFIFOF),
+                        ==, STA_CMDREND | STA_DPSMACT | STA_RXFIFOF);
+        g_assert_cmphex(qtest_readl(src, REG(SDMMC_DCNTR)), ==, 1024);
+    } else {
+        qtest_writel(src, REG(SDMMC_DLENR), 1024);
+        qtest_writel(src, REG(SDMMC_DCTRL), DCTRL_BLKSIZE_512);
+        sta = sdmmc_cmd(src, 25, 0, 1, true);
+        g_assert_cmphex(sta & (STA_CMDREND | STA_DPSMACT | STA_TXFIFOHE),
+                        ==, STA_CMDREND | STA_DPSMACT | STA_TXFIFOHE);
+        for (i = 0; i < 4; i++) {
+            qtest_writel(src, REG(SDMMC_FIFOR),
+                         ldl_le_p(pattern + i * 4));
+        }
+        g_assert_cmphex(qtest_readl(src, REG(SDMMC_DCNTR)), ==, 1008);
+    }
+
+    tmpdir = g_dir_make_tmp("stm32-sdmmc-active-XXXXXX", &err);
+    g_assert_no_error(err);
+    sock = g_build_filename(tmpdir, "mig.sock", NULL);
+    uri = g_strdup_printf("unix:%s", sock);
+
+    dst = qtest_initf("-M stm32mp1-sdmmc-test -m 16M "
+                      "-drive id=drive0,if=none,file=%s,format=raw,"
+                      "auto-read-only=off "
+                      "-device emmc,drive=drive0 -incoming %s",
+                      dst_path, uri);
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(src, "STOP");
+    sdmmc_migration_wait(src, "completed");
+    qtest_qmp_eventwait(dst, "RESUME");
+
+    g_assert_cmphex(qtest_readl(dst, REG(SDMMC_DLENR)), ==, 1024);
+    sta = qtest_readl(dst, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_DPSMACT | STA_DATA_ERRORS), ==, STA_DPSMACT);
+    if (is_read) {
+        g_assert_cmphex(qtest_readl(dst, REG(SDMMC_DCTRL)),
+                        ==, DCTRL_DTDIR | DCTRL_BLKSIZE_512);
+        g_assert_cmphex(qtest_readl(dst, REG(SDMMC_DCNTR)), ==, 1024);
+        g_assert_cmphex(sta & STA_RXFIFOF, ==, STA_RXFIFOF);
+        g_assert_cmphex(qtest_readl(dst, REG(SDMMC_FIFOR)),
+                        ==, ldl_le_p(pattern));
+        g_assert_cmphex(qtest_readl(dst, REG(SDMMC_DCNTR)), ==, 1020);
+    } else {
+        g_assert_cmphex(qtest_readl(dst, REG(SDMMC_DCTRL)),
+                        ==, DCTRL_BLKSIZE_512);
+        g_assert_cmphex(qtest_readl(dst, REG(SDMMC_DCNTR)), ==, 1008);
+        qtest_writel(dst, REG(SDMMC_FIFOR), ldl_le_p(pattern + 16));
+        g_assert_cmphex(qtest_readl(dst, REG(SDMMC_DCNTR)), ==, 1004);
+    }
+
+    qtest_quit(src);
+    qtest_quit(dst);
+    unlink(sock);
+    g_rmdir(tmpdir);
+    unlink(src_path);
+    unlink(dst_path);
+}
+
+static void test_migration_active_fifo(void)
+{
+    migrate_active_fifo(true);
+    migrate_active_fifo(false);
+}
+
+static void test_dma_memory_fallback(void)
+{
+    char *path = NULL;
+    QTestState *qts;
+    uint8_t ext_csd[512];
+    uint32_t sta;
+    GError *err = NULL;
+    int fd;
+
+    fd = g_file_open_tmp("stm32-sdmmc-XXXXXX", &path, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, IMAGE_SIZE), ==, 0);
+    close(fd);
+
+    qts = qtest_initf("-M stm32mp1-sdmmc-test,dma-memory=off -m 16M "
+                      "-drive id=drive0,if=none,file=%s,format=raw,"
+                      "auto-read-only=off "
+                      "-device emmc,drive=drive0", path);
+    emmc_init(qts);
+
+    /*
+     * With no dma-memory link the controller uses system memory, where the
+     * test RAM alias lives at RAM_VIEW_BASE.
+     */
+    clear_status(qts);
+    qtest_writel(qts, REG(SDMMC_IDMACTRLR), IDMACTRL_IDMAEN);
+    qtest_writel(qts, REG(SDMMC_IDMABASER), RAM_VIEW_BASE + 0x1000);
+    qtest_writel(qts, REG(SDMMC_DTIMER), 0xffffffff);
+    qtest_writel(qts, REG(SDMMC_DLENR), 512);
+    qtest_writel(qts, REG(SDMMC_DCTRL),
+                 DCTRL_DTDIR | DCTRL_BLKSIZE_512);
+    sta = sdmmc_cmd(qts, 8, 0, 1, true);
+    g_assert_cmphex(sta & (STA_CMDREND | STA_DATAEND | STA_DBCKEND),
+                    ==, STA_CMDREND | STA_DATAEND | STA_DBCKEND);
+    g_assert_cmphex(sta & (STA_DPSMACT | STA_DATA_ERRORS), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCNTR)), ==, 0);
+    memset(ext_csd, 0, sizeof(ext_csd));
+    qtest_bufread(qts, RAM_VIEW_BASE + 0x1000, ext_csd, sizeof(ext_csd));
+    g_assert_cmphex(ext_csd[192], ==, 5);
+    g_assert_cmphex(ext_csd[194], ==, 2);
+
+    qtest_quit(qts);
+    unlink(path);
+    g_free(path);
+}
+
+static void test_quit_with_active_transfer(void)
 {
     char *path = NULL;
     QTestState *qts;
@@ -778,7 +1260,12 @@ static void test_teardown_active(void)
     g_assert_cmphex(sta & STA_DPSMACT, ==, STA_DPSMACT);
     g_assert_cmphex(qtest_readl(qts, IRQ_LATCH_BASE), ==, 1);
 
-    /* Quit with an active FIFO transfer and an asserted IRQ. */
+    /*
+     * qtest_quit() kills the QEMU process and does not unrealize devices, so
+     * stm32_sdmmc_unrealize() and address_space_destroy() are not exercised
+     * here.  This only checks process exit with an active FIFO transfer and
+     * an asserted IRQ.
+     */
     qtest_quit(qts);
     unlink(path);
     g_free(path);
@@ -789,11 +1276,19 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/stm32-sdmmc/registers-reset",
                    test_registers_and_reset);
+    qtest_add_func("/stm32-sdmmc/large-ram",
+                   test_large_ram);
     qtest_add_func("/stm32-sdmmc/fifo-idma",
                    test_fifo_and_idma_transfers);
     qtest_add_func("/stm32-sdmmc/migration",
                    test_migration);
-    qtest_add_func("/stm32-sdmmc/teardown",
-                   test_teardown_active);
+    qtest_add_func("/stm32-sdmmc/migration-malformed",
+                   test_migration_malformed);
+    qtest_add_func("/stm32-sdmmc/migration-active-fifo",
+                   test_migration_active_fifo);
+    qtest_add_func("/stm32-sdmmc/dma-memory-fallback",
+                   test_dma_memory_fallback);
+    qtest_add_func("/stm32-sdmmc/quit-active",
+                   test_quit_with_active_transfer);
     return g_test_run();
 }
