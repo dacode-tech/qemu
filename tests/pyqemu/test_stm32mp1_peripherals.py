@@ -1284,9 +1284,9 @@ def test_layout_checked():
         raise AssertionError('a contradicting layout accepted')
 
 
-def check_nodes(s):
+def check_nodes(s, *, strict_gates=True):
     """The DK2 IR's Python nodes and GIC links over SVD import ``s``."""
-    plan = dk2.prepare_machine(s)
+    plan = dk2.prepare_machine(s, strict_gates=strict_gates)
     assert not plan.diagnostics, plan.diagnostics
     m = plan.machine
     devs = {d.id: d for d in m.devices}
@@ -1306,7 +1306,7 @@ def check_nodes(s):
 
 def test_ir_synthetic():
     """The synthetic SVD's BSEC and TAMP become Python peripherals."""
-    devs, links = check_nodes(synth.svd())
+    devs, links = check_nodes(synth.svd(), strict_gates=False)
     assert devs['bsec'].impl == devs['tamp'].impl == 'python'
     assert not links                    # no SVD interrupts there
     b = mp.Bsec(**devs['bsec'].python.init)
@@ -1360,10 +1360,12 @@ from pyqemu.peripheral import Attrs
 if sys.argv[1] == 'synthetic':
     import stm32mp157_synth
     svd = stm32mp157_synth.svd()
+    strict = False
 else:
     svd = dk2.load_svd(local=sys.argv[1] or None)
+    strict = True
 names = {p.name for p in svd.peripherals}
-b = IRBuilder(dk2.machine_ir(svd), warn=None)
+b = IRBuilder(dk2.machine_ir(svd, strict_gates=strict), warn=None)
 SEC, MCU = Attrs(secure=True), Attrs(requester_id=2)
 out = {}
 

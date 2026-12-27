@@ -571,7 +571,7 @@ finally:
     if old_env is not None:
         os.environ[boot.STUB_BLOB_ENV] = old_env
 
-ir = dk2.machine_ir(synth.svd())
+ir = dk2.machine_ir(synth.svd(), strict_gates=False)
 devs = tuple(
     dataclasses.replace(d, props={**d.props, 'psci-conduit':
                                   PSCI_CONDUIT_SMC})

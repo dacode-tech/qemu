@@ -92,18 +92,33 @@ Machine
     ``deny-secure[n]`` on the gate's input 0 (both directions),
     ``deny-nonsecure-read[n]`` and ``deny-nonsecure-write[n]`` on its
     named per-direction inputs.  The indices the ST SVD splits into
-    several blocks (TT_FDCAN: FDCAN1/2; ADC: ADC, ADC2, ADC_common; ETH:
-    ETH_MAC_MMC, ETH_MTL, ETH_DMA; `GATE_MEMBERS`) have one gate over
-    the pages of all their blocks, which share its view.  At reset
+    several blocks (TT_FDCAN: FDCAN1 at ``0x4400E000``, FDCAN2 at
+    ``0x4400F000`` and CCU at ``0x44010000``; ADC: ADC, ADC2,
+    ADC_common; ETH: ETH_MAC_MMC, ETH_MTL, ETH_DMA; `GATE_MEMBERS`)
+    have one gate over the pages of all their blocks, which share its
+    view.  The TT_FDCAN gate covers those three SVD blocks
+    (``0x4400E000``+``0x3000``); the FDCAN message RAM is not in the
+    ST SVD or any fixture and remains in the system memory, ungated
+    (``qemu:U396``; gating it is deferred to a user decision with an
+    address source).  At reset
     DECPROT0 (indices 0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
     GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6,
     `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`) is 0b00, denying
     non-secure reads and writes, and the other indices are 0b11, open
     to both worlds; any secure DECPROT write later closes or opens an
     index, and its gate enforces it.  The gate clears its inputs in its
-    reset and the ETZPC re-drives them in its reset exit (U361).  A
-    machine over a subset SVD gates the DECPROT targets it has
-    (`secure_overrides`).
+    reset and the ETZPC re-drives them in its reset exit (U361).  With
+    ``strict_gates`` (the default, independent of the SVD's source-id
+    label) every `GATED` target and every `GATE_MEMBERS` block is
+    required: a missing one is a ``SchemaError`` rather than being
+    skipped, so an SVD rename or a table typo fails closed
+    (``qemu:U396``).  Only an explicit subset build
+    (``strict_gates=False``, the synthetic test SVD) skips the DECPROT
+    targets it lacks (`secure_overrides`).
+
+    Each gate is a view of its own, hence an extra AddressSpace whose
+    FlatView is rebuilt on a topology commit; the startup and remap cost
+    of the 81 gates on the ST SVD is not measured yet (``qemu:U396``).
   - the ROM is not gated by TZMA0 (secure-only for good).
   - TAMP and BSEC have no DECPROT index (user decision 2026-12-25):
     their security is their own registers (TAMP ``TAMP_SMCR`` and its
@@ -331,11 +346,16 @@ def _memory(ddr_size: int) -> tuple:
     return tuple(nodes)
 
 
-def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
+def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
+               strict_gates: bool = True) -> MachineIR:
     """
     The DK2 machine IR from the imported SVD, with `ready_overrides`
     and `secure_overrides` as its ``overrides`` (applied by `prepare`).
     ``ddr_size`` is a power of two from `DDR_MIN_SIZE` to `DDR_WINDOW`.
+    ``strict_gates`` (default true, regardless of the SVD's source-id
+    label) requires every `GATED` target and `GATE_MEMBERS` block in
+    the machine, else `SchemaError`; pass false only for a known subset
+    SVD (the synthetic test fixture).
     """
     if isinstance(ddr_size, bool) or not isinstance(ddr_size, int) or \
             not DDR_MIN_SIZE <= ddr_size <= DDR_WINDOW or \
@@ -395,7 +415,8 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE) -> MachineIR:
         controllers=(InterruptController('gic-spi', 'gic', spis,
                                           provenance=_IR),),
         devices=tuple(devices), irq_links=wires,
-        overrides=ready_overrides() + secure_overrides(devices))
+        overrides=ready_overrides() + secure_overrides(
+            devices, strict=strict_gates))
 
 
 def _reset(target: str, value: int, why: str) -> Override:
@@ -488,7 +509,7 @@ _DENY = (('deny-secure', 's', 'deny_s'),
          ('deny-nonsecure-write', 'ns_w', 'deny_ns_w'))
 
 
-def secure_overrides(devices: tuple = ()) -> tuple:
+def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
     """
     The G11 secure map (module doc), in order: each `SECURE_ONLY` memory
     node moved into the ``secure`` view; each `TZMA_MEMORY` node moved
@@ -499,11 +520,14 @@ def secure_overrides(devices: tuple = ()) -> tuple:
     driven by the ETZPC (node ``etzpc``) and mapped over the 4 KiB pages
     of those devices.
 
-    Missing targets: a `GATED` index none of whose targets the machine
-    has (no memory node, no member in ``devices``: a machine over a
-    subset SVD) is skipped, so it has no gate and no DECPROT lines; a
+    Missing targets: with ``strict`` true (the default, `machine_ir`),
+    a missing target or a missing member of a multi-block group is
+    `SchemaError`, so a typo or SVD rename cannot fail open; with
+    ``strict`` false (the synthetic subset fixture) a `GATED` index none
+    of whose targets the machine has (no memory node, no member in
+    ``devices``) is skipped, so it has no gate and no DECPROT lines.  A
     member the machine has without exactly one MMIO mapping (none, or
-    several the gate would not cover) is `SchemaError`.
+    several the gate would not cover) is always `SchemaError`.
     """
     prov = _l3('secure_overrides')
     out = [Override(f'memory.{name}', 'merge', {'container': 'secure'},
@@ -523,14 +547,27 @@ def secure_overrides(devices: tuple = ()) -> tuple:
         links[f'tzma{tzma}-downstream'] = LinkRef(view=_bus(name))
         mmio.append(MMIOMapping(1 + tzma, base, size))
     for n, name in GATED:
-        why = f'G11: {name} security is ETZPC DECPROT {n} (U380)'
+        why = f'G11: {name} security is ETZPC DECPROT {n} (U380, U383)'
         if name in mem:
             base, size = mem[name]
             moved = [Override(f'memory.{name}', 'merge',
                               {'container': _bus(name), 'base': 0}, why,
                               prov)]
         else:
-            members = [devs[i] for i in GATE_MEMBERS[name] if i in devs]
+            member_ids = GATE_MEMBERS.get(name)
+            if member_ids is None:
+                if strict:
+                    raise SchemaError(
+                        f'G11: ETZPC DECPROT {n} gates {name!r}, which '
+                        'has no GATE_MEMBERS entry', at=f'GATED.{name}')
+                continue
+            missing = [i for i in member_ids if i not in devs]
+            if strict and missing:
+                raise SchemaError(
+                    f'G11: ETZPC DECPROT {n} gates {name!r}, whose SVD '
+                    f'block(s) {", ".join(missing)} the machine lacks '
+                    '(strict DECPROT gate check)', at=f'devices.{missing[0]}')
+            members = [devs[i] for i in member_ids if i in devs]
             if not members:
                 continue
             for d in members:
@@ -560,7 +597,7 @@ def secure_overrides(devices: tuple = ()) -> tuple:
     out.insert(len(SECURE_ONLY), Override(
         'etzpc', 'merge', {'links': links, 'mmio': tuple(mmio),
                            'irq_out': tuple(irq_out)},
-        'G11: the ETZPC TZMA ports and DECPROT lines (U380)', prov))
+        'G11: the ETZPC TZMA ports and DECPROT lines (U380, U383)', prov))
     return tuple(out)
 
 

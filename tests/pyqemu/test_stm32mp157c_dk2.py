@@ -65,6 +65,12 @@ SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
 RO, RW = Access.RO, Access.RW
 _SVD = []
 
+# Deliberate pins (U383 review, U396): the number of DECPROT gates over
+# the synthetic test SVD (stm32mp157_synth.py) and over the pinned ST
+# SVD (D22, D76).  Update them together with the fixture/SVD pin.
+SYNTH_GATE_COUNT = 19
+ST_GATE_COUNT = 81
+
 
 def svd():
     """The imported SVD, or None when it is not available locally."""
@@ -389,12 +395,14 @@ def test_ddr_size_checked():
         except ValueError:
             continue
         raise AssertionError(f'ddr_size {bad!r} accepted')
-    mem = {n.id for n in dk2.machine_ir(synth.svd(),
-                                        ddr_size=dk2.DDR_MIN_SIZE).memory}
+    mem = {n.id for n in dk2.machine_ir(
+        synth.svd(), ddr_size=dk2.DDR_MIN_SIZE,
+        strict_gates=False).memory}
     assert {f'ddr.alias{n}' for n in range(1, 16)} <= mem
     assert 'ddr.alias16' not in mem
-    mem = {n.id for n in dk2.machine_ir(synth.svd(),
-                                        ddr_size=dk2.DDR_WINDOW).memory}
+    mem = {n.id for n in dk2.machine_ir(
+        synth.svd(), ddr_size=dk2.DDR_WINDOW,
+        strict_gates=False).memory}
     assert not any(i.startswith('ddr.alias') for i in mem)
 
 
@@ -421,9 +429,9 @@ def test_svd_import():
 test_svd_import.svd = True
 
 
-def check_plan(s):
+def check_plan(s, *, strict_gates=True):
     """prepare_machine over SVD import ``s``, and the plan's checks."""
-    plan = dk2.prepare_machine(s)
+    plan = dk2.prepare_machine(s, strict_gates=strict_gates)
     m = plan.machine
     assert plan.cpus == 2
     assert not plan.diagnostics, plan.diagnostics
@@ -461,7 +469,9 @@ def check_plan(s):
     want = [i for _n, i in dk2.GATED if i in mem_ids or
             any(x in devs for x in dk2.GATE_MEMBERS.get(i, ()))]
     assert sorted(gates) == sorted(f'{i}-gate' for i in want), gates
-    assert len(gates) in (19, 81), gates
+    want_gates = ST_GATE_COUNT if strict_gates else SYNTH_GATE_COUNT
+    assert len(gates) == want_gates, \
+        f'gate count pin: {len(gates)} != {want_gates} ({gates})'
     # U373: the Python peripherals' GIC links come on top
     py_links = [x for x in m.irq_links if x.source.device in py_ids]
     assert len(m.irq_links) == 9 + 3 * len(gates) + len(py_links)
@@ -555,7 +565,7 @@ def check_plan(s):
 
 def test_machine_prepare_synthetic():
     """machine_ir prepares over the synthetic SVD (pure Python)."""
-    check_plan(synth.svd())
+    check_plan(synth.svd(), strict_gates=False)
 
 
 def test_machine_prepare():
@@ -578,9 +588,11 @@ from pyqemu.peripheral import Attrs
 if sys.argv[1] == 'synthetic':
     import stm32mp157_synth
     svd = stm32mp157_synth.svd()
+    strict = False
 else:
     svd = dk2.load_svd(local=sys.argv[1] or None)
-b = IRBuilder(dk2.machine_ir(svd), warn=None)
+    strict = True
+b = IRBuilder(dk2.machine_ir(svd, strict_gates=strict), warn=None)
 out = {}
 
 

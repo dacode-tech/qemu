@@ -11,9 +11,12 @@
 # - pure Python: the public DECPROT table (pyqemu.machines.
 #   stm32mp15_etzpc) and the IR of the secure map (views, gates, links,
 #   one gate over the SVD blocks of TT_FDCAN, ADC and ETH) over the
-#   synthetic SVD and, when available, the pinned ST SVD; a subset
-#   machine skips the DECPROT targets it lacks, a target without exactly
-#   one MMIO mapping is SchemaError;
+#   synthetic SVD and, when available, the pinned ST SVD; the strict
+#   default (strict_gates=True, independent of the source_id label)
+#   makes a missing DECPROT target or multi-block member SchemaError,
+#   while the synthetic subset fixture passes strict_gates=False and
+#   skips the targets it lacks; a target without exactly one MMIO
+#   mapping is SchemaError;
 # - built machine (child process), over the same SVDs: at reset the ROM
 #   and SYSRAM, BKPSRAM and every reset-secure gated peripheral refuse
 #   non-secure reads and writes and allow secure ones, the other gated
@@ -76,7 +79,9 @@ sys.dont_write_bytecode = True
 
 # pylint: disable=wrong-import-position
 from pyqemu.catalogue import InputCache  # noqa: E402
-from pyqemu.ir import ProvenanceError, SchemaError  # noqa: E402
+from pyqemu.ir import (  # noqa: E402
+    DeviceNode, MMIOMapping, ProvenanceError, SchemaError,
+)
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines import stm32mp15_etzpc as etzpc  # noqa: E402
 import stm32mp157_synth as synth  # noqa: E402
@@ -84,6 +89,19 @@ import stm32mp157_synth as synth  # noqa: E402
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
                      'runtime error:')
 _SVD = []
+
+# Deliberate pins (U383 review, U396): gate counts and multi-block gate
+# window sizes are pinned so a change to the synthetic fixture
+# (stm32mp157_synth.py) or the ST SVD pin (D22, D76) is noticed here.
+# Update them together with the fixture/SVD pin, not silently.
+SYNTH_GATE_COUNT = 19
+ST_GATE_COUNT = 81
+GATE_PAGE = 0x1000
+# A single-block peripheral spans one 4 KiB page; the multi-block SVD
+# groups span up to three: ETH 0x5800A000+0x2000, TT_FDCAN
+# 0x4400E000+0x3000 (FDCAN1, FDCAN2 and CCU; the message RAM is not in
+# the SVD and is deferred to a user decision), ADC 0x48003000+0x1000.
+GROUP_WINDOWS = {'eth': 0x2000, 'tt_fdcan': 0x3000, 'adc': 0x1000}
 
 
 def svd():
@@ -129,9 +147,18 @@ def test_decprot_table():
     assert etzpc.svd_name('I2C4') == 'I2C4'
     assert etzpc.svd_names('UART4') == ('USART4',)
     assert etzpc.svd_names('TIM2') == ('TIM2',)
-    assert etzpc.svd_names('ETH') == ('ETH_MAC_MMC', 'ETH_MTL', 'ETH_DMA')
-    assert etzpc.svd_names('TT_FDCAN') == ('FDCAN1', 'FDCAN2')
-    assert etzpc.svd_names('ADC') == ('ADC', 'ADC2', 'ADC_common')
+    # Deliberate pins (U383 review, U396): the full name map and groups
+    # are checked against the pinned ST SVD by test_svd_names when it is
+    # available; pinning them here catches a table typo without it.
+    assert dict(etzpc.SVD_NAME) == {
+        'UART4': 'USART4', 'UART5': 'USART5', 'UART7': 'USART7',
+        'UART8': 'USART8', 'CEC': 'HDMI_CEC', 'DAC': 'DAC1',
+        'DFSDM': 'DFSDM1', 'DMAMUX': 'DMAMUX1', 'QSPI': 'QUADSPI',
+        'DLYBQ': 'DLYBQS'}
+    assert dict(etzpc.SVD_GROUP) == {
+        'TT_FDCAN': ('FDCAN1', 'FDCAN2', 'CCU'),
+        'ADC': ('ADC', 'ADC2', 'ADC_common'),
+        'ETH': ('ETH_MAC_MMC', 'ETH_MTL', 'ETH_DMA')}
     for table in (etzpc.SVD_NAME, etzpc.SVD_GROUP):
         try:
             table['X'] = 'Y'
@@ -146,6 +173,8 @@ def test_decprot_table():
     assert dict(dk2.GATED)[30] == 'usart2' and dict(dk2.GATED)[16] == 'tim2'
     assert dict(dk2.GATED)[32] == 'usart4'
     assert dk2.GATE_MEMBERS['eth'] == ('eth_mac_mmc', 'eth_mtl', 'eth_dma')
+    assert dk2.GATE_MEMBERS['tt_fdcan'] == \
+        ('fdcan1', 'fdcan2', 'ccu')
     mem = {k for k, *_ in dk2.MEMORY}
     assert {i for i in gids if i in mem} == {
         'bkpsram', 'sram1', 'sram2', 'sram3', 'sram4', 'retram'}
@@ -162,29 +191,72 @@ def test_gated_subset():
     the machine has without exactly one MMIO mapping is SchemaError.
     """
     s = synth.svd()
-    full = _ir_gates(dk2.prepare_machine(s).machine)
+    full = _ir_gates(dk2.prepare_machine(s, strict_gates=False).machine)
     for name in ('RNG1', 'USART2'):
         cut = dataclasses.replace(s, peripherals=tuple(
             p for p in s.peripherals if p.name != name))
-        plan = dk2.prepare_machine(cut)
+        plan = dk2.prepare_machine(cut, strict_gates=False)
         m = plan.machine
         assert _ir_gates(m) == full - {name.lower()}, _ir_gates(m)
         e = next(d for d in m.devices if d.id == 'etzpc')
         n = etzpc.index_of(name)
         assert not [o for o in e.irq_out if o.line.endswith(f'[{n}]')]
         assert f'{name.lower()}-bus' not in {v.id for v in m.views}
-    devices = dk2.machine_ir(s).devices
+    devices = dk2.machine_ir(s, strict_gates=False).devices
     usart2 = next(d for d in devices if d.id == 'usart2')
     for mmio in ((), usart2.mmio * 2):
         cut = tuple(dataclasses.replace(d, mmio=mmio) if d is usart2 else d
                     for d in devices)
         try:
-            dk2.secure_overrides(cut)
+            dk2.secure_overrides(cut, strict=False)
         except SchemaError as e:
             assert 'usart2' in str(e) and e.at == 'devices.usart2', \
                 (e, e.at)
             continue
         raise AssertionError(f'usart2 with mmio {mmio} accepted')
+
+
+def test_gated_strict():
+    """
+    The strict gate check: a DECPROT target or a multi-block group
+    member absent from the machine is SchemaError, not skipped (U383
+    review, U396).  Runs over a synthetic SVD and synthetic devices, so
+    it does not need the pinned SVD file.
+    """
+    # The default is strict regardless of the source_id label: an SVD
+    # missing GATED targets fails closed under any label.
+    s = synth.svd()
+    for src in (s.provenance.source_id, dk2.SVD_ID, 'future-st-svd'):
+        relabelled = dataclasses.replace(
+            s, provenance=dataclasses.replace(s.provenance,
+                                              source_id=src))
+        try:
+            dk2.machine_ir(relabelled)
+        except SchemaError as e:
+            assert 'DECPROT' in str(e), e
+        else:
+            raise AssertionError(f'subset SVD as {src!r} accepted')
+    # The explicit subset path accepts the synthetic fixture.
+    assert dk2.machine_ir(s, strict_gates=False)
+    # Every GATE_MEMBERS block present: strict accepts the table.
+    members = sorted({m for ms in dk2.GATE_MEMBERS.values() for m in ms})
+    devices = tuple(
+        DeviceNode(m, impl='svd_stub',
+                   mmio=(MMIOMapping(0, 0x4000_0000 + 0x1000 * i),))
+        for i, m in enumerate(members))
+    assert dk2.secure_overrides(devices, strict=True)
+    # A missing one-block target and a missing group member both fail.
+    for drop, want in (('usart2', 'DECPROT 30'),
+                       ('fdcan2', 'DECPROT 62'),
+                       ('ccu', 'DECPROT 62')):
+        cut = tuple(d for d in devices if d.id != drop)
+        try:
+            dk2.secure_overrides(cut, strict=True)
+        except SchemaError as e:
+            assert want in str(e) and drop in str(e), (e, drop)
+            assert e.at == f'devices.{drop}', e.at
+        else:
+            raise AssertionError(f'missing {drop} accepted in strict mode')
 
 
 def test_svd_names():
@@ -205,9 +277,9 @@ def test_svd_names():
 test_svd_names.svd = True
 
 
-def check_ir(s):
+def check_ir(s, *, strict_gates=True):
     """The secure map of the prepared IR over SVD import ``s``."""
-    plan = dk2.prepare_machine(s)
+    plan = dk2.prepare_machine(s, strict_gates=strict_gates)
     assert not plan.diagnostics, plan.diagnostics
     m = plan.machine
     devs = {d.id: d for d in m.devices}
@@ -250,7 +322,7 @@ def check_ir(s):
             for x in members:
                 assert [(y.base, y.container) for y in devs[x].mmio] == \
                     [(svd_base[x] - base, f'{i}-bus')], devs[x].mmio
-            size = 0x2000 if i in ('eth', 'tt_fdcan') else 0x1000
+            size = GROUP_WINDOWS.get(i, GATE_PAGE)
         assert (g.mmio[0].base, g.mmio[0].size, g.props['size']) == \
             (base, size, size), (i, g.mmio)
         for line, suffix, gin in (('deny-secure', 's', 'deny_s'),
@@ -292,17 +364,21 @@ def check_ir(s):
 
 def test_ir_synthetic():
     """The secure map over the synthetic SVD (pure Python)."""
-    gated = check_ir(synth.svd())
-    # the 13 reset-secure targets, USART2, SRAM1..4 and RETRAM
-    assert len(gated) == 19, gated
+    gated = check_ir(synth.svd(), strict_gates=False)
+    # Deliberate pin: the 13 reset-secure targets, USART2, SRAM1..4 and
+    # RETRAM over the synthetic SVD (SYNTH_GATE_COUNT).
+    assert len(gated) == SYNTH_GATE_COUNT, \
+        f'gate count pin: {len(gated)} != {SYNTH_GATE_COUNT}'
     assert sum(etzpc.reset_secure(n) for n, _ in gated) == 13
 
 
 def test_ir():
     """The secure map over the pinned ST SVD (pure Python)."""
     gated = check_ir(svd())
-    # every assigned DECPROT index, multi-block ones included (U383)
-    assert len(gated) == 81, len(gated)
+    # Deliberate pin: every assigned DECPROT index, multi-block ones
+    # included (U383), over the pinned ST SVD (ST_GATE_COUNT).
+    assert len(gated) == ST_GATE_COUNT, \
+        f'gate count pin: {len(gated)} != {ST_GATE_COUNT}'
     ids = {i for _, i in gated}
     assert {'tim2', 'usart2', 'usart4', 'hdmi_cec', 'quadspi', 'rng2',
             'tt_fdcan', 'adc', 'eth'} <= ids
@@ -323,9 +399,11 @@ from pyqemu.peripheral import Attrs
 if sys.argv[1] == 'synthetic':
     import stm32mp157_synth
     svd = stm32mp157_synth.svd()
+    strict = False
 else:
     svd = dk2.load_svd(local=sys.argv[1] or None)
-b = IRBuilder(dk2.machine_ir(svd), warn=None)
+    strict = True
+b = IRBuilder(dk2.machine_ir(svd, strict_gates=strict), warn=None)
 S, NS = Attrs(secure=True), Attrs(secure=False)
 ETZPC = dk2.ETZPC_BASE
 SYSRAM = 0x2FFC_0000
@@ -574,7 +652,8 @@ def check_machine(out):
 def test_machine_synthetic():
     """The secure map of the DK2 built over the synthetic SVD."""
     out = run_child(CHILD, 'synthetic')
-    assert len(out['gated']) == 19 and 'usart2' in out, out['gated']
+    assert len(out['gated']) == SYNTH_GATE_COUNT and 'usart2' in out, \
+        (len(out['gated']), out['gated'])
     check_machine(out)
 
 
@@ -584,7 +663,8 @@ test_machine_synthetic.machine = True
 def test_machine():
     """The secure map of the DK2 built over the pinned ST SVD."""
     out = run_child(CHILD, os.environ.get(SVD_ENV, ''))
-    assert len(out['gated']) == 81, out['gated']
+    assert len(out['gated']) == ST_GATE_COUNT, \
+        f'gate count pin: {len(out["gated"])} != {ST_GATE_COUNT}'
     assert 'usart3' in out
     check_machine(out)
 

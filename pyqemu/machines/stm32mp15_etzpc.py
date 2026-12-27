@@ -28,6 +28,14 @@ whose ST SVD (``stm32mp157-svd``) peripheral name differs, and
 Six names are on-chip memories, not SVD peripherals (BKPSRAM,
 SRAM1..4, RETRAM).
 
+TT_FDCAN (`0x4400E000`) spans the three SVD blocks FDCAN1
+(`0x4400E000`), FDCAN2 (`0x4400F000`) and CCU (`0x44010000`, the FDCAN
+clock calibration unit, `FCCAN_CCU_*`), so its one gate window is
+``0x4400E000``+``0x3000``.  The FDCAN message RAM is not in the ST SVD
+(or the synthetic fixture), so it has no block here and stays ungated
+in the system memory (``qemu:U396``; gating it is deferred to a user
+decision with an address source).
+
 Reset: DECPROT0 resets to 0 (every index 0..15 secure read/write,
 ``0b00``) and DECPROT1..5 to all ones (``0b11``, non-secure), so the
 peripherals secure at reset are those of indices 0..12 (13..15 are
@@ -92,11 +100,13 @@ SVD_NAME = types.MappingProxyType({
 })
 
 #: firmware name -> the ST SVD peripheral blocks of one DECPROT index
-#: (RM0436 memory map): the FDCAN block (the SVD has the two
-#: controllers, not the CCU or the message RAM), ADC1/ADC2 and their
-#: common registers, and the Ethernet MAC/MTL/DMA
+#: (RM0436 memory map): the FDCAN block (FDCAN1 at 0x4400E000, FDCAN2
+#: at 0x4400F000 and the FDCAN CCU at 0x44010000; the message RAM is
+#: not in the SVD and stays ungated, a deferred user decision:
+#: qemu:U396), ADC1/ADC2 and their common registers, and the Ethernet
+#: MAC/MTL/DMA
 SVD_GROUP = types.MappingProxyType({
-    'TT_FDCAN': ('FDCAN1', 'FDCAN2'),
+    'TT_FDCAN': ('FDCAN1', 'FDCAN2', 'CCU'),
     'ADC': ('ADC', 'ADC2', 'ADC_common'),
     'ETH': ('ETH_MAC_MMC', 'ETH_MTL', 'ETH_DMA'),
 })
