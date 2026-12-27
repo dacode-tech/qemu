@@ -5,6 +5,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qobject/qdict.h"
+#include "qobject/qlist.h"
 #include "libqtest.h"
 
 #define I2C4_BASE      0x5c002000
@@ -290,6 +292,39 @@ static void migration_finish(I2CMigration *m)
     g_free(m->tmpdir);
 }
 
+static void i2c_wait_migration(QTestState *qts, const char *expected)
+{
+    unsigned i;
+
+    /* Allow up to 30s on a loaded ASan host. */
+    for (i = 0; i < 6000; i++) {
+        QDict *rsp = qtest_qmp_assert_success_ref(qts,
+                                     "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(rsp, "status");
+
+        g_assert_nonnull(status);
+        if (g_str_equal(status, expected)) {
+            qobject_unref(rsp);
+            return;
+        }
+        if (!g_str_equal(status, "setup") &&
+            !g_str_equal(status, "active") &&
+            !g_str_equal(status, "device") &&
+            !g_str_equal(status, "pre-switchover") &&
+            !g_str_equal(status, "wait-unplug")) {
+            const char *desc = qdict_get_try_str(rsp, "error-desc");
+
+            g_printerr("migration status %s, expected %s: %s\n",
+                       status, expected, desc ? desc : "");
+            qobject_unref(rsp);
+            g_assert_not_reached();
+        }
+        qobject_unref(rsp);
+        g_usleep(5000);
+    }
+    g_assert_not_reached();
+}
+
 static void test_registers_and_irq(void)
 {
     QTestState *qts = qtest_init("-M stm32mp1-i2c-test -m 16M");
@@ -371,7 +406,11 @@ static void test_registers_and_irq(void)
     g_assert_cmphex(i2c_isr(qts) & (ISR_BUSY | ISR_TXIS | ISR_RXNE), ==, 0);
     g_assert_cmphex(qtest_readl(qts, IRQ_LATCH_BASE), ==, 1);
 
-    /* Never-raised BERR/ARLO clear bits leave NACKF/STOPF untouched. */
+    /*
+     * BERR/ARLO are never raised by this single-master synchronous
+     * model (see the file header of hw/i2c/stm32-i2c-v2.c); their
+     * clear bits leave NACKF/STOPF untouched.
+     */
     qtest_writel(qts, REG(I2C_ICR), ICR_BERRCF | ICR_ARLOCF);
     g_assert_cmphex(i2c_isr(qts) & (ISR_NACKF | ISR_STOPF),
                     ==, ISR_NACKF | ISR_STOPF);
@@ -768,6 +807,298 @@ static void test_migration_pending_read(void)
     migration_finish(&m);
 }
 
+/*
+ * The stm32-i2c-v2 VMState record (vmstate_stm32_i2c_v2 in
+ * hw/i2c/stm32-i2c-v2.c) is a fixed-layout big-endian image: cr1, cr2,
+ * oar1, oar2, timingr, timeoutr, isr (uint32 each), active, dir_read,
+ * slave_addr (bool/uint8), remaining (uint32), reload, autoend, rx_byte
+ * (bool/uint8).  The malformed-stream test locates it by unique
+ * register values so it can corrupt one field.  Keep these offsets and
+ * the marker image in sync with the VMState field list: the baseline
+ * load fails first on a layout or type change, and the exact 38-byte
+ * search asserts a single match.
+ */
+#define I2C_VMSTATE_CR1       0
+#define I2C_VMSTATE_CR2       4
+#define I2C_VMSTATE_OAR1      8
+#define I2C_VMSTATE_OAR2      12
+#define I2C_VMSTATE_TIMINGR   16
+#define I2C_VMSTATE_TIMEOUTR  20
+#define I2C_VMSTATE_ISR       24
+#define I2C_VMSTATE_ACTIVE    28
+#define I2C_VMSTATE_DIR_READ  29
+#define I2C_VMSTATE_SLAVE     30
+#define I2C_VMSTATE_REMAINING 31
+#define I2C_VMSTATE_RELOAD    35
+#define I2C_VMSTATE_AUTOEND   36
+#define I2C_VMSTATE_RX_BYTE   37
+#define I2C_VMSTATE_SIZE      38
+
+G_STATIC_ASSERT(I2C_VMSTATE_SIZE == I2C_VMSTATE_RX_BYTE + 1);
+
+static void i2c_put_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = value >> 24;
+    p[1] = value >> 16;
+    p[2] = value >> 8;
+    p[3] = value;
+}
+
+static void i2c_marker_image(uint8_t *img)
+{
+    memset(img, 0, I2C_VMSTATE_SIZE);
+    i2c_put_be32(img + I2C_VMSTATE_CR1, CR1_PE);
+    i2c_put_be32(img + I2C_VMSTATE_CR2,
+                 CR2_SADD7(STPMIC1_ADDR) | CR2_NBYTES(2));
+    i2c_put_be32(img + I2C_VMSTATE_OAR1, 0x755);
+    i2c_put_be32(img + I2C_VMSTATE_OAR2, 0x712);
+    i2c_put_be32(img + I2C_VMSTATE_TIMINGR, 0x5a1c3e7f);
+    i2c_put_be32(img + I2C_VMSTATE_TIMEOUTR, 0x1234);
+    i2c_put_be32(img + I2C_VMSTATE_ISR, ISR_ADDR | ISR_TXIS);
+    img[I2C_VMSTATE_ACTIVE] = 1;
+    img[I2C_VMSTATE_SLAVE] = STPMIC1_ADDR;
+    i2c_put_be32(img + I2C_VMSTATE_REMAINING, 2);
+}
+
+static void i2c_check_good_stream(const char *uri)
+{
+    QTestState *dst = qtest_init("-M stm32mp1-i2c-test -m 16M "
+                                 "-incoming defer");
+
+    qtest_qmp_assert_success(dst, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    i2c_wait_migration(dst, "completed");
+    g_assert_cmphex(i2c_isr(dst) & (ISR_TXIS | ISR_BUSY),
+                    ==, ISR_TXIS | ISR_BUSY);
+    qtest_quit(dst);
+}
+
+static void i2c_check_bad_stream(const char *uri)
+{
+    QTestState *dst = qtest_init("-M stm32mp1-i2c-test -m 16M "
+                                 "-incoming defer");
+    QDict *rsp;
+    const char *desc;
+
+    qtest_qmp_assert_success(dst, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s,"
+                             " 'exit-on-error': false } }", uri);
+    i2c_wait_migration(dst, "failed");
+    rsp = qtest_qmp_assert_success_ref(dst,
+                                       "{ 'execute': 'query-migrate' }");
+    desc = qdict_get_try_str(rsp, "error-desc");
+    g_assert_nonnull(desc);
+    g_assert_nonnull(strstr(desc, "error while loading state"));
+    qobject_unref(rsp);
+    qtest_quit(dst);
+}
+
+static void test_migration_malformed_stream(void)
+{
+    QTestState *src;
+    g_autofree char *path = NULL;
+    g_autofree char *stream = NULL;
+    g_autofree char *uri = NULL;
+    const uint8_t *data;
+    uint8_t img[I2C_VMSTATE_SIZE];
+    uint32_t cr2;
+    gsize len, off = 0, matches = 0, i;
+    int fd;
+
+    fd = g_file_open_tmp("stm32-i2c-stream.XXXXXX", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    src = qtest_init("-M stm32mp1-i2c-test -m 16M");
+    i2c_enable(src);
+    qtest_writel(src, REG(I2C_TIMINGR), 0x5a1c3e7f);
+    qtest_writel(src, REG(I2C_OAR1), 0x755);
+    qtest_writel(src, REG(I2C_OAR2), 0x712);
+    qtest_writel(src, REG(I2C_TIMEOUTR), 0x1234);
+    i2c_clear_flags(src);
+    cr2 = CR2_SADD7(STPMIC1_ADDR) | CR2_NBYTES(2);
+    qtest_writel(src, REG(I2C_CR2), cr2);
+    qtest_writel(src, REG(I2C_CR2), cr2 | CR2_START);
+    i2c_wait_isr(src, ISR_TXIS);
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(src, "STOP");
+    i2c_wait_migration(src, "completed");
+    qtest_quit(src);
+
+    g_assert(g_file_get_contents(path, &stream, &len, NULL));
+    data = (const uint8_t *)stream;
+    i2c_marker_image(img);
+    for (i = 0; i + I2C_VMSTATE_SIZE <= len; i++) {
+        if (memcmp(data + i, img, I2C_VMSTATE_SIZE) == 0) {
+            off = i;
+            matches++;
+        }
+    }
+    g_assert_cmpuint(matches, ==, 1);
+
+    /* Baseline: the unmodified marker stream loads and resumes. */
+    i2c_check_good_stream(uri);
+
+    /* A record with remaining > 0xff is rejected by post_load. */
+    {
+        g_autofree uint8_t *bad = g_memdup2(data, len);
+
+        i2c_put_be32(bad + off + I2C_VMSTATE_REMAINING, 0x100);
+        g_assert(g_file_set_contents(path, (char *)bad, len, NULL));
+    }
+    i2c_check_bad_stream(uri);
+
+    /* An active transfer to an absent slave is rejected by post_load. */
+    {
+        g_autofree uint8_t *bad = g_memdup2(data, len);
+
+        bad[off + I2C_VMSTATE_SLAVE] = STPMIC1_ADDR + 1;
+        g_assert(g_file_set_contents(path, (char *)bad, len, NULL));
+    }
+    i2c_check_bad_stream(uri);
+
+    unlink(path);
+}
+
+static void test_migration_general_call(void)
+{
+    I2CMigration m;
+    QTestState *src = qtest_init("-M stm32mp1-i2c-test -m 16M");
+    uint32_t cr2;
+
+    i2c_enable(src);
+    i2c_clear_flags(src);
+    cr2 = CR2_SADD7(0) | CR2_NBYTES(2);
+    qtest_writel(src, REG(I2C_CR2), cr2);
+    qtest_writel(src, REG(I2C_CR2), cr2 | CR2_START);
+    g_assert_cmphex(i2c_isr(src) & (ISR_ADDR | ISR_TXIS | ISR_BUSY),
+                    ==, ISR_ADDR | ISR_TXIS | ISR_BUSY);
+
+    migration_start(&m, src);
+
+    g_assert_cmphex(i2c_isr(m.dst) & (ISR_ADDR | ISR_TXIS | ISR_BUSY),
+                    ==, ISR_ADDR | ISR_TXIS | ISR_BUSY);
+    /* The general call reaches the STPMIC1 slave on the bus. */
+    qtest_writeb(m.dst, REG(I2C_TXDR), STPMIC1_MAIN_CR);
+    g_assert_cmphex(i2c_isr(m.dst) & (ISR_TXIS | ISR_TC), ==, ISR_TXIS);
+    qtest_writeb(m.dst, REG(I2C_TXDR), 0x5a);
+    g_assert_cmphex(i2c_isr(m.dst) & (ISR_TXIS | ISR_TC), ==, ISR_TC);
+    qtest_writel(m.dst, REG(I2C_CR2),
+                 qtest_readl(m.dst, REG(I2C_CR2)) | CR2_STOP);
+    i2c_wait_isr(m.dst, ISR_STOPF);
+    qtest_writel(m.dst, REG(I2C_ICR), ICR_STOPCF);
+    g_assert_cmphex(pmic_read_reg(m.dst, STPMIC1_MAIN_CR), ==, 0x5a);
+
+    migration_finish(&m);
+}
+
+static char *i2c_find_qom_child(QTestState *qts, const char *parent,
+                                const char *type)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-list',"
+                           " 'arguments': { 'path': %s } }", parent);
+    QList *list;
+    QListEntry *entry;
+    char *path = NULL;
+
+    g_assert_nonnull(rsp);
+    g_assert(qdict_haskey(rsp, "return"));
+    list = qobject_to(QList, qdict_get(rsp, "return"));
+    g_assert_nonnull(list);
+    QLIST_FOREACH_ENTRY(list, entry) {
+        QDict *prop = qobject_to(QDict, qlist_entry_obj(entry));
+        const char *name;
+        const char *ptype;
+
+        if (!prop) {
+            continue;
+        }
+        name = qdict_get_try_str(prop, "name");
+        ptype = qdict_get_try_str(prop, "type");
+        if (name && ptype && g_str_equal(ptype, type)) {
+            g_assert_null(path);
+            path = g_strdup_printf("%s/%s", parent, name);
+        }
+    }
+    qobject_unref(rsp);
+    g_assert_nonnull(path);
+    return path;
+}
+
+static bool i2c_qom_get_bool(QTestState *qts, const char *path,
+                             const char *property)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get',"
+                           " 'arguments': { 'path': %s, 'property': %s } }",
+                           path, property);
+    bool value;
+
+    g_assert_nonnull(rsp);
+    g_assert(qdict_haskey(rsp, "return"));
+    value = qdict_get_bool(rsp, "return");
+    qobject_unref(rsp);
+    return value;
+}
+
+static void test_unrealize_active(void)
+{
+    QTestState *qts = qtest_init("-M stm32mp1-i2c-test -m 16M");
+    g_autofree char *controller = NULL;
+    g_autofree char *bus = NULL;
+    g_autofree char *slave = NULL;
+
+    qtest_writel(qts, REG(I2C_CR1), CR1_PE | CR1_TXIE);
+    i2c_clear_flags(qts);
+    qtest_writel(qts, REG(I2C_CR2),
+                 CR2_SADD7(STPMIC1_ADDR) | CR2_NBYTES(1) | CR2_START);
+    g_assert_cmphex(i2c_isr(qts) & (ISR_TXIS | ISR_BUSY),
+                    ==, ISR_TXIS | ISR_BUSY);
+    g_assert_cmphex(qtest_readl(qts, IRQ_LATCH_BASE), ==, 1);
+
+    controller = i2c_find_qom_child(qts, "/machine/unattached",
+                                    "child<stm32-i2c-v2>");
+    bus = i2c_find_qom_child(qts, controller, "child<i2c-bus>");
+    slave = i2c_find_qom_child(qts, "/machine/unattached", "child<stpmic1>");
+    g_assert_true(i2c_qom_get_bool(qts, controller, "realized"));
+    g_assert_true(i2c_qom_get_bool(qts, bus, "realized"));
+    g_assert_true(i2c_qom_get_bool(qts, slave, "realized"));
+
+    /*
+     * qom-set realized=false drives device_set_realized()'s unrealize
+     * path: the child I2C bus and its slave are unrealized before
+     * stm32_i2c_v2_unrealize() ends the pending transfer.
+     */
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'qom-set', 'arguments': { 'path': %s,"
+        " 'property': 'realized', 'value': false } }", controller);
+    g_assert_false(i2c_qom_get_bool(qts, controller, "realized"));
+    g_assert_false(i2c_qom_get_bool(qts, bus, "realized"));
+    g_assert_false(i2c_qom_get_bool(qts, slave, "realized"));
+
+    /* Unrealize clears the pending transfer and deasserts the IRQ. */
+    g_assert_cmphex(i2c_isr(qts) & ISR_BUSY, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IRQ_LATCH_BASE), ==, 0);
+
+    /*
+     * qom-set does not unmap the sysbus region, so trigger registers
+     * are still writable after unrealize; the controller has no bus
+     * and must ignore them instead of dereferencing a cleared bus.
+     */
+    qtest_writel(qts, REG(I2C_CR1), CR1_PE);
+    qtest_writel(qts, REG(I2C_CR2),
+                 CR2_SADD7(STPMIC1_ADDR) | CR2_NBYTES(1) | CR2_START);
+    qtest_writel(qts, REG(I2C_CR2),
+                 CR2_SADD7(STPMIC1_ADDR) | CR2_ADD10 | CR2_NBYTES(1) |
+                 CR2_START);
+    g_assert_cmphex(qtest_readl(qts, REG(I2C_CR1)), ==, 0);
+    g_assert_cmphex(i2c_isr(qts), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IRQ_LATCH_BASE), ==, 0);
+
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -780,5 +1111,10 @@ int main(int argc, char **argv)
                    test_migration_pending_write);
     qtest_add_func("/stm32-i2c/migration-pending-read",
                    test_migration_pending_read);
+    qtest_add_func("/stm32-i2c/migration-malformed-stream",
+                   test_migration_malformed_stream);
+    qtest_add_func("/stm32-i2c/migration-general-call",
+                   test_migration_general_call);
+    qtest_add_func("/stm32-i2c/unrealize-active", test_unrealize_active);
     return g_test_run();
 }

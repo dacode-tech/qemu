@@ -8,6 +8,10 @@
  * not implemented.  A transfer is advanced synchronously against the
  * QEMU I2C bus as registers are written, so TXIS/RXNE/TC/TCR/NACKF/STOPF
  * are valid immediately for polling and interrupt-driven firmware.
+ * Bus error (BERR) and arbitration loss (ARLO) are never raised because
+ * that single-master synchronous model cannot detect either condition;
+ * their ICR clear bits are honoured and clear only the corresponding
+ * latched bits.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -404,6 +408,11 @@ static void stm32_i2c_v2_write_icr(STM32I2Cv2State *s, uint32_t value)
     if (value & ICR_STOPCF) {
         s->isr &= ~ISR_STOPF;
     }
+    /*
+     * BERR and ARLO are never raised by this model (see the file
+     * header), so these clear bits are accepted and clear only the
+     * corresponding latched bits.
+     */
     if (value & ICR_BERRCF) {
         s->isr &= ~ISR_BERR;
     }
@@ -418,6 +427,14 @@ static uint64_t stm32_i2c_v2_read(void *opaque, hwaddr addr, unsigned size)
     STM32I2Cv2State *s = opaque;
     hwaddr offset = addr & ~3ULL;
     uint32_t value;
+
+    /*
+     * After unrealize() clears s->bus the sysbus region is still
+     * mapped; keep it inert rather than touching a cleared bus.
+     */
+    if (!s->bus) {
+        return 0;
+    }
 
     if (offset == I2C_RXDR) {
         if (addr != I2C_RXDR || size != 1) {
@@ -485,6 +502,11 @@ static void stm32_i2c_v2_write(void *opaque, hwaddr addr, uint64_t data,
     hwaddr offset = addr & ~3ULL;
     unsigned shift = (addr & 3) * 8;
     uint32_t value = (uint32_t)data;
+
+    /* See stm32_i2c_v2_read(): no bus after unrealize means no effect. */
+    if (!s->bus) {
+        return;
+    }
 
     if (offset == I2C_TXDR) {
         if (addr != I2C_TXDR || size != 1) {
@@ -602,7 +624,13 @@ static int stm32_i2c_v2_post_load(void *opaque, int version_id)
     if (s->remaining > 0xff || s->slave_addr > 0x7f) {
         return -EINVAL;
     }
-    if (s->active && !stm32_i2c_v2_bus_has_slave(s)) {
+    /*
+     * Address 0 is the I2C general call (broadcast): the core bus
+     * broadcasts it to every slave rather than matching it against a
+     * slave address.
+     */
+    if (s->active && s->slave_addr != 0 &&
+        !stm32_i2c_v2_bus_has_slave(s)) {
         return -EINVAL;
     }
     stm32_i2c_v2_update_irq(s);
@@ -646,13 +674,23 @@ static void stm32_i2c_v2_unrealize(DeviceState *dev)
     STM32I2Cv2State *s = STM32_I2C_V2(dev);
 
     /*
-     * qbus_unrealize() has already unrealized the child bus and its
-     * slaves.  End a pending transfer to release the bus's current_devs
-     * list, then clear the controller without running the reset path
-     * over the unrealized children.
+     * device_set_realized() unrealizes the child I2C bus and therefore
+     * every slave on it before calling this hook (see qdev_unrealize).
+     * The bus and slave objects are still allocated until
+     * device_unparent() drops them, so this is the last chance to end a
+     * pending transfer and release the bus's current_devs list.  Guard
+     * the bus pointer and drop it afterwards so nothing can touch the
+     * bus once the child bus has been unrealized and unparented; the
+     * MMIO accessors make the still-mapped sysbus region inert while
+     * s->bus is NULL.  Clear the controller state directly instead of
+     * calling stm32_i2c_v2_reset(), which must not run over the
+     * unrealized children.
      */
-    if (s->active && s->bus) {
-        i2c_end_transfer(s->bus);
+    if (s->bus) {
+        if (s->active) {
+            i2c_end_transfer(s->bus);
+        }
+        s->bus = NULL;
     }
     s->active = false;
     s->cr1 = 0;
