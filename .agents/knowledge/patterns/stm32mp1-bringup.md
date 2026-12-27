@@ -502,7 +502,7 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   reset-secure at reset, 3 SVD groups), TAMP/BSEC rely on their own
   register security (no DECPROT index), and the real TZC-400 is in
   front of DDR (DECERR until firmware opens its filters).  See 6.2 for
-  details, U395/U396 follow-ups and W5 risks.
+  details, the U395 follow-up and W5 risks.
 - Direct kernel/initrd/dtb boot remains an optional machine-definition
   mode (D61, D69), not the W5 gate.
 
@@ -648,9 +648,10 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   now the chosen source; the user downloaded it, and the zip/internal
   SVD hashes are recorded in section 6.3 (G10).
 - W4/W5 tasks are tracked in the todo-mcp store; W4 landed (commits in
-  section 8) and the open follow-ups (`qemu:U381`-`U385`, `U388`, `U390`,
-  `U394`) are listed in section 8 and section 9. The review outcomes
-  are in section 9.
+  section 8) and the open follow-ups (`qemu:U381`, `U384`, `U385`,
+  `U390`, `U394`, `U395`) are listed in section 8 and section 9;
+  the 2026-12-28 wave closed `U378`, `U379`, `U382`, `U388` and `U396`.
+  The review outcomes are in section 9.
 
 ### 5.3 dtc provisioning
 
@@ -756,16 +757,19 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   (`:231`) lists the device blocks behind each gate; one
   `pyqemu-attrs-gate` per DECPROT index sits over the 4 KiB pages of
   its memory node or devices, with one shared gate window for each
-  multi-block group (TT_FDCAN `0x4400e000`+`0x2000`, ADC
-  `0x48003000`+`0x1000`, ETH `0x5800a000`+`0x2000`); `_stub_size`
+  multi-block group (TT_FDCAN `0x4400e000`+`0x3000` including the CCU,
+  ADC `0x48003000`+`0x1000`, ETH `0x5800a000`+`0x2000`); `_stub_size`
   (`:459`) gives a moved `svd_stub` its block size; `secure_overrides`
-  (`:491`) follows a skip-if-absent rule for subset SVDs: a GATED target
-  the machine lacks is skipped (no gate, no DECPROT lines), while a
-  present member without exactly one MMIO mapping is still
-  `SchemaError`.  The synthetic test SVD builds 19 gates, the ST SVD 81.
+  (`:491`) fails closed for the pinned ST SVD: machine_ir defaults
+  `strict_gates=True` and a GATED target the machine lacks raises
+  `SchemaError`, while synthetic/subset SVDs pass `strict_gates=False`
+  explicitly and skip absent targets; a present member without exactly
+  one MMIO mapping is always `SchemaError` (U396, `690016b215`).  The
+  synthetic test SVD builds 19 gates, the ST SVD 81.
   TAMP and BSEC have no DECPROT index and keep their own register
-  security (U373 user decision).  The TT_FDCAN CCU and message RAM are
-  not in the SVD (`U396`).  Tests:
+  security (U373 user decision).  The TT_FDCAN CCU is in the pinned SVD
+  at 0x44010000 and joins the TT_FDCAN gate window; only the unmodelled
+  message RAM is absent and deferred to a user decision.  Tests:
   `tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and
   guest tests, DECPROT open/locks including USART2 index 30 closing on
   `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing
@@ -856,7 +860,8 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   All are openable by secure firmware; the machine docstring does not
   derive the map from ETZPC reset defaults (the old `secure-status` /
   ETZPC-default wording is superseded).  RAM DECPROT target caveats are
-  in `qemu:U395` and `qemu:U396`.
+  in `qemu:U395`; the U396 CCU gate and strict-gate check landed
+  (`690016b215`).
 
 ### 6.3 SVD and firmware provenance (D76, D22, D74)
 
@@ -1087,21 +1092,20 @@ machine-ready keep-timer (`44f73a364a`, U392), RTC PRER/write rules
 (`efc6ef50a3`, U391) and clock ports/RCC->RTC (`90541e25be`, U393).
 W4 documentation pass (`79002d1ee4`, U377; this pass).  Open
 follow-ups (store nodes, not closed): `qemu:U381` (U368 low nits),
-`U382` (U372 low), `U384` (U380 low; item 4 fixed by `U383`), `U385`
-(U374 low), `U388` (extension reset IRQ re-commit/protobuf CI), `U390`
+`U384` (U380 low; item 4 fixed by `U383`), `U385` (U374 low), `U390`
 (timer facility low and U391 low doc nits), `U394` (RCC->RTC low:
 VSWRST write drops other bits, clock range above ~2 GHz doc, tuple/list
 check, WUTWF gated, rtc_hz constants, `_realize` vtime,
 RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
-DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS), `U395` (RAM
+DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS) and `U395` (RAM
 DECPROT targets SRAM1..4/RETRAM now behind MMIO-only attrs gates: TCG
 code-fetch slow path, ROM loader silently skips writes, DMA bounce; user
 decision needed between attrs gate and TZMA-style IOMMU port, related
-D59/D60) and `U396` (U383 low review follow-ups: fail-open
-missing-target skip / strict pinned-SVD check, why strings still cite
-U380, TT_FDCAN CCU/message RAM not in SVD, hardcoded 19/81 test pins,
-81-gate startup/remap cost unmeasured, meson comment wrap).  `qemu:U383`
-is closed with `bbfbd607b0`.  W5 risks:
+D59/D60).  Closed on 2026-12-28: `U378` (`317e13f4c8`), `U379`
+(`3109fb9740`), `U382` (`b7e626c551`), `U388` (`d45cb95925`, exit-phase
+IRQ re-drive) and `U396` (`690016b215`, strict pinned-SVD gates, CCU in
+the TT_FDCAN 0x3000 window, message RAM deferred, 81-gate cost still
+unmeasured).  `qemu:U383` is closed with `bbfbd607b0`.  W5 risks:
 `auth_status` vs TF-A `AUTH_NO=0`, signed-image checksum tolerance,
 D68 view loader, RCC reset-domain/LSI confirmations, `handoff_boot`
 does not program `RCC_BDCR`, TZMA1 `R0SIZE` TF-A sp_min pages-1.
@@ -1305,9 +1309,11 @@ final W4 additions follow the first six items.
    absent targets, synthetic SVD has 19 gates); the real `tzc400` is
    wired in front of DDR and answers DECERR until firmware opens its
    filters; TAMP/BSEC have no DECPROT and keep their own register
-   security; TZMA1 TLB invalidation is tested.  TT_FDCAN CCU/message
-   RAM are not in the SVD (`qemu:U396`); RAM behind the attrs gates is
-   `qemu:U395` (user decision needed).
+   security; TZMA1 TLB invalidation is tested.  TT_FDCAN includes the
+   SVD-present CCU at 0x44010000 (window `0x4400e000`+`0x3000`); only
+   the unmodelled message RAM is absent and user-deferred (`qemu:U396`
+   closed `690016b215`, strict pinned-SVD gates fail closed); RAM behind
+   the attrs gates is `qemu:U395` (user decision needed).
 10. **RTC PRER and write rules (U391, D5/D44/D62/D74; `efc6ef50a3`).**
     `ck_spre` derived from `PREDIV_A`/`PREDIV_S`, exact RTCCLK ticks;
     SSR shadow-valid flag (year-2000 calendar, SSR reset 0); two-RTCCLK
@@ -1323,7 +1329,9 @@ final W4 additions follow the first six items.
     analytically.  U392 (`44f73a364a`): the machine-ready reset keeps a
     pre-reset timer/request (`ops->reset keep_timer`,
     `timer_ready_reset`); `Device.reset` in `build` and later resets
-    cancel.  Reset-time IRQ re-drive: `qemu:U388` (exit-phase re-drive).
+    cancel.  Reset-time IRQ re-drive is closed: `qemu:U388`
+    (`d45cb95925`, exit-phase re-drive of every output including low
+    lines; attrs-gate deny lines re-assert after reset).
 12. **RCC->RTC clock ports (U393, D5/D44/D62/D71/D74;
     `90541e25be`).** Python peripheral `CLOCK_INPUTS`/`CLOCK_OUTPUTS`,
     `set_clock`/`clock_hz`/`clock_changed`, `add_peripheral(clocks=)`
@@ -1341,18 +1349,19 @@ final W4 additions follow the first six items.
     other files/directories and checks allowed files against the pinned
     input sha256s.
 14. **Follow-ups (open store nodes).** `qemu:U381` (U368 low nits),
-    `U382` (U372 low), `U384` (U380 low; item 4 fixed by `U383`), `U385`
-    (U374 low), `U388` (extension reset IRQ re-commit/protobuf CI),
+    `U384` (U380 low; item 4 fixed by `U383`), `U385` (U374 low),
     `U390` (timer facility low and U391 low doc nits), `U394` (RCC->RTC
     low: VSWRST write drops other bits, clock range above ~2 GHz doc,
     tuple/list check, WUTWF gated, rtc_hz constants, `_realize` vtime,
     RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
-    DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS), `U395` (RAM
-    DECPROT targets SRAM1..4/RETRAM behind MMIO-only attrs gates: TCG
-    code-fetch slow path, ROM loader silently skips writes, DMA bounce;
-    user decision needed between attrs gate and TZMA-style IOMMU port,
-    related D59/D60) and `U396` (U383 low review follow-ups).  `U383`
-    (all-81 DECPROT gates) is closed with `bbfbd607b0`.
+    DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS) and `U395`
+    (RAM DECPROT targets SRAM1..4/RETRAM behind MMIO-only attrs gates:
+    TCG code-fetch slow path, ROM loader silently skips writes, DMA
+    bounce; user decision needed between attrs gate and TZMA-style
+    IOMMU port, related D59/D60).  Closed 2026-12-28: `U378`
+    (`317e13f4c8`), `U379` (`3109fb9740`), `U382` (`b7e626c551`), `U388`
+    (`d45cb95925`) and `U396` (`690016b215`).  `U383` (all-81 DECPROT
+    gates) is closed with `bbfbd607b0`.
 15. **W5 risks.** `auth_status` vs TF-A `AUTH_NO=0`, signed-image
     checksum tolerance, D68 view loader, RCC reset-domain/LSI
     confirmations, `handoff_boot` RCC program, TZMA1 `R0SIZE` TF-A
