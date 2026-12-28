@@ -10,7 +10,8 @@
 #
 # - pure Python: the public DECPROT table (pyqemu.machines.
 #   stm32mp15_etzpc) and the IR of the secure map (views, gates, links,
-#   one gate over the SVD blocks of TT_FDCAN, ADC and ETH) over the
+#   one gate over the SVD blocks of TT_FDCAN, ADC and ETH, the TT_FDCAN
+#   one also over the FDCAN message RAM, qemu:U402) over the
 #   synthetic SVD and, when available, the pinned ST SVD; the strict
 #   default (strict_gates=True, independent of the source_id label)
 #   makes a missing DECPROT target or multi-block member SchemaError,
@@ -24,7 +25,10 @@
 #   index (DECPROT 0b11, and 0b01: non-secure read only); USART2
 #   (index 30, non-secure at reset) is closed by a secure DECPROT1 write
 #   (0b00), read-only (0b01), closed to both worlds (0b10) and opened
-#   again (0b11), and a non-secure write cannot open it; TZMA1 opens the
+#   again (0b11), and a non-secure write cannot open it; the FDCAN
+#   message RAM (qemu:U402) and, over the ST SVD, FDCAN1/FDCAN2/CCU
+#   follow DECPROT 62 the same way behind the TT_FDCAN gate, whose
+#   padding past the RAM is a decode error; TZMA1 opens the
 #   top of SYSRAM page by page, TZMA0 does not open the ROM; non-secure
 #   ETZPC writes are refused; DECPROT and TZMA locks; DECPROT1..5
 #   cleared close every other index; a system reset restores the reset
@@ -94,14 +98,30 @@ _SVD = []
 # window sizes are pinned so a change to the synthetic fixture
 # (stm32mp157_synth.py) or the ST SVD pin (D22, D76) is noticed here.
 # Update them together with the fixture/SVD pin, not silently.
-SYNTH_GATE_COUNT = 19
+SYNTH_GATE_COUNT = 20
 ST_GATE_COUNT = 81
 GATE_PAGE = 0x1000
 # A single-block peripheral spans one 4 KiB page; the multi-block SVD
-# groups span up to three: ETH 0x5800A000+0x2000, TT_FDCAN
-# 0x4400E000+0x3000 (FDCAN1, FDCAN2 and CCU; the message RAM is not in
-# the SVD and is deferred to a user decision), ADC 0x48003000+0x1000.
-GROUP_WINDOWS = {'eth': 0x2000, 'tt_fdcan': 0x3000, 'adc': 0x1000}
+# groups span more: ETH 0x5800A000+0x2000, ADC 0x48003000+0x1000 and
+# TT_FDCAN 0x4400E000+0x6000: FDCAN1, FDCAN2 and CCU (0x4400E000,
+# 0x4400F000, 0x44010000) and the FDCAN message RAM (U402).
+GROUP_WINDOWS = {'eth': 0x2000, 'tt_fdcan': 0x6000, 'adc': 0x1000}
+# The FDCAN message RAM (U402), not in the ST SVD: from the pinned
+# catalogue DTB member stm32mp157c-dk2.dtb, the bosch,m_can nodes
+# can@4400e000 (reg <0x44011000 0x1400>, bosch,mram-cfg offset 0x0) and
+# can@4400f000 (reg <0x44011000 0x2800>, offset 0x1400) share one RAM:
+# base 0x44011000, boundary 0x2800, CAN1 slice 0x44011000..0x440123FF,
+# CAN2 slice 0x44012400..0x440137FF.  One memory node behind the
+# TT_FDCAN gate (DECPROT 62) at offset 0x3000 from 0x4400E000; its
+# pages run to 0x44013FFF, the upper half of the last one padding.
+MRAM_BASE, MRAM_SIZE = 0x4401_1000, 0x2800
+# The RAM is a node of the machine file, not of the SVD, so it is gated
+# over any SVD (fail closed): over the synthetic SVD (no FDCAN blocks)
+# the TT_FDCAN gate still exists and covers the message RAM alone,
+# 0x44011000+0x3000 (two RAM pages and the padding half page), which is
+# why SYNTH_GATE_COUNT counts TT_FDCAN.  The 0x2800 size, not a page
+# multiple, is accepted since qemu:U411 (4 KiB aligned base only).
+MRAM_ONLY_WINDOW = 0x3000
 
 
 def svd():
@@ -175,6 +195,10 @@ def test_decprot_table():
     assert dk2.GATE_MEMBERS['eth'] == ('eth_mac_mmc', 'eth_mtl', 'eth_dma')
     assert dk2.GATE_MEMBERS['tt_fdcan'] == \
         ('fdcan1', 'fdcan2', 'ccu')
+    # U402: the FDCAN message RAM, a memory node in the TT_FDCAN view
+    assert dict(dk2.GATE_MEMORY) == {'tt_fdcan': ('fdcan_mram',)}
+    assert ('fdcan_mram', 'ram', MRAM_BASE, MRAM_SIZE) in dk2.MEMORY
+    assert dict(dk2.GATED)[62] == 'tt_fdcan'
     mem = {k for k, *_ in dk2.MEMORY}
     assert {i for i in gids if i in mem} == {
         'bkpsram', 'sram1', 'sram2', 'sram3', 'sram4', 'retram'}
@@ -301,7 +325,8 @@ def check_ir(s, *, strict_gates=True):
     # every DECPROT index with a target in the machine has a gate (U383)
     svd_base = {p.name.lower(): p.base for p in s.peripherals}
     gated = [(n, i) for n, i in dk2.GATED if i in mem or
-             any(x in svd_base for x in dk2.GATE_MEMBERS[i])]
+             any(x in svd_base for x in dk2.GATE_MEMBERS[i]) or
+             i in dk2.GATE_MEMORY]
     assert {i for _, i in gated} >= {'bkpsram', 'sram1', 'retram'}
     assert sorted(f'{i}-gate' for _, i in gated) == \
         sorted(i for i in devs if i.endswith('-gate'))
@@ -316,13 +341,24 @@ def check_ir(s, *, strict_gates=True):
             size = max(size, 0x1000)
             assert (mem[i].container, mem[i].base) == (f'{i}-bus', 0)
         else:
-            # one gate over the 4 KiB pages of all its SVD blocks
+            # one gate over the 4 KiB pages of all its SVD blocks and
+            # its GATE_MEMORY nodes (U402)
             members = [x for x in dk2.GATE_MEMBERS[i] if x in svd_base]
-            base = min(svd_base[x] for x in members)
+            base = min([svd_base[x] for x in members] +
+                       [MRAM_BASE] * (i == 'tt_fdcan'))
             for x in members:
                 assert [(y.base, y.container) for y in devs[x].mmio] == \
                     [(svd_base[x] - base, f'{i}-bus')], devs[x].mmio
             size = GROUP_WINDOWS.get(i, GATE_PAGE)
+            if i == 'tt_fdcan':
+                fd = mem['fdcan_mram']
+                assert (fd.kind, fd.container, fd.base, fd.size) == \
+                    ('ram', 'tt_fdcan-bus', MRAM_BASE - base, MRAM_SIZE), fd
+                if not members:
+                    size = MRAM_ONLY_WINDOW
+                else:
+                    assert (base, fd.base) == (0x4400_E000, 0x3000)
+                assert n == 62
         assert (g.mmio[0].base, g.mmio[0].size, g.props['size']) == \
             (base, size, size), (i, g.mmio)
         for line, suffix, gin in (('deny-secure', 's', 'deny_s'),
@@ -352,6 +388,8 @@ def check_ir(s, *, strict_gates=True):
     assert any(p[1] == 'memory.bkpsram' and 'DECPROT 1' in p[2]
                for p in paths)
     assert any(p[1] == 'usart2' and 'DECPROT 30' in p[2] for p in paths)
+    assert any(p[1] == 'memory.fdcan_mram' and 'DECPROT 62' in p[2]
+               for p in paths)
     # USART2 (index 30, non-secure at reset): gated like the others
     assert 'usart2-gate' in devs
     assert [(o.name, o.line) for o in e.irq_out
@@ -365,8 +403,9 @@ def check_ir(s, *, strict_gates=True):
 def test_ir_synthetic():
     """The secure map over the synthetic SVD (pure Python)."""
     gated = check_ir(synth.svd(), strict_gates=False)
-    # Deliberate pin: the 13 reset-secure targets, USART2, SRAM1..4 and
-    # RETRAM over the synthetic SVD (SYNTH_GATE_COUNT).
+    # Deliberate pin: the 13 reset-secure targets, USART2, SRAM1..4,
+    # RETRAM and TT_FDCAN (the FDCAN message RAM alone, U402) over the
+    # synthetic SVD (SYNTH_GATE_COUNT).
     assert len(gated) == SYNTH_GATE_COUNT, \
         f'gate count pin: {len(gated)} != {SYNTH_GATE_COUNT}'
     assert sum(etzpc.reset_secure(n) for n, _ in gated) == 13
@@ -408,6 +447,7 @@ S, NS = Attrs(secure=True), Attrs(secure=False)
 ETZPC = dk2.ETZPC_BASE
 SYSRAM = 0x2FFC_0000
 BKPSRAM = 0x5400_0000
+MRAM = 0x4401_1000
 out = {}
 
 
@@ -468,6 +508,13 @@ with Machine.local('arm', b, **b.local_options()) as m:
         r = ereg(0x014, 0xffff_ffff & ~(3 << 28) | field << 28)
         return [r, ereg(0x014), access(bases['usart2'])]
 
+    def tt_fdcan(field, where):
+        # a secure DECPROT3 write of TT_FDCAN's field (index 62, bits
+        # [29:28]), the others 0b11; then the access of every page kind
+        # behind its gate (U402)
+        r = ereg(0x01C, 0xffff_ffff & ~(3 << 28) | field << 28)
+        return [r, ereg(0x01C), {k: access(a) for k, a in where}]
+
     out['gated'] = [[n, i] for n, i in gated]
     # SYSRAM and BKPSRAM content, written by the secure world
     wr(mem, SYSRAM, 0x5ec0_0000, S)
@@ -487,6 +534,26 @@ with Machine.local('arm', b, **b.local_options()) as m:
             out['usart3'] = access(bases['usart3'])
         usart2(0b00)
         out['usart2_closed'] = access(bases['usart2'])
+    # U402: the FDCAN message RAM behind the TT_FDCAN gate (index 62,
+    # non-secure at reset): its data through the gate, the padding past
+    # its end (no target: a decode error), then DECPROT 62 closes it
+    # (0b00), makes it non-secure read-only (0b01), closes it to both
+    # worlds (0b10) and opens it (0b11), as the FDCAN1/FDCAN2/CCU blocks
+    # behind the same gate (over the ST SVD)
+    if 'tt_fdcan' in bases:
+        where = [('mram', MRAM), ('mram_end', MRAM + 0x27FC)]
+        if 'fdcan1' in c.devices:
+            where += [('fdcan1', 0x4400_E000), ('fdcan2', 0x4400_F000),
+                      ('ccu', 0x4401_0000)]
+        wr(mem, MRAM + 8, 0xfdca_0008, S)
+        wr(mem, MRAM + 0x27F8, 0xfdca_27f8, S)
+        out['tt_fdcan_base'] = bases['tt_fdcan']
+        out['mram_data'] = [rd(mem, MRAM + 8, NS), rd(mem, MRAM + 0x27F8, NS),
+                            rd(mem, MRAM + 0x2800, S),
+                            rd(mem, MRAM + 0x2FFC, NS)]
+        out['tt_fdcan'] = [tt_fdcan(f, where) for f in (0b00, 0b01, 0b10,
+                                                        0b11)]
+        out['mram_kept'] = rd(mem, MRAM + 8, NS)
     # the D74 ready values stay readable by the secure world
     out['ready'] = [rd(mem, 0x5A003004, S), rd(mem, 0x5A00400C, S),
                     rd(mem, 0x5A003004, NS)]
@@ -597,6 +664,34 @@ def check_usart2(out):
     assert out['usart2_closed'] == CLOSED, out['usart2_closed']
 
 
+def check_tt_fdcan(out, *, svd_blocks):
+    """
+    The FDCAN message RAM behind the TT_FDCAN gate, DECPROT 62 (U402):
+    window base 0x4400E000 with the SVD blocks, else the RAM's own.
+    """
+    assert out['tt_fdcan_base'] == (0x4400_E000 if svd_blocks
+                                    else MRAM_BASE), out['tt_fdcan_base']
+    # the RAM's data reaches the non-secure world through the open gate;
+    # the padding past its end (0x44013800..0x44013FFF) is no target: a
+    # decode error for either world
+    assert out['mram_data'] == [0xfdca_0008, 0xfdca_27f8, ['err', 2],
+                                ['err', 2]], out['mram_data']
+    rest = 0xffff_ffff & ~(3 << 28)
+    keys = {'mram', 'mram_end'}
+    if svd_blocks:
+        keys |= {'fdcan1', 'fdcan2', 'ccu'}
+    for got, field, want in zip(out['tt_fdcan'], (0b00, 0b01, 0b10, 0b11),
+                                (CLOSED, RO, DENIED, OPEN)):
+        r, value, acc = got
+        assert (r, value) == (OK, rest | field << 28), got
+        assert set(acc) == keys, acc
+        for k, a in acc.items():
+            assert a == want, (field, k, a)
+    # the RAM keeps its data across the DECPROT changes (access() only
+    # touches its first and last words)
+    assert out['mram_kept'] == 0xfdca_0008, out['mram_kept']
+
+
 def check_machine(out):
     gated = out['gated']
     t = out['reset']
@@ -655,6 +750,7 @@ def test_machine_synthetic():
     assert len(out['gated']) == SYNTH_GATE_COUNT and 'usart2' in out, \
         (len(out['gated']), out['gated'])
     check_machine(out)
+    check_tt_fdcan(out, svd_blocks=False)
 
 
 test_machine_synthetic.machine = True
@@ -667,6 +763,7 @@ def test_machine():
         f'gate count pin: {len(out["gated"])} != {ST_GATE_COUNT}'
     assert 'usart3' in out
     check_machine(out)
+    check_tt_fdcan(out, svd_blocks=True)
 
 
 test_machine.machine = True

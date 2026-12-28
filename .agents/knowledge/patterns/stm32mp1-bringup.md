@@ -758,30 +758,47 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   ST SVD splits into several blocks: TT_FDCAN (FDCAN1/FDCAN2), ADC
   (ADC/ADC2/ADC_common) and ETH (ETH_MAC_MMC/ETH_MTL/ETH_DMA).
   `qemu:U383` (`bbfbd607b0`) gates all 81 assigned DECPROT indices:
-  `GATED` (`pyqemu/machines/stm32mp157c_dk2.py:229`) covers 6 memory
+  `GATED` (`pyqemu/machines/stm32mp157c_dk2.py:307`) covers 6 memory
   nodes, 72 one-block devices and the 3 SVD groups; `GATE_MEMBERS`
-  (`:231`) lists the device blocks behind each gate; one
+  (`:309`) lists the device blocks behind each gate; one
   `pyqemu-attrs-gate` per DECPROT index sits over the 4 KiB pages of
   its memory node or devices, with one shared gate window for each
-  multi-block group (TT_FDCAN `0x4400e000`+`0x3000` including the CCU,
+  multi-block group (TT_FDCAN `0x4400e000`+`0x6000` including the CCU
+  and the FDCAN message RAM, U402,
   ADC `0x48003000`+`0x1000`, ETH `0x5800a000`+`0x2000`); `_stub_size`
-  (`:459`) gives a moved `svd_stub` its block size; `secure_overrides`
-  (`:491`) fails closed for the pinned ST SVD: machine_ir defaults
+  (`:551`) gives a moved `svd_stub` its block size; `secure_overrides`
+  (`:583`) fails closed for the pinned ST SVD: machine_ir defaults
   `strict_gates=True` and a GATED target the machine lacks raises
   `SchemaError`, while synthetic/subset SVDs pass `strict_gates=False`
   explicitly and skip absent targets; a present member without exactly
   one MMIO mapping is always `SchemaError` (U396, `690016b215`).  The
-  synthetic test SVD builds 19 gates, the ST SVD 81.
+  synthetic test SVD builds 20 gates (TT_FDCAN over the message RAM
+  alone, U402), the ST SVD 81.
   TAMP and BSEC have no DECPROT index and keep their own register
   security (U373 user decision).  The TT_FDCAN CCU is in the pinned SVD
-  at 0x44010000 and joins the TT_FDCAN gate window; only the unmodelled
-  message RAM is absent and deferred to a user decision.  Tests:
+  at 0x44010000 and joins the TT_FDCAN gate window.  The FDCAN message
+  RAM, absent from the ST SVD, is modelled and gated by `qemu:U402`
+  (user decision 2026-12-28, choice B): one `ram` node `fdcan_mram`
+  `0x44011000`+`0x2800` in `MEMORY`, moved by `GATE_MEMORY` into the
+  `tt_fdcan-bus` view at offset `0x3000` behind the DECPROT 62 gate,
+  whose window becomes `0x4400e000`+`0x6000`; `0x44013800`..`0x44013fff`
+  is page-rounding padding (decode error).  Source: the pinned catalogue
+  DTB member `stm32mp157c-dk2.dtb` (`can@4400e000` reg
+  `<0x44011000 0x1400>`, `bosch,mram-cfg` offset 0x0; `can@4400f000`
+  reg `<0x44011000 0x2800>`, offset 0x1400): one shared RAM, CAN1 slice
+  `0x44011000..0x440123ff`, CAN2 `0x44012400..0x440137ff`.  The
+  non-page-multiple size relies on `qemu:U411` (`70c0e82272`, RAM/ROM
+  need a 4 KiB aligned base only).  It is gated over any SVD: a subset
+  SVD keeps the TT_FDCAN gate over the RAM alone.  The FDCAN controllers
+  and the per-controller slices are `qemu:U409`.  Tests:
   `tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and
   guest tests, DECPROT open/locks including USART2 index 30 closing on
   `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing
   every index, reset restoring and re-driving, TZMA1 guest TLB
   invalidation red without invalidate, reset state).  RAM DECPROT
-  targets (SRAM1..4/RETRAM) now sit behind MMIO-only attrs gates: TCG
+  targets (SRAM1..4/RETRAM, BKPSRAM, and since `qemu:U402` the FDCAN
+  message RAM `fdcan_mram` behind the TT_FDCAN gate) now sit behind
+  MMIO-only attrs gates: TCG
   code-fetch slow path, ROM loader silently skips writes and DMA bounce
   are open in `qemu:U395` (user decision between attrs gate and
   TZMA-style IOMMU port, related D59/D60).
@@ -1049,12 +1066,15 @@ tests/pyqemu/meson.build):
 Startup runs `Machine.local` in a fresh child per run (SVD import,
 pure-Python `machine_ir`/`prepare`, then QEMU `qemu_init` through the
 construction hook and realize to ready).  The gate-less control removes
-only the 81 DECPROT gate overrides from `secure_overrides()` (492
-overrides: 81 `<id>-bus` view adds, 81 `<id>-gate` device adds, 87
-moved target mappings, 243 ETZPC IRQ links); the boot-ROM secure-only
+only the 81 DECPROT gate overrides from `secure_overrides()` (493
+overrides: 81 `<id>-bus` view adds, 81 `<id>-gate` device adds, 88
+moved target mappings, 243 ETZPC IRQ links; the U401 run dropped 492
+with 87 moves, before `qemu:U402` added the `memory.fdcan_mram` move,
+counted from the current IR, not re-run); the boot-ROM secure-only
 override, the TZMA1 `sysram-bus` view and the ETZPC override are kept,
 so the difference isolates the 81 gates.  The child checks the gate
-counts (81/0), `dropped_overrides` (0/492) and that ROM stays in
+counts (81/0), `dropped_overrides` (0/493; 0/492 in the U401 run)
+and that ROM stays in
 `secure` and SYSRAM in `sysram-bus`.  Remap is one topology commit:
 `Region.unmap()` of a machine-owned 4 KiB RAM region added at
 `0x80000000` in the hook, on a ready machine
@@ -1066,7 +1086,9 @@ not the measured event.  All six remap children checked that the
 scratch region becomes unreadable and the USART2 gate stays readable;
 the script exits non-zero if either check fails.
 
-Raw timing values in ms (the script emits `*_ns`; divided by 1e6 and
+Raw timing values from the U401 run, kept as historical measurements
+(81 gates, 87 moves; not re-measured after the 88th move of U402),
+in ms (the script emits `*_ns`; divided by 1e6 and
 rounded to 0.001 ms; 5 startup runs per variant, 3 remap runs x 20
 commits; every remap `RAW` JSON line carries `"scratch_unmapped": true,
 "gate_read_stable": true`):
@@ -1185,7 +1207,8 @@ decision needed between attrs gate and TZMA-style IOMMU port, related
 D59/D60).  Closed on 2026-12-28: `U378` (`317e13f4c8`), `U379`
 (`3109fb9740`), `U382` (`b7e626c551`), `U388` (`d45cb95925`, exit-phase
 IRQ re-drive) and `U396` (`690016b215`, strict pinned-SVD gates, CCU in
-the TT_FDCAN 0x3000 window, message RAM deferred; 81-gate cost measured
+the TT_FDCAN 0x3000 window, message RAM deferred, since modelled and
+gated by `qemu:U402` in a 0x6000 window; 81-gate cost measured
 by `qemu:U401`, section 6.7).  `qemu:U383` is closed with `bbfbd607b0`.
 W5 risks:
 `auth_status` vs TF-A `AUTH_NO=0`, signed-image checksum tolerance,
@@ -1388,13 +1411,15 @@ final W4 additions follow the first six items.
    `qemu:U383` (`bbfbd607b0`) gates all 81 assigned DECPROT indices with
    `pyqemu-attrs-gate` (13 reset-secure at reset; 6 memory nodes, 72
    one-block devices, 3 SVD groups TT_FDCAN/ADC/ETH; subset SVDs skip
-   absent targets, synthetic SVD has 19 gates); the real `tzc400` is
+   absent targets, synthetic SVD has 20 gates); the real `tzc400` is
    wired in front of DDR and answers DECERR until firmware opens its
    filters; TAMP/BSEC have no DECPROT and keep their own register
    security; TZMA1 TLB invalidation is tested.  TT_FDCAN includes the
-   SVD-present CCU at 0x44010000 (window `0x4400e000`+`0x3000`); only
-   the unmodelled message RAM is absent and user-deferred (`qemu:U396`
-   closed `690016b215`, strict pinned-SVD gates fail closed); RAM behind
+   SVD-present CCU at 0x44010000 and the FDCAN message RAM
+   `0x44011000`+`0x2800` (`qemu:U402`, from `stm32mp157c-dk2.dtb`;
+   window `0x4400e000`+`0x6000`, `0x44013800`..`0x44013fff` padding;
+   `qemu:U396` closed `690016b215`, strict pinned-SVD gates fail
+   closed); RAM behind
    the attrs gates is `qemu:U395` (user decision needed).
 10. **RTC PRER and write rules (U391, D5/D44/D62/D74; `efc6ef50a3`).**
     `ck_spre` derived from `PREDIV_A`/`PREDIV_S`, exact RTCCLK ticks;

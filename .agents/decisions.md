@@ -1389,6 +1389,14 @@ Note (2026-12-28, user; `qemu:U395`, `qemu:U402`, `qemu:U404`):
   offset `0x1400` for CAN2; the message RAM starts at `0x44011000`, just
   past the current TT_FDCAN gate window (`0x4400e000`+`0x3000`), and the
   overlapping reg sizes need reconciling against RM0436 before wiring.
+  Reconciled 2026-12-28 (user + pinned DTB member read): the binding
+  uses a shared base (`0x44011000`) with `0x2800` the whole shared 10 KiB
+  RAM's boundary and `bosch,mram-cfg` offsets giving the slices
+  (CAN1 `0x0`: `0x44011000..0x440123ff`; CAN2 `0x1400`:
+  `0x44012400..0x440137ff`), so there is no RM0436 conflict; wired as
+  one `0x2800` RAM node behind the TT_FDCAN gate (window `0x4400e000`+
+  `0x6000`, page padding `0x44013800..0x44013fff` a decode error),
+  with the non-4 KiB RAM size rule relaxed in `qemu:U411`.
 - `qemu:U404`: Renode has no ETZPC IAC model (its `st,stm32-etzpc` entry
   is a stub); ETZPC has no interrupt output in RM0436 or the ST SVD, so
   the illegal-access interrupt stays unmodelled and is documented (a

@@ -30,11 +30,15 @@ SRAM1..4, RETRAM).
 
 TT_FDCAN (`0x4400E000`) spans the three SVD blocks FDCAN1
 (`0x4400E000`), FDCAN2 (`0x4400F000`) and CCU (`0x44010000`, the FDCAN
-clock calibration unit, `FCCAN_CCU_*`), so its one gate window is
-``0x4400E000``+``0x3000``.  The FDCAN message RAM is not in the ST SVD
-(or the synthetic fixture), so it has no block here and stays ungated
-in the system memory (``qemu:U396``; gating it is deferred to a user
-decision with an address source).
+clock calibration unit, `FCCAN_CCU_*`).  The FDCAN message RAM
+(``0x44011000``+``0x2800``, shared by FDCAN1 and FDCAN2; source: the
+pinned catalogue DTB member ``stm32mp157c-dk2.dtb``, its two
+``bosch,m_can`` nodes' shared message RAM base, boundary and
+``bosch,mram-cfg`` offsets ``0x0``/``0x1400``) is not in the ST SVD, so
+it has no SVD block here: the DK2 machine models it as a memory node
+behind the same TT_FDCAN gate (``GATE_MEMORY`` of
+`pyqemu.machines.stm32mp157c_dk2`, ``qemu:U402``), whose window is then
+``0x4400E000``+``0x6000``.
 
 Reset: DECPROT0 resets to 0 (every index 0..15 secure read/write,
 ``0b00``) and DECPROT1..5 to all ones (``0b11``, non-secure), so the
@@ -101,10 +105,10 @@ SVD_NAME = types.MappingProxyType({
 
 #: firmware name -> the ST SVD peripheral blocks of one DECPROT index
 #: (RM0436 memory map): the FDCAN block (FDCAN1 at 0x4400E000, FDCAN2
-#: at 0x4400F000 and the FDCAN CCU at 0x44010000; the message RAM is
-#: not in the SVD and stays ungated, a deferred user decision:
-#: qemu:U396), ADC1/ADC2 and their common registers, and the Ethernet
-#: MAC/MTL/DMA
+#: at 0x4400F000 and the FDCAN CCU at 0x44010000; the message RAM at
+#: 0x44011000 is not in the SVD: a DK2 memory node behind the same
+#: gate, qemu:U402), ADC1/ADC2 and their common registers, and the
+#: Ethernet MAC/MTL/DMA
 SVD_GROUP = types.MappingProxyType({
     'TT_FDCAN': ('FDCAN1', 'FDCAN2', 'CCU'),
     'ADC': ('ADC', 'ADC2', 'ADC_common'),

@@ -36,7 +36,8 @@ Machine
   drive the CPUs; it wires the CPU timers itself.  The SVD's GICC/GICD/
   GICH/GICV blocks are not mapped, nor the Cortex-M4 NVIC.
 - Memory (`MEMORY`): ROM, SYSRAM, MCU SRAM1-4 and RETRAM at their A7
-  addresses, BKPSRAM, and the DDR (`DDR_SIZE`, 512 MiB on the DK2)
+  addresses, BKPSRAM, the FDCAN message RAM (``qemu:U402``, below),
+  and the DDR (`DDR_SIZE`, 512 MiB on the DK2)
   repeated by aliases over the 1 GiB DDR window (the container
   ``ddr-window`` in the view ``ddr-bus``), so TF-A's DDR size check
   sees the aliasing of a real part (D74 3(a)).
@@ -103,11 +104,26 @@ Machine
     ``0x4400F000`` and CCU at ``0x44010000``; ADC: ADC, ADC2,
     ADC_common; ETH: ETH_MAC_MMC, ETH_MTL, ETH_DMA; `GATE_MEMBERS`)
     have one gate over the pages of all their blocks, which share its
-    view.  The TT_FDCAN gate covers those three SVD blocks
-    (``0x4400E000``+``0x3000``); the FDCAN message RAM is not in the
-    ST SVD or any fixture and remains in the system memory, ungated
-    (``qemu:U396``; gating it is deferred to a user decision with an
-    address source).  At reset
+    view.  The FDCAN message RAM (``fdcan_mram``, `MEMORY`), absent
+    from the ST SVD, is one 10 KiB RAM at ``0x44011000``+``0x2800``
+    shared by FDCAN1 and FDCAN2 (the pinned catalogue DTB member
+    ``stm32mp157c-dk2.dtb``: both ``bosch,m_can`` nodes have their
+    message RAM at the shared base ``0x44011000``, CAN2's ``reg`` size
+    ``0x2800`` is the boundary, ``bosch,mram-cfg`` offsets ``0x0`` and
+    ``0x1400`` start the CAN1 and CAN2 slices); it shares the TT_FDCAN
+    view at offset ``0x3000`` (`GATE_MEMORY`, ``qemu:U402``), so the
+    TT_FDCAN gate covers ``0x4400E000``+``0x6000``: the FDCAN1, FDCAN2
+    and CCU pages and the three message RAM pages; the upper half of the
+    last page (``0x44013800``..``0x44013FFF``, past the RAM's last byte
+    ``0x440137FF``) is page-rounding padding with nothing behind it in
+    the view, so an access there is a decode error.  The RAM keeps its
+    true size ``0x2800``, not a page multiple (a RAM node needs only a
+    4 KiB aligned base, ``qemu:U411``).  The FDCAN controllers stay SVD
+    stubs and the per-controller slices are not modelled
+    (``qemu:U409``).  The message RAM is a node of this file, not of
+    the SVD, so it is gated over any SVD: over a subset SVD without the
+    FDCAN blocks the TT_FDCAN gate covers it alone
+    (``0x44011000``+``0x3000``).  At reset
     DECPROT0 (indices 0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
     GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6,
     `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`) is 0b00, denying
@@ -134,11 +150,13 @@ Machine
     (``Machine.local``) took median 773 ms (5 runs, 750-817 ms),
     503 ms more than the same IR with only the 81 DECPROT gate
     overrides removed (median 270 ms, 270-272 ms; the boot-ROM
-    secure-only and TZMA1 sysram-bus overrides kept, 492 overrides
-    dropped: 81 view adds, 81 gate devices, 87 target moves, 243 IRQ
-    links); before that the pinned SVD import took median 808 ms and
-    pure-Python override preparation 148 ms (101 ms without the
-    gates); one topology commit (``Region.unmap()`` of a 4 KiB RAM
+    secure-only and TZMA1 sysram-bus overrides kept; U401 dropped 492
+    overrides, the current IR 493: 81 view adds, 81 gate devices, 88
+    target moves since the FDCAN message RAM move of ``qemu:U402``
+    (87 before), 243 IRQ links; the timings are U401's, not re-run
+    with the 88th move); before that the pinned SVD import took
+    median 808 ms and pure-Python override preparation 148 ms (101 ms
+    without the gates); one topology commit (``Region.unmap()`` of a 4 KiB RAM
     region from the system memory on a ready machine:
     ``memory_region_del_subregion()`` ->
     ``memory_region_transaction_commit()`` -> ``flatviews_reset()``; an
@@ -205,7 +223,7 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'GIC_NUM_IRQ', 'DDR_BASE', 'DDR_SIZE', 'DDR_WINDOW',
            'DDR_MIN_SIZE', 'MEMORY', 'SECURE_ONLY', 'NOT_MAPPED',
            'ETZPC_BASE', 'ETZPC_TYPE', 'GATE_TYPE', 'TZMA_MEMORY', 'GATED',
-           'GATE_MEMBERS',
+           'GATE_MEMBERS', 'GATE_MEMORY',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
@@ -238,6 +256,15 @@ MEMORY = (
     ('sram4', 'ram', 0x3005_0000, 0x1_0000),
     ('retram', 'ram', 0x3800_0000, 0x1_0000),
     ('bkpsram', 'ram', 0x5400_0000, 0x1000),
+    # the FDCAN message RAM shared by FDCAN1 and FDCAN2 (qemu:U402): not
+    # in the ST SVD; from the pinned catalogue DTB member
+    # stm32mp157c-dk2.dtb, can@4400e000 reg <0x44011000 0x1400> and
+    # can@4400f000 reg <0x44011000 0x2800> share the base 0x44011000,
+    # the boundary 0x2800 (10 KiB) is the whole RAM, and bosch,mram-cfg
+    # starts the slices at 0x0 (CAN1, 0x44011000..0x440123ff) and 0x1400
+    # (CAN2, 0x44012400..0x440137ff); the slices are the controllers'
+    # (qemu:U409), here one RAM behind the TT_FDCAN gate (`GATE_MEMORY`)
+    ('fdcan_mram', 'ram', 0x4401_1000, 0x2800),
 )
 
 #: permanently secure-only (G11, narrowed 2026-12-25): memory node ids
@@ -282,6 +309,10 @@ GATED = tuple((n, _gate_id(name)) for n, name in etzpc.DECPROT)
 GATE_MEMBERS = types.MappingProxyType({
     _gate_id(name): tuple(x.lower() for x in etzpc.svd_names(name))
     for _n, name in etzpc.DECPROT if name.lower() not in _MEMORY_IDS})
+#: gate id of an SVD group -> the memory nodes (`MEMORY`) that share
+#: its view: the FDCAN message RAM is behind the TT_FDCAN gate (DECPROT
+#: 62, qemu:U402), at its offset from the gate base
+GATE_MEMORY = types.MappingProxyType({'tt_fdcan': ('fdcan_mram',)})
 _PAGE = 0x1000
 
 #: image slots W5 pins (G1, D74); none is wired yet
@@ -493,12 +524,13 @@ def _bus(node: str) -> str:
     return f'{node}-bus'
 
 
-def _window(nodes: list) -> tuple:
+def _window(nodes: list, extents: tuple = ()) -> tuple:
     """
     (base, size) in bytes of the 4 KiB pages that hold the MMIO region 0
-    of each device of ``nodes`` (at least the page of its base).
+    of each device of ``nodes`` (at least the page of its base) and each
+    ``(base, size)`` of ``extents`` (the memory nodes of `GATE_MEMORY`).
     """
-    lo = hi = None
+    spans = []
     for node in nodes:
         x = node.mmio[0]
         size = x.size
@@ -506,8 +538,11 @@ def _window(nodes: list) -> tuple:
                 node.registers.address_blocks:
             size = max(b.base + b.size
                        for b in node.registers.address_blocks) - x.base
-        end = x.base + max(size or 0, 1)
-        lo = x.base if lo is None else min(lo, x.base)
+        spans.append((x.base, size))
+    lo = hi = None
+    for base, size in (*spans, *extents):
+        end = base + max(size or 0, 1)
+        lo = base if lo is None else min(lo, base)
         hi = end if hi is None else max(hi, end)
     lo -= lo % _PAGE
     return lo, -(-(hi - lo) // _PAGE) * _PAGE
@@ -554,14 +589,18 @@ def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
     before the overrides) among its `GATE_MEMBERS`, moved into one view
     ``<gate id>-bus`` behind one `GATE_TYPE` gate ``<gate id>-gate``
     driven by the ETZPC (node ``etzpc``) and mapped over the 4 KiB pages
-    of those devices.
+    of those devices and of the group's `GATE_MEMORY` nodes, which move
+    into the same view at their offset from the gate base (the FDCAN
+    message RAM, ``qemu:U402``).
 
     Missing targets: with ``strict`` true (the default, `machine_ir`),
     a missing target or a missing member of a multi-block group is
     `SchemaError`, so a typo or SVD rename cannot fail open; with
     ``strict`` false (the synthetic subset fixture) a `GATED` index none
     of whose targets the machine has (no memory node, no member in
-    ``devices``) is skipped, so it has no gate and no DECPROT lines.  A
+    ``devices``, no `GATE_MEMORY` node) is skipped, so it has no gate
+    and no DECPROT lines; a group with only its `GATE_MEMORY` nodes
+    keeps its gate over them.  A
     member the machine has without exactly one MMIO mapping (none, or
     several the gate would not cover) is always `SchemaError`.
     """
@@ -604,7 +643,10 @@ def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
                     f'block(s) {", ".join(missing)} the machine lacks '
                     '(strict DECPROT gate check)', at=f'devices.{missing[0]}')
             members = [devs[i] for i in member_ids if i in devs]
-            if not members:
+            # the group's memory nodes are this file's, always present:
+            # a subset SVD without the group's blocks still gates them
+            extents = tuple((i, *mem[i]) for i in GATE_MEMORY.get(name, ()))
+            if not members and not extents:
                 continue
             for d in members:
                 if len(d.mmio) != 1:
@@ -612,10 +654,13 @@ def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
                                       f'{d.id!r}, a device with '
                                       f'{len(d.mmio)} MMIO mappings, not '
                                       'one', at=f'devices.{d.id}')
-            base, size = _window(members)
+            base, size = _window(members, tuple(x[1:] for x in extents))
             moved = [Override(d.id, 'merge', {'mmio': (MMIOMapping(
                 0, d.mmio[0].base - base, _stub_size(d),
                 container=_bus(name)),)}, why, prov) for d in members]
+            moved += [Override(f'memory.{i}', 'merge',
+                               {'container': _bus(name), 'base': b - base},
+                               why, prov) for i, b, _s in extents]
         out += [Override(f'views.{_bus(name)}', 'add',
                          ViewNode(_bus(name), None, provenance=prov),
                          why, prov),

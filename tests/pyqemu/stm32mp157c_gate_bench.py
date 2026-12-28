@@ -97,6 +97,9 @@ def without_gate_overrides(ir):
         else:
             for member in dk2.GATE_MEMBERS[gid]:
                 gate_targets.add(member)
+            # the group's memory nodes (the FDCAN message RAM, U402)
+            for member in dk2.GATE_MEMORY.get(gid, ()):
+                gate_targets.add(f'memory.{member}')
         for suffix in ('s', 'ns_r', 'ns_w'):
             gate_targets.add(f'irq_links.etzpc_{gid}_{suffix}')
     kept = []

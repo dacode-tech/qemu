@@ -73,8 +73,10 @@ _SVD = []
 
 # Deliberate pins (U383 review, U396): the number of DECPROT gates over
 # the synthetic test SVD (stm32mp157_synth.py) and over the pinned ST
-# SVD (D22, D76).  Update them together with the fixture/SVD pin.
-SYNTH_GATE_COUNT = 19
+# SVD (D22, D76).  Update them together with the fixture/SVD pin.  The
+# synthetic count includes TT_FDCAN: its gate is kept over the FDCAN
+# message RAM alone, a memory node of the machine file (U402).
+SYNTH_GATE_COUNT = 20
 ST_GATE_COUNT = 81
 
 
@@ -472,10 +474,12 @@ def check_plan(s, *, strict_gates=True):
     gates = [i for i in devs if i.endswith('-gate')]
     # one gate per DECPROT index the machine has a target of (U383): all
     # 81 over the ST SVD; over the synthetic SVD its 13 reset-secure
-    # targets, USART2 and the five SRAM1..4/RETRAM memories
+    # targets, USART2, the five SRAM1..4/RETRAM memories and TT_FDCAN
+    # over the FDCAN message RAM (U402)
     mem_ids = {k for k, *_ in dk2.MEMORY}
     want = [i for _n, i in dk2.GATED if i in mem_ids or
-            any(x in devs for x in dk2.GATE_MEMBERS.get(i, ()))]
+            any(x in devs for x in dk2.GATE_MEMBERS.get(i, ())) or
+            i in dk2.GATE_MEMORY]
     assert sorted(gates) == sorted(f'{i}-gate' for i in want), gates
     want_gates = ST_GATE_COUNT if strict_gates else SYNTH_GATE_COUNT
     assert len(gates) == want_gates, \
@@ -499,6 +503,17 @@ def check_plan(s, *, strict_gates=True):
     assert secure == {'rom'} == set(dk2.SECURE_ONLY), secure
     for i in ('sysram', 'bkpsram', 'sram1', 'retram'):
         assert mem[i].container == f'{i}-bus', mem[i]
+    # U402: the FDCAN message RAM (pinned catalogue DTB member
+    # stm32mp157c-dk2.dtb: shared base 0x44011000, boundary 0x2800,
+    # bosch,mram-cfg slices 0x0/0x1400) is one RAM in the TT_FDCAN view,
+    # at its offset from the gate base (0x4400E000 with the FDCAN1 block,
+    # else the RAM's own base)
+    fd = mem['fdcan_mram']
+    assert (fd.kind, fd.size, fd.container) == \
+        ('ram', 0x2800, 'tt_fdcan-bus'), fd
+    gbase = devs['tt_fdcan-gate'].mmio[0].base
+    assert gbase == (0x4400_E000 if 'fdcan1' in devs else 0x4401_1000)
+    assert gbase + fd.base == 0x4401_1000, (gbase, fd)
     for i in ('bkpsram-gate', 'sram1-gate', 'usart2-gate'):
         assert i in gates, i
     assert (devs['usart2'].mmio[0].base,
@@ -520,7 +535,7 @@ def check_plan(s, *, strict_gates=True):
     assert ('merge', 'ddrctrl.registers.DDRCTRL_STAT') in entries
     assert ('merge', 'memory.rom') in entries
     for path in ('memory.sysram', 'memory.bkpsram', 'memory.sram1',
-                 'usart2'):
+                 'memory.fdcan_mram', 'usart2'):
         assert ('merge', path) in entries, path
     for path in ('tamp', 'bsec'):
         assert ('merge', path) not in entries, path
@@ -625,7 +640,16 @@ with Machine.local('arm', b, **b.local_options()) as m:
     out['secure'] = {n: [rd(s, a, S), rd(ns, a, NS)] for n, a in (
         ('rom', 0), ('sysram', 0x2FFC0000), ('bkpsram', 0x54000000),
         ('tamp', 0x5C00A000), ('bsec', 0x5C005000),
-        ('sram1', 0x30000000), ('usart2', 0x4000E000))}
+        ('sram1', 0x30000000), ('usart2', 0x4000E000),
+        ('fdcan_mram', 0x44011000))}
+    # U402: the FDCAN message RAM behind the TT_FDCAN gate (DECPROT 62,
+    # open at reset): written by the secure world, read by both, both
+    # ends of the RAM (0x44011000, 0x440137FC); past its end, in the
+    # gate's padding (0x44013800), nothing answers
+    wr(s, 0x44011000, 0xCA11_0000, S)
+    wr(s, 0x440137FC, 0xCA11_27FC, S)
+    out['mram'] = [rd(ns, 0x44011000, NS), rd(ns, 0x440137FC, NS),
+                   rd(s, 0x44013800, S)]
     # the DDR behind the TZC-400: gate keeper closed at reset (DECERR),
     # then the TF-A early setup: region 0 secure RW, filters open
     out['ddr_closed'] = [rd(s, 0xC0000000, S), rd(ns, 0xC0000000, NS)]
@@ -692,8 +716,10 @@ def run_build(source):
         assert sec[name][1] == 'MemoryAccessError', sec
     # TAMP, BSEC (no DECPROT index), SRAM1 and USART2 (behind ETZPC
     # gates open at reset, DECPROT 0b11, U383): both worlds
-    for name in ('tamp', 'bsec', 'sram1', 'usart2'):
+    for name in ('tamp', 'bsec', 'sram1', 'usart2', 'fdcan_mram'):
         assert all(isinstance(v, int) for v in sec[name]), (name, sec)
+    assert out['mram'] == [0xCA11_0000, 0xCA11_27FC, 'MemoryAccessError'], \
+        out['mram']
     assert sec['tamp'] == [0xFFFF_0000] * 2, sec   # TAMP_CR1 SVD reset
     # the DDR only through the TZC-400: DECERR while its gate keeper is
     # closed; its registers secure-only; region 0 secure only
