@@ -46,7 +46,14 @@ Machine
   `DDR_BASE` over the whole window (``base-address`` `DDR_BASE`), its
   ``tzcint`` on GIC SPI `TZC_IRQ`.  Its gate keeper is closed at reset:
   until the secure firmware programs it, the DDR answers a DECERR.
-  Filter 1 (the second DDR port of the SoC's masters) is not mapped.
+  Filter 1 (the second DDR port used by the SoC's other bus masters) is
+  not mapped: only the CPU's filter 0 is wired, so a second port/view
+  is a follow-up (``qemu:U405``).  Because the gate keeper is closed at
+  reset, the optional D69 direct-boot mode must program the TZC (gate
+  keeper, regions and ``ACTION``) before touching DDR, as it must
+  program the RCC (``qemu:U405``).  The TZC-400 illegal-access
+  interrupt (``ACTION`` INT, ``tzcint`` on GIC SPI `TZC_IRQ`) is wired
+  and exercised by the DK2 runtime test.
 - Devices: every SVD peripheral is an ``svd_stub`` register block that
   answers its SVD reset values (Renode ApplySVD-style, G7), except RCC,
   a Python peripheral (`pyqemu.machines.stm32mp1.Rcc`; user decision
@@ -141,13 +148,20 @@ Machine
     gates add about 2.83 ms per commit.  Raw run, command and
     configuration: ``.agents/knowledge/patterns/stm32mp1-bringup.md``
     section 6.7 (``qemu:U401``).
+
+    A firewall refusal is a bus error on the gate (or the TZMA port),
+    not an interrupt: the ETZPC has no interrupt output in RM0436 or the
+    ST SVD and ``pyqemu-attrs-gate`` has none either, so an illegal-access
+    interrupt (IAC) on a refused access is not modelled; only the
+    TZC-400 ``tzcint`` above is modelled (follow-up, ``qemu:U404``).
   - the ROM is not gated by TZMA0 (secure-only for good).
   - TAMP and BSEC have no DECPROT index (user decision 2026-12-25):
     their security is their own registers (TAMP ``TAMP_SMCR`` and its
     backup-register zones, the BSEC OTP rules), the work of their
     peripheral models (``qemu:U373``); they stay in the system memory.
   - the TZMA1 port counts R0SIZE in 4 KiB pages (OP-TEE); TF-A sp_min
-    writes pages - 1, one secure page less here: a W5 bring-up risk.
+    writes pages - 1, one secure page less here: a W5 bring-up risk
+    (``qemu:U406``).
     It treats unspecified attributes as secure (loaders, DMA), an
     exception to D72 that the gates and the TZC do not make.
 

@@ -718,9 +718,13 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   closed at reset (DECERR until firmware opens it).  The machine wires
   the real `tzc400` in front of the DDR window (`qemu:U380`,
   `7a59d81080`; D74): registers at `TZC_BASE`, filter 0 mapped at
-  `DDR_BASE` over the whole 1 GiB window, `tzcint` on GIC SPI 4, filter
-  1 unmapped, and DDR answers DECERR until secure firmware opens the
-  gate keeper.  ETZPC implements DECPROT, locks, TZMA0/TZMA1 and the
+  `DDR_BASE` over the whole 1 GiB window, `tzcint` on GIC SPI 4 (the
+  DK2 runtime test checks GICD_ISPENDR1 bit 4), filter 1 unmapped
+  (`qemu:U405` follow-up: needs a second port/view for the SoC's other
+  bus masters), and DDR answers DECERR until secure firmware opens the
+  gate keeper, so the optional D69 direct-boot mode must program the
+  TZC and RCC itself (`qemu:U405`).  ETZPC implements
+  DECPROT, locks, TZMA0/TZMA1 and the
   three named GPIO deny lists (indices 0..95, three lists: deny-secure,
   deny-nonsecure-read, deny-nonsecure-write).  U380 added the TZMA0/TZMA1
   IOMMU filter ports to the device (`hw/misc/stm32mp1_etzpc.c`,
@@ -733,7 +737,8 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   machine maps TZMA1 at the SYSRAM address (`0x2FFC0000`); TZMA0 (ROM)
   is unmapped.  R0SIZE counts 4 KiB pages as OP-TEE reads it; TF-A
   sp_min writes secure pages minus one, so a TF-A-configured SYSRAM has
-  one secure page less here: a W5 risk to check against firmware.
+  one secure page less here: a W5 risk to check against firmware
+  (`qemu:U406`).
   Unspecified attributes count as secure on the TZMA ports only
   (loaders and SDMMC DMA), a documented D72 exception in
   `include/hw/misc/stm32mp1_etzpc.h`; the ETZPC registers, the gates and the

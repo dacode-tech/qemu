@@ -11,7 +11,8 @@
 # and
 # pyqemu.construct's prepare, all pure Python; and, with a build tree,
 # the machine built in a fresh child process (views, DDR aliases, ready
-# values, RCC).  Each runs over a small hand-written SVD
+# values, RCC, and the TZC-400 tzcint on GIC SPI 4, U384).  Each runs
+# over a small hand-written SVD
 # (stm32mp157_synth.py), and again over the pinned ST SVD (catalogue
 # entry stm32mp157-svd, D76) when it is available.
 #
@@ -30,8 +31,11 @@ import argparse
 import collections
 import json
 import os
+import re
+import struct
 import subprocess
 import sys
+import time
 import traceback
 
 PKGDIR = os.environ.get('PYQEMU_PKGDIR')
@@ -48,6 +52,7 @@ sys.dont_write_bytecode = True
 
 # pylint: disable=wrong-import-position
 from pyqemu.catalogue import InputCache  # noqa: E402
+from pyqemu.construct import IRBuilder  # noqa: E402
 from pyqemu.ir import (  # noqa: E402
     Access, DeviceNode, Field, Hook, MachineIR, ProvenanceError, Register,
     RegisterBlock, SchemaError,
@@ -58,6 +63,7 @@ from pyqemu.machines.stm32mp1 import (  # noqa: E402
 )
 from pyqemu.machines.stm32mp1_peripherals import PERIPHERALS  # noqa: E402
 from pyqemu.overrides import RegisterDispatcher  # noqa: E402
+from pyqemu.peripheral import Attrs  # noqa: E402
 import stm32mp157_synth as synth  # noqa: E402
 
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
@@ -439,10 +445,12 @@ def check_plan(s, *, strict_gates=True):
     stubs = {i for i, d in devs.items() if d.impl == 'svd_stub'}
     svd_ids = {p.name.lower() for p in s.peripherals
                if p.name not in dk2.NOT_MAPPED}
-    # U373: BSEC, HSEM, IPCC, RNG1/2, RTC, TAMP are Python peripherals
+    # U373: BSEC, HSEM, IPCC, RNG1/2, RTC, TAMP are Python peripherals;
+    # U384: the C devices replacing SVD blocks come from SVD_DEVICES
     py_ids = {p.name.lower() for p in s.peripherals
               if p.name in PERIPHERALS} | {'rcc'}
-    assert stubs == (svd_ids - py_ids - {'etzpc', 'tzc'}) | {'dbgmcu'}, \
+    c_ids = {name.lower() for name in dk2.SVD_DEVICES}
+    assert stubs == (svd_ids - py_ids - c_ids) | {'dbgmcu'}, \
         stubs ^ svd_ids
     assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
     # the real TZC-400 (D74, U371) in front of the DDR window
@@ -715,6 +723,116 @@ def test_machine_build():
 
 test_machine_build.machine = True
 test_machine_build.svd = True
+
+
+# U384: the TZC-400 illegal-access interrupt on the DK2 machine's GIC.
+# A32 program at ROM address 0 (assembled for cortex-a7): CPU1 spins;
+# CPU0 clears INT_STATUS, opens filter 0's gate keeper, selects
+# ACTION INT, reads GICD_ISPENDR1 bit TZC_IRQ before the denied DDR
+# read, after it (pending, INT_STATUS 1) and after INT_CLEAR; results
+# [pending before, pending after, INT_STATUS, pending after clear,
+# done] land in SYSRAM.  The parent polls the result over QMP/HMP and
+# then quits the child.  GICD is read by the guest because the
+# main-thread read of a 2-CPU GIC has no current_cpu (``qemu:U407``).
+TZC_IRQ_RESULT = 0x2FFC_0100
+TZC_IRQ_DONE = 0x600d
+TZC_IRQ_PROGRAM = struct.pack(
+    '<35I',
+    0xee100fb0,  # mrc p15, 0, r0, c0, c0, 5 (MPIDR)
+    0xe20010ff,  # and r1, r0, #0xff
+    0xe3510000,  # cmp r1, #0
+    0x1a00001d,  # bne hang (0x88)
+    0xe3061000,  # movw r1, #0x6000
+    0xe3451c00,  # movt r1, #0x5c00 (TZC_BASE)
+    0xe3a03003,  # mov r3, #3
+    0xe5813014,  # str r3, [r1, #0x14] (INT_CLEAR)
+    0xe3a03001,  # mov r3, #1
+    0xe5813008,  # str r3, [r1, #0x08] (GATE_KEEPER)
+    0xe3a03002,  # mov r3, #2
+    0xe5813004,  # str r3, [r1, #0x04] (ACTION INT)
+    0xe3012204,  # movw r2, #0x1204
+    0xe34a2002,  # movt r2, #0xa002 (GICD_ISPENDR1)
+    0xe5923000,  # ldr r3, [r2]
+    0xe2033010,  # and r3, r3, #0x10
+    0xe3004100,  # movw r4, #0x0100
+    0xe3424ffc,  # movt r4, #0x2ffc (SYSRAM + 0x100)
+    0xe5843000,  # str r3, [r4]
+    0xe3005000,  # movw r5, #0
+    0xe34c5000,  # movt r5, #0xc000 (DDR_BASE)
+    0xe5956000,  # ldr r6, [r5] (denied: RAZ + tzcint)
+    0xe5923000,  # ldr r3, [r2]
+    0xe2033010,  # and r3, r3, #0x10
+    0xe5843004,  # str r3, [r4, #4]
+    0xe5913010,  # ldr r3, [r1, #0x10] (INT_STATUS)
+    0xe5843008,  # str r3, [r4, #8]
+    0xe3a03001,  # mov r3, #1
+    0xe5813014,  # str r3, [r1, #0x14]
+    0xe5923000,  # ldr r3, [r2]
+    0xe2033010,  # and r3, r3, #0x10
+    0xe584300c,  # str r3, [r4, #12]
+    0xe306300d,  # movw r3, #0x600d
+    0xe5843010,  # str r3, [r4, #16]
+    0xeafffffe)  # b .
+
+
+def _tzc_irq_build(m, source='synthetic'):
+    """Spawned child build: lower the DK2 IR, load the A32 program."""
+    if source == 'synthetic':
+        svd_imp = synth.svd()
+        strict = False
+    else:
+        svd_imp = dk2.load_svd(local=source or None)
+        strict = True
+    b = IRBuilder(dk2.machine_ir(svd_imp, strict_gates=strict), warn=None)
+    b(m)
+    # the boot ROM is read-only to the guest; load it as boot_handoff
+    # does, with a debug view write
+    b.result.views['secure'].write(
+        0, TZC_IRQ_PROGRAM, attrs=Attrs(secure=True, debug=True))
+
+
+def _tzc_irq_child(source):
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    with board.Machine.spawn(
+            target, 'test_stm32mp157c_dk2:_tzc_irq_build', cpus=2,
+            pythonpath=[PKGDIR, SRCROOT, TESTS],
+            build_args={'source': source}) as p:
+        deadline = time.monotonic() + 60
+        while True:
+            out = p.qmp('human-monitor-command',
+                        **{'command-line': f'xp /5wx {TZC_IRQ_RESULT:#x}'})
+            words = [int(x, 16)
+                     for x in re.findall(r'0x([0-9a-fA-F]+)', out)]
+            assert len(words) == 5, out
+            if words[4] == TZC_IRQ_DONE:
+                break
+            assert time.monotonic() < deadline, out
+            time.sleep(0.05)
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    return words
+
+
+def test_machine_tzc_irq_synthetic():
+    """U384: TZC ACTION INT -> tzcint -> GIC SPI 4 (synthetic SVD)."""
+    words = _tzc_irq_child('synthetic')
+    assert words == [0, 1 << dk2.TZC_IRQ, 1, 0, TZC_IRQ_DONE], words
+
+
+test_machine_tzc_irq_synthetic.machine = True
+
+
+def test_machine_tzc_irq():
+    """U384: TZC ACTION INT -> tzcint -> GIC SPI 4 (pinned ST SVD)."""
+    words = _tzc_irq_child(os.environ.get(SVD_ENV, ''))
+    assert words == [0, 1 << dk2.TZC_IRQ, 1, 0, TZC_IRQ_DONE], words
+
+
+test_machine_tzc_irq.machine = True
+test_machine_tzc_irq.svd = True
 
 
 def main():

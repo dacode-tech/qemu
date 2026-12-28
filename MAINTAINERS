@@ -1120,6 +1120,17 @@ F: hw/gpio/stm32l4x5_gpio.c
 F: include/hw/*/stm32l4x5_*.h
 F: tests/qtest/stm32l4x5*
 
+STM32MP1 pyqemu machine
+M: Anton Burticica <anton@dacode.ro>
+L: qemu-arm@nongnu.org
+S: Maintained
+F: pyqemu/machines/
+F: hw/misc/stm32mp1_etzpc.c
+F: include/hw/misc/stm32mp1_etzpc.h
+F: hw/misc/tzc400.c
+F: include/hw/misc/tzc400.h
+F: tests/pyqemu/test_stm32mp157c_dk2.py
+
 STM32VLDISCOVERY
 M: Alexandre Iooss <erdnaxe@crans.org>
 L: qemu-arm@nongnu.org
