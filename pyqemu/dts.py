@@ -26,11 +26,13 @@ What `import_dtb` builds (partial MachineIR)
 - root ``memory`` nodes, ``reserved-memory`` children and
   ``/memreserve/`` entries -> `MemoryNode` ``kind="ram"``; reserved
   regions use priority 1 so they overlay main RAM without an
-  equal-priority overlap.  Memory regions must be 4096-byte aligned
-  (the construct validator's RAM/ROM rule): unaligned memory nodes are
-  `DtsCompileError`; unaligned ``reserved-memory``/``/memreserve/``
-  entries are skipped with ``DTS-RESERVED-UNALIGNED`` and ``no-map``
-  emits ``DTS-RESERVED-NOMAP``.
+  equal-priority overlap.  A region's base must be a multiple of
+  pyqemu's 4 KiB ``_REGION_ALIGN`` (the construct validator's RAM/ROM
+  rule; not the target page size); its size is any positive int (U411).
+  Memory nodes with an unaligned base are `DtsCompileError`;
+  ``reserved-memory``/``/memreserve/`` entries with an unaligned base
+  are skipped with ``DTS-RESERVED-UNALIGNED`` and ``no-map`` emits
+  ``DTS-RESERVED-NOMAP``.
 - ``reg`` translation through the parent ``#address-cells``/
   ``#size-cells`` and every ancestor's ``ranges`` table (absent or empty
   ``ranges`` is a 1:1 mapping; a zero-cell ``ranges`` entry count is
@@ -749,8 +751,9 @@ class _Importer:
         self.diags.append(Diagnostic('warning', code, at, msg))
 
     @staticmethod
-    def _is_aligned(base: int, size: int) -> bool:
-        return base % _REGION_ALIGN == 0 and size % _REGION_ALIGN == 0
+    def _is_aligned(base: int) -> bool:
+        # the IR's RAM/ROM rule: the base only, any size > 0 (U411)
+        return base % _REGION_ALIGN == 0
 
     def _status(self, node: FdtNode) -> tuple[bool, bool, bool]:
         st = node.prop_string('status')
@@ -1249,9 +1252,9 @@ class _Importer:
             if size == 0:
                 continue
             at = f'/memreserve/{i}'
-            if not self._is_aligned(addr, size):
+            if not self._is_aligned(addr):
                 self.warn('DTS-RESERVED-UNALIGNED', at,
-                          f'{at}: {addr:#x}+{size:#x} is not {_REGION_ALIGN}'
+                          f'{at}: base {addr:#x} is not {_REGION_ALIGN}'
                           '-byte aligned; skipped')
                 continue
             ident = self.ids.alloc(f'memreserve_{i}')
@@ -1451,9 +1454,9 @@ class _Importer:
         if not regs:
             raise _err('memory node has no reg property', node.path)
         for r in regs:
-            if not self._is_aligned(r.base, r.size):
-                raise _err(f'memory region {r.base:#x}+{r.size:#x} is not '
-                           f'{_REGION_ALIGN}-byte aligned', node.path)
+            if not self._is_aligned(r.base):
+                raise _err(f'memory region {r.base:#x}+{r.size:#x}: base '
+                           f'is not {_REGION_ALIGN}-byte aligned', node.path)
         base_id = self._id_for(node)
         for i, r in enumerate(regs):
             ident = base_id if i == 0 else self.ids.alloc(f'{base_id}_{i}')
@@ -1474,9 +1477,9 @@ class _Importer:
                           'skipped')
                 continue
             regs = self._decode_reg(c, rparent, c.name)
-            if not all(self._is_aligned(r.base, r.size) for r in regs):
+            if not all(self._is_aligned(r.base) for r in regs):
                 self.warn('DTS-RESERVED-UNALIGNED', c.path,
-                          f'{c.path}: reserved region is not '
+                          f'{c.path}: reserved region base is not '
                           f'{_REGION_ALIGN}-byte aligned; skipped')
                 continue
             if 'no-map' in c.properties:

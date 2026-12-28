@@ -256,11 +256,13 @@ def test_duplicates():
 
 def test_memory_rules():
     m = ir()
-    # 4 KiB RAM/ROM alignment (base is the offset in the container)
+    # RAM/ROM base is a multiple of pyqemu's 4 KiB _REGION_ALIGN (the
+    # offset in the container); the size is any positive int (U411)
     raises(SchemaError, validate_machine,
-           with_mem(m, 'sram', base=0x2000_0800), contains='multiples')
-    raises(SchemaError, validate_machine,
-           with_mem(m, 'scratch', size=0x800), contains='multiples')
+           with_mem(m, 'sram', base=0x2000_0800),
+           contains='base must be a multiple of 0x1000')
+    validate_machine(with_mem(m, 'scratch', size=0x800))
+    validate_machine(with_mem(m, 'boot', size=0x800))
     # owner/kind rules
     raises(SchemaError, validate_machine, with_mem(m, 'sram', owner='wdt'))
     raises(SchemaError, validate_machine, with_mem(m, 'sram', kind='flash'))
@@ -753,7 +755,7 @@ def test_overrides_split():
         'memory.sram_hi', 'merge', {'priority': 0}, 'r', prov)))
     raises(SchemaError, prepare, ov(Override(
         'memory.sram', 'merge', {'base': 0x2000_0800}, 'r', prov)),
-        contains='multiples')
+        contains='base must be a multiple of 0x1000')
     # delete leaves a dangling untouched reference: the validation pass
     raises(UnknownReferenceError, prepare, ov(Override(
         'ssys', 'delete', None, 'r', prov)), contains='ssys')

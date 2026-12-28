@@ -68,11 +68,14 @@ and the dangling references a delete or a rename left are caught here:
   and boot ``entry_cpu``/image ``cpu``/image ``view``.  A disabled
   device is not built, so a reference to it does not resolve either.
 - memory (`SchemaError`): kinds, ranges without a 64-bit wrap, int32
-  priorities, ``owner`` None (v0), ``alias_of`` iff ``alias``, 4 KiB
-  RAM/ROM ``base``/``size`` alignment (``base`` is the offset in its
-  container), a ``container`` of kind ``container`` (a view has no upper
-  chain or fit check), no containment cycle, the fit in the container,
-  an alias of itself, an ``alias_of``
+  priorities, ``owner`` None (v0), ``alias_of`` iff ``alias``, a RAM/ROM
+  ``base`` that is a multiple of pyqemu's 4 KiB ``_REGION_ALIGN`` (the
+  offset in its container; not the target page size) with any positive
+  ``size`` (QEMU rounds the RAMBlock up to max(host page,
+  TARGET_PAGE_SIZE), the region keeps ``size``), a ``container`` of kind
+  ``container`` (a view has no upper chain or fit check), no
+  containment cycle, the fit in the container, an alias of itself, an
+  ``alias_of``
   cycle, an alias window inside its target (for a device target, its
   MMIO region 0 mapping, whose size is the IR's or the one `prepare`
   resolves; an unknown size is refused there), any cycle of the
@@ -758,9 +761,8 @@ class _Validator:
             _need(isinstance(n.read_only, bool), SchemaError,
                   'read_only must be a bool', at)
             if n.kind in ('ram', 'rom'):
-                _need(n.base % _REGION_ALIGN == 0 and
-                      n.size % _REGION_ALIGN == 0, SchemaError,
-                      f'{n.kind} base and size must be multiples of '
+                _need(n.base % _REGION_ALIGN == 0, SchemaError,
+                      f'{n.kind} base must be a multiple of '
                       f'{_REGION_ALIGN:#x}', at)
         for n in m.memory:
             at = f'memory.{n.id}'

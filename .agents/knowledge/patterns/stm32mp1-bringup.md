@@ -529,8 +529,9 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   and keeps the compiled DTB first-class for direct boot.
 - What the importer builds: `/cpus` (`role="cpu"`), root `memory` and
   `reserved-memory` children plus `/memreserve/` (higher-priority RAM
-  overlays; unaligned reserved/memreserve entries are skipped with
-  `DTS-RESERVED-UNALIGNED`), `reg` translation through
+  overlays; reserved/memreserve entries whose base is not 4 KiB-aligned
+  are skipped with `DTS-RESERVED-UNALIGNED`, any positive size is kept
+  since U411), `reg` translation through
   `#address-cells`/`#size-cells` and ancestor `ranges` (zero-cell ranges
   rejected; address-only bus child `reg` such as I2C/SPI/MDIO is
   ignored with `DTS-REG-ADDRESS-ONLY`), device nodes (compatible, alias

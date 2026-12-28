@@ -332,7 +332,7 @@ class DeviceNode:
 | Type/field | Required | Validation |
 |---|---|---|
 | `MemoryNode.id` | yes | unique among memory nodes and device mmio ids; `base >= 0`, `size > 0`, no uint64 wrap |
-| `MemoryNode.kind` | yes | `ram`/`rom` use `Machine.add_ram`/`add_rom`; both take `priority=` and `container=` (U269); base and size multiples of 4096 (`_REGION_ALIGN`, `pyqemu/board.py` `add_ram`/`add_rom`); with `container`, the check is on `base` as the offset in the container, and the container's own address is not checked again, so a container at an unaligned address can place RAM/ROM at an unaligned guest address (pre-existing); `alias` requires `alias_of` resolving to memory/MMIO (an MMIO target holds its device, U268); `container` can hold children and must be machine-owned (a device region container is refused, U268) |
+| `MemoryNode.kind` | yes | `ram`/`rom` use `Machine.add_ram`/`add_rom`; both take `priority=` and `container=` (U269); base a multiple of 4096 (pyqemu's own `_REGION_ALIGN` mapping granularity, `pyqemu/board.py` `add_ram`/`add_rom`; not the target page size, which in system mode (`target/*/cpu-param.h`) is 1 KiB on avr, 8 KiB on sparc64 (`TARGET_SPARC64`; 4 KiB on 32-bit sparc), or1k and alpha, 16 KiB on tricore, variable on arm only (`TARGET_PAGE_BITS_VARY` with `TARGET_PAGE_BITS_LEGACY` 10, so 1 KiB minimum; ppc and loongarch vary only under `CONFIG_USER_ONLY`) and 4 KiB on the others); size any positive int (U411): QEMU rounds the RAMBlock up to max(host page, `TARGET_PAGE_SIZE`) (`system/physmem.c` `qemu_ram_alloc_internal`), the MemoryRegion keeps the exact size, and a target page the region covers only partly is dispatched as a subpage (TCG then executes from that page one instruction per TB: `get_page_addr_code_hostp` returns -1 for it, `accel/tcg/cputlb.c`, `accel/tcg/translate-all.c` `tb_gen_code`); with `container`, the check is on `base` as the offset in the container, and the container's own address is not checked again, so a container at an unaligned address can place RAM/ROM at an unaligned guest address (pre-existing); `alias` requires `alias_of` resolving to memory/MMIO (an MMIO target holds its device, U268); `container` can hold children and must be machine-owned (a device region container is refused, U268) |
 | `MemoryNode.container` | no (None) | the id of another `MemoryNode` of kind `container` in the same `memory` tuple, lowered to the helpers' `container=` (U269); `base` is then the offset inside that container and `base + size` must fit in it. An unknown id is `UnknownReferenceError`; a node of another kind, a self/cyclic containment, or an alias that would contain its own container is `SchemaError`. The lowering creates a container before the nodes inside it. Device MMIO goes into a container through `MMIOMapping.container` |
 | `MemoryNode.owner` | no (None) | must be None in v0: every helper-created region is machine-owned (U256), and no helper takes an owner. A device id is a `SchemaError` (U24 validation) until device-owned memory regions exist |
 | `views` | no | `ViewNode.id` is a QOM-safe name unique among memory, views, shared memory and device ids; `base` is `"system"` or `None`; `base_priority` is an int32 (D65). The construct lowering calls `Machine.add_view(id, base=base)` before memory and devices; `base_priority` other than -1 is `NotImplementedError` (the W1 board fixes -1). A view is accepted as a `MemoryNode.container`, a `MMIOMapping.container` and a device `LinkRef.view` target |
@@ -823,7 +823,9 @@ docstring):
   (section 2.2 makes the last a `SchemaError`); the OC8 keys'
   references (`clock_in`, `mmio.container`), line numbers against a
   controller's `num_lines` or a device's outputs, the 4 KiB RAM/ROM
-  alignment (the board helpers check it), container fit, overlaps,
+  base alignment (pyqemu's `_REGION_ALIGN`, not the target page size;
+  the board helpers check it; since U411 the size is any positive
+  int), container fit, overlaps,
   duplicate ids; the rejection of an anonymous `IRQLink` (section above;
   importers must assign stable ids); the `#` check for device, register
   and field ids (importers sanitize at import); the resolution of
@@ -1326,9 +1328,10 @@ reader validates bounds, tokens, strings, phandles (0/0xffffffff
 rejected), duplicate siblings and nesting depth (cap 64,
 `MAX_FDT_DEPTH`); malformed/too-deep input raises `DtsCompileError`.
 Its output is partial `MachineIR`: cpus, memory, reserved-memory and
-`/memreserve/` (4096-aligned; unaligned reserved entries skipped with a
-warning), reg/ranges translation (zero-cell ranges rejected;
-address-only bus child reg ignored with `DTS-REG-ADDRESS-ONLY`),
+`/memreserve/` (base 4096-aligned, any size since U411; unaligned
+reserved entries skipped with a warning), reg/ranges translation
+(zero-cell ranges rejected; address-only bus child reg ignored with
+`DTS-REG-ADDRESS-ONLY`),
 GICv2-family 3-cell SPI/PPI decoding, alias mappers (`IRQMapper` also
 declares `IRQOutput`; disabled controllers/clock providers skipped),
 clocks, `status`/`secure-status` filtering and `/chosen` -> `BootSpec`
@@ -3536,8 +3539,9 @@ Implements D63 Option A and D73: `pyqemu/dts.py` (stdlib FDT reader
 the cached `DtbArtifact` bytes and carries its base-DTS provenance into
 IR `sources`/element provenance; it never compiles or re-reads DTS.
 Partial `MachineIR` coverage: cpus, memory, reserved-memory and
-`/memreserve/` overlays (4096-alignment checked; unaligned reserved
-entries skipped with `DTS-RESERVED-UNALIGNED`), `reg` translation
+`/memreserve/` overlays (base 4096-alignment checked, any positive
+size since U411; reserved entries with an unaligned base skipped with
+`DTS-RESERVED-UNALIGNED`), `reg` translation
 through ancestor `ranges` and `#address-cells`/`#size-cells` (zero-cell
 ranges rejected; address-only I2C/SPI/MDIO child `reg` ignored with
 `DTS-REG-ADDRESS-ONLY`), GICv2-family 3-cell SPI/PPI decoding

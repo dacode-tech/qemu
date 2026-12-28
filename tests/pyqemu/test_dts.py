@@ -984,8 +984,36 @@ class TestImportRegressions(unittest.TestCase):
                 'reg': u32(0x80000001, 0x1000),
             }),
         ])
-        with self.assertRaises(DtsCompileError):
+        with self.assertRaises(DtsCompileError) as cm:
             dts.import_dtb(make_artifact(build_dtb(root)))
+        self.assertIn('base is not 4096-byte aligned', str(cm.exception))
+
+    def test_aligned_base_any_size(self):
+        # U411: a 4 KiB-aligned base with a size that is not a multiple
+        # of 4 KiB is imported for a memory node, a reserved-memory child
+        # and a /memreserve/ entry (no DTS-RESERVED-UNALIGNED)
+        root = _mini_root({}, [
+            Node('memory@80000000', {
+                'device_type': string('memory'),
+                'reg': u32(0x80000000, 0x2800),
+            }),
+            Node('reserved-memory', {
+                '#address-cells': u32(1), '#size-cells': u32(1),
+                'ranges': b'',
+            }, [
+                Node('odd@80001000', {
+                    'reg': u32(0x80001000, 0x800),
+                }),
+            ]),
+        ])
+        data = build_dtb(root, memreserve=((0x80002000, 0x400),))
+        imp = dts.import_dtb(make_artifact(data))
+        self.assertEqual(sorted((m.base, m.size, m.priority)
+                                for m in imp.machine.memory),
+                         [(0x80000000, 0x2800, 0), (0x80001000, 0x800, 1),
+                          (0x80002000, 0x400, 1)])
+        self.assertNotIn('DTS-RESERVED-UNALIGNED',
+                         [d.code for d in imp.diagnostics])
 
     def test_psci_status_and_method(self):
         def build(psci_props):

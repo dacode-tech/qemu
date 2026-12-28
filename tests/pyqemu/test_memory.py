@@ -83,6 +83,7 @@ from pyqemu.board import *
 from pyqemu.ir import MemoryNode, SchemaError
 target = sys.argv[1]
 FLASH, SRAM, PERIPH = 0x0800_0000, 0x2000_0000, 0x4000_0000
+SUB_RAM, SUB_ROM = 0x6100_0000, 0x6200_0000
 out = {}
 
 # A U21 memory map: a flash ROM aliased at 0 (the STM32 boot alias of
@@ -197,6 +198,27 @@ def build(m):
             MemoryNode('ram_own', 'ram', 0x5000_2000, 0x1000,
                        owner='blk'),)),
     }
+    # U411: a RAM and a ROM at a 4 KiB-aligned base whose size is not a
+    # multiple of 4 KiB: the region keeps the exact size (QEMU rounds
+    # only the RAM block), its last byte is the guest's and the first
+    # byte past it is unassigned
+    sub_ram = m.add_ram('ram_sub', SUB_RAM, 0x2800)
+    sub_rom = m.add_rom('rom_sub', SUB_ROM, 0x800)
+    m.memory.write(SUB_RAM + 0x27fc, b'TAIL')
+    m.memory.write_rom(SUB_ROM + 0x7fc, b'ROMT')
+    out['sub_page'] = [info(sub_ram)[2:6], info(sub_rom)[2:7],
+                       rd(m, SUB_RAM + 0x27fc), rd(m, SUB_RAM + 0x27ff, 1),
+                       outcome(m.memory.read, SUB_RAM + 0x2800, 1)[0],
+                       outcome(m.memory.write, SUB_RAM + 0x2800, b'x')[0],
+                       rd(m, SUB_ROM + 0x7fc),
+                       # a load across the end writes the region's part
+                       # only and skips the rest (write_rom skips bytes
+                       # off RAM/ROM silently), the byte past stays
+                       # unassigned
+                       outcome(m.memory.write_rom, SUB_ROM + 0x7fe,
+                               b'WXYZ'),
+                       rd(m, SUB_ROM + 0x7fc),
+                       outcome(m.memory.read, SUB_ROM + 0x800, 1)[0]]
     out['info'] = {k: info(v) for k, v in sorted(keep.items())}
     out['blk'] = [blk.mmio[0].container, rd(m, PERIPH + 0x100)]
     out['no_ram'] = m.ram is None
@@ -501,6 +523,10 @@ m = Machine._local(target, build, {}, [])
 out['ready'] = [rd(m, FLASH), rd(m, 0x1000), rd(m, 0x3000_0000),
                 rd(m, PERIPH + 0x100), rd(m, 0x5100_0000)]
 out['ready_ram'] = [rd(m, PERIPH + 0x2000), rd(m, PERIPH + 0x3000)]
+out['ready_sub'] = [rd(m, SUB_RAM + 0x27fc), rd(m, SUB_ROM + 0x7fc),
+                    outcome(m.memory.read, SUB_RAM + 0x2800, 1)[0],
+                    outcome(m.memory.write, SUB_RAM + 0x2800, b'x')[0],
+                    outcome(m.memory.read, SUB_ROM + 0x800, 1)[0]]
 # U270 on the ready machine: write_rom, unmap (an alias, the OTP ROM)
 # and remove
 rdy, rdyc = keep['rdy'], keep['rdyc']
@@ -741,7 +767,7 @@ def test_memory_map():
     rref = out['ram_refused']
     for key, kind, text in (
             ('overlap', 'ValueError', 'overlaps the region ram3'),
-            ('misaligned', 'ValueError', 'multiples of 0x1000'),
+            ('misaligned', 'ValueError', 'base must be a multiple of 0x1000'),
             ('no_fit', 'ValueError', 'does not fit'),
             ('bad_priority', 'TypeError', 'priority must be an int'),
             ('bad_container', 'TypeError', 'container must be a Region'),
@@ -769,6 +795,17 @@ def test_memory_map():
     assert out['back'] == '55667788'
     assert out['beyond_window'] == 'MemoryAccessError'
     assert out['unassigned'] == 'MemoryAccessError'
+    # U411: a size that is not a multiple of 4 KiB is the guest's exactly
+    # (0x6100_0000/0x6200_0000 are SUB_RAM/SUB_ROM of CHILD)
+    assert out['sub_page'] == [
+        [0x2800, 0x6100_0000, sysmem, True],
+        [0x800, 0x6200_0000, sysmem, True, True],
+        '5441494c', '4c', 'MemoryAccessError', 'MemoryAccessError',
+        '524f4d54', 'ok', '524f5758', 'MemoryAccessError'], \
+        out['sub_page']
+    assert out['ready_sub'] == ['5441494c', '524f5758', 'MemoryAccessError',
+                                'MemoryAccessError', 'MemoryAccessError'], \
+        out['ready_sub']
     # U268: the alias of the device's region, both ways
     assert out['dev_alias'] == [
         [0x4, 0x5100_0000, sysmem, '/machine/blk/BEBLK[0]', 0],

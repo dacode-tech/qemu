@@ -253,9 +253,17 @@ _STR_TYPES = ('str', 'string')
 _INT_TYPES = ('int', 'int8', 'int16', 'int32', 'int64')
 # qdev's "usize" is a host size_t (hw/core/qdev-properties.c)
 _UINT_TYPES = ('uint8', 'uint16', 'uint32', 'uint64', 'size', 'usize')
-# RAM granularity: -m rounds up to 8 KiB (hw/core/machine.c); RAM
-# regions are mapped at host-page granularity
+# RAM granularity: -m rounds up to 8 KiB (hw/core/machine.c)
 _RAM_SIZE_ALIGN = 8192
+# pyqemu's own base granularity of add_ram/add_rom (and IR ram/rom
+# nodes); not the target page size, which is 1 KiB to 16 KiB or
+# variable by target.  A size need not be a multiple: QEMU rounds the
+# RAMBlock up to max(host page, TARGET_PAGE_SIZE) and the region keeps
+# the exact size.  A target page the region covers only partly is
+# dispatched as a subpage: the tail page of such a size, and also the
+# first page when a 4 KiB-aligned base is not aligned to an 8 KiB or
+# 16 KiB target page.  TCG executes code from a subpage one instruction
+# per TB (get_page_addr_code_hostp() returns -1 for it).
 _REGION_ALIGN = 4096
 _UINT64 = (1 << 64) - 1
 # D67: pyqemu-board's MachineClass has max_cpus = 512 and default_cpus = 1
@@ -2014,10 +2022,13 @@ class Machine:
         """
         Allocate size bytes of RAM, owned by the machine, and map it at
         base in the system memory, or at offset base in the container
-        `Region` container.  base and size are multiples of 4 KiB; with
-        container, base is the offset in it (the container's own address
-        is not checked).  priority and container as for
-        `add_container`: without priority, ValueError for an overlap
+        `Region` container.  base is a multiple of 4 KiB (pyqemu's
+        _REGION_ALIGN, not the target page size); with container, base
+        is the offset in it (the container's own address is not
+        checked).  size is any positive int: QEMU rounds the RAM block
+        up to max(host page, TARGET_PAGE_SIZE) while the region, and so
+        the guest-visible range, keeps size.  priority and container as
+        for `add_container`: without priority, ValueError for an overlap
         with a mapped region of the same container; with priority, the
         region may overlap.  The container lives as long as the machine
         (a device's region is refused).
@@ -2032,9 +2043,9 @@ class Machine:
         if not isinstance(name, str) or not _NAME.match(name):
             raise ValueError(f'invalid RAM name {name!r}')
         _check_range(base, size)
-        if base % _REGION_ALIGN or size % _REGION_ALIGN:
-            raise ValueError(f'RAM {name}: base and size must be multiples '
-                             f'of {_REGION_ALIGN:#x}')
+        if base % _REGION_ALIGN:
+            raise ValueError(f'RAM {name}: base must be a multiple of '
+                             f'{_REGION_ALIGN:#x}')
         return self._add_region('ram', name, base, size, priority,
                                 container)
 
@@ -2049,17 +2060,17 @@ class Machine:
         over a reset and migrates like RAM; QEMU's loaders write it
         (address_space_write_rom(), `Memory.write_rom`).  priority and
         container as for `add_container` (a device's region is refused
-        as container); base and size are multiples of 4 KiB as for
-        `add_ram`.  The region lives as long as the machine
-        (`Region.unmap` takes it out of the memory map; it is never
-        removed).
+        as container); base is a multiple of 4 KiB and size any
+        positive int, as for `add_ram`.  The region lives as long as the
+        machine (`Region.unmap` takes it out of the memory map; it is
+        never removed).
         """
         self._check_thread('add_rom()')
         self._check_hook('add_rom()')
         _check_range(base, size)
-        if base % _REGION_ALIGN or size % _REGION_ALIGN:
-            raise ValueError(f'ROM {name}: base and size must be multiples '
-                             f'of {_REGION_ALIGN:#x}')
+        if base % _REGION_ALIGN:
+            raise ValueError(f'ROM {name}: base must be a multiple of '
+                             f'{_REGION_ALIGN:#x}')
         return self._add_region('rom', name, base, size, priority,
                                 container)
 

@@ -231,9 +231,13 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `add_alias`,
   `add_register_block` and `add_peripheral` mappings) and `MMIO.map`;
   the C backstops are `pyqemu_board_add_region()` (`QEMUError`) and
-  `_mmio_map_in()` (`ValueError`). Python checks name, range, 4 KiB RAM/ROM
-  alignment, window, fit, alias or device-region container and overlap
-  first (`ValueError`), as `add_register_block` does for its mapping.
+  `_mmio_map_in()` (`ValueError`). Python checks name, range, RAM/ROM
+  base alignment (a multiple of pyqemu's 4 KiB `_REGION_ALIGN`, not the
+  target page size; since U411 the size is any positive int: QEMU
+  rounds the RAMBlock up to max(host page, `TARGET_PAGE_SIZE`) and the
+  MemoryRegion keeps the exact size), window, fit, alias or
+  device-region container and overlap first (`ValueError`), as
+  `add_register_block` does for its mapping.
   These regions live as long as the machine unless U270's
   `Region.remove()` destroys one (below).
 - **IR mapping (U269):** a `MemoryNode` lowers to the helper of its
