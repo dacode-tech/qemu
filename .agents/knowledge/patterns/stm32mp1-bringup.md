@@ -723,11 +723,16 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   the real `tzc400` in front of the DDR window (`qemu:U380`,
   `7a59d81080`; D74): registers at `TZC_BASE`, filter 0 mapped at
   `DDR_BASE` over the whole 1 GiB window, `tzcint` on GIC SPI 4 (the
-  DK2 runtime test checks GICD_ISPENDR1 bit 4), filter 1 unmapped
-  (`qemu:U405` follow-up: needs a second port/view for the SoC's other
-  bus masters), and DDR answers DECERR until secure firmware opens the
-  gate keeper, so the optional D69 direct-boot mode must program the
-  TZC and RCC itself (`qemu:U405`).  ETZPC implements
+  DK2 runtime test checks GICD_ISPENDR1 bit 4), filter 1 stays unmapped
+  (`qemu:U405` a2, user decision 2026-12-28: the machine is
+  filter-0-only, the CPU path, until a non-CPU DDR master is modelled,
+  deferred node `qemu:U420`), and DDR answers DECERR until secure
+  firmware opens the gate keeper, so the optional D69 direct-boot mode
+  must program the TZC (gate keeper, DDR region configuration and
+  `ACTION`) and the RCC (`RCC_BDCR` and the RCC bits it needs) itself
+  before touching DDR: generic D69 direct-boot lowering is `qemu:U416`,
+  DK2 TZC/RCC programming is `qemu:U417` (blocked by U416; `qemu:U405`
+  b2).  ETZPC implements
   DECPROT, locks, TZMA0/TZMA1 and the
   three named GPIO deny lists (indices 0..95, three lists: deny-secure,
   deny-nonsecure-read, deny-nonsecure-write).  U380 added the TZMA0/TZMA1
@@ -741,8 +746,10 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   machine maps TZMA1 at the SYSRAM address (`0x2FFC0000`); TZMA0 (ROM)
   is unmapped.  R0SIZE counts 4 KiB pages as OP-TEE reads it; TF-A
   sp_min writes secure pages minus one, so a TF-A-configured SYSRAM has
-  one secure page less here: a W5 risk to check against firmware
-  (`qemu:U406`).
+  one secure page less here: a W5 risk carried into the W5 firmware run
+  (`qemu:U375`) to verify against the pinned ST OpenSTLinux TF-A
+  sp_min, with no model change now (`qemu:U406` a, user decision
+  2026-12-28).
   Unspecified attributes count as secure on the TZMA ports only
   (loaders and SDMMC DMA), a documented D72 exception in
   `include/hw/misc/stm32mp1_etzpc.h`; the ETZPC registers, the gates and the
@@ -793,7 +800,15 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   non-page-multiple size relies on `qemu:U411` (`70c0e82272`, RAM/ROM
   need a 4 KiB aligned base only).  It is gated over any SVD: a subset
   SVD keeps the TT_FDCAN gate over the RAM alone.  The FDCAN controllers
-  and the per-controller slices are `qemu:U409`.  Tests:
+  and the per-controller slices are `qemu:U409`: STM32MP1/board CAN
+  support is an FDCAN behaviour peripheral model plus a Linux SocketCAN
+  host bridge (classical and FD frames, vcan/native/SLCAN), similar in
+  spirit to Renode's host-integration/can.html, needed for the GD32
+  machine; Renode's `STM32_FDCAN.cs`, `MCAN.cs`, `MCAN_Structures.cs`,
+  `STMCAN.cs` and `SocketCANBridge.cs` are behaviour references only
+  (MIT, no code copied; G14 wording unchanged), the pyqemu API differs
+  from Renode, and design analysis is `qemu:U418` (heavy explorer)
+  before implementation (user decision 2026-12-28, D62 note).  Tests:
   `tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and
   guest tests, DECPROT open/locks including USART2 index 30 closing on
   `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing

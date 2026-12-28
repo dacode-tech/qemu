@@ -1252,6 +1252,14 @@ documented) and `U396` (`690016b215`, strict pinned-SVD gates; TT_FDCAN
 window 0x3000 includes CCU; FDCAN message RAM deferred).  `qemu:U383`
 (all-81 DECPROT gates) is closed with `bbfbd607b0` (see the D65 W55
 note).
+Note (2026-12-28, user; `qemu:U409`): the STM32MP1/board CAN support is
+an FDCAN behaviour peripheral model plus a Linux SocketCAN host bridge
+(classical and FD frames, vcan/native/SLCAN), similar in spirit to
+Renode's host-integration/can.html; Renode's `STM32_FDCAN.cs`, `MCAN.cs`,
+`MCAN_Structures.cs`, `STMCAN.cs` and `SocketCANBridge.cs` are behaviour
+references only (MIT, no code copied; G14 wording unchanged); the pyqemu
+API differs from Renode; needed for the GD32 machine; design analysis is
+`qemu:U418` (heavy explorer) before implementation.
 
 ## D63 — DTS importer: partial MachineIR plus prebuilt cached DTB
 Store: qemu:D63
@@ -1401,6 +1409,8 @@ Note (2026-12-28, user; `qemu:U395`, `qemu:U402`, `qemu:U404`):
   is a stub); ETZPC has no interrupt output in RM0436 or the ST SVD, so
   the illegal-access interrupt stays unmodelled and is documented (a
   firewall refusal is a bus error; only TZC-400 `tzcint` is an IRQ).
+  The FDCAN controller model and SocketCAN host bridge decision is
+  `qemu:U409` (D62 note of the same date).
 Note (2026-12-28, implementation of `qemu:U395`, choice B; the signed
 text above is unchanged): the port is a fork-local generic device,
 `pyqemu-attrs-iommu` (`pyqemu/qemu/pyqemu-attrs-iommu.c/.h`, in the
@@ -1777,6 +1787,19 @@ Note (2026-12-28, user; `qemu:U394` item 9, `qemu:U385` item 4):
   checksum `0x007b21eb` equal to the payload byte sum and 0 trailing
   bytes, so it passes strictly; no signed-image relaxation is added
   unless a future pinned image fails.
+Note (2026-12-28, user; `qemu:U405`, `qemu:U406`):
+- `qemu:U405` (a2 + b2): a2 — TZC-400 filter 1 (the second DDR port used
+  by non-CPU bus masters) stays unmapped and is documented as
+  filter-0-only (the CPU path) until a non-CPU DDR master is modelled
+  (deferred node `qemu:U420`).  b2 — the optional D69 direct-boot path
+  programs the TZC-400 (gate keeper, DDR region configuration and
+  `ACTION`) and the RCC (`RCC_BDCR` and the RCC bits the path needs)
+  before touching DDR; the generic D69 direct-boot lowering is
+  `qemu:U416` and the DK2 TZC/RCC programming is `qemu:U417` (blocked by
+  U416); see D69.
+- `qemu:U406` (a): the TZMA1 `R0SIZE` pages-1 mismatch against TF-A
+  sp_min is carried into the W5 firmware run (`qemu:U375`); verify
+  against the pinned ST OpenSTLinux TF-A sp_min; no model change now.
 
 ## D75 — Multi-core lockstep icount shift: declare(..., cores=N) total-rate shift now, adaptive later (DX11)
 Store: qemu:D75

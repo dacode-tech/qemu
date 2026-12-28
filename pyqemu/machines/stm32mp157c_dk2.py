@@ -47,14 +47,17 @@ Machine
   `DDR_BASE` over the whole window (``base-address`` `DDR_BASE`), its
   ``tzcint`` on GIC SPI `TZC_IRQ`.  Its gate keeper is closed at reset:
   until the secure firmware programs it, the DDR answers a DECERR.
-  Filter 1 (the second DDR port used by the SoC's other bus masters) is
-  not mapped: only the CPU's filter 0 is wired, so a second port/view
-  is a follow-up (``qemu:U405``).  Because the gate keeper is closed at
+  Filter 1 (the second DDR port used by the SoC's other bus masters)
+  stays unmapped: the machine is filter-0-only (the CPU path) until a
+  non-CPU DDR master is modelled (deferred ``qemu:U420``, user decision
+  2026-12-28; ``qemu:U405`` a2).  Because the gate keeper is closed at
   reset, the optional D69 direct-boot mode must program the TZC (gate
-  keeper, regions and ``ACTION``) before touching DDR, as it must
-  program the RCC (``qemu:U405``).  The TZC-400 illegal-access
-  interrupt (``ACTION`` INT, ``tzcint`` on GIC SPI `TZC_IRQ`) is wired
-  and exercised by the DK2 runtime test.
+  keeper, DDR region configuration and ``ACTION``) before touching DDR,
+  as it must program the RCC (``RCC_BDCR`` and the RCC bits it needs):
+  generic D69 direct-boot lowering is ``qemu:U416`` and the DK2
+  TZC/RCC programming is ``qemu:U417`` (``qemu:U405`` b2).  The
+  TZC-400 illegal-access interrupt (``ACTION`` INT, ``tzcint`` on GIC
+  SPI `TZC_IRQ`) is wired and exercised by the DK2 runtime test.
 - Devices: every SVD peripheral is an ``svd_stub`` register block that
   answers its SVD reset values (Renode ApplySVD-style, G7), except RCC,
   a Python peripheral (`pyqemu.machines.stm32mp1.Rcc`; user decision
