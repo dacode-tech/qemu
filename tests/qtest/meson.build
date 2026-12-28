@@ -281,6 +281,8 @@ qtests_arm = \
    ['stm32-sdmmc-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_I2C_TEST') ? \
    ['stm32-i2c-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_STM32MP1_FDCAN_TEST') ? \
+   ['stm32-fdcan-test'] : []) + \
   ['arm-cpu-features',
    'boot-serial-test'] + \
   (config_all_devices.has_key('CONFIG_ALLWINNER_A10')? ['allwinner-gpio-test'] : []) + \
@@ -309,6 +311,8 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_WDT_SBSA') ? ['sbsa-gwdt-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_I2C_TEST') ? \
    ['stm32-i2c-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_STM32MP1_FDCAN_TEST') ? \
+   ['stm32-fdcan-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',

@@ -787,3 +787,9 @@ config STM32MP1_I2C_TEST
     depends on TCG && ARM
     select STM32_I2C_V2
     select STPMIC1
+
+config STM32MP1_FDCAN_TEST
+    bool
+    default y if TEST_DEVICES
+    depends on TCG && ARM
+    select STM32MP1_FDCAN

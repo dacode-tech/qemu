@@ -77,8 +77,8 @@ endif
 # registered.  The counts follow the configured boards; update them
 # with the Kconfig defaults.  A target without a count has no test.
 pyqemu_machine_classes = {
-  'arm-softmmu': 99,
-  'aarch64-softmmu': 113,
+  'arm-softmmu': 100,
+  'aarch64-softmmu': 114,
 }
 foreach target, info : pyqemu_import_tests
   if target in pyqemu_machine_classes
