@@ -808,7 +808,8 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   `STMCAN.cs` and `SocketCANBridge.cs` are behaviour references only
   (MIT, no code copied; G14 wording unchanged), the pyqemu API differs
   from Renode, and design analysis is `qemu:U418` (heavy explorer)
-  before implementation (user decision 2026-12-28, D62 note).  Tests:
+  before implementation (user decision 2026-12-28, D62 note; design
+  note [`pyqemu-can.md`](pyqemu-can.md), open decision D77).  Tests:
   `tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and
   guest tests, DECPROT open/locks including USART2 index 30 closing on
   `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing
