@@ -5,10 +5,10 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 76 dossiers D1-D76 are signed: all 41 earlier
+Open decisions: none. All 77 dossiers D1-D77 are signed: all 41 earlier
 dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47, D48-D50 on
-2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23, and D65-D76 on
-2026-12-24; the signed record follows.
+2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23, D65-D76 on
+2026-12-24, and D77 on 2026-12-28; the signed record follows.
 
 ---
 
@@ -1889,6 +1889,35 @@ machine build glue and ROM stub source under `pyqemu/machines`
 only `catalogue.toml`, `meson.build`, `*.py` and `*.S` there, rejects
 any other file or directory, and still checks every allowed file
 against the pinned input sha256s.  No SVD or firmware is vendored.
+
+## D77 — pyqemu CAN: FDCAN behaviour model plus SocketCAN host bridge
+Store: qemu:D77
+Signed: 2026-12-28, user
+Resolution: Option 1 (recommended package) with the recommended
+sub-choices. O1: a C qdev Bosch M_CAN core in `hw/net/can/` plus a thin
+STM32 FDCAN wrapper (`link<MemoryRegion>` mram + `mram-offset`,
+`canbus` link, 2 IRQs, kernel clock input, vmstate). O2: host bridge
+stage A = the existing C `can-host-socketcan` with fixes, then stage B
+= a C `can-host-pyqemu-link` on the reserved `PORT_CAN` + coordinator
+`CanSegment` + coordinator Python stdlib `AF_CAN` bridge. O4 virtual ACK
+success with no peer; O5 Tx completes at once; O6 model migratable,
+host/link blocks migration; O8 `can_socketcan` fixes upstream first;
+O9 deliver host frames while paused; O10 DK2 FDCAN1/FDCAN2 unconnected
+by default; O11 TTCAN stubbed; O12 new public `Machine` CAN API
+(`add_can_bus`/`add_can_host`, a `CanBusNode` + typed `canbus` LinkRef,
+spawn overrides). O7 target: GD32A4xx plus STM32MP1; the GD32A4xx CAN IP
+is not verified (the GD32A490 datasheet lists CAN 2.0B, not M_CAN), so
+the target-independent layers (`can-bus`, `CanSegment`,
+`can-host-pyqemu-link`, SocketCAN bridge) are built for reuse across
+hardware/emulations, the M_CAN core serves STM32MP1 and any M_CAN IP,
+and a GD32A4xx CAN controller model waits for its pinned manual/SVD.
+O3: the CAN payload encoding inside `STREAM_DATA` on `PORT_CAN` (a D6
+convention change) is deferred to a short sub-decision before stage B; a
+proposed layout will be put to the user.
+On sign-off: stage A docs (qemu:U422), C M_CAN core + STM32 FDCAN wrapper
+(qemu:U423), `can_socketcan` fixes (qemu:U424), pyqemu CAN API + DK2
+FDCAN wiring (qemu:U425), stage B link/segment/AF_CAN bridge (qemu:U426,
+after O3). The design note is `.agents/knowledge/patterns/pyqemu-can.md`.
 
 Format for a signed decision:
 

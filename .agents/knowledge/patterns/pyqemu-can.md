@@ -1,16 +1,19 @@
 # pyqemu CAN: M_CAN/FDCAN model, cross-process medium and SocketCAN host bridge
 
-Store: qemu:U418 (analysis for qemu:U409) · Epic: E11 · Open decision:
-qemu:D77 · Base: `2dde547efd` · Date: 2026-12-28.
+Store: qemu:U418 (analysis for qemu:U409) · Epic: E11 · Signed
+decision: qemu:D77 · Signed: 2026-12-28, user · Base: `2dde547efd` ·
+Date: 2026-12-28.
 
-Status: proposal awaiting user sign-off on store decision qemu:D77.
-Nothing was built or tested; every fact below was read from the cited
+Status: signed design record — D77, option 1 (recommended package) with
+the recommended sub-choices and O3 deferred before stage B; recorded in
+`.agents/decisions.md`. Nothing was built or tested when the note was
+written; every fact below was read from the cited
 files in this tree (or the named host probe) and is marked **O** (read),
 **P** (proposal) or **Q** (open). Names `MCAN.cs`, `STM32_FDCAN.cs`,
 `STMCAN.cs`, `SocketCANBridge.cs`, `CANHub.cs` refer to the Renode
 reference trees at renode `9832d72f` / renode-infrastructure
 `59288fb2`; no local path is given because those trees are not in this
-worktree. No code lands from this note; nothing here is signed.
+worktree. No code lands from this note; the design is signed as D77.
 
 ## When to Use
 
@@ -227,22 +230,22 @@ M_CAN C core + STM32 wrapper ~1.5-2k LoC; M_CAN qtest ~600 LoC;
 `can-host-pyqemu-link` ~700 LoC; `CanSegment` + Python bridge ~600
 lines Python; object/bus API + Cython ~200 lines + Cython.
 
-## 5. Open decisions (need sign-off on qemu:D77; REC = recommendation)
+## 5. Decisions (signed D77; O3 deferred before stage B; O7 GD32A4xx CAN IP unverified)
 
-| Id | Question | Options (REC first) |
+| Id | Question | Decision |
 |---|---|---|
-| O1 | Model placement | C core (REC) / Python / hybrid |
-| O2 | Bridge staging | A then B (REC) / A only / B only |
-| O3 | STREAM_DATA CAN payload encoding on PORT_CAN (D6 convention change) | needs a convention decision |
-| O4 | Tx with no other node on the bus | virtual ACK success (REC) / ACK error + retransmit |
-| O5 | Tx timing | complete at once (REC) / bit-time delay (later sync epic) |
-| O6 | Migration | model migratable, bridge/link host blocks migration (REC) / refuse all |
-| O7 | GD32 part number and CAN IP | blocks GD32 core reuse; needs docs |
-| O8 | `can_socketcan.c` fixes | upstream (REC) / fork-local |
-| O9 | Host frames while the VM is paused | deliver (A default) / drop / buffer |
-| O10 | DK2 default FDCAN wiring | unconnected (REC) / shared internal bus |
-| O11 | TTCAN | stub (REC) / modelled |
-| O12 | New public `Machine` API for user-creatable objects | needs sign-off |
+| O1 | Model placement | C qdev Bosch M_CAN core in `hw/net/can/` plus a thin STM32 FDCAN wrapper (recommended) |
+| O2 | Bridge staging | Stage A: existing C `can-host-socketcan` with fixes; stage B: C `can-host-pyqemu-link` on `PORT_CAN` + coordinator `CanSegment` + coordinator Python stdlib `AF_CAN` bridge (recommended) |
+| O3 | STREAM_DATA CAN payload encoding on PORT_CAN (D6 convention change) | Deferred to a short sub-decision before stage B; a proposed layout will be put to the user |
+| O4 | Tx with no other node on the bus | Virtual ACK success (recommended) |
+| O5 | Tx timing | Complete at once (recommended) |
+| O6 | Migration | Model migratable, host/link blocks migration (recommended) |
+| O7 | GD32 part number and CAN IP | GD32A4xx plus STM32MP1; GD32A4xx CAN IP unverified (the GD32A490 datasheet lists CAN 2.0B, not M_CAN), waits for its pinned manual/SVD |
+| O8 | `can_socketcan.c` fixes | Upstream first (recommended) |
+| O9 | Host frames while the VM is paused | Deliver (recommended) |
+| O10 | DK2 default FDCAN wiring | FDCAN1/FDCAN2 unconnected by default (recommended) |
+| O11 | TTCAN | Stubbed (recommended) |
+| O12 | New public `Machine` API for user-creatable objects | New public `Machine` CAN API: `add_can_bus`/`add_can_host`, `CanBusNode` + typed `canbus` `LinkRef`, spawn overrides (recommended) |
 
 ## References
 
