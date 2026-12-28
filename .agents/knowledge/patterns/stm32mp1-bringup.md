@@ -967,6 +967,23 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   with synthetic tar archives; the opt-in `SeededOpenSTLinuxTest`
   (`PYQEMU_OSTL_TEST=1`, skipped unless the archive is seeded in the
   user cache) extracts all 18 real members into the user cache.
+- Firmware provenance (`qemu:U399`, D22 note, user choice A): the IR
+  `SourceKind` has a `firmware` kind, and
+  `ResolvedMember.provenance(location=None)` returns
+  `Provenance('firmware', <entry id>, location,
+  catalog_sha256=<member sha256>)`; `location` defaults to the member's
+  path in the archive (unique and cache-slot independent), and a caller
+  may pass the role or another locator instead.  The archive itself is
+  never cited: `ResolvedInput.provenance()` still refuses a `firmware`
+  input and points at the member method.  A W5 `FirmwareImage` or
+  `BootSpec` therefore cites the pinned member it loads, validation and
+  `prepare` accept it unchanged, and re-reading a cited member whose
+  cache slot no longer matches its pin (`ResolvedMember.read_bytes`,
+  `InputCache.member`) is a `ProvenanceError`
+  (`tests/pyqemu/test_catalogue.py` `test_member_provenance`).  The W5
+  loader that turns a pinned member into a `FirmwareImage` and its
+  tests are `qemu:U375`.  Licence records stay archive-level
+  (`qemu:U400`, D22 note).
 
 ### 6.4 Link mapping for the M4 second instance (D59/D60)
 

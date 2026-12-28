@@ -21,6 +21,7 @@ import enum
 import os
 import pickle
 import sys
+import typing
 import unittest
 
 sys.dont_write_bytecode = True
@@ -202,6 +203,21 @@ class TestNames(unittest.TestCase):
         self.assertIsNone(fw.cpu)
         with self.assertRaises(TypeError):
             ir.FirmwareImage('fw.bin', 'raw', 'cpu0', 0, PROV)  # type: ignore
+
+    def test_firmware_provenance(self):
+        # D22 U399: a firmware image cites its pinned archive member
+        self.assertEqual(typing.get_args(ir.SourceKind),
+                         ('ir', 'dts', 'svd', 'firmware', 'alias',
+                          'override', 'unimp'))
+        prov = ir.Provenance('firmware', 'stm32mp1-flash', 'img/fsbl.stm32',
+                             catalog_sha256='1' * 64)
+        fw = ir.FirmwareImage('fsbl.stm32', 'raw', prov, load_address=0)
+        boot = ir.BootSpec('firmware', 'cpu0', (fw,), provenance=prov)
+        self.assertEqual(boot.images[0].provenance.source, 'firmware')
+        self.assertEqual(boot.provenance, prov)
+        m = ir.MachineIR('m', 'arm', firmware=(fw,), boot=boot)
+        self.assertEqual(pickle.loads(pickle.dumps(m)), m)
+        hash(m)
 
     def test_all_importable(self):
         for name in ir.__all__:

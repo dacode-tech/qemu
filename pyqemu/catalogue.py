@@ -125,6 +125,10 @@ failed install removes its temporary file but keeps the (possibly
 shared) slot directory.  Large members (a root file system image of
 hundreds of MiB) therefore cost constant memory and one cache file;
 `member_bytes` reads a member into memory only below a size limit.
+An IR element built from a member cites it with
+`ResolvedMember.provenance` (``source`` ``"firmware"``, the entry id and
+the member pin); the archive itself is never cited
+(`ResolvedInput.provenance` refuses a ``firmware`` input).
 `InputCache.members` extracts several members in one archive pass (one
 archive hash, one decompression), so loading a whole boot set does not
 re-read a GiB archive per member.
@@ -769,13 +773,15 @@ class ResolvedInput:
 
     def provenance(self, location: str = '/') -> Provenance:
         """
-        An IR `Provenance` naming this input (D22).  The IR has no
-        firmware source kind, so a ``firmware`` input is a
-        `ProvenanceError` rather than mislabelled.
+        An IR `Provenance` naming this input (D22).  A ``firmware``
+        archive is never cited as a whole: an IR element cites the
+        pinned member it uses (`ResolvedMember.provenance`), so a
+        ``firmware`` input is a `ProvenanceError` here.
         """
         if self.entry.kind == 'firmware':
-            raise ProvenanceError(f'{self.entry.id}: the IR has no '
-                                  'provenance kind for a firmware input',
+            raise ProvenanceError(f'{self.entry.id}: a firmware archive is '
+                                  'cited by its pinned members; use '
+                                  'ResolvedMember.provenance',
                                   at=self.entry.id)
         kind = 'svd' if self.entry.kind == 'svd' else 'dts'
         return Provenance(kind, self.entry.id, location,
@@ -805,6 +811,20 @@ class ResolvedMember:
     def sha256(self) -> str:
         """The verified (pinned) sha256 of the member."""
         return self.member.sha256
+
+    def provenance(self, location: str | None = None) -> Provenance:
+        """
+        An IR `Provenance` citing this pinned member (D22, U399):
+        ``source`` ``"firmware"``, ``source_id`` the catalogue entry id
+        and ``catalog_sha256`` the member's pinned sha256 (not the
+        archive's).  ``location`` defaults to the member's path in the
+        archive (unique in the entry and stable across cache slots);
+        pass another locator, for example the role, to override it.
+        """
+        if location is None:
+            location = self.member.path
+        return Provenance('firmware', self.entry.id, location,
+                          catalog_sha256=self.member.sha256)
 
     def read_bytes(self) -> bytes:
         """

@@ -290,7 +290,8 @@ def _map() -> Any:
 
 
 Scalar = int | bool | str
-SourceKind = Literal['ir', 'dts', 'svd', 'alias', 'override', 'unimp']
+SourceKind = Literal['ir', 'dts', 'svd', 'firmware', 'alias', 'override',
+                     'unimp']
 Impl = Literal['qom', 'python', 'svd_stub', 'unimp']
 
 
@@ -313,7 +314,16 @@ class Diagnostic(_Frozen):
 
 @dataclass(frozen=True)
 class Provenance(_Frozen):
-    """Where an IR element came from (D22)."""
+    """
+    Where an IR element came from (D22).
+
+    ``source`` is a `SourceKind`; ``source_id`` names the input (for
+    ``dts``, ``svd`` and ``firmware`` the catalogue entry id) and
+    ``location`` the place in it.  ``catalog_sha256`` is the verified
+    catalogue pin: the input's sha256 for ``dts``/``svd``, the pinned
+    archive member's sha256 for ``firmware`` (D22 U399; see
+    `pyqemu.catalogue.ResolvedMember.provenance`).
+    """
 
     source: SourceKind
     source_id: str

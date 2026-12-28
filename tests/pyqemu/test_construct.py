@@ -63,7 +63,7 @@ from pyqemu.ir import (  # noqa: E402
     FirmwareImage, Hook, InterruptController, IRQInput, IRQLink, IRQOutput,
     IRQRef, LinkRef, MachineIR, MemoryNode,
     MMIOMapping, NormalizeError, Override, OverrideError, PropExpr,
-    PythonImpl, Register, RegisterBlock, RegisterConflictError,
+    Provenance, PythonImpl, Register, RegisterBlock, RegisterConflictError,
     RegisterSchemaError, SchemaError, SharedRAM, SourceRef,
     UnknownReferenceError,
     UnsupportedHookError, Access, BusNode, MMIOMapper, ViewNode,
@@ -1519,6 +1519,18 @@ def test_firmware_view_and_boot_schema():
                     images=(dataclasses.replace(elf, view='s'),))
     plan = prepare(dataclasses.replace(m, boot=good))
     assert plan.machine.boot == good
+    # an image citing a pinned firmware archive member (D22 U399)
+    fw_prov = Provenance('firmware', 'fw-archive', 'img/fsbl.stm32',
+                         catalog_sha256='1' * 64)
+    cited = BootSpec('firmware', entry_cpu='cpu0', images=(
+        dataclasses.replace(elf, view='s', provenance=fw_prov),),
+        provenance=fw_prov)
+    plan = prepare(dataclasses.replace(m, boot=cited,
+                                       firmware=(dataclasses.replace(
+                                           raw, provenance=fw_prov),)))
+    assert plan.machine.boot == cited
+    assert plan.machine.boot.images[0].provenance.source == 'firmware'
+    assert plan.machine.firmware[0].provenance == fw_prov
 
     def boot(b):
         return dataclasses.replace(m, boot=b)

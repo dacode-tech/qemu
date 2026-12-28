@@ -159,10 +159,14 @@ Illustrative declarations (not importable code):
 ```python
 @dataclass(frozen=True)
 class Provenance:
-    source: Literal["ir", "dts", "svd", "alias", "override", "unimp"]
+    source: Literal["ir", "dts", "svd", "firmware", "alias", "override",
+                    "unimp"]
     source_id: str                 # catalog id, alias key or machine file
-    location: str                  # DTS path/label, SVD XML path or override locator
-    catalog_sha256: str | None = None  # required for dts/svd provenance
+    location: str                  # DTS path/label, SVD XML path, archive
+                                   # member path or override locator
+    catalog_sha256: str | None = None  # required for dts/svd/firmware
+                                   # provenance; for firmware the pinned
+                                   # archive member's sha256 (U399)
 
 @dataclass(frozen=True)
 class SourceRef:
@@ -1293,6 +1297,17 @@ and its cache may live in the current project or the per-user state
 cache (e.g. `~/.local/state/qemu/...`), never in the QEMU tree
 (D22/OC10). Catalogue metadata lives with the pyqemu machine/harness
 distribution outside the QEMU tree (OC10).
+
+Firmware inputs (kind `firmware`, a pinned tar archive with
+individually pinned `members`, see `pyqemu/catalogue.py`) are cited per
+member, never per archive (D22 note, `qemu:U399`): an IR element built
+from a member carries
+`Provenance("firmware", <entry id>, <location>, catalog_sha256=<member
+sha256>)` from `ResolvedMember.provenance(location=None)`, whose default
+`location` is the member's path in the archive. `ResolvedInput.provenance`
+refuses a `firmware` archive. A member whose cached bytes no longer
+match its pin is a `ProvenanceError` when it is read. Licence records
+for a firmware archive stay on the catalogue entry (`qemu:U400`).
 
 ### 3.4 DTS preprocessing and DTB cache (OC4 extension)
 

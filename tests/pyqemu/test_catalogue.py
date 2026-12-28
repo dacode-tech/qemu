@@ -44,7 +44,8 @@ sys.path[:0] = [SRCDIR, os.path.join(SRCDIR, 'python'),
 
 # pylint: disable=wrong-import-position,missing-function-docstring
 from pyqemu import catalogue as cat  # noqa: E402
-from pyqemu.ir import DtsCompileError, ProvenanceError  # noqa: E402
+from pyqemu.ir import (  # noqa: E402
+    DtsCompileError, Provenance, ProvenanceError)
 
 STM32_SHA = '261c70ebbeb17bc982abc7d3c8e257b78e5a89457ddf2d9655bf2f2502f95134'
 STM32MP157_SHA = \
@@ -1091,6 +1092,37 @@ class FirmwareTest(Fixture):
         self.assertEqual((r.origin, r.archive.origin), ('extracted', 'cache'))
         self.assertEqual(rec['size'], len(data))
 
+    def test_member_provenance(self):
+        """A member cites its own pin (D22 U399); a tampered slot fails."""
+        rec = self.archive()
+        ic = self.cache()
+        r = ic.member('fw', 'fsbl')
+        prov = r.provenance()
+        self.assertEqual(prov, Provenance('firmware', 'fw', 'img/fsbl.stm32',
+                                          catalog_sha256=sha(self.FSBL)))
+        self.assertNotEqual(prov.catalog_sha256, rec['sha256'])
+        self.assertEqual(r.provenance('fsbl'),
+                         Provenance('firmware', 'fw', 'fsbl',
+                                    catalog_sha256=sha(self.FSBL)))
+        # the same citation from the cached slot, archive untouched
+        again = ic.member('fw', 'img/fsbl.stm32')
+        self.assertEqual(again.origin, 'cache')
+        self.assertEqual(again.provenance(), prov)
+        # each member cites its own pin, not the archive's
+        kernel, rootfs = ic.members('fw', ['kernel', 'rootfs'])
+        self.assertEqual(
+            [(m.provenance().location, m.provenance().catalog_sha256)
+             for m in (kernel, rootfs)],
+            [('img/kernel/uImage', sha(b'uImage bytes')),
+             ('img/rootfs.ext4', sha(self.BIG))])
+        # a cited member whose slot no longer matches its pin fails
+        r.path.write_bytes(b'X' * len(self.FSBL))
+        self.assertEqual(r.provenance(), prov)
+        with self.assertRaises(ProvenanceError):
+            r.read_bytes()
+        with self.assertRaises(ProvenanceError):
+            ic.member('fw', 'fsbl')
+
     def test_archive_mismatch(self):
         self.archive()
         ic = self.cache()
@@ -1160,8 +1192,9 @@ class FirmwareTest(Fixture):
             ic.member('fw', 'nope')
         with self.assertRaises(ProvenanceError):
             ic.resolve_bytes('fw')
-        with self.assertRaises(ProvenanceError):
+        with self.assertRaises(ProvenanceError) as cm:
             ic.resolve('fw').provenance()
+        self.assertIn('ResolvedMember.provenance', str(cm.exception))
         self.assertEqual(ic.resolve('s').provenance().source, 'svd')
 
     def test_batch_single_pass(self):
