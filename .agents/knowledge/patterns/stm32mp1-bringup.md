@@ -447,8 +447,9 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   `0xC0000000` with aliases over the 1 GiB window, one `svd_stub` block
   per SVD peripheral except RCC (`pyqemu.machines.stm32mp1.Rcc`, Python
   peripheral), BSEC/HSEM/IPCC/RNG/RTC/TAMP
-  (`pyqemu.machines.stm32mp1_peripherals`, Python peripherals, U373)
-  and the ETZPC/TZC-400 C devices, D74 ready hooks, hand-written DBGMCU
+  (`pyqemu.machines.stm32mp1_peripherals`, Python peripherals, U373),
+  the ETZPC/TZC-400 C devices and FDCAN1/FDCAN2 (`stm32mp1-fdcan`,
+  U423/U425, section 6.2), D74 ready hooks, hand-written DBGMCU
   block, and the narrowed G11 map (ROM only permanent; all 81 DECPROT
   indices gated, U383).  The RCC
   `rtc_ck` clock output drives the RTC `rtc_ck` input through an IR
@@ -803,16 +804,31 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   non-page-multiple size relies on `qemu:U411` (`70c0e82272`, RAM/ROM
   need a 4 KiB aligned base only).  It is gated over any SVD: a subset
   SVD keeps the TT_FDCAN gate over the RAM alone.  The FDCAN controllers
-  and the per-controller slices are `qemu:U409`: STM32MP1/board CAN
-  support is an FDCAN behaviour peripheral model plus a Linux SocketCAN
-  host bridge (classical and FD frames, vcan/native/SLCAN), similar in
-  spirit to Renode's host-integration/can.html, needed for the GD32
-  machine; Renode's `STM32_FDCAN.cs`, `MCAN.cs`, `MCAN_Structures.cs`,
+  landed 2026-12-28 (`qemu:U423`/`U425`, D77; `d4ededd02e`,
+  `64432707fd`): FDCAN1 and FDCAN2 are C `stm32mp1-fdcan` (Bosch M_CAN
+  3.2.1) qom devices in place of their `svd_stub` blocks, each a 0x400
+  window at the SVD base (`0x4400E000`, `0x4400F000`), IRQ outputs
+  `it0`/`it1` on GIC SPIs 19/21 (FDCAN1) and 20/22 (FDCAN2), the TTCAN
+  register stub on FDCAN1 only, both linking the whole shared
+  `fdcan_mram` behind the TT_FDCAN gate with `mram-offset` 0, and
+  `kclk` wired to a fixed 24 MHz HSE source clock (the RCC_FDCANCKSELR
+  reset; it does not follow later FDCANSRC writes yet).  They are
+  unconnected by default (O10; `can={...}` of `prepare_machine`/`build`
+  wires them).  The earlier plan (`qemu:U409`, `qemu:U418`) was an
+  FDCAN behaviour peripheral model plus a Linux SocketCAN host bridge
+  (classical and FD frames, vcan/native/SLCAN), similar in spirit to
+  Renode's host-integration/can.html, needed for the GD32 machine;
+  Renode's `STM32_FDCAN.cs`, `MCAN.cs`, `MCAN_Structures.cs`,
   `STMCAN.cs` and `SocketCANBridge.cs` are behaviour references only
   (MIT, no code copied; G14 wording unchanged), the pyqemu API differs
-  from Renode, and design analysis is `qemu:U418` (heavy explorer)
-  before implementation (user decision 2026-12-28, D62 note; design
-  note [`pyqemu-can.md`](pyqemu-can.md), signed decision D77).  Tests:
+  from Renode, and design analysis is `qemu:U418` (heavy explorer; user
+  decision 2026-12-28, D62 note; design note
+  [`pyqemu-can.md`](pyqemu-can.md), signed decision D77).  Stage A
+  shipped (`can-host-socketcan` hardening `077b86a1aa`, `9f285b5d9f`;
+  pyqemu CAN API `c67541b6fb`); follow-ups: stage B `qemu:U426` (after
+  the O3 STREAM_DATA encoding, decided 2026-12-28), the migration
+  blocker `qemu:U431` (D77 O6: model migratable, host/link blocks
+  migration) and `qemu:U430` (NBTP/TEST/TTCAN lows).  Tests:
   `tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and
   guest tests, DECPROT open/locks including USART2 index 30 closing on
   `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing

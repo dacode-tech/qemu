@@ -1919,6 +1919,35 @@ On sign-off: stage A docs (qemu:U422), C M_CAN core + STM32 FDCAN wrapper
 FDCAN wiring (qemu:U425), stage B link/segment/AF_CAN bridge (qemu:U426,
 after O3). The design note is `.agents/knowledge/patterns/pyqemu-can.md`.
 
+Note (2026-12-28, user; `qemu:U423`-`U425`, `qemu:U427`, `qemu:U429`):
+- O3 decided (2026-12-28, user): the STREAM_DATA CAN payload encoding on
+  `PORT_CAN` is the fixed 72-byte little-endian frame identical to
+  QEMU's `qemu_can_frame` / SocketCAN `canfd_frame`: u32 `can_id` (bits
+  0-28 id, 29 ERR, 30 RTR, 31 EFF), u8 `length` (0..8 classical CAN,
+  0..64 CAN FD; 0 for RTR/error), u8 `flags` (0x01 BRS, 0x02 ESI, 0x10
+  TYPE_FD), 2 reserved zero bytes, `data[64]` zero-padded.  The receiver
+  rejects a payload length other than 72, `length` > 8 without TYPE_FD
+  or > 64 with TYPE_FD, and unknown flag bits, as D6 `ERR_MALFORMED`.
+  Classical CAN (max 8 data bytes) and CAN FD (max 64) pass; J2534/ISO-TP
+  diagnostic traffic rides as sequences of individual CAN/CAN-FD frames
+  (multi-frame reassembly happens above the bridge); CAN XL (up to 2048
+  bytes) is out of scope (never enabled, `ensure_xl` rejected; a future
+  XL encoding would be a new convention).
+- U425 public API naming accepted as implemented (2026-12-28, user):
+  `Machine.add_can_bus`/`add_can_host`, `CanBus`/`CanHost`,
+  `CanHostSpec`, `CanBusNode`, `MachineIR.can_buses`, `LinkRef.can_bus`,
+  `error_frames`, default host object id `<bus>-host<N>`, str-override
+  bus id `can-<ifname>`, `valid_can_ifname`/`LINK_KINDS` exposed.
+- Stage A shipped: C M_CAN core + STM32MP1 FDCAN wrapper + qtest
+  (`d4ededd02e`, `bc2453063d`), `can-host-socketcan`
+  ensure-fd/error-frames/down-retry/non-blocking/connected-guard
+  (`077b86a1aa`, `9f285b5d9f`), pyqemu CAN API/IR/overrides + DK2
+  FDCAN1/FDCAN2 wiring (`c67541b6fb`, `64432707fd`).  Remaining
+  follow-ups: `qemu:U430` (NBTP/TEST/TTCAN lows), `qemu:U431` (D77 O6
+  migration blocker for CAN host/link), `qemu:U432` (pxdgen manifest
+  for `object_interfaces.h`/`id.h`), `qemu:U433` (CAN docs update),
+  stage B `qemu:U426` after O3.
+
 Format for a signed decision:
 
 ```

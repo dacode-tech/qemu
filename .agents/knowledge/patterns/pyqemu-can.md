@@ -4,16 +4,24 @@ Store: qemu:U418 (analysis for qemu:U409) · Epic: E11 · Signed
 decision: qemu:D77 · Signed: 2026-12-28, user · Base: `2dde547efd` ·
 Date: 2026-12-28.
 
-Status: signed design record — D77, option 1 (recommended package) with
-the recommended sub-choices and O3 deferred before stage B; recorded in
-`.agents/decisions.md`. Nothing was built or tested when the note was
-written; every fact below was read from the cited
-files in this tree (or the named host probe) and is marked **O** (read),
-**P** (proposal) or **Q** (open). Names `MCAN.cs`, `STM32_FDCAN.cs`,
-`STMCAN.cs`, `SocketCANBridge.cs`, `CANHub.cs` refer to the Renode
-reference trees at renode `9832d72f` / renode-infrastructure
-`59288fb2`; no local path is given because those trees are not in this
-worktree. No code lands from this note; the design is signed as D77.
+Status (2026-12-28, stage A shipped): signed design record — D77,
+option 1 (recommended package) with the recommended sub-choices; O3 was
+decided 2026-12-28 (see 2.2.1 and the D77 follow-up note in
+`.agents/decisions.md`).  Stage A landed: Bosch M_CAN core + STM32MP1
+FDCAN wrapper + qtest (`d4ededd02e`, `bc2453063d`),
+`can-host-socketcan` ensure-fd/error-frames/down-retry/non-blocking/
+connected-guard hardening (`077b86a1aa`, `9f285b5d9f`), and the pyqemu
+CAN API/IR/overrides + DK2 FDCAN1/FDCAN2 wiring (`c67541b6fb`,
+`64432707fd`).  Stage B (`qemu:U426`) follows O3.
+
+The facts in section 1 are kept as the historical pre-implementation
+reading of this tree (or the named host probe) and are marked **O**
+(read at note time), **P** (proposal) or **Q** (open); where code now
+exists, sections 2.2-2.5 and this status note record the shipped names.
+Names `MCAN.cs`, `STM32_FDCAN.cs`, `STMCAN.cs`, `SocketCANBridge.cs`,
+`CANHub.cs` refer to the Renode reference trees at renode `9832d72f` /
+renode-infrastructure `59288fb2`; no local path is given because those
+trees are not in this worktree.  The design is signed as D77.
 
 Correction (2026-12-28, U423/U429): the U423 review, the pinned DK2 DTB
 and the Linux `m_can` driver corrected the message-RAM offset facts in
@@ -24,6 +32,19 @@ writes into SIDFC/RXFnC/TXBC itself. Both DK2 controllers link the
 whole shared `fdcan_mram` with `mram-offset` 0; `0x1400` is not a fixed
 per-controller `mram-offset`. The signed D77 resolution text in
 `.agents/decisions.md` is unchanged.
+
+Status / correction (2026-12-28, shipped): stage A landed in the
+commits named above and O3 was signed the same day (2.2.1).  U425's
+public API naming is accepted as implemented: `Machine.add_can_bus`/
+`add_can_host`, `CanBus`/`CanHost`, `CanHostSpec`, `CanBusNode`,
+`MachineIR.can_buses`, `LinkRef.can_bus`, `error_frames`, default host
+object id `<bus>-host<N>`, str-override bus id `can-<ifname>`, and
+`valid_can_ifname`/`LINK_KINDS` exposed from `pyqemu.ir` (D77 follow-up
+note in `.agents/decisions.md`).  Remaining follow-ups: `qemu:U430`
+(NBTP/TEST/TTCAN lows), `qemu:U431` (D77 O6 migration blocker for CAN
+host/link), `qemu:U432` (pxdgen manifest for
+`object_interfaces.h`/`id.h`), `qemu:U433` (this docs update) and stage
+B `qemu:U426`.
 
 ## When to Use
 
@@ -116,6 +137,14 @@ SocketCAN bridge. Read
   driver writes into SIDFC/RXFnC/TXBC itself. Both DK2 controllers
   therefore link the whole shared RAM with `mram-offset` 0; there is no
   fixed per-controller 0x1400 slice (U423/U429).
+- Shipped DK2 wiring (2026-12-28, U423/U425; `d4ededd02e`,
+  `64432707fd`): FDCAN1/FDCAN2 are `stm32mp1-fdcan` qom devices at
+  `0x4400E000`/`0x4400F000` (0x400 each), IRQ outputs `it0`/`it1` to
+  GIC SPIs 19/21 and 20/22, TTCAN on FDCAN1 only, both linking the
+  whole `fdcan_mram` behind the TT_FDCAN gate with `mram-offset` 0, and
+  `kclk` wired to a fixed 24 MHz HSE source clock (the RCC_FDCANCKSELR
+  reset; it does not follow FDCANSRC writes yet).  They are unconnected
+  by default (O10).
 
 ### 1.7 Host probe (2026-12-28, explorer)
 
@@ -167,7 +196,7 @@ re-wiring of U402 for both controllers, a new frame-port facility in C
 and Cython, one Python call per word, and has no migration; (c)
 regblock + hooks — no frame or DMA path.
 
-### 2.2 Frame medium (open decision O3 for encoding)
+### 2.2 Frame medium (O3 signed 2026-12-28)
 
 **Recommend:** QEMU's C `CanBusState` inside each process. Across
 processes, a new C `can-host-pyqemu-link` on `PORT_CAN` modelled on
@@ -195,36 +224,89 @@ on 2 lines; TSCV from the virtual clock; FD frames gated by
 FDOE/BRSE. Stubbed (`LOG_UNIMP` or SVD reset values): TTCAN, CCU, RWD,
 TOCC, bit timing, error counters, bus-off, PXHD.
 
-### 2.3 SocketCAN bridge (open decisions O2, O8, O9)
+#### 2.2.1 O3 — STREAM_DATA CAN payload on PORT_CAN (signed 2026-12-28)
 
-**Recommend stage A first** (single-instance bring-up): the existing C
-`can-host-socketcan` in the child with fixes — ensure-fd, interface-down
-state, error-frame filter, short reads, non-blocking write. **Then
-stage B:** a Python stdlib `AF_CAN` bridge in the coordinator attached to
-a `CanSegment` (no new dependency, injectable socket factory, vtime
+D6 convention change, decided 2026-12-28 by the user (D77 follow-up).
+The payload in `STREAM_DATA` on `PORT_CAN` is the fixed 72-byte
+little-endian frame, identical to QEMU's `qemu_can_frame` / SocketCAN
+`canfd_frame`:
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `can_id` (u32 LE) | bits 0-28 id, 29 ERR, 30 RTR, 31 EFF |
+| 4 | 1 | `length` (u8) | 0..8 classical CAN, 0..64 CAN FD; 0 for RTR/error |
+| 5 | 1 | `flags` (u8) | 0x01 BRS, 0x02 ESI, 0x10 TYPE_FD |
+| 6 | 2 | reserved | zero |
+| 8 | 64 | `data[64]` | zero-padded |
+
+Receiver validation (reject as D6 `ERR_MALFORMED`): payload length not
+equal to 72; `length` > 8 without TYPE_FD or > 64 with TYPE_FD; any
+unknown flag bit.  Classical CAN (max 8 data bytes) and CAN FD (max 64)
+pass.  J2534/ISO-TP diagnostic traffic rides as sequences of individual
+CAN/CAN-FD frames (multi-frame reassembly happens above the bridge).
+CAN XL (up to 2048 bytes) is out of scope: never enabled, `ensure_xl`
+rejected; a future XL encoding would be a new convention.
+
+### 2.3 SocketCAN bridge (O2/O8/O9 signed; stage A shipped 2026-12-28)
+
+**Stage A shipped** (2026-12-28; `077b86a1aa`, `9f285b5d9f`): the
+existing C `can-host-socketcan` in the child with fixes — ensure-fd,
+interface-down state, error-frame filter, short reads, non-blocking
+write, connected-guard on properties, down-retry.  **Stage B** (after
+O3, `qemu:U426`): a C `can-host-pyqemu-link` on `PORT_CAN` plus a
+Python stdlib `AF_CAN` bridge in the coordinator attached to a
+`CanSegment` (no new dependency, injectable socket factory, vtime
 stamps).
 
-Semantics: `if` default `vcan0`; classical max 15 data bytes;
-`ensure_fd` tries FD and fails only when ensured; XL never enabled,
-`ensure_xl` rejected; error frames dropped by default; `recv_own` off;
-`ENETDOWN` -> DOWN state, log once, retry; `ENODEV` -> closed;
-`socketcan_available()` probe; error at validate time on non-Linux; one
-bridge per ifname per segment (Renode network-cycle warning).
+Shipped SocketCAN semantics: `Machine.add_can_host(bus, 'socketcan',
+ifname='vcan0', ensure_fd=False, error_frames=False, name=None)` makes
+a `can-host-socketcan` object; `ifname` defaults to `vcan0`, the host
+fd closes at `Machine.close`/`qemu_cleanup`, one bridge per host
+`ifname` per machine (a second is a ValueError at hook time; the IR
+also currently allows one bus per host ifname across the machine),
+non-Linux raises RuntimeError; a QEMU-side open failure is the
+extension's `QEMUError` and poisons the construction (D26).  `ensure_fd`
+tries FD and fails only when ensured; `error_frames` passes host error
+frames to the bus and defaults to False (not requested, any received
+error frame dropped); classical max 8 data bytes / FD max 64; XL never
+enabled, `ensure_xl` rejected; `recv_own` off; `ENETDOWN` -> down
+state, log once, retry when the interface returns; `ENODEV` -> closed;
+short-read validation.  State is per machine (`Machine._can`).
 
-### 2.4 Public API proposal (open decisions O12, O10, O7, O11)
+### 2.4 Public API (O12/O10/O7/O11 signed; U425 naming accepted 2026-12-28, shipped)
 
-- `Machine.add_can_bus(name) -> CanBus` (new user-creatable object
-  binding).
+Shipped in `c67541b6fb` (API/IR/overrides) and `64432707fd` (DK2
+wiring); U425's naming accepted as implemented:
+
+- `Machine.add_can_bus(name) -> CanBus` — creates the user-creatable
+  `can-bus` object `/objects/<name>`; `CanBus` is the wrapper.
+- `Machine.add_can_host(bus, 'socketcan', ifname=..., ensure_fd=...,
+  error_frames=...)` — creates the `can-host-socketcan` object, returns
+  `CanHost`; default host object id `<bus>-host<N>`; `error_frames`
+  default False.  Per-machine `_can` state, D26 poison on a QEMU-side
+  open failure (see 2.3).
 - `Device('stm32mp1-fdcan', canbus=bus, mram=region, **{'mram-offset': 0})`:
   both DK2 controllers link the whole shared message RAM with
   `mram-offset` 0; the `bosch,mram-cfg` element offsets (CAN1 0x0,
   CAN2 0x1400) are guest-programmed into SIDFC/RXFnC/TXBC by the
-  driver.
-- `Machine.add_can_host(bus, 'socketcan', ifname=, ensure_fd=)`.
-- `Coordinator.add_can_segment(name).attach(peer, port)` /
-  `.attach_socketcan(...)`.
-- IR: a typed `LinkRef` `canbus` (D66) plus a `CanBusNode` with an
-  optional host spec; spawn overrides (`can={'fdcan1': 'vcan0'}`).
+  driver.  DK2 wiring: FDCAN1/FDCAN2 are `stm32mp1-fdcan` qom devices
+  at `0x4400E000`/`0x4400F000` (0x400), IRQ outputs `it0`/`it1` to GIC
+  SPIs 19/21 and 20/22, TTCAN on FDCAN1 only, both link the whole
+  `fdcan_mram` behind the TT_FDCAN gate with `mram-offset` 0, `kclk`
+  wired to a fixed 24 MHz HSE clock (RCC_FDCANCKSELR reset; does not
+  follow FDCANSRC writes yet), unconnected by default (O10).
+- IR: `LinkRef.can_bus` (a `CanBusNode` id, D66) and `MachineIR.
+  can_buses`; `CanBusNode(id, host=CanHostSpec(...))`; `CanHostSpec`
+  (`ifname='vcan0'`, `kind='socketcan'`, `ensure_fd=False`,
+  `error_frames=False`); overrides `can_buses` section; spawn override
+  `can={...}` (`pyqemu.overrides.can_overrides`): str value
+  `'vcan0'` -> bus id `can-<ifname>` with a `CanHostSpec`, mapping
+  `{'bus': ..., 'ifname': ..., 'ensure_fd': ..., 'error_frames': ...}`,
+  or None to leave a controller unconnected.  `valid_can_ifname` and
+  `LINK_KINDS` are exposed from `pyqemu.ir`.  The IR currently allows
+  one bus per host ifname across the machine.
+- Stage B (proposal, `qemu:U426`): `Coordinator.add_can_segment(name)
+  .attach(peer, port)` / `.attach_socketcan(...)`.
 - GD32 reuses the bus/host/segment/bridge layers; M_CAN core reuse only
   if GD32's CAN IP is M_CAN (evidence says no).
 
@@ -256,22 +338,27 @@ M_CAN C core + STM32 wrapper ~1.5-2k LoC; M_CAN qtest ~600 LoC;
 `can-host-pyqemu-link` ~700 LoC; `CanSegment` + Python bridge ~600
 lines Python; object/bus API + Cython ~200 lines + Cython.
 
-## 5. Decisions (signed D77; O3 deferred before stage B; O7 GD32A4xx CAN IP unverified)
+## 5. Decisions (signed D77; O3 decided 2026-12-28; O7 GD32A4xx CAN IP unverified)
 
 | Id | Question | Decision |
 |---|---|---|
-| O1 | Model placement | C qdev Bosch M_CAN core in `hw/net/can/` plus a thin STM32 FDCAN wrapper (recommended) |
-| O2 | Bridge staging | Stage A: existing C `can-host-socketcan` with fixes; stage B: C `can-host-pyqemu-link` on `PORT_CAN` + coordinator `CanSegment` + coordinator Python stdlib `AF_CAN` bridge (recommended) |
-| O3 | STREAM_DATA CAN payload encoding on PORT_CAN (D6 convention change) | Deferred to a short sub-decision before stage B; a proposed layout will be put to the user |
+| O1 | Model placement | C qdev Bosch M_CAN core in `hw/net/can/` plus a thin STM32 FDCAN wrapper (recommended); shipped stage A (`d4ededd02e`, `bc2453063d`) |
+| O2 | Bridge staging | Stage A: existing C `can-host-socketcan` with fixes; stage B: C `can-host-pyqemu-link` on `PORT_CAN` + coordinator `CanSegment` + coordinator Python stdlib `AF_CAN` bridge (recommended).  Stage A shipped (`077b86a1aa`, `9f285b5d9f`); stage B is `qemu:U426` |
+| O3 | STREAM_DATA CAN payload encoding on PORT_CAN (D6 convention change) | Signed 2026-12-28: fixed 72-byte little-endian `qemu_can_frame`/`canfd_frame` layout with D6 `ERR_MALFORMED` validation (2.2.1); classical (max 8) and CAN FD (max 64) pass, J2534/ISO-TP as sequences of individual frames above the bridge, CAN XL out of scope (`ensure_xl` rejected); D77 follow-up note in `.agents/decisions.md` |
 | O4 | Tx with no other node on the bus | Virtual ACK success (recommended) |
 | O5 | Tx timing | Complete at once (recommended) |
-| O6 | Migration | Model migratable, host/link blocks migration (recommended) |
+| O6 | Migration | Model migratable, host/link blocks migration (recommended); implementation follow-up `qemu:U431` |
 | O7 | GD32 part number and CAN IP | GD32A4xx plus STM32MP1; GD32A4xx CAN IP unverified (the GD32A490 datasheet lists CAN 2.0B, not M_CAN), waits for its pinned manual/SVD |
-| O8 | `can_socketcan.c` fixes | Upstream first (recommended) |
+| O8 | `can_socketcan.c` fixes | Upstream first (recommended); fork-side hardening landed (`077b86a1aa`, `9f285b5d9f`) |
 | O9 | Host frames while the VM is paused | Deliver (recommended) |
 | O10 | DK2 default FDCAN wiring | FDCAN1/FDCAN2 unconnected by default (recommended) |
 | O11 | TTCAN | Stubbed (recommended) |
-| O12 | New public `Machine` API for user-creatable objects | New public `Machine` CAN API: `add_can_bus`/`add_can_host`, `CanBusNode` + typed `canbus` `LinkRef`, spawn overrides (recommended) |
+| O12 | New public `Machine` API for user-creatable objects | New public `Machine` CAN API: `add_can_bus`/`add_can_host`, `CanBus`/`CanHost`, `CanHostSpec`, `CanBusNode`, `MachineIR.can_buses`, typed `LinkRef.can_bus`, `error_frames`, spawn overrides; shipped `c67541b6fb`/`64432707fd`, naming accepted by U425 (2026-12-28) |
+
+Follow-ups and stage B: `qemu:U430` (NBTP/TEST/TTCAN lows),
+`qemu:U431` (D77 O6 migration blocker for CAN host/link), `qemu:U432`
+(pxdgen manifest for `object_interfaces.h`/`id.h`), `qemu:U433` (CAN
+docs update) and stage B `qemu:U426` after O3.
 
 ## References
 
