@@ -825,10 +825,14 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   decision 2026-12-28, D62 note; design note
   [`pyqemu-can.md`](pyqemu-can.md), signed decision D77).  Stage A
   shipped (`can-host-socketcan` hardening `077b86a1aa`, `9f285b5d9f`;
-  pyqemu CAN API `c67541b6fb`); follow-ups: stage B `qemu:U426` (after
-  the O3 STREAM_DATA encoding, decided 2026-12-28), the migration
-  blocker `qemu:U431` (D77 O6: model migratable, host/link blocks
-  migration) and `qemu:U430` (NBTP/TEST/TTCAN lows).  Tests:
+  pyqemu CAN API `c67541b6fb`), stage B shipped 2026-12-29
+  (`can-host-pyqemu-link` `9894203733`, CAN segments and SocketCAN
+  bridge `d732b382d9`, end-to-end test `26949a5e5a`), and the migration
+  blocker `qemu:U431` shipped (`3bbda25ffc`, D77 O6: model migratable,
+  host/link blocks migration).  Remaining follow-ups: `qemu:U430`
+  (NBTP/TEST/TTCAN lows) and the stage B follow-ups `qemu:U434` (U431
+  lows), `qemu:U435` (session engine duplication) and `qemu:U436`
+  (export classes from `pyqemu.link`).  Tests:
   `tests/pyqemu/test_stm32mp157c_secure.py` (IR, built machine and
   guest tests, DECPROT open/locks including USART2 index 30 closing on
   `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing

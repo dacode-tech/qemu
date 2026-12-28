@@ -1948,6 +1948,45 @@ Note (2026-12-28, user; `qemu:U423`-`U425`, `qemu:U427`, `qemu:U429`):
   for `object_interfaces.h`/`id.h`), `qemu:U433` (CAN docs update),
   stage B `qemu:U426` after O3.
 
+Note (2026-12-29, user; `qemu:U426`, `qemu:U434`-`U436`):
+- U426 stage B shipped: `9894203733` (net/can: add
+  can-host-pyqemu-link and PORT_CAN frame codec), `d732b382d9`
+  (pyqemu/link: add CAN segments and SocketCAN bridge), `26949a5e5a`
+  (tests/pyqemu: exercise can-host-pyqemu-link end to end).
+- Sign-off 2026-12-29 ("U426 defaults"):
+  - QAPI: ObjectType member `can-host-pyqemu-link` (guarded by
+    `CONFIG_PYQEMU_LINK`, feature `unstable`) plus
+    `CanHostPyqemuLinkProperties`; no `x-` prefix.  Created late in
+    `system/vl.c` after `-chardev` (the rng-egd pattern).
+  - Export `CanSegment`, `SocketCanBridge` and `CanFrame` from
+    `pyqemu.link` (follow-up `qemu:U436`).
+  - O3: RTR/error frames are normalized on send to length 0/zero data,
+    so error-frame detail bytes are dropped on the wire;
+    `error_frames=True` passes only the ERR class bits in `can_id`.
+- Design facts: `can-host-pyqemu-link` is a user-creatable QOM
+  can-host with the inherited `link<can-bus>` `canbus` property and a
+  chardev D6 session on `PORT_CAN` (properties `chardev`, `peer-id`,
+  `port`, `auth`, `token-secret`, `heartbeat-ms`, read-only `status`),
+  one 72-byte O3 frame per `STREAM_DATA`, a bounded non-blocking TX
+  queue, a migration blocker (O6) added on connect and removed on
+  failure/disconnect/finalize, and read-only status counters.  The
+  coordinator `CanSegment` (`Coordinator.add_can_segment`, `attach`,
+  `attach_socketcan`) has per-segment locking, one bridge per
+  interface name per segment, a closed/ENODEV bridge removed so the
+  interface name can be re-attached, and an explicit
+  `EthSegment._close`.  The Python `SocketCanBridge` uses stdlib
+  `AF_CAN`: host-order kernel structs against the little-endian wire,
+  `ensure_fd`, `ensure_xl` rejected, error frames dropped by default,
+  `recv_own` off, `ENETDOWN` keeps the socket with an `IFF_UP` probe
+  and one down/up log, `ENODEV`/`ENXIO` close the bridge, and the
+  reader thread runs in the coordinator process.  The live `vcan0`
+  bridge test skips unless the interface exists and is `IFF_UP`.
+- Follow-ups: `qemu:U434` (U431 lows), `qemu:U435`
+  (`can-host-pyqemu-link` duplicates ~500-600 lines of the
+  `net/pyqemu-link.c` session engine), `qemu:U436` (export
+  `CanSegment`/`SocketCanBridge`/`CanFrame` from `pyqemu.link`, this
+  sign-off).
+
 Format for a signed decision:
 
 ```
