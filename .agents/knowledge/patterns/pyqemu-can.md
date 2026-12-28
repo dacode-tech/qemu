@@ -15,6 +15,16 @@ reference trees at renode `9832d72f` / renode-infrastructure
 `59288fb2`; no local path is given because those trees are not in this
 worktree. No code lands from this note; the design is signed as D77.
 
+Correction (2026-12-28, U423/U429): the U423 review, the pinned DK2 DTB
+and the Linux `m_can` driver corrected the message-RAM offset facts in
+sections 1.6, 2.1, 2.4 and 2.5. Both DK2 FDCAN nodes place message RAM
+at `0x44011000`; the DTB `bosch,mram-cfg` offsets (CAN1 `0x0`, CAN2
+`0x1400`) are software element offsets that the Linux `m_can` driver
+writes into SIDFC/RXFnC/TXBC itself. Both DK2 controllers link the
+whole shared `fdcan_mram` with `mram-offset` 0; `0x1400` is not a fixed
+per-controller `mram-offset`. The signed D77 resolution text in
+`.agents/decisions.md` is unchanged.
+
 ## When to Use
 
 Before implementing the STM32MP1 FDCAN peripheral and the reusable CAN
@@ -100,8 +110,12 @@ SocketCAN bridge. Read
   20/22; CCU block has 6 registers.
 - `fdcan_mram` is one shared RAM at 0x44011000 size 0x2800
   (`pyqemu/machines/stm32mp157c_dk2.py:303`) behind `GATE_MEMORY`
-  (`:354`, TT_FDCAN gate); CAN1 slice 0x0..0x13ff, CAN2 0x1400..0x27ff
-  (U402, `stm32mp1-bringup.md` section 6).
+  (`:354`, TT_FDCAN gate). In the pinned DK2 DTB both FDCAN nodes place
+  message RAM at 0x44011000; the `bosch,mram-cfg` offsets (CAN1 0x0,
+  CAN2 0x1400) are software element offsets that the Linux `m_can`
+  driver writes into SIDFC/RXFnC/TXBC itself. Both DK2 controllers
+  therefore link the whole shared RAM with `mram-offset` 0; there is no
+  fixed per-controller 0x1400 slice (U423/U429).
 
 ### 1.7 Host probe (2026-12-28, explorer)
 
@@ -142,8 +156,11 @@ SocketCAN bridge. Read
 **Recommend (a):** a C qdev M_CAN core in `hw/net/can/` (upstreamable)
 plus a thin STM32 FDCAN wrapper, per D62's hot-peripheral rule. The
 core reaches the shared RAM through a `link<MemoryRegion>` `mram` plus
-`mram-offset` (an AddressSpace, like a bus master), a `link<can-bus>`
-`canbus`, 2 IRQs, a kernel clock input and vmstate.
+`mram-offset` (the offset in `mram` of message RAM address 0, the
+address SIDFC.FLSSA/RXFnC/TXBC count from; an AddressSpace, like a bus
+master), a `link<can-bus>` `canbus`, 2 IRQs, a kernel clock input and
+vmstate. `mram-offset` is used only if a controller's view of the RAM
+starts mid-region; both DK2 controllers use 0.
 
 Rejected: (b) Python peripheral — needs Python-owned message RAM and
 re-wiring of U402 for both controllers, a new frame-port facility in C
@@ -198,7 +215,11 @@ bridge per ifname per segment (Renode network-cycle warning).
 
 - `Machine.add_can_bus(name) -> CanBus` (new user-creatable object
   binding).
-- `Device('stm32mp1-fdcan', canbus=bus, mram=region, **{'mram-offset': 0x1400})`.
+- `Device('stm32mp1-fdcan', canbus=bus, mram=region, **{'mram-offset': 0})`:
+  both DK2 controllers link the whole shared message RAM with
+  `mram-offset` 0; the `bosch,mram-cfg` element offsets (CAN1 0x0,
+  CAN2 0x1400) are guest-programmed into SIDFC/RXFnC/TXBC by the
+  driver.
 - `Machine.add_can_host(bus, 'socketcan', ifname=, ensure_fd=)`.
 - `Coordinator.add_can_segment(name).attach(peer, port)` /
   `.attach_socketcan(...)`.
@@ -212,6 +233,11 @@ bridge per ifname per segment (Renode network-cycle warning).
 - qtest-style reset values from the SVD; INIT/CCE; filter matrix; FIFO
   wrap and lost; Tx event FIFO; IRQ line select; LBCK.
 - DK2 FDCAN1<->FDCAN2 on one can-bus. Two-child `CanSegment` test.
+- `stm32mp1-fdcan-test` uses `mram-offset` 0 for both controllers by
+  default and exercises a nonzero value only in its
+  `fdcan2-mram-offset=0x1400` property subtest
+  (`hw/arm/stm32mp1-fdcan-test.c:9-11`,
+  `tests/qtest/stm32-fdcan-test.c:1031-1068`).
 - Bridge: fake socket plus struct golden tests (`'=IB3x8s'` and
   `'=IBBxx64s'`); optional real vcan test skipped unless `vcan0` exists
   (never sudo). ASan/UBSan build; checkpatch.

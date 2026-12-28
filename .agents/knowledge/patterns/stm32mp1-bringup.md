@@ -796,7 +796,10 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   DTB member `stm32mp157c-dk2.dtb` (`can@4400e000` reg
   `<0x44011000 0x1400>`, `bosch,mram-cfg` offset 0x0; `can@4400f000`
   reg `<0x44011000 0x2800>`, offset 0x1400): one shared RAM, CAN1 slice
-  `0x44011000..0x440123ff`, CAN2 `0x44012400..0x440137ff`.  The
+  `0x44011000..0x440123ff`, CAN2 `0x44012400..0x440137ff`.  Correction
+  (U423/U429): the `bosch,mram-cfg` offsets are software element offsets
+  the Linux `m_can` driver writes into SIDFC/RXFnC/TXBC; both controllers
+  link the whole shared RAM with `mram-offset` 0.  The
   non-page-multiple size relies on `qemu:U411` (`70c0e82272`, RAM/ROM
   need a 4 KiB aligned base only).  It is gated over any SVD: a subset
   SVD keeps the TT_FDCAN gate over the RAM alone.  The FDCAN controllers
