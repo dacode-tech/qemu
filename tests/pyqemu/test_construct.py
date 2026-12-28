@@ -30,6 +30,7 @@
 import argparse
 import atexit
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -52,7 +53,7 @@ sys.dont_write_bytecode = True
 
 # pylint: disable=wrong-import-position
 import construct_build as cb  # noqa: E402
-from pyqemu import construct  # noqa: E402
+from pyqemu import construct, dts  # noqa: E402
 from pyqemu.construct import (  # noqa: E402
     ConstructionPlan, IRBuilder, prepare, resolve_aliases,
     validate_machine,
@@ -65,7 +66,7 @@ from pyqemu.ir import (  # noqa: E402
     MMIOMapping, NormalizeError, Override, OverrideError, PropExpr,
     Provenance, PythonImpl, Register, RegisterBlock, RegisterConflictError,
     RegisterSchemaError, SchemaError, SharedRAM, SourceRef,
-    UnknownReferenceError,
+    DtsCompileError, UnknownReferenceError,
     UnsupportedHookError, Access, BusNode, MMIOMapper, ViewNode,
 )
 
@@ -1806,6 +1807,530 @@ def test_schema_only_lowering_unsupported():
     m = dataclasses.replace(ir(), views=(
         ViewNode('s', None, base_priority=0),))
     build_error(m, 'base_priority')
+
+
+# --- D69: the Python direct boot -------------------------------------------
+
+DIRECT_DRAM = 0x4000_0000
+DIRECT_DRAM_SIZE = 0x0100_0000
+# movw r0, #8; movt r0, #0x8400 (PSCI SYSTEM_OFF); smc/hvc #0; b .
+DIRECT_SMC_OFF = (0xe3000008, 0xe3480400, 0xe1600070, 0xeafffffe)
+DIRECT_HVC_OFF = (0xe3000008, 0xe3480400, 0xe1400070, 0xeafffffe)
+DIRECT_MARKER = DIRECT_DRAM + 0x100
+DIRECT_MAGIC = 0xcafe_beef
+
+
+def _movw(rd, imm):
+    return 0xe300_0000 | (imm >> 12 & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def _movt(rd, imm):
+    return 0xe340_0000 | (imm >> 12 & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def _mov32(rd, value):
+    return [_movw(rd, value & 0xffff), _movt(rd, value >> 16)]
+
+
+def direct_smp_kernel():
+    """
+    CPU0 wakes CPU1 with PSCI CPU_ON (SMC) at the kernel's offset 0x40,
+    waits for CPU1's marker word and powers off; CPU1 writes the marker
+    and spins.  A15 MPIDR affinity of cpu_index 1 is 1.
+    """
+    kernel = DIRECT_DRAM + 0x10000
+    cpu0 = (_mov32(0, 0x8400_0003) + [0xe3a01001] +    # CPU_ON; r1 = 1
+            _mov32(2, kernel + 0x40) + [0xe3a03000,     # r2 = entry, r3 = 0
+                                        0xe1600070] +   # smc #0
+            _mov32(5, DIRECT_MARKER) +
+            [0xe5954000,                                # ldr r4, [r5]
+             0xe3540000,                                # cmp r4, #0
+             0x0afffffc] +                              # beq ldr
+            list(DIRECT_SMC_OFF))
+    assert len(cpu0) == 16, len(cpu0)
+    cpu1 = (_mov32(5, DIRECT_MARKER) + _mov32(4, DIRECT_MAGIC) +
+            [0xe5854000,                                # str r4, [r5]
+             0xeafffffe])                               # b .
+    return tuple(cpu0 + cpu1)
+
+
+def _fdt_node(name, path, props, children=()):
+    return dts.FdtNode(name, path, props, tuple(children))
+
+
+def direct_dtb():
+    """A small board DTB with a stale memory node and initrd range."""
+
+    def u32(*v):
+        return b''.join(x.to_bytes(4, 'big') for x in v)
+    root = _fdt_node('', '/', {
+        '#address-cells': u32(1), '#size-cells': u32(1),
+        'model': b'direct boot test\x00',
+        'compatible': b'pyqemu,direct-test\x00'}, (
+            _fdt_node('chosen', '/chosen', {
+                'bootargs': b'old\x00',
+                'linux,initrd-start': u32(0x1000),
+                'linux,initrd-end': u32(0x2000)}),
+            _fdt_node('memory@0', '/memory@0', {
+                'device_type': b'memory\x00', 'reg': u32(0, 0x1000)}),
+            _fdt_node('soc', '/soc', {'ranges': b''}, (
+                _fdt_node('uart@1000', '/soc/uart@1000', {
+                    'compatible': b'arm,pl011\x00', 'reg': u32(0x1000, 0x100),
+                    'phandle': u32(5)}),)),
+            _fdt_node('psci', '/psci', {'method': b'bogus\x00'}),
+        ))
+    return dts.write_fdt(dts.FdtTree(root, memreserve=((0x10, 0x20),)))
+
+
+DIRECT_NS = 0x4e53         # 'NS': the SCR read trapped (non-secure)
+DIRECT_S = 0x5ec5          # the SCR read worked (secure)
+
+
+def direct_scr_kernel():
+    """
+    Proves the security state: the kernel reads SCR (mrc p15, 0, r6,
+    c1, c1, 0), which is UNDEFINED at non-secure PL1, stores DIRECT_S
+    at DIRECT_MARKER and powers off by PSCI HVC; the undefined
+    instruction handler at offset 0x40 (reached through
+    direct_scr_vectors()) stores DIRECT_NS instead and powers off.
+    """
+    def mark(value):
+        return (_mov32(5, DIRECT_MARKER) + [_movw(4, value),
+                                            0xe5854000] +   # str r4, [r5]
+                list(DIRECT_HVC_OFF))
+    main = [0xee116f11] + mark(DIRECT_S)
+    main += [0xeafffffe] * (16 - len(main))
+    return tuple(main + mark(DIRECT_NS))
+
+
+def direct_scr_vectors(tmp):
+    """A raw image at 0: the undefined-instruction vector -> 0x40."""
+    path = os.path.join(tmp, 'direct-vectors.bin')
+    words = (0xeafffffe, 0xe51ff004, DIRECT_DRAM + 0x10000 + 0x40)
+    with open(path, 'wb') as fh:
+        fh.write(b''.join(w.to_bytes(4, 'little') for w in words))
+    return FirmwareImage(path, 'raw', Provenance('ir', 'direct', 'test'),
+                         load_address=0)
+
+
+def direct_ir(tmp, *, conduit='smc', secure_boot=True, has_el3=False,
+              initrd=True, dtb='file', cmdline='console=ttyAMA0',
+              target='arm', kernel=None, cpu_type=None, links=None,
+              cpu_props=None, firmware=()):
+    """A two-CPU machine IR with a direct boot of a tiny kernel."""
+    words = kernel or (DIRECT_HVC_OFF if conduit == 'hvc'
+                       else DIRECT_SMC_OFF)
+    kpath = os.path.join(tmp, 'direct-kernel.bin')
+    with open(kpath, 'wb') as fh:
+        fh.write(b''.join(w.to_bytes(4, 'little') for w in words))
+    ipath = None
+    if initrd:
+        ipath = os.path.join(tmp, 'direct-initrd.bin')
+        with open(ipath, 'wb') as fh:
+            fh.write(b'INITRD' * 100)
+    dpath = dtb
+    if dtb == 'file':
+        dpath = os.path.join(tmp, 'direct.dtb')
+        with open(dpath, 'wb') as fh:
+            fh.write(direct_dtb())
+    cpu = {} if has_el3 is None else {'has_el3': has_el3}
+    cpu.update(cpu_props or {})
+    qom = cpu_type or cb.CPU_TYPE
+    return MachineIR(
+        name='direct-boot-test', target=target,
+        memory=(MemoryNode('sram', 'ram', 0, 0x10000),
+                MemoryNode('dram', 'ram', DIRECT_DRAM, DIRECT_DRAM_SIZE)),
+        views=(ViewNode('ns', 'system'),) if links else (),
+        firmware=tuple(firmware),
+        devices=(DeviceNode('cpu0', role='cpu', impl='qom',
+                            qom_type=qom, props=cpu, links=links or {}),
+                 DeviceNode('cpu1', role='cpu', impl='qom',
+                            qom_type=qom, props=cpu)),
+        boot=BootSpec('direct', 'cpu0', direct=DirectBoot(
+            kpath, ipath, dpath, cmdline, secure_boot, conduit)))
+
+
+def test_direct_boot_plan():
+    """D69: prepare plans the layout, the patched DTB and the CPUs."""
+    plan = prepare(direct_ir(TMP))
+    p = plan.direct_boot
+    assert p.ram == 'dram' and p.ram_base == DIRECT_DRAM, p
+    assert p.kernel_address == DIRECT_DRAM + 0x10000 == p.entry, p
+    assert p.kernel_size == 16, p
+    assert p.initrd_address == DIRECT_DRAM + DIRECT_DRAM_SIZE // 2, p
+    assert p.initrd_size == 600, p
+    assert p.dtb_address == p.initrd_address + 0x1000, p
+    assert dict(p.registers) == {0: 0, 1: 0xffff_ffff, 2: p.dtb_address}
+    assert dict(p.cpu_props['cpu0']) == {'psci-conduit': 1}, p
+    assert dict(p.cpu_props['cpu1']) == {'psci-conduit': 1,
+                                         'start-powered-off': True}, p
+    with open(os.path.join(TMP, 'direct-kernel.bin'), 'rb') as fh:
+        assert p.kernel_sha256 == hashlib.sha256(fh.read()).hexdigest()
+    src = dts.read_fdt(direct_dtb())
+    out = dts.read_fdt(p.dtb)
+    assert '/memory@0' not in out.nodes
+    assert out.node(f'/memory@{DIRECT_DRAM:x}').prop_u32s('reg') == (
+        DIRECT_DRAM, DIRECT_DRAM_SIZE)
+    chosen = out.node('/chosen')
+    assert chosen.prop_string('bootargs') == 'console=ttyAMA0'
+    assert chosen.prop_u32('linux,initrd-start') == p.initrd_address
+    assert chosen.prop_u32('linux,initrd-end') == p.initrd_address + 600
+    psci = out.node('/psci')
+    assert psci.prop_string('method') == 'smc'
+    assert psci.prop_strings('compatible') == (
+        'arm,psci-1.0', 'arm,psci-0.2', 'arm,psci')
+    assert psci.prop_u32('cpu_on') == 0x8400_0003
+    assert out.node('/soc') == src.node('/soc')
+    assert out.root.prop('model') == src.root.prop('model')
+    assert out.memreserve == src.memreserve
+    # no initrd, no cmdline, conduit disabled: stale initrd range gone,
+    # bootargs and /psci kept, DTB right after the (empty) initrd slot
+    p = prepare(direct_ir(TMP, initrd=False, cmdline=None,
+                          conduit='disabled')).direct_boot
+    out = dts.read_fdt(p.dtb)
+    assert p.initrd_address is None and p.initrd_size == 0, p
+    assert p.dtb_address == DIRECT_DRAM + DIRECT_DRAM_SIZE // 2, p
+    assert not out.node('/chosen').has_prop('linux,initrd-start')
+    assert out.node('/chosen').prop_string('bootargs') == 'old'
+    assert out.node('/psci').prop_string('method') == 'bogus'
+    assert dict(p.cpu_props['cpu1']) == {'psci-conduit': 0,
+                                         'start-powered-off': True}, p
+    # None: the CPUs are left as the IR builds them; both None and
+    # disabled on SMP warn, smc/hvc do not
+    plan = prepare(direct_ir(TMP, conduit=None))
+    assert not plan.direct_boot.cpu_props, plan.direct_boot
+    for conduit, warned in ((None, True), ('disabled', True),
+                            ('smc', False)):
+        codes = [x.code for x in prepare(direct_ir(
+            TMP, conduit=conduit)).diagnostics]
+        assert ('DIRECT-SMP-NO-PSCI' in codes) == warned, (conduit, codes)
+    # an empty cmdline keeps the DT's bootargs, as hw/arm/boot.c does
+    p = prepare(direct_ir(TMP, cmdline='')).direct_boot
+    assert dts.read_fdt(p.dtb).node('/chosen').prop_string(
+        'bootargs') == 'old'
+    # a SourceRef DTB comes from prepare(dtbs=): bytes or a DtbArtifact
+    ref = dataclasses.replace(direct_ir(TMP), boot=BootSpec(
+        'direct', 'cpu0', direct=dataclasses.replace(
+            direct_ir(TMP).boot.direct, dtb=SourceRef('board', 'dts'))))
+
+    class _Artifact:
+        data = direct_dtb()
+    assert prepare(ref, dtbs={'board': direct_dtb()}).direct_boot.dtb == \
+        prepare(direct_ir(TMP)).direct_boot.dtb
+    assert prepare(ref, dtbs={'board': _Artifact()}).direct_boot.dtb == \
+        prepare(direct_ir(TMP)).direct_boot.dtb
+    raises(SchemaError, prepare, ref, contains='dtbs=')
+    raises(SchemaError, prepare, ref, dtbs={'board': 1},
+           contains='not a DtbArtifact')
+    raises(TypeError, prepare, ref, dtbs=[('board', direct_dtb())])
+    svd_ref = dataclasses.replace(ref, boot=BootSpec(
+        'direct', 'cpu0', direct=dataclasses.replace(
+            ref.boot.direct, dtb=SourceRef('board', 'svd'))))
+    raises(SchemaError, prepare, svd_ref, dtbs={'board': direct_dtb()},
+           contains='not a dts')
+    # a target without a direct-boot layout is not planned
+    assert prepare(direct_ir(TMP), check_classes=False).direct_boot
+    m = dataclasses.replace(direct_ir(TMP), target='riscv32')
+    assert prepare(m).direct_boot is None
+
+
+def test_direct_boot_failures():
+    """D69: bad direct blocks, files, DTBs, RAM, CPUs and lowerings."""
+    m = direct_ir(TMP)
+    d = m.boot.direct
+
+    def with_direct(**kw):
+        return dataclasses.replace(m, boot=dataclasses.replace(
+            m.boot, direct=dataclasses.replace(d, **kw)))
+    # the schema (validate_machine): no entry_cpu, no direct block, bad
+    # fields, a conduit that is not one
+    raises(SchemaError, prepare, dataclasses.replace(
+        m, boot=dataclasses.replace(m.boot, entry_cpu=None)),
+        contains='entry_cpu')
+    raises(SchemaError, prepare, dataclasses.replace(
+        m, boot=dataclasses.replace(m.boot, direct=None)))
+    for kw in ({'kernel': ''}, {'initrd': ''}, {'dtb': 1},
+               {'cmdline': 1}, {'secure_boot': 'yes'},
+               {'psci_conduit': 'psci'}):
+        raises(SchemaError, prepare, with_direct(**kw))
+    # the files
+    empty = os.path.join(TMP, 'direct-empty.bin')
+    open(empty, 'wb').close()  # pylint: disable=consider-using-with
+    raises(SchemaError, prepare, with_direct(kernel='/nonexistent'),
+           contains='not a file')
+    raises(SchemaError, prepare, with_direct(kernel=empty),
+           contains='is empty')
+    raises(SchemaError, prepare, with_direct(initrd='/nonexistent'),
+           contains='initrd')
+    raises(SchemaError, prepare, with_direct(dtb=None), contains='ATAG')
+    raises(SchemaError, prepare, with_direct(dtb='/nonexistent'))
+    bad = os.path.join(TMP, 'direct-bad.dtb')
+    with open(bad, 'wb') as fh:
+        fh.write(direct_dtb()[:-8])
+    raises(DtsCompileError, prepare, with_direct(dtb=bad))
+    with open(bad, 'wb') as fh:
+        fh.write(b'\x00' * 64)
+    raises(DtsCompileError, prepare, with_direct(dtb=bad), contains='magic')
+    # the RAM: images that do not fit, no RAM in the system memory
+    big = os.path.join(TMP, 'direct-big.bin')
+    with open(big, 'wb') as fh:
+        fh.truncate(DIRECT_DRAM_SIZE)
+    raises(SchemaError, prepare, with_direct(kernel=big),
+           contains='kernel')
+    raises(SchemaError, prepare, with_direct(initrd=big), contains='initrd')
+    with open(big, 'wb') as fh:
+        fh.truncate(DIRECT_DRAM_SIZE // 2 - 0x800)
+    raises(SchemaError, prepare, with_direct(initrd=big), contains='DTB')
+    raises(SchemaError, prepare, dataclasses.replace(
+        m, views=(ViewNode('s', None),), memory=(
+            MemoryNode('dram', 'ram', DIRECT_DRAM, DIRECT_DRAM_SIZE,
+                       container='s'),)), contains='RAM node')
+    # an overlay that shadows the planned DTB range is not RAM there
+    shadow = add(m, 'devices', DeviceNode('hole', impl='unimp', mmio=(
+        MMIOMapping(0, DIRECT_DRAM + DIRECT_DRAM_SIZE // 2 + 0x1000,
+                    0x1000, priority=1),)))
+    raises(SchemaError, prepare, shadow, contains='boot.direct.dtb')
+    # a CPU that links a view does not see the system memory (U417)
+    raises(NotImplementedError, prepare,
+           direct_ir(TMP, links={'memory': LinkRef(view='ns')}),
+           contains='U417')
+    raises(NotImplementedError, prepare,
+           direct_ir(TMP, links={'secure-memory': LinkRef(memory='dram')}),
+           contains='secure-memory')
+    # a firmware image beside a direct boot: no second PC setter, no
+    # raw image over the kernel, initrd or DTB
+    raw = FirmwareImage(d.kernel, 'raw', Provenance('ir', 'direct', 'test'),
+                        load_address=DIRECT_DRAM + 0x10_0000)
+    prepare(dataclasses.replace(m, firmware=(raw,)))
+    raises(SchemaError, prepare, dataclasses.replace(m, firmware=(
+        dataclasses.replace(raw, cpu='cpu1'),)), contains='PC')
+    for addr, what in ((DIRECT_DRAM + 0x10008, 'kernel'),
+                       (DIRECT_DRAM + DIRECT_DRAM_SIZE // 2, 'initrd'),
+                       (DIRECT_DRAM + DIRECT_DRAM_SIZE // 2 + 0x1000,
+                        'DTB')):
+        raises(SchemaError, prepare, dataclasses.replace(m, firmware=(
+            dataclasses.replace(raw, load_address=addr),)), contains=what)
+    # without an initrd the DTB takes the initrd's slot: an overlap there
+    # is the DTB's
+    no_initrd = direct_ir(TMP, initrd=False)
+    raises(SchemaError, prepare, dataclasses.replace(no_initrd, firmware=(
+        dataclasses.replace(raw, load_address=DIRECT_DRAM +
+                            DIRECT_DRAM_SIZE // 2),)), contains='DTB')
+    m = direct_ir(TMP)
+    # the conduit sets CPU properties the IR must not set itself
+    raises(SchemaError, prepare, with_dev(m, 'cpu1', props={
+        'has_el3': False, 'start-powered-off': True}),
+        contains='start-powered-off')
+    raises(SchemaError, prepare, with_dev(m, 'cpu0', props={
+        'has_el3': False, 'psci-conduit': 1}), contains='psci-conduit')
+
+    # lowerings refused before QEMU is touched
+    class _Fake:
+        _target = 'arm'
+        _smp_cpus = 2
+        props = {}
+
+    with_images = dataclasses.replace(m, boot=dataclasses.replace(
+        m.boot, images=(FirmwareImage(
+            d.kernel, 'raw', Provenance('ir', 'direct', 'test'),
+            load_address=DIRECT_DRAM + 0x10_0000),)))
+    raises(NotImplementedError,
+           construct.Construction(_Fake(), prepare(with_images)).build,
+           contains='D68')
+    rv = dataclasses.replace(m, target='riscv32')
+
+    class _FakeRv(_Fake):
+        _target = 'riscv32'
+    raises(NotImplementedError,
+           construct.Construction(_FakeRv(), prepare(rv)).build,
+           contains='riscv32')
+
+
+DIRECT_BOOT = r'''
+import hashlib, json, os, sys
+import test_construct as tc
+from pyqemu import board, dts
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+target, tmpdir, case = sys.argv[1], sys.argv[2], sys.argv[3]
+kw = {'ok': {}, 'ns-el2': {'has_el3': True, 'secure_boot': False},
+      'ns-el1': {'has_el3': True, 'secure_boot': False, 'conduit': 'hvc',
+                 'cpu_props': {'has_el2': False},
+                 'kernel': tc.direct_scr_kernel(),
+                 'firmware': (tc.direct_scr_vectors(tmpdir),)},
+      'secure-el3': {'has_el3': True, 'conduit': None},
+      'hvc-el2': {'conduit': 'hvc'},
+      'smc-el3': {'has_el3': True},
+      'smp': {'kernel': tc.direct_smp_kernel()},
+      'changed': {},
+      'mprofile': {'cpu_type': 'cortex-m3-arm-cpu', 'has_el3': None,
+                   'conduit': None}}[case]
+ir = tc.direct_ir(tmpdir, target=target, **kw)
+b = IRBuilder(ir, warn=None)
+if case == 'changed':
+    # the kernel changes between prepare() and the build
+    with open(ir.boot.direct.kernel, 'ab') as fh:
+        fh.write(b'\0\0\0\0')
+try:
+    m = Machine.local(target, b, **b.local_options())
+except Exception as e:
+    cause = e.__cause__ or e
+    out = [type(e).__name__,
+           type(e.__cause__).__name__ if e.__cause__ else None, str(cause)]
+    print(json.dumps(out))
+    sys.exit(0)
+p = b.plan.direct_boot
+c = b.result
+ext = m._ext
+cpu0, cpu1 = c.devices['cpu0'], c.devices['cpu1']
+if case == 'ns-el1':
+    out = {'entry_el': c.entry_el, 'mode': cpu0.register(25) & 0x1f,
+           'cpu1_mode': cpu1.register(25) & 0x1f,
+           'regs': [cpu0.register(0), cpu0.register(1), cpu0.register(2),
+                    cpu0.pc] == [0, 0xffffffff, p.dtb_address, p.entry],
+           'run': m.run(),
+           'marker': int.from_bytes(m.memory.read(tc.DIRECT_MARKER, 4),
+                                    'little')}
+    m.close()
+    print(json.dumps(out))
+    sys.exit(0)
+if case == 'smp':
+    before = m.memory.read(tc.DIRECT_MARKER, 4)
+    status = m.run()
+    print(json.dumps({'before': before.hex(), 'run': status,
+                      'marker': m.memory.read(tc.DIRECT_MARKER, 4).hex()}))
+    m.close()
+    sys.exit(0)
+
+
+def regs():
+    return [cpu0.register(0), cpu0.register(1), cpu0.register(2), cpu0.pc]
+
+
+def read(addr, path):
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    return m.memory.read(addr, len(data)) == data
+
+
+d = ir.boot.direct
+out = {
+    'kernel': read(p.kernel_address, d.kernel),
+    'initrd': read(p.initrd_address, d.initrd),
+    'dtb': m.memory.read(p.dtb_address, len(p.dtb)) == p.dtb,
+    'dtb_bootargs': dts.read_fdt(m.memory.read(p.dtb_address, len(p.dtb)))
+    .node('/chosen').prop_string('bootargs'),
+    'expect': [0, 0xffffffff, p.dtb_address, p.entry],
+    'ready': regs(),
+    'entry_el': c.entry_el,
+    'mode': [cpu0.register(25) & 0x1f, cpu1.register(25) & 0x1f],
+    'cpu1': [board._get_prop(ext, cpu1.handle, 'start-powered-off'),
+             board._get_prop(ext, cpu1.handle, 'psci-conduit')],
+    'cpu0': [board._get_prop(ext, cpu0.handle, 'start-powered-off'),
+             board._get_prop(ext, cpu0.handle, 'psci-conduit')],
+}
+out['bad_reg'] = []
+for n in (-1, 1 << 20):
+    try:
+        cpu0.register(n)
+        out['bad_reg'].append(None)
+    except Exception as e:
+        out['bad_reg'].append(type(e).__name__)
+try:
+    cpu0.set_reset_registers({0: 1})
+    out['outside_hook'] = None
+except RuntimeError as e:
+    out['outside_hook'] = str(e)
+cpu0.pc = 0x1234
+out['moved'] = cpu0.pc
+# 2B: the guest's (here Python's) writes over the kernel and the DTB
+# are undone by a system reset, which also re-applies the registers
+# and the EL drop
+m.memory.write(p.kernel_address, b'\xff' * 16)
+m.memory.write(p.dtb_address, b'\0' * 64)
+out['clobbered'] = not read(p.kernel_address, d.kernel)
+m.reset()
+out['reset'] = regs()
+out['reset_mode'] = [cpu0.register(25) & 0x1f, cpu1.register(25) & 0x1f]
+out['restored'] = [read(p.kernel_address, d.kernel),
+                   m.memory.read(p.dtb_address, len(p.dtb)) == p.dtb,
+                   read(p.initrd_address, d.initrd)]
+if case != 'secure-el3':
+    out['run'] = m.run()
+m.close()
+print(json.dumps(out))
+'''
+
+
+def test_direct_boot_machine():
+    """D69: a direct boot lowered into a machine and run to power-off."""
+    if _target() != 'arm':
+        print('SKIP test_direct_boot_machine: the direct boot is lowered '
+              'for the arm target only')
+        return
+    out, stderr = run_child(script=DIRECT_BOOT, args=('ok',))
+    assert out['kernel'] and out['initrd'] and out['dtb'], out
+    assert out['dtb_bootargs'] == 'console=ttyAMA0', out
+    assert out['ready'] == out['expect'], out
+    assert out['cpu0'] == [False, 1] and out['cpu1'] == [True, 1], out
+    assert out['bad_reg'] == ['ValueError', 'QEMUError'], out
+    assert 'construction hook' in out['outside_hook'], out
+    assert out['moved'] == 0x1234, out
+    assert out['clobbered'], out
+    assert out['reset'] == out['expect'], out
+    assert out['restored'] == [True, True, True], out
+    assert out['run'] == 0, out
+    # an A15 without EL3 resets to Hyp: EL2, nothing to drop
+    assert out['entry_el'] == 2 and out['mode'] == [0x1a, 0x1a], out
+    assert 'Traceback' not in stderr, stderr
+    # 1A: a non-secure entry on a CPU with EL3 drops every CPU to
+    # non-secure Hyp (EL2; Hyp mode exists in non-secure state only),
+    # again after a reset, and the kernel still powers off by SMC PSCI
+    out, stderr = run_child(script=DIRECT_BOOT, args=('ns-el2',))
+    assert out['entry_el'] == 2, out
+    assert out['mode'] == [0x1a, 0x1a] == out['reset_mode'], out
+    assert out['ready'] == out['expect'] == out['reset'], out
+    assert out['clobbered'] and out['restored'] == [True] * 3, out
+    assert out['run'] == 0, out
+    assert 'Traceback' not in stderr, stderr
+    # ... and to non-secure SVC (EL1) without EL2: the guest's SCR read
+    # is UNDEFINED there (its handler marks NS), and HVC PSCI is legal
+    out, stderr = run_child(script=DIRECT_BOOT, args=('ns-el1',))
+    assert out == {'entry_el': 1, 'mode': 0x13, 'cpu1_mode': 0x13,
+                   'regs': True, 'run': 0, 'marker': DIRECT_NS}, out
+    assert 'Traceback' not in stderr, stderr
+    # a secure boot on a CPU with EL3 stays in Secure SVC (EL3), not
+    # dropped, before and after a reset (no PSCI here: not run)
+    out, stderr = run_child(script=DIRECT_BOOT, args=('secure-el3',))
+    assert out['entry_el'] == 3, out
+    assert out['mode'] == [0x13, 0x13] == out['reset_mode'], out
+    assert out['ready'] == out['expect'] == out['reset'], out
+    assert out['restored'] == [True] * 3, out
+    assert 'Traceback' not in stderr, stderr
+    out, _ = run_child(script=DIRECT_BOOT, args=('hvc-el2',))
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert '"hvc"' in out[2] and 'EL2' in out[2], out
+    out, _ = run_child(script=DIRECT_BOOT, args=('smc-el3',))
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert '"smc"' in out[2] and 'EL3' in out[2], out
+    out, _ = run_child(script=DIRECT_BOOT, args=('changed',))
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert 'changed since prepare()' in out[2], out
+    # armv7m cannot take this path: the pyqemu-board refuses an
+    # M-profile CPU before the direct boot is lowered
+    out, _ = run_child(script=DIRECT_BOOT, args=('mprofile',))
+    assert out[:2] == ['ConstructionError', 'RealizeError'], out
+    assert 'Cortex-M' in out[2], out
+    # secondary bring-up end to end: CPU1 starts powered off, CPU0's
+    # PSCI CPU_ON wakes it at its entry, its marker store is seen by
+    # CPU0, which then powers the machine off
+    out, stderr = run_child(script=DIRECT_BOOT, args=('smp',))
+    assert out == {'before': '00000000', 'run': 0,
+                   'marker': DIRECT_MAGIC.to_bytes(4, 'little').hex()}, out
+    assert 'Traceback' not in stderr, stderr
+
+
+test_direct_boot_machine.machine = True
 
 
 VIEWS_LINKS = r'''

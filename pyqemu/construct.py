@@ -184,12 +184,14 @@ In this order, inside ``build(m)``:
 
 1. the construction hooks' callables are imported; schema-only inputs
    that cannot be lowered yet raise `NotImplementedError` before QEMU
-   is touched (``boot``, a firmware ``view``/non-zero offset, a view
-   ``base_priority`` other than -1); each ``shared_memory`` entry must
-   have been handed to this instance (``Machine.shared_memory``, from
-   ``Machine.spawn(shared_memory=)``) with a window at least its size
-   and a host-page multiple size, else `SchemaError` (D70); one window
-   per memfd and instance (windows are handed by name);
+   is touched (a ``firmware`` boot, a direct boot with ``images`` or on
+   a target without a direct-boot layout, a firmware ``view``/non-zero
+   offset, a view ``base_priority`` other than -1); each
+   ``shared_memory`` entry must have been handed to this instance
+   (``Machine.shared_memory``, from ``Machine.spawn(shared_memory=)``)
+   with a window at least its size and a host-page multiple size, else
+   `SchemaError` (D70); one window per memfd and instance (windows are
+   handed by name);
 2. clocks: a source is ``m.clock(id, hz)``; a derived clock is a
    machine clock driven by its source with ``clock_set_mul_div`` on it,
    as ``stm32f405-soc``'s ``refclk``: QEMU applies the multiplier and
@@ -248,7 +250,52 @@ In this order, inside ``build(m)``:
    ``Memory.write_rom`` at construction, *not* restored by a reset
    (unlike the ELF path's ROM blobs: a guest that changed RAM keeps its
    change), and, with ``cpu``, a ``loader`` device that sets the PC to
-   ``load_address`` at every reset.
+   ``load_address`` at every reset;
+9. a direct boot (D69; no ``arm_load_kernel``), planned by `prepare`
+   as a `DirectBootPlan`, which reads the kernel, initrd and DTB
+   files there: the images go to the largest ``ram`` node of
+   the system memory (a view's RAM is not taken), each range checked
+   to resolve to one RAM leaf of the system flatview, placed as
+   hw/arm/boot.c places an AArch32 Linux (``_DIRECT_TARGETS``).  A CPU
+   with a ``memory`` or ``secure-memory`` link does not see the system
+   memory as its address space, so such a machine is refused
+   (NotImplementedError; a direct boot into a view is U417).  A
+   ``firmware`` image that sets a CPU's PC, or a raw one overlapping
+   the kernel, initrd or DTB, is `SchemaError`.  The
+   DTB (a file, or a ``SourceRef`` whose compiled DTB is passed as
+   ``prepare(dtbs=)``; a direct boot needs one) is patched with
+   `pyqemu.dts.fixup_boot_fdt` (memory node, ``/chosen`` bootargs, kept
+   from the DT for a None or empty ``cmdline`` as hw/arm/boot.c does,
+   and the initrd range) and, for an ``smc``/``hvc`` conduit, a
+   ``/psci`` node for QEMU's PSCI (PSCI 1.0 compatible: TCG implements
+   1.1).  ``psci_conduit`` other than None sets every CPU's
+   ``psci-conduit`` and the other CPUs' ``start-powered-off`` before
+   their realize (the secondaries wait for a PSCI CPU_ON; with
+   ``disabled`` they stay off); None leaves the CPUs as the IR builds
+   them (a machine with its own bring-up: without one the secondaries
+   run from their reset vector, as there is no secondary boot stub).
+   More than one CPU with ``disabled`` or None is a
+   ``DIRECT-SMP-NO-PSCI`` warning.  M-profile (armv7m) machines cannot
+   take this path: a ``role="cpu"`` node is a bare ``add_cpu``, and an
+   M-profile CPU without its NVIC fails its realize ("This board cannot
+   be used with Cortex-M CPUs", target/arm/cpu.c); an M-profile core
+   boots from its vector table anyway, not by the Linux protocol below.
+   Once built, the kernel's exception level follows hw/arm/boot.c's
+   ``do_cpu_reset()``: Secure SVC (EL3) for ``secure_boot`` on a CPU
+   with EL3, else non-secure Hyp (EL2) if the CPU has EL2, else
+   non-secure SVC (EL1) (``Construction.entry_el``).  Below the CPU's
+   highest EL (a non-secure entry on a CPU with EL3; D69 amendment
+   1A), every CPU takes the Arm boot-firmware emulation at each reset
+   (``arm_emulate_firmware_reset()`` through the target hook of
+   pyqemu-arm-boot.c: SCR.NS, NSACR, the mode).  An ``hvc`` conduit
+   with the kernel at EL2 or above or an ``smc`` one at EL3 is
+   `SchemaError` (hw/arm/boot.c disables PSCI there instead).  The
+   kernel and initrd (whose SHA-256 must still be `prepare`'s) and the
+   patched DTB are boot images (``Machine._add_boot_image``): written
+   now and again at every system reset, as ``arm_load_kernel``'s ROM
+   blobs are (D69 amendment 2B), and the entry CPU's reset state sets
+   r0 = 0, r1 = 0xffffffff, r2 = the DTB address and the PC = the
+   kernel at every reset, after the CPU's own reset.
 
 Construction hooks (``qemu:D43``)
 --------------------------------
@@ -297,6 +344,7 @@ every wrapper belongs to one `Construction`.
 """
 
 import dataclasses
+import hashlib
 import importlib
 import os
 import re
@@ -305,7 +353,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .board import WRITABLE_PROPS
+from .board import WRITABLE_PROPS, _get_prop
 from .ir import (
     AliasLookupError, BootSpec, BusNode, ClockNode, ClockRef,
     DeviceNode, AddressOverlapError, Diagnostic, DirectBoot,
@@ -325,8 +373,8 @@ from .peripheral import MAX_IRQ_OUTPUTS, MMIORegion, Peripheral
 from .regblock import RegBlockDescriptor, descriptor
 
 __all__ = ('ConstructionPlan', 'Construction', 'ConstructContext',
-           'IRBuilder', 'construct_from_ir', 'prepare', 'resolve_aliases',
-           'validate_machine')
+           'DirectBootPlan', 'IRBuilder', 'construct_from_ir', 'prepare',
+           'resolve_aliases', 'validate_machine')
 
 _NAME = re.compile(r'[A-Za-z0-9_.-]+\Z')
 _TARGET = re.compile(r'[a-z0-9_]+\Z')
@@ -1662,6 +1710,15 @@ def validate_machine(machine: MachineIR, *,
     return tuple(v.diags)
 
 
+def _shadow_validator(machine: MachineIR, sizes: Mapping) -> '_Validator':
+    """A validator whose `_Validator._in_ram` sees ``sizes``."""
+    v = _Validator(machine, sizes)
+    v.check_views()
+    v.check_shared()
+    v.mem = _Memory(machine.memory, v.view_ids)
+    return v
+
+
 def _check_firmware_shadow(machine: MachineIR, sizes: Mapping) -> None:
     """
     Re-run the raw firmware range check with the region sizes `prepare`
@@ -1669,10 +1726,7 @@ def _check_firmware_shadow(machine: MachineIR, sizes: Mapping) -> None:
     pure validation pass skipped device MMIO mappings whose IR size is
     None; here those known sizes take part in flatview shadowing.
     """
-    v = _Validator(machine, sizes)
-    v.check_views()
-    v.check_shared()
-    v.mem = _Memory(machine.memory, v.view_ids)
+    v = _shadow_validator(machine, sizes)
 
     def check(f, at):
         if not isinstance(f, FirmwareImage) or f.format != 'raw' or \
@@ -1685,6 +1739,253 @@ def _check_firmware_shadow(machine: MachineIR, sizes: Mapping) -> None:
     if machine.boot is not None:
         for i, im in enumerate(machine.boot.images):
             check(im, f'boot.images[{i}]')
+
+
+# Direct boot (D69)
+
+# The targets whose direct boot is lowered, and their layout (the
+# AArch32 Linux boot protocol, as hw/arm/boot.c places it): the kernel
+# at RAM base + KERNEL_LOAD_ADDR, the initrd at the page above
+# max(base + min(size / 2, 128 MiB), kernel end), the DTB at the page
+# after the initrd; r0 = 0, r1 = 0xffffffff (no machine number: the DTB
+# names the board), r2 = the DTB address, PC = the kernel.
+_DIRECT_TARGETS = frozenset({'arm'})
+_ARM_KERNEL_OFFSET = 0x10000
+_ARM_INITRD_MAX = 128 << 20
+_BOOT_PAGE = 0x1000
+_PSCI_CONDUITS = FrozenMap({'disabled': 0, 'smc': 1, 'hvc': 2})
+# the PSCI 0.2+ function ids of QEMU's PSCI (target/arm/kvm-consts.h)
+# for an AArch32 kernel, written to /psci as hw/arm/boot.c does.  The
+# compatible claims PSCI 1.0: QEMU's TCG implements PSCI 1.1
+# (arm_cpu_initfn sets psci_version to 1.1 under TCG, and no property
+# lowers it); the PSCI version a KVM CPU reports is not consulted, as
+# pyqemu runs TCG.
+_PSCI_FN = (('cpu_suspend', 0x8400_0001), ('cpu_off', 0x8400_0002),
+            ('cpu_on', 0x8400_0003), ('migrate', 0x8400_0005))
+_PSCI_COMPAT = b'arm,psci-1.0\x00arm,psci-0.2\x00arm,psci\x00'
+
+
+@dataclass(frozen=True)
+class DirectBootPlan(FrozenValue):
+    """
+    The lowering of a direct `BootSpec` (D69), computed by `prepare`
+    without QEMU: ``ram`` the memory node the images go to (``ram_base``,
+    ``ram_size``), ``kernel``/``initrd`` (address, size, SHA-256 of the
+    file, checked again when the build loads it), ``dtb`` the patched
+    DTB and ``dtb_address``, ``entry`` the entry CPU's PC and
+    ``registers`` its reset registers (gdb stub numbers), ``cpu_props``
+    the QOM properties each CPU node gets for the secondary-CPU bring-up
+    (``psci-conduit``, ``start-powered-off``).
+    """
+
+    ram: str
+    ram_base: int
+    ram_size: int
+    kernel_address: int
+    kernel_size: int
+    kernel_sha256: str
+    initrd_address: int | None
+    initrd_size: int
+    initrd_sha256: str | None
+    dtb_address: int
+    dtb: bytes
+    entry: int
+    registers: Mapping[int, int]
+    cpu_props: Mapping[str, Mapping[str, Any]]
+
+
+def _read_boot_file(path: str, what: str, at: str) -> bytes:
+    _need(isinstance(path, str) and os.path.isfile(path), SchemaError,
+          f'direct.{what} {path!r} is not a file', at)
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    _need(len(data) > 0, SchemaError, f'direct.{what} {path!r} is empty',
+          at)
+    return data
+
+
+def _boot_dtb(d: DirectBoot, dtbs: Mapping, at: str) -> bytes:
+    """The unpatched DTB bytes of ``d.dtb``: a file or a compiled DTS."""
+    _need(d.dtb is not None, SchemaError,
+          'a direct boot needs a dtb: the Python direct boot passes no '
+          'ATAGs (D69)', at)
+    if isinstance(d.dtb, str):
+        return _read_boot_file(d.dtb, 'dtb', at)
+    _need(d.dtb.kind == 'dts', SchemaError,
+          f'direct.dtb names a {d.dtb.kind} input, not a dts', at)
+    art = dtbs.get(d.dtb.catalog_id)
+    _need(art is not None, SchemaError,
+          f'direct.dtb {d.dtb.catalog_id!r}: pass its compiled DTB as '
+          f'prepare(dtbs={{{d.dtb.catalog_id!r}: '
+          'InputCache.compile_dtb(...)}) (D63)', at)
+    data = art if isinstance(art, (bytes, bytearray)) else \
+        getattr(art, 'data', None)
+    _need(isinstance(data, (bytes, bytearray)), SchemaError,
+          f'dtbs[{d.dtb.catalog_id!r}] is not a DtbArtifact or bytes', at)
+    return bytes(data)
+
+
+def _boot_ram(machine: MachineIR, v: '_Validator', at: str) -> MemoryNode:
+    """The largest RAM node mapped in the system memory (not a view)."""
+    best = None
+    for n in machine.memory:
+        if n.kind != 'ram':
+            continue
+        chain = v.mem.chain(n)
+        top = chain[-1] if chain else n
+        if top.container is not None:
+            continue
+        if best is None or n.size > best.size:
+            best = n
+    _need(best is not None, SchemaError,
+          'a direct boot needs a RAM node in the system memory', at)
+    return best
+
+
+def _page_up(x: int) -> int:
+    return (x + _BOOT_PAGE - 1) & ~(_BOOT_PAGE - 1)
+
+
+def _boot_cpu_links(machine: MachineIR, at: str) -> None:
+    """
+    NotImplementedError if an enabled CPU has a ``memory`` or
+    ``secure-memory`` link: its address space is then not the system
+    memory the images are written to and the RAM is chosen from, so the
+    kernel could land where the CPU does not see it (STM32MP1: DDR only
+    behind a view).  Lowering a direct boot into a view is U417.
+    """
+    for n in machine.devices:
+        if not n.enabled or n.role != 'cpu':
+            continue
+        linked = sorted(k for k in n.links
+                        if k in ('memory', 'secure-memory'))
+        if linked:
+            _unsupported(at, f'CPU {n.id!r} links {", ".join(linked)}: '
+                         'the Python direct boot writes the system memory, '
+                         'which is not that CPU\'s address space; a direct '
+                         'boot into a view is not lowered yet (U417)')
+
+
+def _boot_firmware(machine: MachineIR, ranges: tuple, at: str) -> None:
+    """
+    `SchemaError` for a ``firmware`` image beside a direct boot that
+    sets a PC (two PC setters at reset) or a raw one that overlaps the
+    kernel, initrd or DTB.  An ELF image's ranges are not read here.
+    """
+    for i, f in enumerate(machine.firmware):
+        fat = f'firmware[{i}]'
+        _need(f.cpu is None, SchemaError,
+              f'{fat} sets the PC of {f.cpu!r} beside the direct boot, '
+              'which sets the entry CPU\'s', at)
+        if f.format != 'raw':
+            continue
+        lo = f.load_address
+        hi = lo + os.path.getsize(f.path) - f.offset
+        for what, a, size in ranges:
+            if not size:
+                continue    # no initrd: its slot is the DTB's address
+            _need(hi <= a or a + size <= lo, SchemaError,
+                  f'{fat} [{lo:#x}, {hi:#x}) overlaps the direct-boot '
+                  f'{what} [{a:#x}, {a + size:#x})', at)
+
+
+def _direct_boot_plan(machine: MachineIR, dtbs: Mapping,
+                      sizes: Mapping) -> tuple:
+    """
+    ``(plan, diagnostics)``: the `DirectBootPlan` of ``machine.boot`` if
+    it is a direct boot on a target in ``_DIRECT_TARGETS`` (else None;
+    the build refuses an unlowered direct boot) and its warnings.
+    Reads and checks the files, patches the DTB
+    (`pyqemu.dts.fixup_boot_fdt`, ``/psci`` for an ``smc``/``hvc``
+    conduit) and checks that every image lands in one RAM leaf of the
+    system memory; `SchemaError`, `DtsCompileError` for a bad DTB,
+    NotImplementedError for a CPU that links a view (U417).
+    """
+    b = machine.boot
+    if b is None or b.mode != 'direct' or \
+            machine.target not in _DIRECT_TARGETS:
+        return None, ()
+    # pylint: disable-next=import-outside-toplevel
+    from .dts import FdtEditor, fixup_boot_fdt, read_fdt, write_fdt
+    at = 'boot.direct'
+    d = b.direct
+    _boot_cpu_links(machine, at)
+    v = _shadow_validator(machine, sizes)
+    kernel = _read_boot_file(d.kernel, 'kernel', at)
+    initrd = None if d.initrd is None else \
+        _read_boot_file(d.initrd, 'initrd', at)
+    tree = read_fdt(_boot_dtb(d, dtbs, at))
+    ram = _boot_ram(machine, v, at)
+    base = v.mem.absolute(ram)
+    end = base + ram.size
+    kaddr = base + _ARM_KERNEL_OFFSET
+    _need(kaddr + len(kernel) <= end, SchemaError,
+          f'the kernel ({len(kernel):#x} bytes at {kaddr:#x}) does not fit '
+          f'RAM node {ram.id!r} ({base:#x}+{ram.size:#x})', at)
+    iaddr = _page_up(max(base + min(ram.size // 2, _ARM_INITRD_MAX),
+                         kaddr + len(kernel)))
+    isize = 0 if initrd is None else len(initrd)
+    _need(iaddr + isize <= end, SchemaError,
+          f'the initrd ({isize:#x} bytes at {iaddr:#x}) does not fit RAM '
+          f'node {ram.id!r}', at)
+    # hw/arm/boot.c keeps the DT's bootargs for an empty command line
+    tree = fixup_boot_fdt(tree, memory=(base, ram.size),
+                          cmdline=d.cmdline or None,
+                          initrd=None if initrd is None else (iaddr, isize))
+    if d.psci_conduit in ('smc', 'hvc'):
+        ed = FdtEditor(tree)
+        ed.del_node('/psci')
+        ed.add_node('/psci')
+        ed.set_prop('/psci', 'compatible', _PSCI_COMPAT)
+        ed.set_prop('/psci', 'method', d.psci_conduit.encode() + b'\x00')
+        for name, fn in _PSCI_FN:
+            ed.set_prop('/psci', name, fn.to_bytes(4, 'big'))
+        tree = ed.tree()
+    dtb = write_fdt(tree)
+    daddr = _page_up(iaddr + isize)
+    _need(daddr + len(dtb) <= end, SchemaError,
+          f'the DTB ({len(dtb):#x} bytes at {daddr:#x}) does not fit RAM '
+          f'node {ram.id!r}', at)
+    v._in_ram(kaddr, len(kernel), f'{at}.kernel')
+    if initrd is not None:
+        v._in_ram(iaddr, isize, f'{at}.initrd')
+    v._in_ram(daddr, len(dtb), f'{at}.dtb')
+    _boot_firmware(machine, (('kernel', kaddr, len(kernel)),
+                             ('initrd', iaddr, isize),
+                             ('DTB', daddr, len(dtb))), at)
+    cpus = [n for n in machine.devices if n.enabled and n.role == 'cpu']
+    props = {}
+    diags = []
+    if d.psci_conduit is not None:
+        for n in cpus:
+            p = {'psci-conduit': _PSCI_CONDUITS[d.psci_conduit]}
+            if n.id != b.entry_cpu:
+                p['start-powered-off'] = True
+            for k in p:
+                _need(k not in n.props, SchemaError,
+                      f'CPU {n.id!r} sets {k!r}, which '
+                      'boot.direct.psci_conduit sets', at)
+            props[n.id] = p
+    if len(cpus) > 1 and d.psci_conduit in (None, 'disabled'):
+        what = ('the secondary CPUs start at their reset vector as the IR '
+                'builds them (no secondary boot stub)'
+                if d.psci_conduit is None else
+                'the secondary CPUs stay powered off (no PSCI CPU_ON)')
+        diags.append(Diagnostic(
+            'warning', 'DIRECT-SMP-NO-PSCI', at,
+            f'{at}: {len(cpus)} CPUs and psci_conduit '
+            f'{d.psci_conduit!r}: {what}'))
+    plan = DirectBootPlan(
+        ram=ram.id, ram_base=base, ram_size=ram.size,
+        kernel_address=kaddr, kernel_size=len(kernel),
+        kernel_sha256=hashlib.sha256(kernel).hexdigest(),
+        initrd_address=None if initrd is None else iaddr,
+        initrd_size=isize,
+        initrd_sha256=(None if initrd is None else
+                       hashlib.sha256(initrd).hexdigest()),
+        dtb_address=daddr, dtb=dtb, entry=kaddr,
+        registers={0: 0, 1: 0xffff_ffff, 2: daddr}, cpu_props=props)
+    return plan, tuple(diags)
 
 
 # The plan
@@ -1703,7 +2004,8 @@ class ConstructionPlan(FrozenValue):
     ``aliases`` that of the aliases, ``cpus`` the number of enabled
     ``role="cpu"`` devices (the ``cpus=`` option of
     `Machine.local`/``spawn``, D67), ``overlapping`` the mappings that
-    overlap another one (mapped with an explicit priority).
+    overlap another one (mapped with an explicit priority),
+    ``direct_boot`` the `DirectBootPlan` of a direct boot (D69) or None.
     """
 
     machine: MachineIR
@@ -1717,6 +2019,7 @@ class ConstructionPlan(FrozenValue):
     aliases: tuple[str, ...]
     cpus: int
     overlapping: frozenset = frozenset()
+    direct_boot: DirectBootPlan | None = None
 
     @property
     def machine_props(self) -> dict:
@@ -1877,7 +2180,8 @@ def _descriptor(machine: MachineIR, d: DeviceNode) -> RegBlockDescriptor:
 
 def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
             mismatches: tuple = (), allow_fallback: bool = False,
-            check_classes: bool = True) -> ConstructionPlan:
+            check_classes: bool = True,
+            dtbs: Mapping | None = None) -> ConstructionPlan:
     """
     Resolve aliases, apply ``machine.overrides + extra`` in tuple order
     (`pyqemu.overrides.apply_overrides`, with the importer's
@@ -1885,7 +2189,18 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
     validate the result (`validate_machine`) and its hooks, compute the
     register-block descriptors and, with ``check_classes``, import the
     Python peripheral classes and check their regions against ``mmio``.
-    Pure Python; raises the `pyqemu.ir` errors (module docstring).
+    A direct boot (D69) is planned here (`DirectBootPlan`): ``dtbs``
+    maps the catalogue id of a ``SourceRef`` ``direct.dtb`` to its
+    compiled DTB (a `pyqemu.catalogue.DtbArtifact` or bytes).  Unlike
+    `validate_machine`, which checks a direct block's types only,
+    `prepare` then reads the kernel, initrd and DTB host files: a
+    direct boot whose files are absent on this host fails here.
+    Pure Python; raises the `pyqemu.ir` errors (module docstring):
+    for a direct boot, `SchemaError` (files, layout, RAM, firmware
+    beside it, conduit properties), `DtsCompileError` for a bad DTB,
+    and NotImplementedError for one this layer does not lower yet (a
+    CPU that links a view, U417).  A direct boot on a target without a
+    layout is planned as None and refused by the build.
     """
     if not isinstance(machine, MachineIR):
         raise TypeError(f'not a MachineIR: {type(machine).__name__}')
@@ -1914,6 +2229,10 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
                       f'{desc.size:#x}', f'devices.{d.id}')
                 sizes[(d.id, 0)] = desc.size
     _check_firmware_shadow(final, sizes)
+    if dtbs is not None and not isinstance(dtbs, Mapping):
+        raise TypeError('dtbs must be a mapping of catalogue id to DTB')
+    direct, more = _direct_boot_plan(final, dtbs or {}, sizes)
+    diags += more
     overlapping = _overlaps(final, sizes)
     enabled_all = {d.id: d for d in final.devices if d.enabled}
     for n in final.memory:
@@ -1975,7 +2294,7 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
         machine=final, report=result.report, hooks=bindings,
         descriptors=descs, diagnostics=tuple(diags), devices=order,
         clocks=corder, memory=morder, aliases=aorder, cpus=len(cpus),
-        overlapping=overlapping)
+        overlapping=overlapping, direct_boot=direct)
 
 
 # Construction (inside build(m))
@@ -2060,7 +2379,8 @@ class Construction:
     ``clock_outputs`` ((device id, local output name): `Clock`),
     ``loaders`` (the firmware loader devices),
     ``hook_results`` (hook id: what its ``construct(ctx)`` call
-    returned) and ``diagnostics`` (the plan's warnings).
+    returned), ``diagnostics`` (the plan's warnings) and ``entry_el``
+    (the exception level a direct boot enters the kernel at, else None).
     """
 
     def __init__(self, machine: Any, plan: ConstructionPlan):
@@ -2073,6 +2393,7 @@ class Construction:
         self.clock_outputs: dict = {}
         self.loaders: list = []
         self.hook_results: dict = {}
+        self.entry_el: int | None = None
         self.diagnostics = plan.diagnostics
         self._nodes = {d.id: d for d in plan.machine.devices if d.enabled}
         self._mem = {n.id: n for n in plan.machine.memory}
@@ -2212,10 +2533,18 @@ class Construction:
                   f'shared memory {r.id!r} of {r.size:#x} bytes is larger '
                   f'than the window of {grant.size:#x} bytes handed to this '
                   'instance', at)
-        if ir.boot is not None:
+        if ir.boot is not None and ir.boot.mode != 'direct':
             _unsupported('boot',
-                         'boot is schema-only here; firmware view loading '
-                         'and Python direct boot are W5 (D68, D69)')
+                         'a firmware boot is schema-only here; firmware '
+                         'view loading is W5 (D68)')
+        if ir.boot is not None and ir.boot.mode == 'direct':
+            if ir.boot.images:
+                _unsupported('boot.images', 'firmware images beside a '
+                             'direct boot need the D68 loader (W5)')
+            if self.plan.direct_boot is None:
+                _unsupported('boot', 'the Python direct boot (D69) is '
+                             f'lowered for {sorted(_DIRECT_TARGETS)}, not '
+                             f'{ir.target!r}')
         for k, f in enumerate(ir.firmware):
             at = f'firmware[{k}]'
             if f.view is not None:
@@ -2272,6 +2601,8 @@ class Construction:
             self._link(link)
         for k, f in enumerate(ir.firmware):
             self._firmware(k, f)
+        if self.plan.direct_boot is not None:
+            self._direct_boot(self.plan.direct_boot)
         return self
 
     def _ensure_alias(self, i: str) -> None:
@@ -2315,8 +2646,10 @@ class Construction:
         node, hooked = self._construct_hooks(node)
         links = self._links(node)
         if node.role == 'cpu':
-            self.devices[node.id] = m.add_cpu(node.qom_type,
-                                              **{**node.props, **links})
+            boot = self.plan.direct_boot
+            extra = {} if boot is None else boot.cpu_props.get(node.id, {})
+            self.devices[node.id] = m.add_cpu(
+                node.qom_type, **{**node.props, **extra, **links})
         elif node.impl == 'qom':
             dev = hooked
             if dev is None:
@@ -2445,6 +2778,62 @@ class Construction:
         dev = Device(_LOADER_TYPE, **props)
         m.attach(dev, name=_firmware_name(k))
         self.loaders.append(dev)
+
+    def _cpu_flag(self, cpu: Any, name: str) -> bool:
+        """A bool QOM property of ``cpu``; False if it has none."""
+        try:
+            return bool(_get_prop(self.machine._ext, cpu.handle, name))
+        except KeyError:
+            return False
+
+    def _direct_boot(self, p: DirectBootPlan) -> None:
+        """
+        Lower the direct boot (D69, module docstring step 9): the entry
+        exception level and conduit rules on the realized entry CPU, the
+        images as boot images (written now and at every reset, 2B), the
+        firmware drop of every CPU to a non-secure EL when the kernel is
+        entered below EL3 on a CPU with EL3 (1A) and the entry CPU's
+        reset registers.
+        """
+        b = self.plan.machine.boot
+        d = b.direct
+        at = 'boot.direct'
+        cpu = self.devices[b.entry_cpu]
+        el3 = self._cpu_flag(cpu, 'has_el3')
+        el2 = self._cpu_flag(cpu, 'has_el2')
+        # hw/arm/boot.c do_cpu_reset() for an AArch32 Linux: Secure SVC
+        # (EL3) for a secure boot on a CPU with EL3, else non-secure Hyp
+        # (EL2) when the CPU has EL2, else non-secure SVC (EL1)
+        highest = 3 if el3 else 2 if el2 else 1
+        target_el = 3 if el3 and d.secure_boot else 2 if el2 else 1
+        _need(not (d.psci_conduit == 'hvc' and target_el >= 2), SchemaError,
+              f'psci_conduit "hvc" with the kernel entered at EL{target_el}:'
+              ' its HVCs are its own (hw/arm/boot.c disables PSCI here)', at)
+        _need(not (d.psci_conduit == 'smc' and target_el == 3), SchemaError,
+              'psci_conduit "smc" with the kernel entered at EL3: its SMCs '
+              'are its own (hw/arm/boot.c disables PSCI here)', at)
+        for what, path, addr, digest in (
+                ('kernel', d.kernel, p.kernel_address, p.kernel_sha256),
+                ('initrd', d.initrd, p.initrd_address, p.initrd_sha256)):
+            if path is None:
+                continue
+            with open(path, 'rb') as fh:
+                data = fh.read()
+            _need(hashlib.sha256(data).hexdigest() == digest, SchemaError,
+                  f'direct.{what} {path!r} changed since prepare()', at)
+            self.machine._add_boot_image(addr, data)
+        self.machine._add_boot_image(p.dtb_address, p.dtb)
+        # as do_cpu_reset() runs for every CPU: the secondaries a PSCI
+        # CPU_ON starts enter at the EL of their caller
+        drop = target_el if target_el < highest else None
+        for n in self.plan.machine.devices:
+            if not n.enabled or n.role != 'cpu':
+                continue
+            if n.id == b.entry_cpu:
+                cpu._set_boot_state(dict(p.registers), p.entry, drop)
+            elif drop is not None:
+                self.devices[n.id]._set_boot_state({}, None, drop)
+        self.entry_el = target_el
 
 
 def construct_from_ir(m: Any, source: Any, aliases: Any = None, *,
