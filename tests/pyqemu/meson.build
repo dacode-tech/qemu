@@ -563,6 +563,20 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # The can-host-pyqemu-link object (U426) of a stock qemu-system-arm:
+  # two objects on one can-bus between two CanSegments, frames both
+  # ways while paused, O3 refusals in C, the migration blocker,
+  # object-del and the bounded send queue.  Only with
+  # --enable-pyqemu-link; same prerequisites and skip as pyqemu-link.
+  if get_option('pyqemu_link') and 'qemu-system-arm' in emulators
+    test('pyqemu-can-link-qemu-arm', python,
+         args: [files('test_can_link_qemu.py'),
+                '--binary', emulators['qemu-system-arm'].full_path(),
+                '--gendir', meson.project_build_root()],
+         depends: [pyqemu_link_schema, emulators['qemu-system-arm']],
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
   # The E3 eth endpoint (U329; D49, D51-D56): the x-pyqemu-link netdev
   # of a stock qemu-system-arm (no guest: a hub joins it to a stream
   # netdev served by the test) with the coordinator, a stub peer, an
