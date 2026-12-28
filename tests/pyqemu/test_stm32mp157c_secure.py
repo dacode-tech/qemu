@@ -425,6 +425,9 @@ def check_ir(s, *, strict_gates=True):
     py = [x for x in links.values()
           if x.source.device in {'bsec', 'hsem', 'ipcc', 'rng1', 'rng2',
                                  'rtc', 'tamp'}]
+    # U425: and the C FDCAN controllers' two GIC links each
+    py += [x for x in links.values()
+           if x.source.device in {'fdcan1', 'fdcan2'}]
     assert len(links) == 9 + 3 * len(gated) + len(py)
     # TAMP and BSEC have no DECPROT index: no ETZPC gate; their own
     # registers secure them (U373, user decision 2026-12-25)

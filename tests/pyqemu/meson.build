@@ -647,6 +647,10 @@ test('pyqemu-overrides', python,
 # add_can_host and two stm32mp1-fdcan on one can-bus in a child.  The
 # host vcan0 case skips without vcan0 (never created by the test).
 # Registered where the target builds the controller.
+# The STM32MP157C-DK2 FDCAN wiring (O10, O11) in the same script: the
+# DK2 IR, the controllers built (virtual acknowledge alone, GIC SPIs
+# 19-22 read by a guest, a frame through the shared message RAM, the
+# spawn override); skipped without the pinned SVD.
 test('pyqemu-can', python,
      args: [files('test_can.py')],
      suite: 'pyqemu',

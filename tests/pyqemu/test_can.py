@@ -18,13 +18,32 @@
 #   from a controller read from a host AF_CAN socket, else that case is
 #   skipped.
 #
+# The STM32MP157C-DK2 FDCAN wiring (U425; D77 O10, O11), last in this
+# file:
+#
+# - pure Python: the DK2 machine IR over the synthetic SVD (no FDCAN
+#   blocks: no controller) and over the pinned ST SVD (FDCAN1/FDCAN2 as
+#   stm32mp1-fdcan, not svd_stub: MMIO, GIC SPIs 19/21 and 20/22, the
+#   whole shared message RAM at mram-offset 0 on both, TTCAN on FDCAN1
+#   only, kclk, no CAN bus by default);
+# - the DK2 machine over the pinned ST SVD in a fresh child: the two
+#   controllers' registers behind the TT_FDCAN gate, a virtual
+#   acknowledge on each, unconnected by default; their interrupt lines
+#   on GIC SPIs 19/21 and 20/22 (read by a guest); with the override
+#   can={'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus': 'can0'}} a frame
+#   from FDCAN1 to FDCAN2 through the shared message RAM (element
+#   offsets 0x0 and 0x1400 programmed as the Linux m_can driver does);
+#   and the same override passed through Machine.spawn(build_args=).
+#
 # Run, with the build tree's pyvenv (on an ASan/UBSan build, with the
 # environment of tests/pyqemu/meson.build):
 #
 #   <build>/pyvenv/bin/python3 tests/pyqemu/test_can.py \
 #       --pkgdir <build>/pyqemu [--module qemu._qemu_arm]
 #
-# Without --pkgdir (or PYQEMU_PKGDIR) the machine scenarios are skipped.
+# Without --pkgdir (or PYQEMU_PKGDIR) the machine scenarios are skipped;
+# the pinned-SVD ones are skipped when the SVD is not available locally
+# (PYQEMU_STM32MP157_SVD or the user input cache, D22).
 
 import argparse
 import json
@@ -502,6 +521,335 @@ def test_can_host_vcan():
 
 test_can_host_vcan.machine = True
 test_can_host_vcan.vcan = True
+
+
+# The STM32MP157C-DK2 FDCAN wiring (U425; D77 O10, O11): the pinned
+# ST SVD (PYQEMU_STM32MP157_SVD or the user input cache, D22); its
+# cases are skipped without it.
+
+# pylint: disable=wrong-import-position,wrong-import-order
+from pyqemu.catalogue import InputCache  # noqa: E402
+from pyqemu.ir import ClockRef, ProvenanceError  # noqa: E402
+from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
+import stm32mp157_synth as synth  # noqa: E402
+
+SVD_ENV = 'PYQEMU_STM32MP157_SVD'
+_SVD = []
+
+
+def svd():
+    """The imported pinned SVD, or None when it is not available."""
+    if not _SVD:
+        try:
+            _SVD.append(dk2.load_svd(InputCache.user(allow_fetch=False),
+                                     local=os.environ.get(SVD_ENV) or None))
+        except ProvenanceError as e:
+            _SVD.append(None)
+            print(f'note: no STM32MP157 SVD ({e})')
+    return _SVD[0]
+
+
+def _skip_svd():
+    if svd() is None:
+        return 'the pinned STM32MP157 SVD is not available locally'
+    return None
+
+
+def fdcan_nodes(plan):
+    return {d.id: d for d in plan.machine.devices
+            if d.id in ('fdcan1', 'fdcan2', 'ccu')}
+
+
+def test_dk2_ir_synthetic():
+    """No FDCAN blocks in the synthetic SVD: no controller, no fdcan_k."""
+    plan = dk2.prepare_machine(synth.svd(), strict_gates=False)
+    assert not fdcan_nodes(plan), fdcan_nodes(plan)
+    assert plan.machine.clocks == () and plan.machine.can_buses == ()
+
+
+def test_dk2_ir():
+    """U425: FDCAN1/FDCAN2 C devices on the pinned SVD (O10, O11)."""
+    plan = dk2.prepare_machine(svd())
+    nodes = fdcan_nodes(plan)
+    assert nodes['ccu'].impl == 'svd_stub', nodes['ccu']
+    for did, ttcan, gate_off, spis in (('fdcan1', True, 0x0, (19, 21)),
+                                       ('fdcan2', False, 0x1000,
+                                        (20, 22))):
+        n = nodes[did]
+        assert (n.impl, n.qom_type, n.registers) == \
+            ('qom', dk2.FDCAN_TYPE, None), n
+        assert dict(n.props) == {'ttcan': ttcan, 'mram-offset': 0}, n
+        # O10: no canbus link by default
+        assert dict(n.links) == {'mram': LinkRef(memory='fdcan_mram')}, n
+        assert dict(n.clock_in) == {'kclk': ClockRef(clock='fdcan_k')}
+        (x,) = n.mmio
+        assert (x.region, x.base, x.size, x.container) == \
+            (0, gate_off, 0x400, 'tt_fdcan-bus'), x
+        assert [(o.name, o.line) for o in n.irq_out] == [('it0', 0),
+                                                         ('it1', 1)]
+        links = {lk.id: lk for lk in plan.machine.irq_links}
+        assert [(links[f'{did}_it{i}'].target.device,
+                 links[f'{did}_it{i}'].target.line) for i in (0, 1)] == \
+            [('gic', s) for s in spis], links
+    gate = {d.id: d for d in plan.machine.devices}['tt_fdcan-gate']
+    assert (gate.mmio[0].base, gate.mmio[0].size) == (0x4400E000, 0x6000)
+    mram = {n.id: n for n in plan.machine.memory}['fdcan_mram']
+    assert (mram.base, mram.size, mram.container) == \
+        (0x3000, 0x2800, 'tt_fdcan-bus'), mram
+    assert [(c.id, c.kind, c.hz) for c in plan.machine.clocks] == \
+        [('fdcan_k', 'source', 24_000_000)]
+    assert plan.machine.can_buses == ()
+    # the spawn override: both controllers on one internal bus
+    plan = dk2.prepare_machine(svd(), can={'fdcan1': {'bus': 'can0'},
+                                           'fdcan2': {'bus': 'can0'}})
+    nodes = fdcan_nodes(plan)
+    assert [b.id for b in plan.machine.can_buses] == ['can0']
+    for did in ('fdcan1', 'fdcan2'):
+        assert nodes[did].links['canbus'] == LinkRef(can_bus='can0')
+    plan = dk2.prepare_machine(svd(), can={'fdcan1': 'vcan0'})
+    assert plan.machine.can_buses[0].host == CanHostSpec('vcan0')
+    assert 'canbus' not in fdcan_nodes(plan)['fdcan2'].links
+
+
+test_dk2_ir.skip = _skip_svd
+
+
+CHILD_DK2 = r'''
+import json, sys
+from pyqemu.board import Machine, Attrs
+from pyqemu.construct import IRBuilder
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+svd = dk2.load_svd(local=sys.argv[1] or None)
+can = json.loads(sys.argv[2])
+b = IRBuilder(dk2.prepare_machine(svd, can=can), warn=None)
+S = Attrs(secure=True)
+MRAM = 0x4401_1000
+out = {}
+
+
+with Machine.local('arm', b, **b.local_options()) as m:
+    c = b.result
+    devs = {i: c.devices[i] for i in ('fdcan1', 'fdcan2', 'ccu')}
+    out['types'] = [d.type for d in devs.values()]
+    out['props'] = [[d.props['ttcan'], d.props['mram-offset'],
+                     d.props['mram'], d.props['canbus']]
+                    for d in (devs['fdcan1'], devs['fdcan2'])]
+    out['kclk'] = [devs['fdcan1'].clock_in('kclk').hz,
+                   devs['fdcan2'].clock_in('kclk').hz]
+    out['can_buses'] = sorted(c.can_buses)
+    c1 = MCan(m.memory, 0x4400_E000, MRAM, S)
+    c2 = MCan(m.memory, 0x4400_F000, MRAM, S)
+    out['crel'] = [c1.rd(CREL), c1.rd(ENDN), c2.rd(CREL)]
+    c1.setup(0)
+    c2.setup(0x1400)
+    if not can:
+        # O10: each alone, a virtual acknowledge (O4), nothing received
+        out['ack1'] = c1.tx(std(0x1), 0x1)
+        out['ack2'] = c2.tx(std(0x2), 0x2)
+        out['rx'] = [c1.rx()[0], c2.rx()[0]]
+    else:
+        out['tx'] = c1.tx(std(0x321), 0xc0ffee00)
+        out['rx2'] = c2.rx()
+        out['raw'] = c2.mrd(0x1400 + 0x208)
+        out['tx2'] = c2.tx(std(0x322), 0x77)
+        out['rx1'] = c1.rx()
+print(json.dumps(out))
+'''
+
+
+
+def test_dk2_default():
+    """U425: the DK2 FDCANs alone (O10), IRQs on SPIs 19/21, 20/22."""
+    out = run_child(CHILD_DK2, os.environ.get(SVD_ENV, ''), 'null')
+    assert out['types'] == [dk2.FDCAN_TYPE, dk2.FDCAN_TYPE,
+                            'pyqemu-regblock'], out
+    assert [[t, o, r.startswith('/machine/fdcan_mram'), b]
+            for t, o, r, b in out['props']] == [[True, 0, True, None],
+                                                [False, 0, True, None]], out
+    assert out['kclk'] == [24_000_000] * 2, out
+    assert out['can_buses'] == [], out
+    assert out['crel'] == [CREL_RESET, 0x87654321, CREL_RESET], out
+    assert out['ack1'] == TX_DONE and out['ack2'] == TX_DONE, out
+    assert out['rx'] == [0, 0], out
+
+
+test_dk2_default.machine = True
+test_dk2_default.skip = _skip_svd
+
+
+def test_dk2_shared_bus():
+    """U425: FDCAN1 -> FDCAN2 on one bus through the shared RAM."""
+    can = {'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus': 'can0'}}
+    out = run_child(CHILD_DK2, os.environ.get(SVD_ENV, ''), json.dumps(can))
+    assert [[t, o, r.startswith('/machine/fdcan_mram'), b]
+            for t, o, r, b in out['props']] == [
+        [True, 0, True, '/objects/can0'],
+        [False, 0, True, '/objects/can0']], out
+    assert out['can_buses'] == ['can0'], out
+    assert out['tx'] == TX_DONE, out
+    # the element went to FDCAN2's slice (0x1400 + 0x200), set by the
+    # guest, not by a fixed mram-offset
+    assert out['rx2'] == [1, 0x321 << 18, 0xc0ffee00], out
+    assert out['raw'] == 0xc0ffee00, out
+    assert out['tx2'] == TX_DONE, out
+    assert out['rx1'] == [1, 0x322 << 18, 0x77], out
+
+
+test_dk2_shared_bus.machine = True
+test_dk2_shared_bus.skip = _skip_svd
+
+
+# The FDCAN interrupt lines on the DK2 GIC, read by a guest: a host
+# (main-thread) read of the 2-CPU GIC distributor has no current_cpu
+# (qemu:U407), so an A32 program at ROM address 0 does it.  CPU1 spins;
+# CPU0 (Secure SVC, MMU off) programs each controller alone (INIT/CCE,
+# one Tx buffer at its Linux element offset, IE.TCE, TXBTIE), requests
+# the buffer (a virtual acknowledge sets IR.TC), and stores
+# GICD_ISPENDR1 (SPIs 0..31) with the event on interrupt line 0 (ILE
+# 1), then on line 1 (ILS.TCL, ILE 2), then none; the results land in
+# SYSRAM.
+FDCAN_IRQ_RESULT = 0x2FFC_0100
+FDCAN_IRQ_DONE = 0x600d
+
+
+def _movw(rd, imm):
+    return 0xe3000000 | (imm >> 12 & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def _movt(rd, imm):
+    return 0xe3400000 | (imm >> 12 & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def _li(rd, value):
+    return [_movw(rd, value & 0xffff), _movt(rd, value >> 16)]
+
+
+def _str(rt, rn, off):
+    return 0xe5800000 | rn << 16 | rt << 12 | off
+
+
+def _ldr(rt, rn, off):
+    return 0xe5900000 | rn << 16 | rt << 12 | off
+
+
+def fdcan_irq_program():
+    """The A32 program (words) of the FDCAN interrupt-line scenario."""
+    body = []
+    k = 0
+
+    def reg(off, value):
+        body.extend(_li(3, value) + [_str(3, 1, off)])
+
+    def record():
+        nonlocal k
+        body.extend([_ldr(3, 2, 0), _str(3, 4, k)])
+        k += 4
+
+    body += _li(4, FDCAN_IRQ_RESULT) + _li(2, dk2.GIC_BASE + 0x1204)
+    record()
+    for base, sa in ((0x4400_E000, 0), (0x4400_F000, 0x1400)):
+        body += _li(1, base)
+        reg(0x18, 3)                            # CCCR INIT | CCE
+        reg(0xc0, (sa + 0x900) | 1 << 16)       # TXBC: one Tx buffer
+        reg(0x18, 0)                            # CCCR: run
+        body += _li(5, 0x4401_1000 + sa + 0x900)
+        for i, v in enumerate((0x7 << 18, 4 << 16, 0x11223344, 0)):
+            body += _li(3, v) + [_str(3, 5, 4 * i)]
+        reg(0x54, 1 << 9)                       # IE.TCE
+        reg(0xe0, 1)                            # TXBTIE
+        reg(0x5c, 1)                            # ILE.EINT0
+        reg(0xd0, 1)                            # TXBAR
+        record()
+        reg(0x58, 1 << 9)                       # ILS.TCL: line 1
+        reg(0x5c, 2)                            # ILE.EINT1
+        record()
+        reg(0x5c, 0)
+        record()
+    body += _li(3, FDCAN_IRQ_DONE) + [_str(3, 4, k)]
+    head = [0xee100fb0,     # mrc p15, 0, r0, c0, c0, 5 (MPIDR)
+            0xe20010ff,     # and r1, r0, #0xff
+            0xe3510000]     # cmp r1, #0
+    # bne hang: the branch at word 3 to the word after the body
+    hang = len(head) + 1 + len(body)
+    head.append(0x1a000000 | (hang - 3 - 2) & 0xffffff)
+    return head + body + [0xeafffffe]   # hang: b .
+
+
+def _fdcan_irq_build(m, source=''):
+    """Spawned child build: the DK2 IR, the A32 program in the ROM."""
+    # pylint: disable=import-outside-toplevel
+    import struct
+    from pyqemu.construct import IRBuilder
+    from pyqemu.peripheral import Attrs
+    words = fdcan_irq_program()
+    b = IRBuilder(dk2.prepare_machine(dk2.load_svd(local=source or None)),
+                  warn=None)
+    b(m)
+    b.result.views['secure'].write(
+        0, struct.pack(f'<{len(words)}I', *words),
+        attrs=Attrs(secure=True, debug=True))
+
+
+def test_dk2_irq_lines():
+    """U425: FDCAN1 IT0/IT1 on SPIs 19/21, FDCAN2 IT0/IT1 on 20/22."""
+    # pylint: disable=import-outside-toplevel
+    import re
+    import time
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    n = 8
+    with board.Machine.spawn(
+            target, 'test_can:_fdcan_irq_build', cpus=2,
+            pythonpath=[PKGDIR, SRCROOT, TESTS],
+            build_args={'source': os.environ.get(SVD_ENV, '')}) as p:
+        deadline = time.monotonic() + 60
+        while True:
+            out = p.qmp('human-monitor-command', **{
+                'command-line': f'xp /{n}wx {FDCAN_IRQ_RESULT:#x}'})
+            words = [int(x, 16)
+                     for x in re.findall(r'0x([0-9a-fA-F]+)', out)]
+            assert len(words) == n, out
+            if words[n - 1] == FDCAN_IRQ_DONE:
+                break
+            assert time.monotonic() < deadline, out
+            time.sleep(0.05)
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    spis = [[i for i in (19, 20, 21, 22) if w >> i & 1]
+            for w in words[:n - 1]]
+    assert spis == [[], [19], [21], [], [20], [22], []], (spis, words)
+
+
+test_dk2_irq_lines.machine = True
+test_dk2_irq_lines.skip = _skip_svd
+
+
+def test_dk2_spawn():
+    """U425: the can= spawn override through Machine.spawn build_args."""
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    can = {'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus': 'can0'}}
+    with board.Machine.spawn(
+            target, 'pyqemu.machines.stm32mp157c_dk2:build', cpus=2,
+            pythonpath=[PKGDIR, SRCROOT, TESTS],
+            build_args={'can': can}) as p:
+        links = [p.qmp('qom-get', path=f'/machine/{d}', property='canbus')
+                 for d in ('fdcan1', 'fdcan2')]
+        objs = sorted(x['name'] for x in p.qmp('qom-list', path='/objects')
+                      if x['type'].startswith('child<'))
+        typ = p.qmp('qom-get', path='/objects/can0', property='type')
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    assert links == ['/objects/can0'] * 2, links
+    assert 'can0' in objs, objs
+    assert typ == 'can-bus', typ
+
+
+test_dk2_spawn.machine = True
+test_dk2_spawn.skip = _skip_svd
 
 
 def main():

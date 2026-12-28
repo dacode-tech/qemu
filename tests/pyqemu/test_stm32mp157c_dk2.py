@@ -455,6 +455,12 @@ def check_plan(s, *, strict_gates=True):
     py_ids = {p.name.lower() for p in s.peripherals
               if p.name in PERIPHERALS} | {'rcc'}
     c_ids = {name.lower() for name in dk2.SVD_DEVICES}
+    # U425: FDCAN1/FDCAN2 are the C stm32mp1-fdcan (test_can.py)
+    c_ids |= {name.lower() for name, _tt in dk2.FDCAN} & svd_ids
+    assert {i for i in c_ids if i.startswith('fdcan')} == \
+        ({'fdcan1', 'fdcan2'} & svd_ids)
+    assert all(devs[i].qom_type == dk2.FDCAN_TYPE
+               for i in c_ids if i.startswith('fdcan'))
     assert stubs == (svd_ids - py_ids - c_ids) | {'dbgmcu'}, \
         stubs ^ svd_ids
     assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
@@ -496,8 +502,13 @@ def check_plan(s, *, strict_gates=True):
     assert len(ports) == PORT_COUNT, ports
     # U373: the Python peripherals' GIC links come on top
     py_links = [x for x in m.irq_links if x.source.device in py_ids]
+    # U425: and the FDCAN controllers' two lines each
+    can_links = [x for x in m.irq_links
+                 if x.source.device in ('fdcan1', 'fdcan2')]
+    assert len(can_links) == 2 * len([i for i in c_ids
+                                      if i.startswith('fdcan')])
     assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
-        len(py_links)
+        len(py_links) + len(can_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in

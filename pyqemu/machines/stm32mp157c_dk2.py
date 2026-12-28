@@ -65,8 +65,26 @@ Machine
   peripherals (`pyqemu.machines.stm32mp1_peripherals`, G9, U373) whose
   A7 interrupts go to the GIC SPIs of RM0436's interrupt list
   (`pyqemu.machines.stm32mp1_peripherals.PERIPHERALS`), the ETZPC and
-  the TZC, C devices (`SVD_DEVICES`), and the blocks above; DBGMCU,
-  absent from the SVD, is a hand-written block (`DBGMCU_IDC`).
+  the TZC, C devices (`SVD_DEVICES`), FDCAN1/FDCAN2 (below), and the
+  blocks above; DBGMCU, absent from the SVD, is a hand-written block
+  (`DBGMCU_IDC`).
+- FDCAN (``qemu:U425``, D77): FDCAN1 and FDCAN2 are the C
+  ``stm32mp1-fdcan`` (Bosch M_CAN 3.2.1, `FDCAN_TYPE`, `fdcan_node`)
+  in place of their SVD blocks: a 0x400 window each at the SVD base
+  (``0x4400E000``, ``0x4400F000``; behind the TT_FDCAN gate like the
+  stubs before them), interrupt lines 0/1 on GIC SPIs 19/21 (FDCAN1)
+  and 20/22 (FDCAN2), the TTCAN register stub on FDCAN1 only (O11),
+  and both ``mram`` links to the whole shared message RAM
+  (`FDCAN_MRAM`) at ``mram-offset`` 0 (below).  Their ``kclk`` is the
+  fixed source clock `FDCAN_CLOCK` at the 24 MHz HSE, the reset choice
+  of RCC_FDCANCKSELR; it does not follow a later FDCANSRC write.  By
+  default neither joins a CAN bus (O10): each runs alone and completes
+  its transmissions with a virtual acknowledge (O4).  ``can=`` of
+  `prepare_machine`/`build` (`pyqemu.overrides.can_overrides`) wires
+  them: ``{'fdcan1': 'vcan0'}`` bridges FDCAN1 to the host SocketCAN
+  interface ``vcan0``, ``{'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus':
+  'can0'}}`` puts both on one internal bus.  The CCU stays an SVD
+  stub.
 - RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
   the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
   qdev clock between the two Python peripherals); the RCC derives it
@@ -123,8 +141,10 @@ Machine
     shared by FDCAN1 and FDCAN2 (the pinned catalogue DTB member
     ``stm32mp157c-dk2.dtb``: both ``bosch,m_can`` nodes have their
     message RAM at the shared base ``0x44011000``, CAN2's ``reg`` size
-    ``0x2800`` is the boundary, ``bosch,mram-cfg`` offsets ``0x0`` and
-    ``0x1400`` start the CAN1 and CAN2 slices); it shares the TT_FDCAN
+    ``0x2800`` is the boundary, and ``bosch,mram-cfg`` gives the element
+    offsets ``0x0`` (CAN1) and ``0x1400`` (CAN2), which the Linux m_can
+    driver programs into each controller's start-address registers); it
+    shares the TT_FDCAN
     view at offset ``0x3000`` (`GATE_MEMORY`, ``qemu:U402``), so the
     TT_FDCAN gate covers ``0x4400E000``+``0x6000``: the FDCAN1, FDCAN2
     and CCU pages and the three message RAM pages; the upper half of the
@@ -132,11 +152,13 @@ Machine
     ``0x440137FF``) is page-rounding padding with nothing behind it in
     the view, so an access there is a decode error.  The RAM keeps its
     true size ``0x2800``, not a page multiple (a RAM node needs only a
-    4 KiB aligned base, ``qemu:U411``).  The FDCAN controllers stay SVD
-    stubs and the per-controller slices are not modelled
-    (``qemu:U409``).  The message RAM is a node of this file, not of
-    the SVD, so it is gated over any SVD: over a subset SVD without the
-    FDCAN blocks the TT_FDCAN gate covers it alone
+    4 KiB aligned base, ``qemu:U411``).  The FDCAN controllers are the
+    C ``stm32mp1-fdcan`` (`FDCAN`, below); both master the whole RAM
+    (``mram-offset`` 0), not a fixed per-controller slice: the guest's
+    start addresses select its part.  The message RAM is a node of this
+    file, not of the SVD, so it is gated over any SVD: over a subset
+    SVD without the FDCAN blocks (and so without the controllers) the
+    TT_FDCAN gate covers it alone
     (``0x44011000``+``0x3000``).  At reset
     DECPROT0 (indices 0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
     GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6,
@@ -242,12 +264,13 @@ import types
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..ir import (
-    Access, AddressBlock, ClockRef, DeviceNode, Field, Hook,
+    Access, AddressBlock, ClockNode, ClockRef, DeviceNode, Field, Hook,
     InterruptController,
     IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode,
     MMIOMapping, Override, Provenance, PythonImpl, Register, RegisterBlock,
     SchemaError, SourceRef, ViewNode,
 )
+from ..overrides import can_overrides
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, rcc_init
@@ -261,6 +284,8 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'TZMA_MEMORY', 'GATED', 'GATE_MEMBERS', 'GATE_MEMORY',
            'PORT_MEMORY',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
+           'FDCAN_TYPE', 'FDCAN', 'FDCAN_MMIO_SIZE', 'FDCAN_MRAM',
+           'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
            'secure_overrides', 'prepare_machine', 'boot_handoff', 'build')
@@ -297,9 +322,10 @@ MEMORY = (
     # stm32mp157c-dk2.dtb, can@4400e000 reg <0x44011000 0x1400> and
     # can@4400f000 reg <0x44011000 0x2800> share the base 0x44011000,
     # the boundary 0x2800 (10 KiB) is the whole RAM, and bosch,mram-cfg
-    # starts the slices at 0x0 (CAN1, 0x44011000..0x440123ff) and 0x1400
-    # (CAN2, 0x44012400..0x440137ff); the slices are the controllers'
-    # (qemu:U409), here one RAM behind the TT_FDCAN gate (`GATE_MEMORY`)
+    # gives the element offsets 0x0 (CAN1) and 0x1400 (CAN2), which the
+    # Linux m_can driver writes into each controller's start-address
+    # registers itself; one RAM behind the TT_FDCAN gate (`GATE_MEMORY`),
+    # linked whole by both controllers at mram-offset 0 (`FDCAN`, U425)
     ('fdcan_mram', 'ram', 0x4401_1000, 0x2800),
 )
 
@@ -321,6 +347,21 @@ TZC_IRQ = 4
 RTC_CLOCK = 'rtc_ck'
 #: SVD peripherals replaced by C devices
 SVD_DEVICES = ('ETZPC', 'TZC')
+#: the FDCAN controllers (D77, U423/U425): the C ``stm32mp1-fdcan``
+#: (Bosch M_CAN 3.2.1) in place of the SVD blocks, as (SVD name, TTCAN);
+#: TTCAN (stubbed, O11) on FDCAN1 only
+FDCAN_TYPE = 'stm32mp1-fdcan'
+FDCAN = (('FDCAN1', True), ('FDCAN2', False))
+#: the size of one controller's register window (M_CAN_MMIO_SIZE)
+FDCAN_MMIO_SIZE = 0x400
+#: the message RAM node both controllers link whole (``mram``, offset 0)
+FDCAN_MRAM = 'fdcan_mram'
+#: the FDCAN kernel clock: RCC_FDCANCKSELR resets to hse_ck (RM0436),
+#: so a fixed source clock at the board's HSE; it does not follow a
+#: later FDCANSRC write (the RCC model has no fdcan_k output)
+FDCAN_CLOCK = 'fdcan_k'
+#: (local output name, sysbus IRQ output, SVD interrupt suffix)
+FDCAN_IRQS = (('it0', 0, 'IT0'), ('it1', 1, 'IT1'))
 #: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
@@ -475,8 +516,17 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     devices, wires = _cpus_and_gic()
     devices = list(devices)
     spis = GIC_NUM_IRQ - 32
+    fdcan = dict(FDCAN)
+    fdcan_clocks = ()
     for p in svd.peripherals:
         if p.name in NOT_MAPPED or p.name in SVD_DEVICES:
+            continue
+        if p.name in fdcan:
+            node, links = fdcan_node(p, fdcan[p.name], 'gic', spis)
+            devices.append(node)
+            wires += links
+            fdcan_clocks = (ClockNode(FDCAN_CLOCK, 'source', hz=HSE_HZ,
+                                provenance=_IR),)
             continue
         did = _dev_id(p.name)
         block = dataclasses.replace(p.registers, id=f'{did}-block',
@@ -522,11 +572,56 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
         views=(ViewNode('secure', 'system', provenance=_IR),
                ViewNode('nonsecure', 'system', provenance=_IR),
                ViewNode('ddr-bus', None, provenance=_IR)),
+        clocks=fdcan_clocks,
         controllers=(InterruptController('gic-spi', 'gic', spis,
                                           provenance=_IR),),
         devices=tuple(devices), irq_links=wires,
         overrides=ready_overrides() + secure_overrides(
             devices, strict=strict_gates))
+
+
+def fdcan_node(periph, ttcan: bool, gic: str, spis: int) -> tuple:
+    """
+    The IR node of FDCAN SVD peripheral ``periph`` as the C
+    `FDCAN_TYPE` (U425, D77 O1/O10/O11), id its SVD name lower-cased,
+    and its IRQ links to the GIC device ``gic``: ``(DeviceNode,
+    links)``.  Its `FDCAN_MMIO_SIZE` window at the SVD base; ``ttcan``
+    (the TTCAN register stub, FDCAN1 only); the whole `FDCAN_MRAM` as
+    its ``mram`` link at ``mram-offset`` 0 (the Linux m_can driver
+    programs the controller's element offsets, ``bosch,mram-cfg``, in
+    its start-address registers itself); ``kclk`` from `FDCAN_CLOCK`;
+    sysbus IRQ outputs 0/1 (unnamed lines; the IR outputs ``it0``/
+    ``it1``, selected by ILS/ILE) on the GIC SPIs of
+    the SVD's ``<NAME>_IT0``/``_IT1`` (FDCAN1 19/21, FDCAN2 20/22).
+    No ``canbus`` link (O10: unconnected by default; a controller alone
+    completes its transmissions with a virtual acknowledge, O4), which
+    `pyqemu.overrides.can_overrides` adds.  `SchemaError` for an
+    interrupt the SVD lacks or one outside the GIC.
+    """
+    did = _dev_id(periph.name)
+    irqs = {i.name: i.value for i in periph.interrupts}
+    outs, links = [], []
+    for out, line, suffix in FDCAN_IRQS:
+        name = f'{periph.name}_{suffix}'
+        if name not in irqs:
+            raise SchemaError(f'{did}: the SVD has no interrupt {name}',
+                              at=did)
+        spi = irqs[name]
+        if not 0 <= spi < spis:
+            raise SchemaError(f'{did}: interrupt {name} {spi} is not a GIC '
+                              f'SPI below {spis}', at=did)
+        outs.append(IRQOutput(out, line))
+        links.append(IRQLink(f'{did}_{out}', IRQRef(did, out),
+                             IRQRef(gic, spi), provenance=periph.provenance))
+    node = DeviceNode(
+        did, impl='qom', qom_type=FDCAN_TYPE,
+        props={'ttcan': ttcan, 'mram-offset': 0},
+        links={'mram': LinkRef(memory=FDCAN_MRAM)},
+        clock_in={'kclk': ClockRef(clock=FDCAN_CLOCK)},
+        mmio=(MMIOMapping(0, periph.base, FDCAN_MMIO_SIZE,
+                          provenance=periph.provenance),),
+        irq_out=tuple(outs), provenance=periph.provenance)
+    return node, tuple(links)
 
 
 def _reset(target: str, value: int, why: str) -> Override:
@@ -733,23 +828,33 @@ def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
 
 
 def prepare_machine(svd: SvdImport | None = None, *,
-                    cache: InputCache | None = None,
+                    cache: InputCache | None = None, can=None,
                     **kw) -> ConstructionPlan:
-    """`pyqemu.construct.prepare` of `machine_ir` (pure Python)."""
+    """
+    `pyqemu.construct.prepare` of `machine_ir` (pure Python).  ``can``
+    wires the FDCAN controllers (D77 O12): a mapping of controller id
+    (``fdcan1``, ``fdcan2``) to a host interface name, a bus mapping or
+    None, as `pyqemu.overrides.can_overrides` takes it, applied after
+    the machine's own overrides; None leaves them unconnected (O10).
+    """
     if svd is None:
         svd = load_svd(cache)
-    return prepare(machine_ir(svd, **kw))
+    ir = machine_ir(svd, **kw)
+    return prepare(ir, extra=can_overrides(
+        ir, can, provenance=_l3('can')))
 
 
-def build(m) -> None:
+def build(m, can=None) -> None:
     """
     The M1 construction hook (an importable ``module:function`` for a
     spawned child): lower the DK2 IR, from the SVD of the default cache
     (`load_svd`), into ``m``, which must be configured with ``cpus=2``.
+    ``can`` is the CAN wiring of `prepare_machine` (a JSON value, so a
+    spawn passes it as ``build_args={'can': {'fdcan1': 'vcan0'}}``).
     A caller that needs the `Construction` uses
     `pyqemu.construct.IRBuilder` over `machine_ir` instead.
     """
-    construct_from_ir(m, prepare_machine())
+    construct_from_ir(m, prepare_machine(can=can))
 
 
 def boot_handoff(m, construction, image, *, stub_blob=None,
