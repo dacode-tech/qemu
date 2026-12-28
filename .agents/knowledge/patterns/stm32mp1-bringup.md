@@ -1014,6 +1014,81 @@ recorded here). Marks as elsewhere: **R**/**I**/**U**.
   (not the private-project images). G14 wording (2026-12-24) is kept
   unchanged; no private project names or paths appear in tracked files.
 
+### 6.7 Gate startup and remap cost measured (U401, 2026-12-28)
+
+`tests/pyqemu/stm32mp157c_gate_bench.py` measures the cost of the 81
+pyqemu-attrs-gate views of the DK2 machine (U396 left it unmeasured).
+Topology: pinned ST SVD `stm32mp157-svd` (ST v1.7, sha256
+`141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f`,
+123 peripherals), 81 gates and 81 `<id>-bus` views (6 memory nodes, 72
+one-block devices, the TT_FDCAN/ADC/ETH groups).  Host: Intel Core
+i9-9900K (8 cores, 16 logical CPUs), Ubuntu 26.04.1, host load average
+2.34 at start / 2.29 at end.  Build: arm-softmmu
+`--enable-debug --enable-asan --enable-ubsan --enable-python-bindings
+--enable-pxdgen --disable-docs`, `-Doptimization=0`, GCC 15.2.0; a
+debug sanitizer build, not an optimized one.  Command (CWD `<src>`, the
+source tree root; `<build>` is the configured build tree; the pinned ST
+SVD is read from the per-user input cache
+`~/.local/state/qemu/inputs/sha256/141e7a4f...ed14f/STM32MP157x.svd`
+unless `--svd` or `PYQEMU_STM32MP157_SVD` is set; environment of
+tests/pyqemu/meson.build):
+
+    LD_PRELOAD=$(gcc -print-file-name=libasan.so) \
+    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    PYQEMU_PKGDIR=<build>/pyqemu PYQEMU_MODULE=qemu._qemu_arm \
+    <build>/pyvenv/bin/python3 <src>/tests/pyqemu/stm32mp157c_gate_bench.py \
+        --startup-runs 5 --remap-runs 3 --commits 20
+
+Startup runs `Machine.local` in a fresh child per run (SVD import,
+pure-Python `machine_ir`/`prepare`, then QEMU `qemu_init` through the
+construction hook and realize to ready).  The gate-less control removes
+only the 81 DECPROT gate overrides from `secure_overrides()` (492
+overrides: 81 `<id>-bus` view adds, 81 `<id>-gate` device adds, 87
+moved target mappings, 243 ETZPC IRQ links); the boot-ROM secure-only
+override, the TZMA1 `sysram-bus` view and the ETZPC override are kept,
+so the difference isolates the 81 gates.  The child checks the gate
+counts (81/0), `dropped_overrides` (0/492) and that ROM stays in
+`secure` and SYSRAM in `sysram-bus`.  Remap is one topology commit:
+`Region.unmap()` of a machine-owned 4 KiB RAM region added at
+`0x80000000` in the hook, on a ready machine
+(`memory_region_del_subregion()` -> `memory_region_transaction_commit()`
+-> `flatviews_reset()`, which re-renders the FlatView of every
+AddressSpace).  A DECPROT write (`etzpc_write_decprot()` ->
+`qemu_set_irq()` -> `pag_deny_in()`) commits no memory topology and is
+not the measured event.  All six remap children checked that the
+scratch region becomes unreadable and the USART2 gate stays readable;
+the script exits non-zero if either check fails.
+
+Raw timing values in ms (the script emits `*_ns`; divided by 1e6 and
+rounded to 0.001 ms; 5 startup runs per variant, 3 remap runs x 20
+commits; every remap `RAW` JSON line carries `"scratch_unmapped": true,
+"gate_read_stable": true`):
+
+    startup gates   construct_ms [773.396, 774.233, 752.083, 749.551, 816.808]
+    startup nogates construct_ms [269.873, 270.051, 270.146, 271.776, 272.080]
+    startup gates   prepare_ms   [151.352, 151.943, 148.216, 148.495, 147.119]
+    startup nogates prepare_ms   [101.551, 100.988, 99.085, 100.296, 102.387]
+    startup gates   load_svd_ms  [825.631, 818.489, 807.584, 798.208, 808.163]
+    startup nogates load_svd_ms  [814.450, 817.951, 813.636, 825.619, 826.526]
+    remap gates run0 [4.870, 4.658, 4.392, 4.507, 4.307, 4.313, 4.391, 4.304, 4.316, 4.413, 4.443, 4.562, 4.458, 4.292, 4.396, 4.309, 4.384, 4.287, 4.263, 4.322]
+    remap gates run1 [4.504, 4.477, 4.490, 4.473, 4.773, 4.619, 4.634, 4.656, 4.421, 4.349, 4.423, 4.319, 4.446, 4.301, 4.341, 4.452, 4.290, 4.567, 4.574, 4.322]
+    remap gates run2 [4.415, 4.513, 4.399, 4.517, 4.327, 4.318, 4.489, 4.320, 4.414, 4.349, 4.431, 4.444, 4.471, 4.350, 4.608, 4.312, 4.407, 4.284, 4.461, 4.647]
+    remap nogates run0 [1.713, 1.756, 1.642, 1.665, 1.607, 1.687, 1.605, 1.617, 1.598, 1.597, 1.605, 1.602, 1.593, 1.738, 1.580, 1.593, 1.567, 1.562, 1.560, 1.557]
+    remap nogates run1 [1.734, 1.731, 1.614, 1.631, 1.575, 1.690, 1.571, 1.586, 1.564, 1.569, 1.577, 1.577, 1.558, 1.708, 1.546, 1.562, 1.536, 1.532, 1.523, 1.524]
+    remap nogates run2 [1.697, 1.725, 1.728, 1.666, 1.569, 1.686, 1.563, 1.580, 1.551, 1.550, 1.574, 1.561, 1.638, 1.567, 1.679, 1.556, 1.523, 1.533, 1.519, 1.525]
+
+Medians/ranges: startup construct median 773.396 ms (range
+749.551-816.808) with gates and 270.146 ms (269.873-272.080) for the
+gate-less control (delta 503.250 ms); SVD import median 808.163 ms vs
+817.951 ms (raw above, not gate-related); pure-Python prepare median
+148.495 ms vs 100.988 ms (delta 47.507 ms); remap commit median
+4.414 ms (range 4.263-4.870, n=60; per-run medians 4.388, 4.462,
+4.414) with gates and 1.580 ms (1.519-1.756; per-run medians 1.604,
+1.573, 1.568) with the gate-less control (delta 2.834 ms).  The medians
+are the cited figures; the raw per-commit arrays above back every
+number.
+
 ## 7. Tests and verification approach
 
 - No test, build or serial run was performed for this analysis (see
@@ -1104,8 +1179,9 @@ decision needed between attrs gate and TZMA-style IOMMU port, related
 D59/D60).  Closed on 2026-12-28: `U378` (`317e13f4c8`), `U379`
 (`3109fb9740`), `U382` (`b7e626c551`), `U388` (`d45cb95925`, exit-phase
 IRQ re-drive) and `U396` (`690016b215`, strict pinned-SVD gates, CCU in
-the TT_FDCAN 0x3000 window, message RAM deferred, 81-gate cost still
-unmeasured).  `qemu:U383` is closed with `bbfbd607b0`.  W5 risks:
+the TT_FDCAN 0x3000 window, message RAM deferred; 81-gate cost measured
+by `qemu:U401`, section 6.7).  `qemu:U383` is closed with `bbfbd607b0`.
+W5 risks:
 `auth_status` vs TF-A `AUTH_NO=0`, signed-image checksum tolerance,
 D68 view loader, RCC reset-domain/LSI confirmations, `handoff_boot`
 does not program `RCC_BDCR`, TZMA1 `R0SIZE` TF-A sp_min pages-1.

@@ -117,8 +117,30 @@ Machine
     targets it lacks (`secure_overrides`).
 
     Each gate is a view of its own, hence an extra AddressSpace whose
-    FlatView is rebuilt on a topology commit; the startup and remap cost
-    of the 81 gates on the ST SVD is not measured yet (``qemu:U396``).
+    FlatView is rebuilt on a topology commit.  Measured with
+    ``tests/pyqemu/stm32mp157c_gate_bench.py`` on the pinned ST SVD
+    (ST v1.7, sha256 ``141e7a4f...ed14f``; 81 gates and 81
+    ``<id>-bus`` views): on an Intel Core i9-9900K (16 logical CPUs),
+    host load average 2.3, in a debug ``-O0`` ASan+UBSan
+    ``arm-softmmu`` build (GCC 15.2.0; not an optimized build),
+    constructing and realizing the whole machine in a fresh child
+    (``Machine.local``) took median 773 ms (5 runs, 750-817 ms),
+    503 ms more than the same IR with only the 81 DECPROT gate
+    overrides removed (median 270 ms, 270-272 ms; the boot-ROM
+    secure-only and TZMA1 sysram-bus overrides kept, 492 overrides
+    dropped: 81 view adds, 81 gate devices, 87 target moves, 243 IRQ
+    links); before that the pinned SVD import took median 808 ms and
+    pure-Python override preparation 148 ms (101 ms without the
+    gates); one topology commit (``Region.unmap()`` of a 4 KiB RAM
+    region from the system memory on a ready machine:
+    ``memory_region_del_subregion()`` ->
+    ``memory_region_transaction_commit()`` -> ``flatviews_reset()``; an
+    ETZPC DECPROT write only drives the deny GPIO lines and commits no
+    topology) took median 4.41 ms (60 commits over 3 runs, 4.26-4.87
+    ms) vs 1.58 ms for the gate-less control (1.52-1.76 ms), so the 81
+    gates add about 2.83 ms per commit.  Raw run, command and
+    configuration: ``.agents/knowledge/patterns/stm32mp1-bringup.md``
+    section 6.7 (``qemu:U401``).
   - the ROM is not gated by TZMA0 (secure-only for good).
   - TAMP and BSEC have no DECPROT index (user decision 2026-12-25):
     their security is their own registers (TAMP ``TAMP_SMCR`` and its
