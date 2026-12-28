@@ -1132,6 +1132,18 @@ because SMP semantics do not survive a link round trip; Option C (one
 heterogeneous pyqemu instance with all three CPUs) is not taken now.
 On sign-off: multi-CPU pyqemu-board support (currently max_cpus=1) is
 required.
+Note (2026-12-28, user; `qemu:U407`, gdb endpoints): `qemu:U407`
+(choice B): guard the multi-CPU GIC current-CPU lookup against
+`current_cpu == NULL` in `hw/intc/arm_gic.c` (fall back to CPU 0 as the
+qtest/single-CPU path) and emit a warning when the path is reached; add
+a test proving a main-thread GICD read on a 2-CPU GIC is guarded and
+does not trip UBSan, keeping the guest-side read test.  Also plan gdb
+debug endpoints for multi-core and multi-instance debugging
+(Renode-like): one gdb target per pyqemu instance — the 2xCortex-A7
+cluster as one target with two threads (QEMU's gdbstub maps a
+`CPUCluster` to a GDB process) and the Cortex-M4 in its second instance
+as a separate gdb endpoint.  `pyqemu/board.py` currently emits no
+`-gdb`/`-S`; planning task `qemu:U410`.
 
 ## D60 — Cross-instance memory model: M1 shared memfd RAM plus M2 link MMIO windows
 Store: qemu:D60
@@ -1370,6 +1382,13 @@ Note (2026-12-28, user; `qemu:U395`, `qemu:U402`, `qemu:U404`):
 - `qemu:U402` (choice B): the FDCAN message RAM is pinned from a source
   (RM0436/user-pinned, no invented addresses), modelled and gated in the
   TT_FDCAN window; the full FDCAN peripheral model is a later follow-up.
+  Source confirmed 2026-12-28: the pinned OpenSTLinux `stm32mp157c-dk2.dtb`
+  catalogue member (`dtb`, sha256 `b46c35a8...`) gives `can@4400e000`
+  `reg` = `0x4400e000/0x400` + `0x44011000/0x1400` and `can@4400f000`
+  `reg` = `0x4400f000/0x400` + `0x44011000/0x2800` with `bosch,mram-cfg`
+  offset `0x1400` for CAN2; the message RAM starts at `0x44011000`, just
+  past the current TT_FDCAN gate window (`0x4400e000`+`0x3000`), and the
+  overlapping reg sizes need reconciling against RM0436 before wiring.
 - `qemu:U404`: Renode has no ETZPC IAC model (its `st,stm32-etzpc` entry
   is a stub); ETZPC has no interrupt output in RM0436 or the ST SVD, so
   the illegal-access interrupt stays unmodelled and is documented (a
