@@ -641,6 +641,30 @@ test('pyqemu-overrides', python,
      suite: 'pyqemu',
      timeout: 60)
 
+# The pyqemu CAN API (U425; D77 O12): the IR shapes (CanBusNode,
+# CanHostSpec, LinkRef(can_bus=)), their validation, the can_buses
+# overrides and can_overrides (pure Python); Machine.add_can_bus/
+# add_can_host and two stm32mp1-fdcan on one can-bus in a child.  The
+# host vcan0 case skips without vcan0 (never created by the test).
+# Registered where the target builds the controller.
+test('pyqemu-can', python,
+     args: [files('test_can.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu' and \
+     config_target_mak[target].has_key('CONFIG_STM32MP1_FDCAN')
+    test('pyqemu-can-' + target, python,
+         args: [files('test_can.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
+
 # The STM32MP1 TrustZone gates (U371, U361): the TZC-400 (hw/misc/
 # tzc400.c) filtering a DDR by world and NSAID with its faults (DECERR,
 # tzcint, FAIL_* registers, overrun, overlap) and a guest whose TLB sees

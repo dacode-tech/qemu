@@ -64,7 +64,8 @@ and the dangling references a delete or a rename left are caught here:
   (a clock node, or an enabled device and its output),
   ``mmio.container`` (a container memory node or a view), IRQ link
   devices and named lines, firmware ``cpu`` and ``view``, device
-  ``links`` targets (view, memory/shared memory id or enabled device),
+  ``links`` targets (view, memory/shared memory id, enabled device or
+  CAN bus),
   and boot ``entry_cpu``/image ``cpu``/image ``view``.  A disabled
   device is not built, so a reference to it does not resolve either.
 - memory (`SchemaError`): kinds, ranges without a 64-bit wrap, int32
@@ -86,6 +87,10 @@ and the dangling references a delete or a rename left are caught here:
   ``base`` (``"system"`` or None) and int32 ``base_priority``;
   ``SharedRAM`` by id and size (multiple of 4096); ``BootSpec``/
   ``DirectBoot`` by mode, direct presence, entry CPU and types.
+- CAN buses (D77 O12, `SchemaError`): an id that is a QOM object id
+  (``Machine.add_can_bus``), a host that is None or a ``socketcan``
+  `pyqemu.ir.CanHostSpec` with a valid interface name, and one bus per
+  host interface.
 - buses: a provided bus names its ``local_name`` (the provider's child
   bus, ``dev.bus(local_name)``); the schema defines no default.
 - overlaps (`AddressOverlapError`): two mappings (memory nodes and the
@@ -201,7 +206,11 @@ In this order, inside ``build(m)``:
    (``Construction.clocks[id].hz``) reports its source's frequency,
    exactly as the C board's ``refclk`` does;
 3. views (``m.add_view``), before memory because memory nodes and MMIO
-   mappings may name a view as their container; then each
+   mappings may name a view as their container; then each CAN bus
+   (``m.add_can_bus(id)``, D77 O12) with its host bridge
+   (``m.add_can_host``), which a device's ``LinkRef(can_bus=id)`` link
+   (a CAN controller's ``canbus``) names (``Construction.can_buses``
+   and ``can_hosts``, by bus id); then each
    ``shared_memory`` entry as an unmapped shared RAM backing
    (``m.add_shared_ram(id, None, size, fd=grant)``), which the memory
    nodes with ``alias_of`` its id show as this instance's windows;
@@ -358,8 +367,8 @@ from .ir import (
     AliasLookupError, BootSpec, BusNode, ClockNode, ClockRef,
     DeviceNode, AddressOverlapError, Diagnostic, DirectBoot,
     DuplicateNameError, FirmwareImage, FrozenMap, FrozenValue,
-    InterruptController, IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef,
-    MachineIR, MemoryNode, MMIOMapping, NormalizeError, PortDecl,
+    InterruptController, IRQInput, IRQLink, IRQOutput, IRQRef, LINK_KINDS,
+    LinkRef, MachineIR, MemoryNode, MMIOMapping, NormalizeError, PortDecl,
     Provenance, PythonImpl, RegisterBlock, RegisterConflictError,
     RegisterSchemaError, SchemaError, SharedRAM, SourceRef,
     UnknownReferenceError, UnsupportedHookError, ViewNode, _alias_table,
@@ -367,7 +376,7 @@ from .ir import (
 )
 from .overrides import (
     HookBinding, MergeReport, _element_ids, apply_overrides,
-    import_callable, validate_hooks,
+    can_bus_problem, import_callable, validate_hooks,
 )
 from .peripheral import MAX_IRQ_OUTPUTS, MMIORegion, Peripheral
 from .regblock import RegBlockDescriptor, descriptor
@@ -389,7 +398,7 @@ _SMP_MAX_CPUS = 512                  # pyqemu/board.py _SMP_MAX_CPUS
 _IMPLS = ('qom', 'python', 'svd_stub', 'unimp')
 _ROLES = ('device', 'cpu', 'soc')
 _SECTIONS = ('memory', 'views', 'shared_memory', 'buses', 'clocks',
-             'controllers', 'irq_links')
+             'controllers', 'irq_links', 'can_buses')
 _UNIMP_TYPE = 'unimplemented-device'
 _LOADER_TYPE = 'loader'
 _ELF_MAGIC = b'\x7fELF'
@@ -611,6 +620,7 @@ class _Validator:
         self.view_by_id = {}
         self.shared_ids = set()
         self.shared_sizes = {}
+        self.can_bus_ids = set()
 
     def warn(self, code: str, at: str, msg: str) -> None:
         self.diags.append(Diagnostic('warning', code, at, f'{at}: {msg}'))
@@ -752,6 +762,24 @@ class _Validator:
                   and s.kind in ('dts', 'svd', 'overlay'), SchemaError,
                   'a source is a SourceRef(catalog_id, dts|svd|overlay)',
                   f'sources[{i}]')
+
+    # CAN buses (D77 O12)
+
+    def check_can_buses(self) -> None:
+        hosts = {}
+        for b in self.m.can_buses:
+            at = f'can_buses.{b.id}'
+            problem = can_bus_problem(b)
+            _need(problem is None, SchemaError, problem or '', at)
+            if b.host is not None:
+                # one bridge per host interface: two buses on one
+                # interface would merge through the host (and loop
+                # frames between them)
+                _need(b.host.ifname not in hosts, SchemaError,
+                      f'host interface {b.host.ifname!r} is bridged by '
+                      f'{hosts.get(b.host.ifname)!r} already', at)
+                hosts[b.host.ifname] = b.id
+            self.can_bus_ids.add(b.id)
 
     # views and shared memory
 
@@ -1128,11 +1156,10 @@ class _Validator:
                   f'{name!r} is set by both props and links', at)
             _need(isinstance(ref, LinkRef), SchemaError,
                   'links map names to LinkRefs', where)
-            fields = [f for f in ('view', 'memory', 'device')
-                      if getattr(ref, f) is not None]
+            fields = [f for f in LINK_KINDS if getattr(ref, f) is not None]
             _need(len(fields) == 1, SchemaError,
-                  'a LinkRef names exactly one of view, memory or device',
-                  where)
+                  'a LinkRef names exactly one of view, memory, device or '
+                  'can_bus', where)
             val = getattr(ref, fields[0])
             _need(_sid(val), SchemaError,
                   f'LinkRef.{fields[0]} must be a non-empty id', where)
@@ -1143,6 +1170,9 @@ class _Validator:
                 _need(val in self.mem.by_id or val in self.shared_ids,
                       UnknownReferenceError,
                       f'memory {val!r} does not resolve', where)
+            elif fields[0] == 'can_bus':
+                _need(val in self.can_bus_ids, UnknownReferenceError,
+                      f'CAN bus {val!r} does not resolve', where)
             else:
                 _need(val in self.enabled, UnknownReferenceError,
                       f'device {val!r} is no enabled device', where)
@@ -1702,6 +1732,7 @@ def validate_machine(machine: MachineIR, *,
     v.check_clocks()
     v.check_buses()
     v.check_controllers()
+    v.check_can_buses()
     v.check_devices()
     v.check_irq_links()
     v.check_firmware()
@@ -2375,7 +2406,9 @@ class Construction:
     One machine built from a plan, owned by the build that made it
     (no global): ``plan``, ``machine``, ``devices`` (IR device id: the
     `Device` or, for the CPU, `CPU`), ``regions`` (memory id: `Region`),
-    ``views`` (view id: `View`), ``clocks`` (clock id: `Clock`),
+    ``views`` (view id: `View`), ``can_buses`` and ``can_hosts`` (CAN
+    bus id: `pyqemu.board.CanBus`, its `pyqemu.board.CanHost`; D77 O12),
+    ``clocks`` (clock id: `Clock`),
     ``clock_outputs`` ((device id, local output name): `Clock`),
     ``loaders`` (the firmware loader devices),
     ``hook_results`` (hook id: what its ``construct(ctx)`` call
@@ -2389,6 +2422,8 @@ class Construction:
         self.devices: dict = {}
         self.regions: dict = {}
         self.views: dict = {}
+        self.can_buses: dict = {}
+        self.can_hosts: dict = {}
         self.clocks: dict = {}
         self.clock_outputs: dict = {}
         self.loaders: list = []
@@ -2432,6 +2467,8 @@ class Construction:
                     f'{ref.memory!r} is not built before the device',
                     at=f'devices.{node.id}')
             return self.regions[ref.memory]
+        if ref.can_bus is not None:
+            return self.can_buses[ref.can_bus]
         if ref.device not in self.devices:
             raise SchemaError(
                 f'devices.{node.id}.links.{name}: device {ref.device!r} is '
@@ -2569,6 +2606,15 @@ class Construction:
                     i, self.clocks[c.source], c.period_mul, c.period_div)
         for v in ir.views:
             self.views[v.id] = m.add_view(v.id, base=v.base)
+        # D77 O12: CAN buses and their host bridges, before the devices
+        # that link them
+        for b in ir.can_buses:
+            bus = self.can_buses[b.id] = m.add_can_bus(b.id)
+            if b.host is not None:
+                self.can_hosts[b.id] = m.add_can_host(
+                    bus, b.host.kind, ifname=b.host.ifname,
+                    ensure_fd=b.host.ensure_fd,
+                    error_frames=b.host.error_frames)
         # the shared backings are unmapped: the memory nodes that alias
         # them (alias_of the SharedRAM id) are the instance's windows
         for r in ir.shared_memory:

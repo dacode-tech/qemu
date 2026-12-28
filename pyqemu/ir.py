@@ -77,7 +77,8 @@ __all__ = (
     'BootSpec', 'MachineIR',
     # 2.2
     'ViewNode', 'SharedRAM', 'MemoryNode', 'LinkRef', 'BusNode',
-    'MMIOMapping', 'DeviceNode',
+    'MMIOMapping', 'DeviceNode', 'CanHostSpec', 'CanBusNode',
+    'valid_can_ifname', 'LINK_KINDS',
     # 2.3
     'ClockNode', 'ClockRef', 'InterruptController', 'IRQRef', 'IRQLink',
     'IRQOutput', 'IRQInput', 'PortDecl',
@@ -744,11 +745,71 @@ class SharedRAM(_Frozen):
 
 @dataclass(frozen=True)
 class LinkRef(_Frozen):
-    """A link property target: a view, memory or device id, exactly one."""
+    """
+    A link property target: a view, memory, device or CAN bus id,
+    exactly one (D66; ``can_bus`` names a `CanBusNode`, D77 O12, for a
+    CAN controller's ``canbus`` link).
+    """
 
     view: str | None = None
     memory: str | None = None
     device: str | None = None
+    can_bus: str | None = None
+
+
+#: the `LinkRef` fields, one of which a link sets
+LINK_KINDS = ('view', 'memory', 'device', 'can_bus')
+
+# Linux IFNAMSIZ, with the terminating NUL
+_IFNAMSIZ = 16
+
+
+def valid_can_ifname(ifname: Any) -> bool:
+    """
+    Whether ``ifname`` is a valid Linux network interface name, as the
+    kernel's dev_valid_name(): a str of 1 to 15 bytes, not ``.`` or
+    ``..``, without ``/``, ``:``, whitespace or NUL.  Whether a host has
+    the interface is not checked.
+    """
+    if not isinstance(ifname, str):
+        return False
+    try:
+        raw = ifname.encode()
+    except UnicodeEncodeError:
+        return False
+    return (0 < len(raw) < _IFNAMSIZ and ifname not in ('.', '..') and
+            not any(c in ifname for c in '/:\0') and
+            not any(c.isspace() for c in ifname))
+
+
+@dataclass(frozen=True)
+class CanHostSpec(_Frozen):
+    """
+    The host bridge of a `CanBusNode` (D77 O2 stage A, O12): ``kind``
+    ``socketcan`` (QEMU's ``can-host-socketcan``, Linux only) on the host
+    interface ``ifname``; ``ensure_fd`` fails the construction unless the
+    interface takes CAN FD; ``error_frames`` passes host error frames to
+    the bus (dropped by default).
+    """
+
+    ifname: str = 'vcan0'
+    kind: Literal['socketcan'] = 'socketcan'
+    ensure_fd: bool = False
+    error_frames: bool = False
+
+
+@dataclass(frozen=True)
+class CanBusNode(_Frozen):
+    """
+    A CAN bus of the machine (D77 O12), lowered to a QEMU ``can-bus``
+    object (``Machine.add_can_bus(id)``); controllers join it with a
+    ``LinkRef(can_bus=id)`` link.  ``host`` bridges it to a host CAN
+    interface (``Machine.add_can_host``); None keeps it internal.
+    """
+
+    id: str
+    host: CanHostSpec | None = None
+    provenance: Provenance | None = None
 
 
 def _link_ref(value: Any) -> Any:
@@ -850,6 +911,7 @@ class MachineIR(_Frozen):
     overrides: tuple[Override, ...] = ()
     hooks: tuple[Hook, ...] = ()
     ports: tuple[PortDecl, ...] = ()
+    can_buses: tuple[CanBusNode, ...] = ()
 
 
 # 2.6 Alias table

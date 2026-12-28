@@ -49,10 +49,11 @@ A machine-level element is ``SECTION.ID``: ``SECTION`` is the
 `MachineIR` tuple that holds it - ``memory`` (`MemoryNode`),
 ``views`` (`ViewNode`), ``shared_memory`` (`SharedRAM`), ``buses``
 (`BusNode`), ``clocks`` (`ClockNode`), ``controllers``
-(`InterruptController`) or ``irq_links`` (`IRQLink`) - and ``ID`` its
+(`InterruptController`), ``irq_links`` (`IRQLink`) or ``can_buses``
+(`CanBusNode`, D77 O12) - and ``ID`` its
 whole ``id`` (which may contain dots); that is also its report path and
 the report ``kind`` is ``memory``, ``view``, ``shared_ram``, ``bus``,
-``clock``, ``controller`` or ``irq_link``.  The ``boot`` singleton
+``clock``, ``controller``, ``irq_link`` or ``can_bus``.  The ``boot`` singleton
 target is written ``boot``: ``add`` creates it when absent, and its
 report path and kind are ``boot`` (D69).  An IRQ link whose ``id`` is
 None is anonymous: no target names it, and an ``add`` or ``replace``
@@ -98,7 +99,8 @@ such an id anywhere in the machine.
   ``direct``; a clock's ``hz``, ``source``, ``period_mul`` and
   ``period_div``; a bus's ``provider`` and ``local_name``; a
   controller's ``device``, ``num_lines`` and ``line_names``; an IRQ
-  link's ``source`` and ``target`` (`IRQRef`s).  An identity attribute
+  link's ``source`` and ``target`` (`IRQRef`s); a CAN bus's ``host``
+  (a `CanHostSpec` or None).  An identity attribute
   (``id``, ``name``, ``cluster_path``, ``array_index``) or any other key
   (a node's ``kind``, a memory node's ``owner``) is `OverrideError`:
   a ``kind`` changes by ``replace``.
@@ -187,8 +189,8 @@ targets are validated when applied:
   node, shared memory or a device), a derived clock's ``source`` (a
   clock), a bus's ``provider``, a controller's ``device``, an IRQ
   link's source and target devices (device ids), a device's ``bus``
-  and ``links`` targets, and a boot's ``entry_cpu`` and image
-  ``cpu``/``view`` references.  An
+  and ``links`` targets (a ``can_bus`` link: a `CanBusNode` id), and
+  a boot's ``entry_cpu`` and image ``cpu``/``view`` references.  An
   unresolved one is `UnknownReferenceError`; a ``container`` that is
   not of kind ``container``, a ``container`` or clock ``source``
   cycle and a device with a ``bus_address`` on a ``sysbus`` are
@@ -215,6 +217,15 @@ targets are validated when applied:
 Machine ``props``, ``firmware``, ``ports`` and ``hooks`` (other than a
 machine hook ``delete``) and a device's ``enabled`` are not override
 targets.  Implementation selection is a device ``replace``.
+
+CAN wiring (D77 O12)
+--------------------
+
+``can_overrides(machine, can) -> tuple[Override, ...]`` turns the spawn
+option ``can={'fdcan1': 'vcan0'}`` into ``can_buses`` adds and device
+``links`` merges (``canbus``: ``LinkRef(can_bus=...)``), to pass as
+``prepare(..., extra=...)``; a `CanBusNode` is checked by
+`can_bus_problem` (QOM object id, ``socketcan`` host spec).
 
 Mismatch source selection (OC8, section 4.3)
 --------------------------------------------
@@ -355,7 +366,8 @@ from .ir import (
     Access, BootSpec, BusNode, ClockNode, ClockRef, Diagnostic, DeviceNode,
     DirectBoot, DuplicateNameError, Field, FirmwareImage, FrozenMap,
     FrozenValue, Hook, ImportMismatchError, InterruptController, IRQInput,
-    IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode, MMIOMapping,
+    IRQLink, IRQOutput, IRQRef, LINK_KINDS, LinkRef, MachineIR, MemoryNode,
+    MMIOMapping, CanBusNode, CanHostSpec, valid_can_ifname,
     Override, OverrideError, Provenance, ReadAction, Register, RegisterBlock,
     RegisterConflictError, SchemaError, SharedRAM, SourceMismatch,
     SourceRef, SourceSelection, UnknownReferenceError, UnsupportedHookError,
@@ -369,7 +381,7 @@ __all__ = (
     # re-exported from pyqemu.ir (D40 B): the same classes
     'SourceSelection', 'SourceMismatch',
     'Selection', 'MergeEntry', 'MergeReport', 'OverrideResult',
-    'apply_overrides',
+    'apply_overrides', 'can_overrides', 'can_bus_problem',
     'HookBinding', 'validate_hooks', 'import_callable',
     'HookContext', 'HookFailure', 'AccessResult', 'RegisterDispatcher',
     'RegisterMasks', 'RegisterRules', 'register_masks', 'register_rules',
@@ -399,6 +411,7 @@ _MERGE_KEYS = FrozenMap({
     'bus': frozenset({'provider', 'local_name'}),
     'controller': frozenset({'device', 'num_lines', 'line_names'}),
     'irq_link': frozenset({'source', 'target'}),
+    'can_bus': frozenset({'host'}),
 })
 _IDENTITY = FrozenMap({
     'device': frozenset({'id'}),
@@ -412,6 +425,7 @@ _IDENTITY = FrozenMap({
     'bus': frozenset({'id'}),
     'controller': frozenset({'id'}),
     'irq_link': frozenset({'id'}),
+    'can_bus': frozenset({'id'}),
 })
 # (MachineIR tuple = path section, merge-report kind, element type), in
 # MachineIR field order (qemu:D38 option B, D66)
@@ -423,6 +437,7 @@ _SECTIONS = (
     ('clocks', 'clock', ClockNode),
     ('controllers', 'controller', InterruptController),
     ('irq_links', 'irq_link', IRQLink),
+    ('can_buses', 'can_bus', CanBusNode),
 )
 _UINT64 = (1 << 64) - 1
 _UINT32 = (1 << 32) - 1
@@ -864,9 +879,44 @@ def _check_element(kind: str, e: Any, at: str) -> None:
                 'num_lines must be an int > 0', at)
         _schema(all(_sid(n) for n in e.line_names), kind, i,
                 'line_names must be names', at)
+    elif kind == 'can_bus':
+        problem = can_bus_problem(e)
+        _schema(problem is None, kind, i, problem or '', at)
     else:
         _check_irq_ref(e.source, 'source', i, at)
         _check_irq_ref(e.target, 'target', i, at)
+
+
+_OBJECT_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*\Z')
+
+
+def can_bus_problem(e: Any) -> str | None:
+    """
+    What is wrong with the shape of `CanBusNode` ``e`` (D77 O12), or
+    None: its ``id`` is a QOM ``/objects`` id (a letter, then letters,
+    digits, ``-``, ``.`` or ``_``: ``Machine.add_can_bus``), its
+    ``host`` None or a `CanHostSpec` of kind ``socketcan`` with a valid
+    interface name (`pyqemu.ir.valid_can_ifname`) and bool flags.
+    Shared with the validation pass of `pyqemu.construct`.
+    """
+    if not isinstance(e, CanBusNode):
+        return f'not a CanBusNode: {type(e).__name__}'
+    if not isinstance(e.id, str) or not _OBJECT_ID.match(e.id):
+        return (f'CAN bus id {e.id!r} is not a QOM object id (a letter, '
+                'then letters, digits, "-", "." or "_")')
+    h = e.host
+    if h is None:
+        return None
+    if not isinstance(h, CanHostSpec):
+        return 'host must be None or a CanHostSpec'
+    if h.kind != 'socketcan':
+        return f'host kind {h.kind!r} is not "socketcan"'
+    if not valid_can_ifname(h.ifname):
+        return f'host ifname {h.ifname!r} is not a network interface name'
+    if not isinstance(h.ensure_fd, bool) or \
+            not isinstance(h.error_frames, bool):
+        return 'host ensure_fd and error_frames must be bools'
+    return None
 
 
 def _element_ids(elem: Any) -> Any:
@@ -927,11 +977,10 @@ def _check_wiring(dev: DeviceNode, at: str) -> None:
                 'links must map names to LinkRefs', at)
         _schema(isinstance(ref, LinkRef), 'device', i,
                 f'links.{name} must be a LinkRef', at)
-        fields = [f for f in ('view', 'memory', 'device')
-                  if getattr(ref, f) is not None]
+        fields = [f for f in LINK_KINDS if getattr(ref, f) is not None]
         _schema(len(fields) == 1, 'device', i,
                 f'links.{name}: a LinkRef names exactly one of view, '
-                'memory or device', at)
+                'memory, device or can_bus', at)
         _schema(_sid(getattr(ref, fields[0])), 'device', i,
                 f'links.{name}.{fields[0]} must be a non-empty id', at)
 
@@ -971,6 +1020,7 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping,
     buses = by_id(secs['buses'])
     views = by_id(secs['views'])
     shared = by_id(secs['shared_memory'])
+    can_buses = by_id(secs['can_buses'])
     devs = {d.id for d in devices}
 
     def ref(ok, kind, ident, what, name, at):
@@ -997,7 +1047,7 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping,
                     ref(e.alias_of in mem or e.alias_of in devs or
                         e.alias_of in shared, kind, e.id, 'alias_of',
                         e.alias_of, at)
-            elif kind in ('view', 'shared_ram'):
+            elif kind in ('view', 'shared_ram', 'can_bus'):
                 continue
             elif kind == 'clock':
                 if e.source is not None:
@@ -1032,6 +1082,9 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping,
             elif lref.memory is not None:
                 ref(lref.memory in mem or lref.memory in shared, 'device',
                     d.id, what, lref.memory, at)
+            elif lref.can_bus is not None:
+                ref(lref.can_bus in can_buses, 'device', d.id, what,
+                    lref.can_bus, at)
             elif lref.device is not None:
                 ref(lref.device in devs, 'device', d.id, what, lref.device,
                     at)
@@ -1455,8 +1508,9 @@ def _add(devices: list, machine_hooks: tuple, secs: Mapping,
         return 'field', f'{dev.id}.{_qname(reg)}.{v.name}', new
     raise OverrideError(f'add needs a DeviceNode, Register, Field, Hook, '
                         f'ViewNode, SharedRAM, BootSpec, MemoryNode, '
-                        f'BusNode, ClockNode, InterruptController or '
-                        f'IRQLink, got {type(v).__name__}', at=at)
+                        f'BusNode, ClockNode, InterruptController, '
+                        f'IRQLink or CanBusNode, got {type(v).__name__}',
+                        at=at)
 
 
 def _hook_path(devices: list, owner: int | None, hook: Any) -> str:
@@ -1711,6 +1765,130 @@ def _select(mismatches: tuple, selections: list) -> tuple:
                                 f'{o.value.attribute} matches no mismatch',
                                 at=at)
     return every, winners
+
+
+_CAN_KEYS = frozenset({'bus', 'ifname', 'ensure_fd', 'error_frames'})
+
+
+def _can_value(ctrl: str, value: Any, at: str) -> CanBusNode | None:
+    """The `CanBusNode` one entry of `can_overrides` names, or None."""
+    if value is None or isinstance(value, CanBusNode):
+        return value
+    if isinstance(value, str):
+        if not valid_can_ifname(value):
+            raise OverrideError(f'can[{ctrl!r}]: {value!r} is not a network '
+                                'interface name', at=at)
+        bus = f'can-{value}'
+        if not _OBJECT_ID.match(bus):
+            raise OverrideError(
+                f'can[{ctrl!r}]: no bus id derives from interface '
+                f'{value!r}; name the bus: {{"bus": ..., "ifname": '
+                f'{value!r}}}', at=at)
+        return CanBusNode(bus, CanHostSpec(value))
+    if not isinstance(value, Mapping):
+        raise OverrideError(f'can[{ctrl!r}]: a value is an interface name, '
+                            'a mapping, a CanBusNode or None, not '
+                            f'{type(value).__name__}', at=at)
+    bad = sorted(set(value) - _CAN_KEYS)
+    if bad or 'bus' not in value:
+        raise OverrideError(f'can[{ctrl!r}]: a mapping has "bus" and '
+                            f'optionally {sorted(_CAN_KEYS - {"bus"})}'
+                            f'{"; unknown " + str(bad) if bad else ""}',
+                            at=at)
+    host = None
+    if 'ifname' in value:
+        host = CanHostSpec(value['ifname'],
+                           ensure_fd=value.get('ensure_fd', False),
+                           error_frames=value.get('error_frames', False))
+    elif 'ensure_fd' in value or 'error_frames' in value:
+        raise OverrideError(f'can[{ctrl!r}]: ensure_fd and error_frames '
+                            'go with an ifname', at=at)
+    return CanBusNode(value['bus'], host)
+
+
+def can_overrides(machine: MachineIR, can: Mapping | None, *,
+                  link: str = 'canbus',
+                  provenance: Provenance | None = None) -> tuple:
+    """
+    The overrides that wire CAN controllers to CAN buses (D77 O12, the
+    spawn overrides ``can={'fdcan1': 'vcan0'}``); pass them as
+    ``prepare(machine, extra=...)``.  ``can`` maps the id of a
+    controller device of ``machine`` (declared, or added by its
+    overrides) to:
+
+    - a str, a host SocketCAN interface name: the controller joins the
+      bus ``can-<ifname>``, bridged to that interface (a `CanBusNode`
+      with a `CanHostSpec`); every controller given the same interface
+      shares the one bus and bridge;
+    - a mapping ``{"bus": id}``, optionally with ``"ifname"``,
+      ``"ensure_fd"`` and ``"error_frames"`` (the `CanHostSpec`): the
+      bus ``id``, internal without ``ifname``; controllers given the same
+      bus id share it (two controllers on one internal bus:
+      ``{"fdcan1": {"bus": "can0"}, "fdcan2": {"bus": "can0"}}``);
+    - a `CanBusNode`: that bus;
+    - None: the controller is left unconnected (its declared link is
+      removed).
+
+    The str, mapping and None forms are JSON values, for
+    ``Machine.spawn(build_args=...)``.  A bus the machine declares
+    already (``MachineIR.can_buses``) is linked as it is: naming it with
+    a different host is `OverrideError`, as are an unknown controller, a
+    bad value and one new bus given two different hosts.  The link
+    property is ``link`` (``canbus``, the QOM link of QEMU's CAN
+    controllers).  Each new bus is one ``add`` of ``can_buses.<id>``,
+    each controller one device ``merge`` of ``links``.  Pure Python.
+    """
+    if not isinstance(machine, MachineIR):
+        raise TypeError(f'not a MachineIR: {type(machine).__name__}')
+    if can is None:
+        return ()
+    if not isinstance(can, Mapping):
+        raise OverrideError('can must map controller ids to CAN buses',
+                            at='can')
+    if not _sid(link):
+        raise OverrideError('link must be a non-empty property name',
+                            at='can')
+    prov = provenance or Provenance('override', machine.name,
+                                    'can_overrides')
+    devices = {d.id: d for d in machine.devices}
+    for o in machine.overrides:
+        if o.op == 'add' and isinstance(o.value, DeviceNode):
+            devices.setdefault(o.value.id, o.value)
+    declared = {b.id: b for b in machine.can_buses}
+    added: dict = {}
+    out_buses, out_links = [], []
+    for ctrl, value in can.items():
+        at = f'can.{ctrl}'
+        if ctrl not in devices:
+            raise OverrideError(f'can: {ctrl!r} is not a device of the '
+                                'machine', at=at)
+        node = _can_value(ctrl, value, at)
+        if node is None:
+            if link in devices[ctrl].links:
+                out_links.append(Override(
+                    ctrl, 'merge', {'links': {link: None}},
+                    f'D77 O12: {ctrl} unconnected', prov))
+            continue
+        problem = can_bus_problem(node)
+        if problem is not None:
+            raise OverrideError(f'can[{ctrl!r}]: {problem}', at=at)
+        if node.id in declared:
+            if node.host not in (None, declared[node.id].host):
+                raise OverrideError(f'can[{ctrl!r}]: bus {node.id!r} is '
+                                    'declared with another host', at=at)
+        elif node.id in added:
+            if added[node.id].host != node.host:
+                raise OverrideError(f'can[{ctrl!r}]: bus {node.id!r} is '
+                                    'given two different hosts', at=at)
+        else:
+            added[node.id] = node
+            out_buses.append(Override(
+                f'can_buses.{node.id}', 'add', node,
+                f'D77 O12: CAN bus {node.id}', prov))
+        out_links.append(Override(
+            ctrl, 'merge', {'links': {link: LinkRef(can_bus=node.id)}},
+            f'D77 O12: {ctrl} on CAN bus {node.id}', prov))
+    return tuple(out_buses + out_links)
 
 
 def apply_overrides(machine: MachineIR, extra: tuple = (), *,

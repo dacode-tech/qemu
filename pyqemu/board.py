@@ -138,6 +138,16 @@ or device takes a `Region`, `View` or `Device` before realize, e.g. a
 CPU's ``memory`` and ``secure-memory``.  The primitives are generic: the
 same serve TrustZone secure/non-secure views, x86 SMM or an M-profile
 memory link.
+
+CAN (D77 O12, U425), inside ``build``: `Machine.add_can_bus` makes a
+QEMU ``can-bus`` (`CanBus`, ``/objects/<name>``), which a CAN
+controller's ``canbus`` link property takes; `Machine.add_can_host`
+bridges a bus to a host SocketCAN interface (`CanHost`, QEMU's
+``can-host-socketcan``; Linux only, the interface checked before QEMU
+is called).  Both are user-creatable objects of this machine: the
+wrappers hold one reference each, ``/objects`` the other until
+`Machine.close` (``qemu_cleanup()``), which also closes the host
+interface.  No Python runs on the frame path.
 """
 
 import datetime
@@ -206,6 +216,7 @@ from .process import (
     _refuse_on_loop_thread,
     _Timeout,
 )
+from .ir import valid_can_ifname
 from .regblock import RegBlockDescriptor
 from .regblock import RegisterHooks as _RegisterHooks
 from .regblock import descriptor as _regblock_descriptor
@@ -213,7 +224,8 @@ from .rtc import RTCPolicy, struct_tm_to_datetime
 from .shared import PAGE_SIZE, SharedMemory, SharedWindow
 from .sync import SyncPolicy, check_icount, icount_pacing
 
-__all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
+__all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'CanBus', 'CanHost', 'Clock',
+           'ConstructionError',
            'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
            'RTCPolicy', 'SharedMemory', 'SharedWindow', 'SpawnedMachine',
            'SyncPolicy', 'View',
@@ -229,6 +241,10 @@ __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'Clock', 'ConstructionError',
 
 _TARGET = re.compile(r'[a-z0-9_]+$')
 _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
+# a QOM /objects id (qemu/id.h id_wellformed())
+_OBJECT_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*\Z')
+_SOCKETCAN_TYPE = 'can-host-socketcan'
+_CAN_BUS_TYPE = 'can-bus'
 _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
 _LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount', 'cpus',
                'tcg_thread')
@@ -391,6 +407,19 @@ def _validate_local(module: str, opts: Dict[str, Any],
             'icount': icount, 'cpus': cpus, 'tcg_thread': tcg_thread}
 
 
+def _check_can_ifname(ifname: Any) -> str:
+    """
+    ``ifname`` if it is a valid Linux network interface name
+    (`pyqemu.ir.valid_can_ifname`), else TypeError/ValueError.  Whether
+    the host has the interface is not checked.
+    """
+    if not isinstance(ifname, str):
+        raise TypeError('ifname must be a str')
+    if not valid_can_ifname(ifname):
+        raise ValueError(f'invalid network interface name {ifname!r}')
+    return ifname
+
+
 def _is_link(ptype: str) -> bool:
     """Whether a QOM property type is a link (``link<memory-region>``)."""
     return ptype.startswith('link<')
@@ -399,7 +428,8 @@ def _is_link(ptype: str) -> bool:
 def _link_path(ext: Any, name: str, value: Any) -> str:
     """
     The canonical QOM path a link property name is set to for value, a
-    `Region` (a `View`, `Machine.memory`) or a `Device` (D65), checked
+    `Region` (a `View`, `Machine.memory`), a `Device` (D65) or a `CanBus`
+    (D77 O12), checked
     before QEMU is called: TypeError for another value, ValueError for a
     closed wrapper, an unparented device, or a region that does not live
     as long as the machine (a device's region: the device could go while
@@ -418,21 +448,27 @@ def _link_path(ext: Any, name: str, value: Any) -> str:
             raise ValueError(f'{name}: the device {value.type} is not in '
                              f'the QOM tree (attach it first)')
         return path
-    raise TypeError(f'{name}: a link takes a Region, View or Device (or a '
-                    f'QOM path str), not {type(value).__name__}')
+    if isinstance(value, CanBus):
+        # D77 O12: a CAN controller's canbus link; /objects keeps the
+        # bus as long as the machine
+        return value.path
+    raise TypeError(f'{name}: a link takes a Region, View, Device or '
+                    f'CanBus (or a QOM path str), not '
+                    f'{type(value).__name__}')
 
 
 def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> bool:
     """
     Set a QOM property by its type; UnknownPropertyError (a KeyError) if
     there is none.  A link property also takes a `Region`, `View` or
-    `Device` (D65), set with object_property_set_link() through its
-    canonical path, or a QOM path str.  Whether the property is a link:
+    `Device` (D65) or a `CanBus` (D77 O12), set with
+    object_property_set_link() through its canonical path, or a QOM
+    path str.  Whether the property is a link:
     the caller records a source outside the QOM tree for
     `Device.destroy`, which finds the links in QEMU itself.
     """
     ptype = ext.object_property_get_type(handle, name)
-    if isinstance(value, (Region, Device)):
+    if isinstance(value, (Region, Device, CanBus)):
         if not _is_link(ptype):
             raise TypeError(f'property {name} ({ptype}) is not a link; a '
                             f'{type(value).__name__} is a link value')
@@ -1018,7 +1054,8 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
     UnknownPropertyError for a property handle does not have, TypeError
     for a value of the wrong Python type, ValueError for an integer out
     of the property type's range, before QEMU is called.  A link takes
-    a `Region`, `View` or `Device` (D65, `_link_path`) or a QOM path
+    a `Region`, `View`, `Device` (D65, `_link_path`), a `CanBus` (D77
+    O12; QEMU checks the link type) or a QOM path
     string, and a wrapper value on a property that is not a link is a
     TypeError; properties of other types (enumerations, ...) take a
     string; QEMU checks its value.  Array ("list") properties are not
@@ -1037,8 +1074,8 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
         if not low <= value <= high:
             raise ValueError(f'property {name} ({ptype}): {value} is out of '
                              f'range [{low}, {high}]')
-    elif isinstance(value, (Region, Device)):
-        # D65: checked here, set by _set_prop()
+    elif isinstance(value, (Region, Device, CanBus)):
+        # D65, D77 O12: checked here, set by _set_prop()
         if not _is_link(ptype):
             raise TypeError(f'property {name} ({ptype}) is not a link; a '
                             f'{type(value).__name__} is a link value')
@@ -1770,6 +1807,84 @@ class Bus(_Wrapper):
         return f'<Bus {self.name} {self.type}>'
 
 
+class CanBus(_Wrapper):
+    """
+    A QEMU CAN bus, the user-creatable ``can-bus`` object (D77 O12),
+    made by `Machine.add_can_bus` as ``/objects/<name>``.  A CAN
+    controller's ``canbus`` link property takes it (``Device(...,
+    canbus=bus)``); `Machine.add_can_host` bridges it to the host.
+
+    Lifetime: QOM's ``/objects`` holds it until the machine closes
+    (``qemu_cleanup()`` unparents ``/objects``); a CAN bus is never
+    deleted before (QEMU refuses it).  The wrapper holds one reference,
+    released by `close` or `Machine.close`; the controllers' and hosts'
+    links hold their own.
+    """
+
+    def __init__(self, machine: 'Machine', handle: Any, name: str):
+        self._name = name
+        super().__init__(machine, handle)
+
+    @property
+    def name(self) -> str:
+        """The bus name, its id under ``/objects``."""
+        return self._name
+
+    @property
+    def path(self) -> Optional[str]:
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<CanBus closed>'
+        return f'<CanBus {self._name}>'
+
+
+class CanHost(_Wrapper):
+    """
+    A host CAN bridge on a `CanBus` (D77 O2 stage A, O12): the
+    ``can-host-socketcan`` object, made by `Machine.add_can_host` as
+    ``/objects/<name>``, connected to the host SocketCAN interface
+    ``ifname`` once made.  Frames go both ways between the bus and the
+    interface; the host interface is closed when ``qemu_cleanup()``
+    unparents ``/objects`` (`Machine.close`).  The wrapper holds one
+    reference, released by `close` or `Machine.close`.
+    """
+
+    def __init__(self, machine: 'Machine', handle: Any, name: str,
+                 bus: CanBus, kind: str, ifname: str):
+        self._name = name
+        self._bus = bus
+        self._kind = kind
+        self._ifname = ifname
+        super().__init__(machine, handle)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def bus(self) -> CanBus:
+        return self._bus
+
+    @property
+    def kind(self) -> str:
+        return self._kind
+
+    @property
+    def ifname(self) -> str:
+        return self._ifname
+
+    @property
+    def path(self) -> Optional[str]:
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<CanHost closed>'
+        return f'<CanHost {self._name} {self._kind}:{self._ifname}>'
+
+
 # The process's one live in-process Machine (D1: QEMU allows one machine
 # per process, and Machine.local refuses a second), so that Device() can
 # find it.  A weak reference, set by Machine._hook once the one-machine
@@ -1848,6 +1963,9 @@ class Machine:
         # D70: the shared memory windows handed to this instance (a
         # spawned child: Machine.spawn shared_memory=), by name
         self._shared: Dict[str, SharedWindow] = {}
+        # D77 O12: the CAN buses and hosts this machine made, by their
+        # /objects id (add_can_bus, add_can_host); per instance
+        self._can: Dict[str, _Wrapper] = {}
 
     @property
     def _ext(self) -> Any:
@@ -2431,6 +2549,147 @@ class Machine:
                     source=True)
         clk.hz = hz
         return clk
+
+    def _can_name(self, name: Any) -> str:
+        """``name`` if it is a free, well-formed CAN object id, else raise."""
+        if not isinstance(name, str):
+            raise TypeError('name must be a str')
+        if not _OBJECT_ID.match(name):
+            raise ValueError(f'invalid CAN object name {name!r} (a letter, '
+                             f'then letters, digits, "-", "." or "_")')
+        if name in self._can:
+            raise ValueError(f'the machine has a CAN object {name!r} '
+                             f'already')
+        return name
+
+    def _add_object(self, handle: Any, name: str) -> None:
+        """
+        Parent and complete the user-creatable object handle as
+        /objects/<name> (D77 O12); on a failure the handle is released
+        and a QEMUError poisons the construction (D26: a component that
+        failed to be instantiated).
+        """
+        ext = self._ext
+        try:
+            ext._user_creatable_add(handle, name)
+        except BaseException as exc:
+            if isinstance(exc, ext.QEMUError):
+                self._construction._poison(exc)
+            ext.object_unref(handle)
+            raise
+
+    def add_can_bus(self, name: str) -> CanBus:
+        """
+        A QEMU CAN bus of this machine (D77 O12): the user-creatable
+        ``can-bus`` object ``/objects/<name>``, inside the hook only.
+        CAN controllers join it through their ``canbus`` link property
+        (``Device('stm32mp1-fdcan', canbus=bus, ...)``) and
+        `add_can_host` bridges it to a host interface.  A frame a
+        controller sends goes to every other member, never back to the
+        sender; a controller on no bus (or alone on one) completes its
+        transmissions with a virtual acknowledge (O4).  The bus lives
+        until `close` (``qemu_cleanup()``); there is no removal.
+        TypeError/ValueError for a bad or taken name; RuntimeError for a
+        build without ``can-bus`` (CONFIG_CAN_BUS), checked before QEMU
+        is called.
+        """
+        self._check_thread('add_can_bus()')
+        self._check_hook('add_can_bus()')
+        name = self._can_name(name)
+        ext = self._ext
+        if ext.object_class_by_name(_CAN_BUS_TYPE) is None:
+            raise RuntimeError(f'this build has no {_CAN_BUS_TYPE} '
+                               f'(CONFIG_CAN_BUS)')
+        handle = ext.object_new(_CAN_BUS_TYPE)
+        self._add_object(handle, name)
+        bus = CanBus(self, handle, name)
+        self._can[name] = bus
+        return bus
+
+    def add_can_host(self, bus: CanBus, kind: str = 'socketcan', *,
+                     ifname: str = 'vcan0', ensure_fd: bool = False,
+                     error_frames: bool = False,
+                     name: Optional[str] = None) -> CanHost:
+        """
+        Bridge bus to a host CAN interface (D77 O2 stage A, O12), inside
+        the hook only.  ``kind`` is ``'socketcan'`` (Linux SocketCAN,
+        QEMU's ``can-host-socketcan``; the only kind): the interface
+        ``ifname`` (default ``vcan0``) is opened at once.  ``ensure_fd``
+        fails unless the interface takes CAN FD frames (otherwise FD is
+        used when the interface's MTU allows it); ``error_frames``
+        passes host error frames to the bus (default: dropped).  CAN XL
+        is never enabled.  ``name`` is the ``/objects`` id, by default
+        ``<bus>-host<N>``.  One bridge per host interface and machine, as
+        `pyqemu.construct` requires of the IR: a second bridge of the
+        same interface, on the same bus or another one, would loop
+        frames back or merge the buses through the host.
+
+        Checked before QEMU is called: TypeError/ValueError for bad
+        arguments, a bus of another machine or a closed one, an unknown
+        kind or an interface the machine bridges already (any bus);
+        RuntimeError on a host
+        that is not Linux or a build without ``can-host-socketcan``;
+        ValueError when the host has no interface ifname.  A failure to
+        open the interface in QEMU (``ensure_fd`` refused, no
+        permission) is the extension's QEMUError and fails the
+        construction (D26).  The host interface stays open until
+        `Machine.close` (``qemu_cleanup()`` unparents ``/objects`` and
+        disconnects it); `CanHost.close` only drops the wrapper's
+        reference.
+        """
+        self._check_thread('add_can_host()')
+        self._check_hook('add_can_host()')
+        if not isinstance(bus, CanBus):
+            raise TypeError('bus must be a CanBus (Machine.add_can_bus)')
+        if bus._machine is not self:
+            raise ValueError('bus belongs to another machine')
+        if bus.closed:
+            raise ValueError('bus is closed')
+        if kind != 'socketcan':
+            raise ValueError(f'unknown CAN host kind {kind!r} (only '
+                             f'"socketcan")')
+        for what, v in (('ensure_fd', ensure_fd),
+                        ('error_frames', error_frames)):
+            if not isinstance(v, bool):
+                raise TypeError(f'{what} must be a bool')
+        _check_can_ifname(ifname)
+        other = next((w for w in self._can.values()
+                      if isinstance(w, CanHost) and w.ifname == ifname),
+                     None)
+        if other is not None:
+            raise ValueError(f'host interface {ifname!r} is bridged by '
+                             f'{other.name!r} (bus {other.bus.name!r}) '
+                             f'already (one bridge per host interface)')
+        if name is None:
+            n = sum(isinstance(w, CanHost) and w.bus is bus
+                    for w in self._can.values())
+            name = f'{bus.name}-host{n}'
+        name = self._can_name(name)
+        ext = self._ext
+        if not sys.platform.startswith('linux'):
+            raise RuntimeError('a socketcan CAN host needs a Linux host')
+        if ext.object_class_by_name(_SOCKETCAN_TYPE) is None:
+            raise RuntimeError(f'this build has no {_SOCKETCAN_TYPE} '
+                               f'(CONFIG_LINUX and CAN bus support)')
+        try:
+            socket.if_nametoindex(ifname)
+        except OSError as e:
+            raise ValueError(f'the host has no network interface '
+                             f'{ifname!r} ({e.strerror or e})') from None
+        handle = ext.object_new(_SOCKETCAN_TYPE)
+        try:
+            ext.object_property_set_str(handle, 'if', ifname)
+            ext.object_property_set_bool(handle, 'ensure-fd', ensure_fd)
+            ext.object_property_set_bool(handle, 'error-frames',
+                                         error_frames)
+            ext._object_property_set_link_path(handle, 'canbus', bus.path)
+        except BaseException:
+            ext.object_unref(handle)
+            raise
+        self._add_object(handle, name)
+        host = CanHost(self, handle, name, bus, kind, ifname)
+        self._can[name] = host
+        return host
 
     def _derived_clock(self, name: str, source: Clock, period_mul: int,
                        period_div: int) -> Clock:
@@ -3071,6 +3330,7 @@ class Machine:
         self._wrappers = []
         self._linked = []
         self._link_sources = []
+        self._can = {}
         handle, self._handle = self._handle, None
         if handle is not None and not handle.released:
             self._ext.object_unref(handle)

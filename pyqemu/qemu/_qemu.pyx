@@ -178,6 +178,11 @@ also creates shared RAM ('shared_ram', a duplicate of a memfd mapped
 RAM_SHARED, unmigrated, behind a machine migration blocker), and
 _board_flush_code() invalidates the translated code of shared RAM or an
 alias window of it.  All need the BQL and a created machine.
+D77 O12 (U425): _user_creatable_add() parents a user-creatable object
+made by object_new() under /objects and completes it, as -object does
+(pyqemu.board's can-bus and can-host-socketcan); /objects keeps it until
+qemu_cleanup(), which unparents it.  It needs the BQL and a created
+machine too.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -663,6 +668,16 @@ cdef extern from "qemu/module.h":
     ctypedef enum module_init_type:
         MODULE_INIT_QOM
     void module_call_init(module_init_type type)
+
+# Hand-declared: qom/object_interfaces.h and qemu/id.h are not in the
+# generated trees yet (D77 O12, the user-creatable object path).
+cdef extern from "qom/object_interfaces.h":
+    ctypedef struct UserCreatable:
+        pass
+    c_bool user_creatable_complete(UserCreatable *uc, Error **errp)
+
+cdef extern from "qemu/id.h":
+    c_bool id_wellformed(const char *id)
 
 # QOM type names whose headers are not generated with their macros.
 cdef const char *TYPE_DEVICE = b'device'            # hw/core/qdev.h
@@ -1278,6 +1293,46 @@ def _object_leak(ObjectHandle obj not None):
     """
     _get(obj)
     obj._obj = NULL
+
+
+def _user_creatable_add(ObjectHandle obj not None, str id):
+    """
+    Parent the unparented user-creatable object obj under /objects as
+    id and complete it (user_creatable_complete()), as QEMU's -object
+    does (D77 O12: can-bus, can-host-socketcan); needs the BQL and a
+    created machine.  Its properties are set before, through obj.
+
+    Ownership: /objects takes its own child reference, dropped when
+    qemu_cleanup() unparents /objects (user_creatable_cleanup(), which
+    also runs the type's unparent, e.g. a CAN host's disconnect).  The
+    handle keeps its own reference either way; release it with
+    object_unref().  If complete fails, obj is unparented again before
+    QEMUError is raised, so nothing of it stays in the QOM tree.
+    TypeError for a type that is not user-creatable, ValueError for an
+    object with a parent or an id that is not well formed (qemu/id.h),
+    QEMUError for a taken id or a failed complete.
+    """
+    cdef qom.Object *o = _use(obj)
+    cdef qom.Error *err = NULL
+    cdef bytes bid = id.encode()
+    _check_machine('_user_creatable_add()')
+    if qom.object_class_dynamic_cast(qom.object_get_class(o),
+                                     TYPE_USER_CREATABLE) == NULL:
+        raise TypeError(f'{qom.object_get_typename(o).decode()} is not '
+                        f'user-creatable')
+    if o.parent != NULL:
+        raise ValueError(f'{qom.object_get_typename(o).decode()} already '
+                         f'has a parent')
+    if not id_wellformed(bid):
+        raise ValueError(f'object id {id!r} is not well formed (a letter, '
+                         f'then letters, digits, "-", "." or "_")')
+    if qom.object_property_try_add_child(qom.object_get_objects_root(), bid,
+                                         o, &err) == NULL:
+        _raise_error(err)
+    if not user_creatable_complete(<UserCreatable *>o, <Error **>&err):
+        # the child reference goes; the handle's keeps the object
+        qom.object_unparent(o)
+        _raise_error(err)
 
 
 # --- qdev and sysbus construction (the L3 surface) ------------------------
