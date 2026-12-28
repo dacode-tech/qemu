@@ -218,6 +218,24 @@ point-to-point ``eth`` port, whose partner happens to be the segment.
 `EthSegment`, `Coordinator.add_segment` and `Coordinator.segment` are
 public API (U326, D50) and exported from `pyqemu.link`.
 
+CAN segments (U426, D77 O2 stage B; pyqemu-can.md, P2): the composition
+may attach several peers' ``can`` ports (PORT_CAN, ``port.stream``) to
+one `CanSegment` (`Coordinator.add_can_segment`), a broadcast medium in
+the coordinator, and at most one Linux SocketCAN bridge per interface
+name (`CanSegment.attach_socketcan`, `pyqemu.link.can`).  Each
+STREAM_DATA carries one 72-byte CAN frame (D77 O3, `pyqemu.link.can`);
+a payload that breaks the frame rules is ``ERR_MALFORMED`` (an event:
+dropped and counted, ``malformed``).  A frame goes to every other port
+and bridge of the segment, never back to its source (QEMU's CAN bus
+does not loop back either).  Timing, ordering, bounds and backpressure
+are those of the Ethernet segment above: on receipt without a policy or
+in performance mode; under lockstep buffered to the next barrier in
+``(stamp, port index, arrival)`` order, with a bridge's frames stamped
+at the master time of the last barrier, as for a peer that is not a
+participant.  A bridge's frames are forwarded whatever the guests' run
+state (D77 O9).  `close` closes every bridge.  Segment names are one
+name space for both kinds.
+
 The coordinator's state is per instance; nothing is module-global, so
 several coordinators can run in one process.
 """
@@ -235,6 +253,7 @@ import time
 from typing import (Any, Callable, Deque, Dict, List, NamedTuple, Optional,
                     Set, Tuple)
 
+from . import can as canframe
 from . import schema, switch, wire
 from .endpoint import (DEFAULT_DEADLINE_MS, DEFAULT_HEARTBEAT_MISSES,
                        DEFAULT_HEARTBEAT_MS, Endpoint, check_heartbeat,
@@ -602,6 +621,13 @@ class _TimeMaster:
             if part is not None and part.base is not None:
                 return min(max(vtime - part.base, low), self.master_ns)
             return low
+
+    def stamp_host(self) -> int:
+        """The D-strict stamp of an event from outside the timeline (a
+        CAN segment's SocketCAN bridge): the master time of the last
+        barrier, as for a peer that is not a claimed participant."""
+        with self._lock:
+            return self.barrier_ns()
 
     def base(self, sess: 'Session') -> Optional[int]:
         """The base (first WAITING) of ``sess`` if it is a claimed
@@ -1617,10 +1643,11 @@ class Coordinator:
         # binding one is a reconnect); a subset of _links, so bounded by
         # the composition; guarded by _lock
         self._was_bound: Set[PortRef] = set()
-        # Ethernet segments (U326) by name, and each attached port's
-        # segment and index there; guarded by _lock
-        self._segments: Dict[str, 'EthSegment'] = {}
-        self._segment_ports: Dict[PortRef, Tuple['EthSegment', int]] = {}
+        # Ethernet (U326) and CAN (U426) segments by name, one name
+        # space, and each attached port's segment and index there;
+        # guarded by _lock
+        self._segments: Dict[str, Any] = {}
+        self._segment_ports: Dict[PortRef, Tuple[Any, int]] = {}
         self._peers: Dict[str, Session] = {}
         self._sessions: List[Session] = []
         self._tokens: Dict[bytes, Tuple[str, float]] = {}
@@ -1669,12 +1696,33 @@ class Coordinator:
             self._segments[name] = segment
         return segment
 
-    def segment(self, name: str) -> Optional['EthSegment']:
-        """The segment ``name``, or None."""
+    def add_can_segment(self, name: str, **options: Any) -> 'CanSegment':
+        """
+        A new CAN segment ``name`` (U426, D77 O2 stage B; public API): a
+        broadcast CAN medium that several peers' ``can`` ports attach
+        to with `CanSegment.attach`, and optionally a Linux SocketCAN
+        interface with `CanSegment.attach_socketcan`.  ``options`` are
+        those of `CanSegment`.  Segment names are shared with
+        `add_segment`.
+        """
+        if not isinstance(name, str) or not name:
+            raise ValueError(f'segment name {name!r}')
+        segment = CanSegment(self, name, **options)
+        with self._lock:
+            if self._closed:
+                raise ValueError('coordinator closed')
+            if name in self._segments:
+                raise ValueError(f'segment {name} exists')
+            self._segments[name] = segment
+        return segment
+
+    def segment(self, name: str) -> Any:
+        """The segment ``name`` (an `EthSegment` or a `CanSegment`), or
+        None."""
         with self._lock:
             return self._segments.get(name)
 
-    def _attach_segment(self, segment: 'EthSegment', ref: PortRef) -> int:
+    def _attach_segment(self, segment: Any, ref: PortRef) -> int:
         """`EthSegment.attach`: register ``ref`` (_lock not held)."""
         with self._lock:
             if ref in self._links or ref in self._segment_ports:
@@ -1987,6 +2035,11 @@ class Coordinator:
                 thread.join(5)
         with self._lock:
             sessions = list(self._sessions)
+        with self._lock:
+            segments = list(self._segments.values())
+        for segment in segments:
+            # the CAN segments' SocketCAN bridges stop reading
+            segment._close()
         for sess in sessions:
             if sess.state == 'up' and not sess.is_down:
                 env = wire.make(self.pb, 'MSG_BYE', vtime_ns=self.clock())
@@ -2038,11 +2091,11 @@ class Coordinator:
                 continue
             other = self._links.get((sess.peer_id, decl.name))
             if other is None:
-                # a segment port: any direction of an eth port (an
-                # input-only port receives floods, an output-only one
-                # only sends)
-                if (sess.peer_id, decl.name) not in self._segment_ports \
-                   or decl.kind != 'PORT_ETH':
+                # a segment port: any direction of a port of the
+                # segment's kind (eth or can; an input-only port
+                # receives floods, an output-only one only sends)
+                found = self._segment_ports.get((sess.peer_id, decl.name))
+                if found is None or decl.kind != found[0].port_kind:
                     continue
             elif other[0] in self._peers:
                 peer = self._peers[other[0]]
@@ -2189,7 +2242,8 @@ class Coordinator:
         with self._lock:
             found = self._segment_ports.get((src.peer_id, decl.name))
         if found is not None:
-            # an eth port of a segment: STREAM_DATA only (wire.KIND)
+            # an eth or can port of a segment: STREAM_DATA only
+            # (wire.KIND)
             found[0]._ingress(src, found[1], env, payload)
             return
         request = name in wire.RESPONSE
@@ -2366,6 +2420,8 @@ class EthSegment:
 
     # pylint: disable=too-many-instance-attributes
 
+    port_kind = 'PORT_ETH'      # the kind of port the segment carries
+
     def __init__(self, coord: 'Coordinator', name: str, *,
                  max_entries: int = switch.DEFAULT_MAX_ENTRIES,
                  aging_ns: int = switch.DEFAULT_AGING_NS,
@@ -2440,6 +2496,9 @@ class EthSegment:
             self._held.append([0, 0])
             self._core.add_port(index)
             return index
+
+    def _close(self) -> None:
+        """Coordinator.close: nothing to stop (no host side)."""
 
     def _port_event(self, index: int, event: str, sink: bool) -> None:
         """coord._lock held (Coordinator._segment_event)."""
@@ -2630,3 +2689,418 @@ class EthSegment:
             return [{'mac': mac, 'index': index, 'peer': self._refs[index][0],
                      'port': self._refs[index][1], 'last_seen_ns': seen}
                     for mac, index, seen in self._core.table()]
+
+
+class _CanBuffered(NamedTuple):
+    """A frame a D-strict CAN segment holds until the next barrier."""
+    stamp: int              # master-timeline ns
+    index: int              # ingress segment port
+    seq: int                # arrival order in the segment
+    src: Optional['Session']    # None: a SocketCAN bridge
+    env: Any                # the source's envelope, None for a bridge
+    payload: bytes
+
+
+CAN_PORT_COUNTERS = ('rx', 'tx', 'dropped', 'malformed', 'dropped_buffer')
+
+
+class CanSegment:
+    """
+    A CAN segment: a broadcast CAN medium in the coordinator (U426, D77
+    O2 stage B, P2; the module docstring has the forwarding, ordering
+    and backpressure rules).  Made by `Coordinator.add_can_segment`.
+
+    Its ports are peers' ``can`` ports (`attach`) and SocketCAN bridges
+    (`attach_socketcan`), each with an index in attach order, the
+    tie-break of the D-strict order.  A frame from one port goes to
+    every other port that is up and a sink, and to every bridge; it
+    never goes back to its source.
+
+    :param max_buffer_frames: D-strict: frames held between two
+        barriers at most; each port holds at most its fair share,
+        ``max_buffer_frames`` divided by the number of ports (at least
+        1).
+    :param max_buffer_bytes: D-strict: payload bytes held at most; a
+        port's share is the same fraction, never less than one frame.
+    """
+
+    # pylint: disable=too-many-instance-attributes
+
+    port_kind = 'PORT_CAN'      # the kind of port the segment carries
+
+    def __init__(self, coord: 'Coordinator', name: str, *,
+                 max_buffer_frames: int = DEFAULT_SEGMENT_BUFFER_FRAMES,
+                 max_buffer_bytes: int = DEFAULT_SEGMENT_BUFFER_BYTES):
+        for key, value in (('max_buffer_frames', max_buffer_frames),
+                           ('max_buffer_bytes', max_buffer_bytes)):
+            if isinstance(value, bool) or not isinstance(value, int) or \
+               value < 1:
+                raise ValueError(f'{key} {value!r}')
+        self.coord = coord
+        self.name = name
+        self.max_buffer_frames = max_buffer_frames
+        self.max_buffer_bytes = max_buffer_bytes
+        # _lock guards the ports, the bridges and the buffer; it nests
+        # inside coord._lock and is never held across a send.
+        # _flush_lock keeps two barriers' deliveries apart.
+        self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
+        # per index: (peer id, port name) or None for a bridge
+        self._refs: List[Optional[PortRef]] = []
+        self._bridges: Dict[int, canframe.SocketCanBridge] = {}
+        self._up: List[bool] = []
+        self._sink: List[bool] = []
+        self._counters: List[Dict[str, int]] = []
+        self._buffer: List[_CanBuffered] = []
+        self._buffer_bytes = 0
+        self._held: List[List[int]] = []
+        self._over = False
+        self._closed = False
+        self._seq = 0
+        self.counters: Dict[str, int] = {
+            'flushes': 0, 'buffered_max': 0, 'dropped_buffer': 0,
+            'discarded': 0, 'malformed': 0, 'resets': 0}
+
+    def __repr__(self) -> str:
+        return f'<CanSegment {self.name} {len(self._refs)} ports>'
+
+    @property
+    def strict(self) -> bool:
+        """D-strict: frames wait for the lockstep barrier."""
+        master = self.coord._time
+        return master is not None and master.lockstep
+
+    # -- composition ------------------------------------------------------
+
+    def attach(self, peer_id: str, port: str) -> int:
+        """
+        Attach the ``can`` port ``port`` of ``peer_id``, before the peer
+        attaches (as `Coordinator.connect`); return its segment port
+        index.  A port joins one link or one segment.
+        """
+        if not isinstance(peer_id, str) or not peer_id or \
+           not isinstance(port, str) or not port:
+            raise ValueError(f'port ({peer_id!r}, {port!r})')
+        return self.coord._attach_segment(self, (peer_id, port))
+
+    def _new_index(self, ref: Optional[PortRef]) -> int:
+        """_lock held."""
+        index = len(self._refs)
+        self._refs.append(ref)
+        self._up.append(ref is None)
+        self._sink.append(ref is None)
+        self._counters.append({k: 0 for k in CAN_PORT_COUNTERS})
+        self._held.append([0, 0])
+        return index
+
+    def _add_port(self, ref: PortRef) -> int:
+        """coord._lock held."""
+        with self._lock:
+            return self._new_index(ref)
+
+    def attach_socketcan(self, ifname: str = canframe.DEFAULT_IFNAME, *,
+                         ensure_fd: bool = False, ensure_xl: bool = False,
+                         error_frames: bool = False,
+                         retry_s: float = canframe.DEFAULT_RETRY_S,
+                         socket_factory: Optional[Callable[..., Any]] = None,
+                         mtu_probe: Optional[Callable[..., Any]] = None,
+                         link_probe: Optional[Callable[..., Any]] = None,
+                         start: bool = True) -> canframe.SocketCanBridge:
+        """
+        Bridge the Linux SocketCAN interface ``ifname`` (default
+        ``vcan0``) to this segment (`pyqemu.link.can.SocketCanBridge`
+        has the semantics).  One bridge per interface name per segment
+        (a second raises `ValueError`); another segment of the
+        coordinator bridging the same interface is a frame loop through
+        the host and is logged as a warning.  The socket is opened here:
+        a host without SocketCAN, an unknown interface (``ENODEV``) or an
+        unmet ``ensure_fd`` raises `OSError`, ``ensure_xl=True`` raises
+        `ValueError`; an interface that is down gives a bridge in state
+        ``down`` that comes up with it.  A bridge whose interface goes
+        away (state ``closed``) is dropped from the segment, so the name
+        can be attached again (a new port index).  ``start=False`` leaves
+        the reader stopped (tests drive `SocketCanBridge.pump`).
+        """
+        # pylint: disable=too-many-arguments
+        bridge = canframe.SocketCanBridge(
+            ifname, deliver=lambda payload: None, ensure_fd=ensure_fd,
+            ensure_xl=ensure_xl, error_frames=error_frames,
+            socket_factory=socket_factory, mtu_probe=mtu_probe,
+            link_probe=link_probe, retry_s=retry_s,
+            name=f'{self.name}/socketcan:{ifname}')
+        with self._lock:
+            if self._closed:
+                raise ValueError(f'segment {self.name} is closed')
+            if any(b.ifname == ifname for b in self._bridges.values()):
+                raise ValueError(f'segment {self.name} already bridges '
+                                 f'{ifname}')
+        with self.coord._lock:
+            segments = [s for s in self.coord._segments.values()
+                        if s is not self and isinstance(s, CanSegment)]
+        # each segment's bridges under its own lock, one lock at a time
+        others = [s.name for s in segments if ifname in s._ifnames()]
+        if others:
+            LOG.warning('%s: %s is also bridged by segment(s) %s: frames '
+                        'loop through the host', self.name, ifname,
+                        ', '.join(others))
+        bridge.open()
+        with self._lock:
+            if self._closed or any(b.ifname == ifname
+                                   for b in self._bridges.values()):
+                bridge.close()
+                raise ValueError(f'segment {self.name}: {ifname} attached '
+                                 f'concurrently or segment closed')
+            index = self._new_index(None)
+            self._bridges[index] = bridge
+        bridge.set_deliver(
+            lambda payload, index=index: self._bridge_ingress(index,
+                                                              payload))
+        bridge.set_on_closed(
+            lambda index=index, bridge=bridge: self._bridge_gone(index,
+                                                                 bridge))
+        if start:
+            bridge.start_reader()
+        return bridge
+
+    def _ifnames(self) -> List[str]:
+        """The interface names bridged now."""
+        with self._lock:
+            return [b.ifname for b in self._bridges.values()]
+
+    def _bridge_gone(self, index: int,
+                     bridge: canframe.SocketCanBridge) -> None:
+        """A bridge's interface went away (ENODEV/ENXIO; its thread, no
+        lock held): drop it so the name can be attached again; the port
+        index stays, down, with its counters."""
+        with self._lock:
+            if self._bridges.get(index) is bridge:
+                del self._bridges[index]
+                self._up[index] = False
+                self._sink[index] = False
+        bridge.close()
+
+    def bridges(self) -> List[canframe.SocketCanBridge]:
+        """The SocketCAN bridges, in attach order."""
+        with self._lock:
+            return [self._bridges[i] for i in sorted(self._bridges)]
+
+    def _close(self) -> None:
+        """Coordinator.close: stop every bridge (no lock held)."""
+        with self._lock:
+            self._closed = True
+            bridges = list(self._bridges.values())
+        for bridge in bridges:
+            bridge.close()
+
+    def _port_event(self, index: int, event: str, sink: bool) -> None:
+        """coord._lock held (Coordinator._segment_event): a CAN bus keeps
+        no per-port state, so ``reset`` is only counted."""
+        with self._lock:
+            if event == 'reset':
+                self.counters['resets'] += 1
+            else:
+                self._up[index] = event == 'up'
+                self._sink[index] = sink
+
+    # -- traffic ----------------------------------------------------------
+
+    def _count(self, index: int, key: str, n: int = 1) -> None:
+        """_lock held."""
+        self._counters[index][key] += n
+
+    def _ingress(self, src: 'Session', index: int, env: Any,
+                 payload: bytes) -> None:
+        """A STREAM_DATA of ``src`` on segment port ``index`` (its reader
+        thread, no lock held)."""
+        fault = canframe.check(payload)
+        if fault is not None:
+            with self._lock:
+                self.counters['malformed'] += 1
+                self._count(index, 'malformed')
+            src._fail(env, 'ERR_MALFORMED', fault)
+            return
+        with self._lock:
+            self._count(index, 'rx')
+        master = self.coord._time
+        if master is not None and master.lockstep:
+            if not self._hold(master.stamp(src, env.vtime_ns), index, src,
+                              env, payload):
+                src.stats['dropped'] += 1
+            return
+        self._deliver(index, src, env, payload, None, env.vtime_ns)
+
+    def _bridge_ingress(self, index: int, payload: bytes) -> None:
+        """An O3 payload a bridge read from the host (its reader thread,
+        no lock held); delivered whatever the guests' run state (O9)."""
+        with self._lock:
+            self._count(index, 'rx')
+        master = self.coord._time
+        if master is not None and master.lockstep:
+            self._hold(master.stamp_host(), index, None, None, payload)
+            return
+        self._deliver(index, None, None, payload, None, self.coord.clock())
+
+    def _hold(self, stamp: int, index: int, src: Optional['Session'],
+              env: Any, payload: bytes) -> bool:
+        """Buffer a frame for the next barrier; False if dropped."""
+        # pylint: disable=too-many-arguments
+        size = len(payload)
+        with self._lock:
+            ports = max(1, len(self._refs))
+            share = max(1, self.max_buffer_frames // ports)
+            share_bytes = max(self.max_buffer_bytes // ports,
+                              canframe.FRAME_SIZE)
+            held = self._held[index]
+            if self._over:
+                self.counters['discarded'] += 1
+                return False
+            if len(self._buffer) >= self.max_buffer_frames or \
+               self._buffer_bytes + size > self.max_buffer_bytes or \
+               held[0] >= share or held[1] + size > share_bytes:
+                self.counters['dropped_buffer'] += 1
+                self._count(index, 'dropped_buffer')
+                return False
+            self._seq += 1
+            self._buffer.append(_CanBuffered(stamp, index, self._seq, src,
+                                             env, payload))
+            self._buffer_bytes += size
+            held[0] += 1
+            held[1] += size
+            self.counters['buffered_max'] = max(
+                self.counters['buffered_max'], len(self._buffer))
+            return True
+
+    def _take(self) -> List[_CanBuffered]:
+        """Empty the buffer (_lock held); return what it held."""
+        batch, self._buffer = self._buffer, []
+        self._buffer_bytes = 0
+        for held in self._held:
+            held[0] = held[1] = 0
+        return batch
+
+    def _discard(self) -> None:
+        """The run failed or closed: drop and count the held frames; a
+        later frame is dropped at ingress."""
+        with self._lock:
+            self._over = True
+            self.counters['discarded'] += len(self._take())
+
+    def _flush(self, barrier_ns: int) -> None:
+        """A barrier at master time ``barrier_ns``: forward the held
+        frames in ``(stamp, index, arrival)`` order (no lock held)."""
+        master = self.coord._time
+        running = master is not None and master.running()
+        with self._flush_lock:
+            with self._lock:
+                batch = self._take()
+                if not running:
+                    self._over = True
+                    self.counters['discarded'] += len(batch)
+                    return
+                batch.sort(key=lambda b: (b.stamp, b.index, b.seq))
+                if batch:
+                    self.counters['flushes'] += 1
+            for item in batch:
+                self._deliver(item.index, item.src, item.env, item.payload,
+                              item.stamp, item.stamp)
+
+    def _deliver(self, index: int, src: Optional['Session'], env: Any,
+                 payload: bytes, stamp: Optional[int],
+                 vtime_ns: int) -> None:
+        """
+        Send one copy to every other port (no lock held), each checked
+        like a relayed event.  On receipt (``stamp`` None) a copy keeps
+        the source's ``vtime_ns`` (a bridge's: the coordinator clock at
+        its read).  D-strict, a copy for a claimed participant is
+        rebased onto its timeline (``base + stamp``), one for another
+        peer carries the stamp.  Bridges get the frame as a SocketCAN
+        write.
+        """
+        # pylint: disable=too-many-arguments,too-many-locals
+        del src     # the source never gets its own frame back
+        master = self.coord._time
+        coord = self.coord
+        sends = []
+        bridges = []
+        results: List[Tuple[int, str]] = []
+        with coord._lock:
+            with self._lock:
+                targets = [(i, ref, self._up[i], self._sink[i],
+                            self._bridges.get(i))
+                           for i, ref in enumerate(self._refs) if i != index]
+            for port, ref, up, sink, bridge in targets:
+                if ref is None:
+                    if bridge is not None:
+                        bridges.append((port, bridge))
+                    continue
+                dst = coord._peers.get(ref[0])
+                them = dst.decls.get(ref[1]) if dst is not None else None
+                if not up or not sink or dst is None or \
+                   not dst.up.is_set() or dst.is_down or them is None or \
+                   not them.id or them.dir not in _SINK:
+                    results.append((port, 'dropped'))
+                elif dst.backlog >= coord.max_queue_bytes:
+                    dst.stats['backpressure'] += 1
+                    results.append((port, 'dropped'))
+                else:
+                    sends.append((port, dst, them.id))
+        for port, dst, port_id in sends:
+            if env is not None:
+                fwd = coord.pb.Envelope()
+                fwd.CopyFrom(env)
+                fwd.port = port_id
+            else:
+                fwd = wire.make(coord.pb, 'MSG_STREAM_DATA', port=port_id,
+                                vtime_ns=vtime_ns)
+            if stamp is not None and master is not None:
+                base = master.base(dst)
+                fwd.vtime_ns = stamp if base is None else base + stamp
+            # a failure to send is the target's, never the source's
+            try:
+                dst.send(fwd, payload)
+            except (LinkDown, OversizeFrame):
+                results.append((port, 'dropped'))
+            else:
+                results.append((port, 'tx'))
+        for port, bridge in bridges:
+            results.append((port, 'tx' if bridge.send(payload)
+                            else 'dropped'))
+        with self._lock:
+            for port, key in results:
+                self._count(port, key)
+
+    # -- report -----------------------------------------------------------
+
+    def status(self) -> Dict[str, Any]:
+        """
+        ``name``, ``mode`` (``strict``: forwarded at the lockstep
+        barrier; ``receipt``: on receipt), the frames ``buffered`` now,
+        the segment ``counters`` (``flushes``, ``buffered_max``,
+        ``dropped_buffer``, ``discarded``, ``malformed``, ``resets``)
+        and per port, by index, ``peer`` and ``port`` (a peer port) or
+        ``socketcan`` (a bridge's `SocketCanBridge.status`), ``up`` and
+        the counters of `CAN_PORT_COUNTERS`.
+        """
+        strict = self.strict
+        with self._lock:
+            ports = []
+            bridges = dict(self._bridges)
+            for index, ref in enumerate(self._refs):
+                entry: Dict[str, Any] = {'index': index, 'up': self._up[index]}
+                if ref is not None:
+                    entry['peer'], entry['port'] = ref
+                entry.update(self._counters[index])
+                ports.append(entry)
+            out = {
+                'name': self.name,
+                'mode': 'strict' if strict else 'receipt',
+                'buffered': len(self._buffer),
+                'counters': dict(self.counters),
+                'ports': ports,
+            }
+        for entry in ports:
+            bridge = bridges.get(entry['index'])
+            if bridge is not None:
+                entry['socketcan'] = bridge.status()
+                entry['up'] = entry['socketcan']['state'] == 'up'
+        return out

@@ -79,6 +79,15 @@ wrapping the same `ForwardingCore`, each port linked point-to-point by
 vclock; D47 open item 2 for P1 in clock-synchronized mode remains
 open).  `SwitchPeer` is exported from `pyqemu.link` (D58, U333).
 
+CAN segments (U426, D77 O2 stage B): `Coordinator.add_can_segment`
+makes a ``pyqemu.link.coordinator.CanSegment``, a broadcast CAN medium
+that several peers' ``can`` ports attach to (``.attach``) and that may
+bridge a Linux SocketCAN interface (``.attach_socketcan``, stdlib
+``AF_CAN``).  The PORT_CAN frame payload (D77 O3: 72 bytes in the
+``qemu_can_frame`` layout) and the bridge live in ``pyqemu.link.can``;
+the QEMU end is the ``can-host-pyqemu-link`` object.  The class names
+are not re-exported here.
+
 A foreign simulator (U39) attaches through ``pyqemu.link.bridge``:
 `SimBridge` maps a ``Simulator``'s ports onto the link over a
 `PeerLink` with ``kind='foreign'`` (a layer-3 adapter).  Its spelling

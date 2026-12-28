@@ -550,6 +550,19 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # CAN on the link (U426, D77 O2 stage B, O3): the 72-byte PORT_CAN
+  # frame codec (golden frames shared with the C unit test), the
+  # coordinator SocketCAN bridge over a fake socket, the CanSegment with
+  # stub peers (receipt and lockstep), two child processes on one
+  # segment, and a real vcan0 only if it exists (never created, never
+  # sudo).  The codec and bridge cases always run; the others skip like
+  # pyqemu-link without the runtime.
+  test('pyqemu-can-link', python,
+       args: [files('test_can_link.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 60)
   # The E3 eth endpoint (U329; D49, D51-D56): the x-pyqemu-link netdev
   # of a stock qemu-system-arm (no guest: a hub joins it to a stream
   # netdev served by the test) with the coordinator, a stub peer, an
