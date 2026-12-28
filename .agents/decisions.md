@@ -1401,6 +1401,25 @@ Note (2026-12-28, user; `qemu:U395`, `qemu:U402`, `qemu:U404`):
   is a stub); ETZPC has no interrupt output in RM0436 or the ST SVD, so
   the illegal-access interrupt stays unmodelled and is documented (a
   firewall refusal is a bus error; only TZC-400 `tzcint` is an IRQ).
+Note (2026-12-28, implementation of `qemu:U395`, choice B; the signed
+text above is unchanged): the port is a fork-local generic device,
+`pyqemu-attrs-iommu` (`pyqemu/qemu/pyqemu-attrs-iommu.c/.h`, in the
+shared core beside `pyqemu-attrs-gate`), not a change of the ETZPC: the
+IOMMU form of the attrs gate, with the gate's inputs (unnamed
+deny-secure/deny-nonsecure, named per-direction lines), its reset
+clearing and the U361 ETZPC re-drive, so the machine wiring is the
+gate's and the ETZPC stays unchanged.  Its translate path is the TZMA
+port's (4 KiB granule, one IOMMU index per world, permitted pages
+translated to the RAM itself, the rest to a region of the device, every
+rule change unmapping both indices).  Because the TCG IOTLB translates
+without a direction, a world allowed only one direction (`0b01`
+non-secure) goes through a filter region that decides per access, so
+that world's reads and fetches are on the MMIO path; the exact DECPROT
+semantics are kept.  `pyqemu/machines/stm32mp157c_dk2.py` puts BKPSRAM,
+SRAM1..4 and RETRAM (`PORT_MEMORY`) behind `<id>-port` devices
+(`PORT_TYPE`): 75 gates and 6 ports on the pinned ST SVD, 14 gates and
+6 ports on the synthetic SVD.  `fdcan_mram` stays behind the TT_FDCAN
+gate.  Cost: `.agents/knowledge/patterns/stm32mp1-bringup.md` 6.7.
 
 ## D66 — IR link-valued properties: DeviceNode.links with typed LinkRef (DX2)
 Store: qemu:D66
@@ -1528,6 +1547,27 @@ the TZC-400 keep unspecified non-secure
 (`include/hw/misc/stm32mp1_etzpc.h`).
 The machine `SECURE_ONLY` map is ROM only permanently; TZMA and gates
 enforce the rest.
+Note (2026-12-28, implementation of `qemu:U395`; no new exception):
+the DECPROT RAM IOMMU ports (`pyqemu-attrs-iommu`, BKPSRAM, SRAM1..4,
+RETRAM) follow this record's rule, like the gates: an unspecified
+access is non-secure (`attrs.secure` only).  The "unspecified is
+secure" exception stays limited to the ETZPC TZMA ports.  Reset
+window (it fits the signed U395 choice B; no new decision): during
+the system reset's hold phase, between the ports' clearing
+of their deny levels and the ETZPC's re-drive in its exit phase, the
+ports are open: the ROM blobs written by `rom_reset()` (registered
+after the sysbus tree, so it runs after the ports' hold; the images of
+`-device loader,file=`, ELF or raw) reach all six RAMs at every reset,
+BKPSRAM at `0b00` included, as the old MMIO gate did not
+(`test_reset_loaders`).  The `-device loader,data=` write (a reset
+handler registered at the loader's realize, before the sysbus tree)
+runs before the ports' hold phase and sees their levels of before the
+reset (all low at the first reset).
+After the reset an attribute-less access (`address_space_write_rom()`
+on a ready machine, a DMA master that sets no attributes) is
+non-secure per this record, so it cannot reach BKPSRAM at `0b00` nor
+an SRAM the firmware made secure.  Making unspecified accesses secure
+on these ports at all times would be a new user decision.
 
 ## D73 — dtc provisioning: system dtc with skip, synthetic DTB tests, gated subproject only if needed (DX9)
 Store: qemu:D73

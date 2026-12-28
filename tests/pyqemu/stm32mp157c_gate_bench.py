@@ -1,40 +1,67 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# The startup and remap cost of the 81 pyqemu-attrs-gate views of the
-# STM32MP157C-DK2 machine over the pinned ST SVD (E11 W4, qemu:U401).
-# A measurement, not a timing gate (no threshold is asserted).
+# The startup, remap and execution cost of the 81 DECPROT firewalls of
+# the STM32MP157C-DK2 machine over the pinned ST SVD (E11 W4,
+# qemu:U401; the RAM IOMMU ports of qemu:U395).  A measurement, not a
+# timing gate (no threshold is asserted).
 #
 # What is measured:
 #
 # - startup: in a fresh child process per run, load_svd(), machine_ir()
 #   and prepare() (pure Python), then Machine.local() (qemu_init(), the
 #   construction hook lowering the plan, device realize, to a ready
-#   machine with all 81 gates): the wall times of the four phases and
-#   the construct (QEMU) time.
-# - remap: on a ready 81-gate machine, one topology commit:
-#   Region.unmap() of a machine-owned 4 KiB RAM region from the system
-#   memory (memory_region_del_subregion() -> memory_region_transaction_
+#   machine with all 81 firewalls): the wall times of the four phases
+#   and the construct (QEMU) time.
+# - remap: on a ready machine, one topology commit: Region.unmap() of a
+#   machine-owned 4 KiB RAM region from the system memory
+#   (memory_region_del_subregion() -> memory_region_transaction_
 #   commit() -> flatviews_reset()), which re-renders the FlatView of
-#   every AddressSpace, the 81 gate views among them.  An ETZPC DECPROT
-#   write only drives the gate deny GPIO lines and commits no memory
-#   topology, so it is not the event measured here.  COMMITS such
-#   unmaps are timed in one child (each its own commit).
-# - nogates control: the same machine IR with only the 81 DECPROT gate
-#   overrides removed (their <id>-bus views, moved memory/device
-#   mappings, <id>-gate devices and 243 ETZPC IRQ links); the boot-ROM
-#   secure-only override, the TZMA1 sysram-bus view and the ETZPC
-#   wiring are kept, so the difference isolates the 81 gates.  The
-#   control's machine_ir() still builds and discards the gate override
-#   tuples, so only the construct/remap and prepare differences are
-#   read as the gate cost.
+#   every AddressSpace, the 81 firewall views and the ports' own
+#   address spaces among them.  An ETZPC DECPROT write only drives the
+#   deny GPIO lines (on a port, it also unmaps the port's IOMMU
+#   translations) and commits no memory topology, so it is not the
+#   event measured here.  COMMITS such unmaps are timed in one child
+#   (each its own commit).
+# - variants of the DK2 IR (startup and remap):
+#   - gates: the machine as built (U395): 75 pyqemu-attrs-gate devices
+#     and 6 pyqemu-attrs-iommu ports (BKPSRAM, SRAM1..4, RETRAM), each
+#     with its view <id>-bus;
+#   - memgates: the topology before U395, the six memories behind
+#     pyqemu-attrs-gate as well (81 gates, no port; the child sets
+#     dk2.PORT_MEMORY to () before machine_ir(), in its own process);
+#   - nogates control: the same machine IR with only the 81 DECPROT
+#     firewall overrides removed (their <id>-bus views, moved memory/
+#     device mappings, <id>-gate/<id>-port devices and 243 ETZPC IRQ
+#     links); the boot-ROM secure-only override, the TZMA1 sysram-bus
+#     view and the ETZPC wiring are kept, so the difference isolates
+#     the 81 firewalls.  The control's machine_ir() still builds and
+#     discards the firewall override tuples, so only the construct/
+#     remap and prepare differences are read as the firewall cost.
+# - exec (U395): guest execution from a gated RAM, in a small machine
+#   of its own (one cortex-a15 with EL3, a 64 KiB boot RAM at 0, a
+#   128 KiB SRAM at 0x30000000 as on the DK2): a secure CPU runs, from
+#   the SRAM, a loop of EXEC_ITERS iterations of five instructions (a
+#   load, an add and a store of a word of the same SRAM, a subs and a
+#   bne), then PSCI SYSTEM_OFF; the wall time of Machine.run() is
+#   measured.  It includes a fixed cost (vCPU start, translation, PSCI
+#   off; about 1 ms on the debug build), so the cost per iteration is
+#   the slope between runs at two --exec-iters values, not run_ns /
+#   iters.  Variants: control (the SRAM plain RAM in the system
+#   memory), port (behind a pyqemu-attrs-iommu port, open), gate
+#   (behind a pyqemu-attrs-gate, open: the pre-U395 path, every fetch
+#   and access through MMIO) and port_ro (the port with
+#   deny-nonsecure-write high and the SRAM reached through an NS = 1
+#   section, so the non-secure fetches and loads go through the port's
+#   filter region: the DECPROT 0b01 path; the loop's store then aborts,
+#   so it stores to the boot RAM instead).
 #
 # Topology: the pinned ST SVD (stm32mp157-svd, ST v1.7, sha256
 # 141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f)
 # and all 81 assigned DECPROT indices (pyqemu.machines.
 # stm32mp15_etzpc.DECPROT): 6 memory nodes, 72 one-block devices and
-# the TT_FDCAN/ADC/ETH groups, each behind its own pyqemu-attrs-gate and
-# view <id>-bus.
+# the TT_FDCAN/ADC/ETH groups, each behind its own firewall and view
+# <id>-bus.
 #
 # Run from the source tree root with the build's pyvenv and the
 # tests/pyqemu/meson.build environment, e.g.:
@@ -49,7 +76,8 @@
 # (~/.local/state/qemu/inputs/sha256/141e7a4f...ed14f/STM32MP157x.svd)
 # or supplied with --svd / PYQEMU_STM32MP157_SVD.  Options: --pkgdir,
 # --module, --target, --svd, --startup-runs N, --remap-runs N,
-# --commits N, --variants gates,nogates.
+# --commits N, --variants gates,memgates,nogates, --exec-runs N,
+# --exec-iters N, --exec-variants control,port,gate,port_ro.
 
 import argparse
 import json
@@ -71,7 +99,8 @@ MODULE = os.environ.get('PYQEMU_MODULE', 'qemu._qemu_arm')
 SVD_ENV = 'PYQEMU_STM32MP157_SVD'
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
                      'runtime error:')
-VARIANTS = ('gates', 'nogates')
+VARIANTS = ('gates', 'memgates', 'nogates')
+EXEC_VARIANTS = ('control', 'port', 'gate', 'port_ro')
 SCRATCH_BASE = 0x8000_0000
 SCRATCH_STRIDE = 0x2000
 SCRATCH_SIZE = 0x1000
@@ -85,13 +114,17 @@ from pyqemu.peripheral import Attrs
 from pyqemu.machines import stm32mp157c_dk2 as dk2
 
 
+FIREWALL = ('-gate', '-port')
+
+
 def without_gate_overrides(ir):
-    """The DK2 IR with only the 81 DECPROT gate overrides removed."""
+    """The DK2 IR with only the 81 DECPROT firewall overrides removed."""
     mem_ids = {k for k, *_ in dk2.MEMORY}
     gate_targets = set()
     for _n, gid in GATED_IDS:
         gate_targets.add(f'views.{gid}-bus')
         gate_targets.add(f'{gid}-gate')
+        gate_targets.add(f'{gid}-port')
         if gid in mem_ids:
             gate_targets.add(f'memory.{gid}')
         else:
@@ -115,6 +148,9 @@ def without_gate_overrides(ir):
 def prepare_plan():
     t0 = time.perf_counter_ns()
     svd = dk2.load_svd(local=SVD_PATH or None)
+    if VARIANT == 'memgates':
+        # the pre-U395 topology: every firewall a pyqemu-attrs-gate
+        dk2.PORT_MEMORY = ()
     t1 = time.perf_counter_ns()
     ir = dk2.machine_ir(svd, strict_gates=True)
     dropped = 0
@@ -125,17 +161,27 @@ def prepare_plan():
     t3 = time.perf_counter_ns()
     gates = sorted(d.id for d in plan.machine.devices
                    if d.id.endswith('-gate'))
-    want_gates = sorted(f'{n}-gate' for _, n in GATED_IDS)
+    ports = sorted(d.id for d in plan.machine.devices
+                   if d.id.endswith('-port'))
+    want_gates = sorted(f'{n}-gate' for _, n in GATED_IDS
+                        if n not in dk2.PORT_MEMORY)
+    want_ports = sorted(f'{n}-port' for n in dk2.PORT_MEMORY)
     want_views = sorted(f'{n}-bus' for _, n in GATED_IDS)
     views = sorted(v.id for v in plan.machine.views if v.id in set(want_views))
-    if VARIANT == 'gates':
-        if gates != want_gates or views != want_views:
+    if VARIANT in ('gates', 'memgates'):
+        if gates != want_gates or ports != want_ports or \
+                views != want_views:
             raise SystemExit(f'topology mismatch: {len(gates)} gates, '
+                             f'{len(ports)} ports, '
                              f'{len(views)} gate views')
+        if (len(gates), len(ports)) != \
+                ((75, 6) if VARIANT == 'gates' else (81, 0)):
+            raise SystemExit(f'{VARIANT}: {len(gates)} gates, '
+                             f'{len(ports)} ports')
         if dropped:
             raise SystemExit(f'gates variant dropped {dropped} overrides')
     else:
-        if gates or views:
+        if gates or ports or views:
             raise SystemExit(f'nogates control has {len(gates)} gates, '
                              f'{len(views)} gate views')
         if not dropped:
@@ -151,6 +197,7 @@ def prepare_plan():
         'svd_sha256': svd.provenance.catalog_sha256,
         'svd_peripherals': len(svd.peripherals),
         'gates': len(gates),
+        'ports': len(ports),
         'gate_views': len(views),
         'dropped_overrides': dropped,
     }
@@ -163,18 +210,19 @@ def prepare_plan():
     return plan, topo, phases
 
 
-plan, topo, phases = prepare_plan()
-builder = IRBuilder(plan, warn=None)
+if MODE != 'exec':
+    plan, topo, phases = prepare_plan()
+    builder = IRBuilder(plan, warn=None)
 
 if MODE == 'startup':
     t0 = time.perf_counter_ns()
     m = Machine.local(TARGET, builder, **builder.local_options())
     construct_ns = time.perf_counter_ns() - t0
     c = builder.result
-    realized = [k for k in c.devices if k.endswith('-gate')]
-    if len(realized) != topo['gates']:
-        raise SystemExit(f'realized {len(realized)} gates, want '
-                         f'{topo["gates"]}')
+    realized = [k for k in c.devices if k.endswith(FIREWALL)]
+    if len(realized) != topo['gates'] + topo['ports']:
+        raise SystemExit(f'realized {len(realized)} firewalls, want '
+                         f'{topo["gates"]} + {topo["ports"]}')
     out = {'mode': MODE, 'variant': VARIANT, **topo, **phases,
            'construct_ns': construct_ns,
            'python_ns': phases['ir_total_ns'],
@@ -195,10 +243,10 @@ elif MODE == 'remap':
     m = Machine.local(TARGET, build, **builder.local_options())
     build_ns = time.perf_counter_ns() - t0
     c = builder.result
-    realized = [k for k in c.devices if k.endswith('-gate')]
-    if len(realized) != topo['gates']:
-        raise SystemExit(f'realized {len(realized)} gates, want '
-                         f'{topo["gates"]}')
+    realized = [k for k in c.devices if k.endswith(FIREWALL)]
+    if len(realized) != topo['gates'] + topo['ports']:
+        raise SystemExit(f'realized {len(realized)} firewalls, want '
+                         f'{topo["gates"]} + {topo["ports"]}')
     ext = m._ext
     S, NS = Attrs(secure=True), Attrs(secure=False)
     # the scratch region is mapped; USART2 (DECPROT 30, non-secure at
@@ -227,8 +275,108 @@ elif MODE == 'remap':
            'gate_read_stable': before == after}
     m.close()
     print(json.dumps(out, sort_keys=True))
+elif MODE == 'exec':
+    exec(EXEC_CHILD)  # pylint: disable=exec-used
 else:
     raise SystemExit(f'unknown mode {MODE!r}')
+'''
+
+EXEC_CHILD = r'''
+import struct
+from pyqemu.board import Device
+
+SRAM = 0x3000_0000
+ETZPC = 0x5c00_7000
+NS_VA = 0x4000_0000        # port_ro: SRAM through an NS = 1 section
+SRAM_SIZE = 0x2_0000
+TTB = 0x4000
+DATA = 0x1000              # the loop's word, from the SRAM (or RAM) base
+
+
+def movw(rd, imm):
+    return 0xe3000000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def movt(rd, imm):
+    return 0xe3400000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def li(rd, imm):
+    return [movw(rd, imm & 0xffff), movt(rd, imm >> 16)]
+
+
+ro = VARIANT == 'port_ro'
+# boot RAM at 0: (port_ro: MMU on, SRAM at NS_VA non-secure) jump to
+# the loop
+boot = []
+if ro:
+    boot += li(0, TTB) + [0xee020f10, 0xe3a00001, 0xee030f10,
+                          0xee110f10, 0xe3800001, 0xee010f10, 0xf57ff06f]
+base = NS_VA if ro else SRAM
+boot += li(4, DATA if ro else SRAM + DATA) + li(1, EXEC_ITERS) + \
+    li(0, base) + [0xe12fff10]                  # bx r0
+BOOT = struct.pack(f'<{len(boot)}I', *boot)
+# in the SRAM: the loop, then PSCI SYSTEM_OFF
+LOOP = struct.pack('<9I',
+    0xe5942000,                 # ldr r2, [r4]
+    0xe2822001,                 # add r2, r2, #1
+    0xe5842000,                 # str r2, [r4]
+    0xe2511001,                 # subs r1, r1, #1
+    0x1afffffa,                 # bne the ldr
+    movw(0, 0x0008), movt(0, 0x8400),
+    0xe1600070,                 # smc #0
+    0xeafffffe)                 # b .
+SECTION = 0xc02
+TABLE = {0x000: SECTION, 0x300: SRAM | SECTION,
+         0x400: SRAM | SECTION | 1 << 19, 0x5c0: 0x5c00_0000 | SECTION}
+keep = {}
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu', has_el3=True, **{'psci-conduit': 1})
+    m.add_ram('ram', 0, 0x1_0000)
+    m.memory.write(0, BOOT)
+    for idx, desc in TABLE.items():
+        m.memory.write(TTB + 4 * idx, desc.to_bytes(4, 'little'))
+    if VARIANT == 'control':
+        m.add_ram('sram', SRAM, SRAM_SIZE)
+        return
+    bus = m.add_view('sram-bus', base=None)
+    m.add_ram('sram', 0, SRAM_SIZE, container=bus)
+    kind = 'pyqemu-attrs-gate' if VARIANT == 'gate' else \
+        'pyqemu-attrs-iommu'
+    fw = Device(kind, downstream=bus, size=SRAM_SIZE)
+    m.attach(fw, name='fw')
+    fw.mmio[0].map(SRAM)
+    keep['fw'] = fw
+    # driven by an ETZPC, DECPROT 80 (SRAM1's; 0b11 at reset)
+    etzpc = Device('stm32mp1-etzpc')
+    m.attach(etzpc, name='etzpc')
+    etzpc.mmio[0].map(ETZPC)
+    etzpc._connect_gpio_out(80, 'deny-secure', fw.gpio_in(0))
+    for name in ('deny-nonsecure-read', 'deny-nonsecure-write'):
+        etzpc._connect_gpio_out(80, name, fw.gpio_in(0, name))
+
+
+S = Attrs(secure=True)
+m = Machine.local(TARGET, build)
+m.memory.write(SRAM, LOOP, attrs=S)
+if ro:
+    # DECPROT 80 = 0b01: non-secure read only (deny-nonsecure-write)
+    m.memory.write(ETZPC + 0x24, (0xffff_fffd).to_bytes(4, 'little'),
+                   attrs=S)
+t0 = time.perf_counter_ns()
+status = m.run()
+run_ns = time.perf_counter_ns() - t0
+word = int.from_bytes(m.memory.read((0 if ro else SRAM) + DATA, 4, attrs=S),
+                      'little')
+counters = [keep['fw'].props['blocked'], keep['fw'].props['forwarded']] \
+    if 'fw' in keep else None
+keep.clear()
+m.close()
+print(json.dumps({'mode': MODE, 'variant': VARIANT, 'iters': EXEC_ITERS,
+                  'status': status, 'run_ns': run_ns, 'word': word,
+                  'counters': counters}, sort_keys=True))
 '''
 
 
@@ -239,10 +387,12 @@ def child_env(pkgdir):
     return env
 
 
-def run_child(pkgdir, target, mode, variant, svd, commits, timeout=600):
+def run_child(pkgdir, target, mode, variant, svd, commits, timeout=600,
+              iters=0):
     cmd = [sys.executable, os.path.abspath(__file__),
            '--child', mode, '--variant', variant, '--target', target,
-           '--svd', svd or '', '--commits', str(commits)]
+           '--svd', svd or '', '--commits', str(commits),
+           '--exec-iters', str(iters)]
     t0 = time.perf_counter_ns()
     proc = subprocess.run(cmd, env=child_env(pkgdir), cwd=pkgdir,
                           check=False, stdout=subprocess.PIPE,
@@ -285,7 +435,7 @@ def measure_startup(pkgdir, target, variant, svd, runs, raw):
         'runs': runs,
         'topology': {k: results[0][k] for k in
                      ('svd_sha256', 'svd_peripherals', 'gates',
-                      'gate_views', 'dropped_overrides')},
+                      'ports', 'gate_views', 'dropped_overrides')},
         'summary': {k: summary([r[k] for r in results]) for k in keys},
         'raw_ns': {k: [r[k] for r in results] for k in keys},
     }
@@ -312,7 +462,7 @@ def measure_remap(pkgdir, target, variant, svd, runs, commits, raw):
         'commits_per_run': commits,
         'topology': {k: results[0][k] for k in
                      ('svd_sha256', 'svd_peripherals', 'gates',
-                      'gate_views', 'dropped_overrides')},
+                      'ports', 'gate_views', 'dropped_overrides')},
         'summary': {
             'commit_ns': summary(all_commits),
             'run_median_ns': summary(
@@ -325,6 +475,25 @@ def measure_remap(pkgdir, target, variant, svd, runs, commits, raw):
     }
 
 
+def measure_exec(pkgdir, target, variant, runs, iters, raw):
+    results = []
+    for rep in range(runs):
+        result = run_child(pkgdir, target, 'exec', variant, '', 0,
+                           iters=iters)
+        results.append(result)
+        raw(f'RAW mode=exec variant={variant} run={rep} '
+            f'{json.dumps(result, sort_keys=True)}')
+    for r in results:
+        if r['status'] != 0 or r['word'] != iters:
+            raise SystemExit(f'exec {variant}: the loop did not complete: '
+                             f'{r}')
+    runs_ns = [r['run_ns'] for r in results]
+    return {'runs': runs, 'iters': iters,
+            'summary': {'run_ns': summary(runs_ns),
+                        'ns_per_iter': median(runs_ns) / iters},
+            'raw_ns': runs_ns, 'counters': results[0]['counters']}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--pkgdir', default=os.environ.get('PYQEMU_PKGDIR'))
@@ -335,8 +504,11 @@ def main():
     parser.add_argument('--remap-runs', type=int, default=3)
     parser.add_argument('--commits', type=int, default=10)
     parser.add_argument('--variants', default=','.join(VARIANTS))
-    parser.add_argument('--child', choices=('startup', 'remap'))
-    parser.add_argument('--variant', choices=VARIANTS)
+    parser.add_argument('--exec-runs', type=int, default=3)
+    parser.add_argument('--exec-iters', type=int, default=100000)
+    parser.add_argument('--exec-variants', default=','.join(EXEC_VARIANTS))
+    parser.add_argument('--child', choices=('startup', 'remap', 'exec'))
+    parser.add_argument('--variant', choices=VARIANTS + EXEC_VARIANTS)
     args = parser.parse_args()
     target = args.target or args.module.split('_qemu_', 1)[-1]
     if args.child:
@@ -350,19 +522,28 @@ def main():
             'COMMITS': args.commits, 'SCRATCH_BASE': SCRATCH_BASE,
             'SCRATCH_STRIDE': SCRATCH_STRIDE, 'SCRATCH_SIZE': SCRATCH_SIZE,
             'USART2_BASE': USART2_BASE, 'GATED_IDS': dk2.GATED,
+            'EXEC_CHILD': EXEC_CHILD, 'EXEC_ITERS': args.exec_iters,
         }
         exec(CHILD, scope)  # pylint: disable=exec-used
         return 0
     if not args.pkgdir:
         parser.error('--pkgdir or PYQEMU_PKGDIR is required')
     variants = [v for v in args.variants.split(',') if v]
-    if not variants or any(v not in VARIANTS for v in variants):
+    if any(v not in VARIANTS for v in variants):
         parser.error(f'--variants must name only {", ".join(VARIANTS)}')
-    if args.startup_runs < 1 or args.remap_runs < 1 or args.commits < 1:
-        parser.error('runs and commits must be positive')
+    exec_variants = [v for v in args.exec_variants.split(',') if v]
+    if any(v not in EXEC_VARIANTS for v in exec_variants):
+        parser.error('--exec-variants must name only '
+                     f'{", ".join(EXEC_VARIANTS)}')
+    if not variants and not exec_variants:
+        parser.error('nothing to measure')
+    if args.startup_runs < 1 or args.remap_runs < 1 or args.commits < 1 \
+            or args.exec_runs < 1 or args.exec_iters < 1:
+        parser.error('runs, commits and iterations must be positive')
     command = [sys.executable, os.path.abspath(__file__)] + sys.argv[1:]
     print('command: ' + shlex.join(command))
-    result = {'variants': variants, 'startup': {}, 'remap': {}}
+    result = {'variants': variants, 'exec_variants': exec_variants,
+              'startup': {}, 'remap': {}, 'exec': {}}
     for variant in variants:
         result['startup'][variant] = measure_startup(
             args.pkgdir, target, variant, args.svd, args.startup_runs,
@@ -371,14 +552,23 @@ def main():
         result['remap'][variant] = measure_remap(
             args.pkgdir, target, variant, args.svd, args.remap_runs,
             args.commits, print)
-    if 'gates' in variants and 'nogates' in variants:
+    for variant in exec_variants:
+        result['exec'][variant] = measure_exec(
+            args.pkgdir, target, variant, args.exec_runs, args.exec_iters,
+            print)
+    for a, b in (('gates', 'nogates'), ('memgates', 'nogates'),
+                 ('gates', 'memgates')):
+        if a not in variants or b not in variants:
+            continue
+        delta = result.setdefault('delta_median_ns', {}).setdefault(
+            f'{a}-{b}', {})
         for phase in ('construct_ns', 'prepare_ns'):
-            g = result['startup']['gates']['summary'][phase]['median_ns']
-            n = result['startup']['nogates']['summary'][phase]['median_ns']
-            result.setdefault('delta_median_ns', {})[phase] = g - n
-        g = result['remap']['gates']['summary']['commit_ns']['median_ns']
-        n = result['remap']['nogates']['summary']['commit_ns']['median_ns']
-        result['delta_median_ns']['commit_ns'] = g - n
+            x = result['startup'][a]['summary'][phase]['median_ns']
+            y = result['startup'][b]['summary'][phase]['median_ns']
+            delta[phase] = x - y
+        x = result['remap'][a]['summary']['commit_ns']['median_ns']
+        y = result['remap'][b]['summary']['commit_ns']['median_ns']
+        delta['commit_ns'] = x - y
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 

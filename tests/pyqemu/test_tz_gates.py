@@ -42,7 +42,16 @@
 #   and a world-only (strict) gate, migrated over QMP to a file and into
 #   a destination whose reset drove the deny lines high: the gates'
 #   levels are the source's after the load, with and without the
-#   per-direction subsection in the stream.
+#   per-direction subsection in the stream; since U395 also a
+#   pyqemu-attrs-iommu port, whose levels are always sent;
+# - U395, test_iommu_directions / test_iommu_realize: pyqemu-attrs-iommu,
+#   the IOMMU form of the gate in front of a RAM: its inputs (each
+#   direction and world, or-ed with the world-only ones), the D72 rule
+#   (an unspecified access is non-secure: a ROM loader reaches the RAM
+#   only while the non-secure world may write it), the filter region's
+#   counters, a reset that clears the levels and the re-drive (U388),
+#   and the realize errors (size, downstream).  Guest execution from a
+#   port is in test_stm32mp157c_secure.py (test_ram_port_guest).
 #
 # Why a pyqemu test and not a qtest: the behaviour under test depends on
 # the transaction attributes (secure, NSAID in requester_id, user,
@@ -719,6 +728,221 @@ def test_gate_directions():
 test_gate_directions.machine = True
 
 
+# --- U395: pyqemu-attrs-iommu, the IOMMU form of the gate ----------------
+
+IOMMU_CHILD = r"""
+import json, sys
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+
+PORT = 'pyqemu-attrs-iommu'
+GP, DRV = 0x4000_0000, 0x4800_0000
+S, NS = Attrs(secure=True), Attrs(secure=False)
+# the driver's IRQ outputs 0..3 drive the named per-direction inputs,
+# 4 and 5 the world-only deny-secure and deny-nonsecure (unnamed 0, 1)
+DIR_INPUTS = ('deny-secure-read', 'deny-secure-write',
+              'deny-nonsecure-read', 'deny-nonsecure-write')
+
+
+class Driver(Peripheral):
+    # IRQ outputs only; holds them across a reset
+
+    REGIONS = (MMIORegion('regs', 0x4, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    IRQ_OUTPUTS = 6
+
+    def realize(self):
+        pass
+
+    def reset(self, kind):
+        pass
+
+    def unrealize(self):
+        pass
+
+    def read(self, region, offset, size, attrs):
+        return 0
+
+    def write(self, region, offset, value, size, attrs):
+        pass
+
+
+drv = Driver()
+keep = {}
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu', has_el3=True,
+              **{'start-powered-off': True})
+    m.add_ram('sram', 0, 0x1_0000)
+    bus = m.add_view('bus', base=None)
+    m.add_ram('ram', 0, 0x2000, container=bus)
+    d = m.add_peripheral(drv, name='drv', base=DRV)
+    gp = Device(PORT, downstream=bus, size=0x2000)
+    m.attach(gp, name='gp')
+    gp.mmio[0].map(GP)
+    for n, name in enumerate(DIR_INPUTS):
+        d.irq_out[n].connect(gp.gpio_in(0, name))
+    d.irq_out[4].connect(gp.gpio_in(0))
+    d.irq_out[5].connect(gp.gpio_in(1))
+    keep.update(d=d, gp=gp)
+
+
+m = Machine.local(target, build)
+ext = m._ext
+gp = keep['gp']
+
+
+def rd(addr, attrs):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError:
+        return 'err'
+
+
+def wr(addr, value, attrs):
+    try:
+        m.memory.write(addr, value.to_bytes(4, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError:
+        return 'err'
+
+
+def drive(n, level):
+    # committed after the driver's next callback
+    drv.handle.set_irq(n, level)
+    m.memory.read(DRV, 4)
+
+
+def acc(off=0x10):
+    # [S read, S write, NS read, NS write]
+    return ['ok' if r != 'err' else r for r in
+            (rd(GP + off, S), wr(GP + off, 0x31, S),
+             rd(GP + off, NS), wr(GP + off, 0x32, NS))]
+
+
+def counters():
+    return [gp.props['blocked'], gp.props['forwarded']]
+
+
+d = {}
+# all open: the fast path, nothing counted; the second page too
+d['idle'] = acc() + acc(0x1ffc) + counters()
+drive(3, True)                                  # deny-nonsecure-write
+d['ns_w'] = acc() + [rd(GP + 0x10, S)] + counters()
+# an unspecified access is non-secure: a loader write is skipped, an
+# unspecified read passes, a plain write fails
+m.memory.write_rom(GP + 0x20, (0x10ad).to_bytes(4, 'little'))
+d['unspecified'] = [rd(GP + 0x20, S), rd(GP + 0x20, None),
+                    wr(GP + 0x20, 1, None)]
+drive(2, True)                                  # deny-nonsecure-read
+d['ns_rw'] = acc() + counters()
+drive(3, False)
+d['ns_r'] = acc() + counters()
+drive(2, False)
+drive(1, True)                                  # deny-secure-write
+d['s_w'] = acc() + counters()
+drive(1, False)
+drive(0, True)                                  # deny-secure-read
+d['s_r'] = acc() + counters()
+drive(0, False)
+drive(4, True)                                  # deny-secure (both)
+d['s'] = acc() + counters()
+drive(4, False)
+drive(5, True)                                  # deny-nonsecure (both)
+d['ns'] = acc()
+# or-ed with a per-direction one
+drive(3, True)
+drive(5, False)
+d['or_dir'] = acc()
+# open again: the loader reaches the RAM
+drive(3, False)
+m.memory.write_rom(GP + 0x20, (0x10ad).to_bytes(4, 'little'))
+d['open'] = acc() + [rd(GP + 0x20, NS)]
+# a reset clears the levels; the driver's committed level stays high
+# and the extension drives it again after the hold phase (U388)
+drive(5, True)
+m.reset()
+d['after_reset'] = acc() + [
+    ext._peripheral_irq_level(keep['d'].handle, 5)]
+drive(5, False)
+d['released'] = acc() + [type(gp.props['blocked']).__name__]
+out['d'] = d
+keep.clear()
+del gp
+m.close()
+print(json.dumps(out))
+"""
+
+IOMMU_BAD_CHILD = r"""
+import json, sys
+from pyqemu.board import *
+target = sys.argv[1]
+PROPS = %s
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu', has_el3=True,
+              **{'start-powered-off': True})
+    bus = m.add_view('bus', base=None)
+    m.add_ram('ram', 0, 0x2000, container=bus)
+    props = dict(PROPS)
+    if props.pop('bus', False):
+        props['downstream'] = bus
+    p = Device('pyqemu-attrs-iommu', **props)
+    m.attach(p, name='p')
+
+
+try:
+    m = Machine.local(target, build)
+except Exception as e:  # pylint: disable=broad-except
+    print(json.dumps(str(e)))
+else:
+    m.close()
+    print(json.dumps(None))
+"""
+
+
+def test_iommu_directions():
+    """U395: the deny inputs of pyqemu-attrs-iommu, its reset, D72."""
+    d = run_child(script=IOMMU_CHILD)['d']
+    ok, err = 'ok', 'err'
+    assert d['idle'] == [ok] * 8 + [0, 0], d
+    # the non-secure write is refused and never reaches the RAM; the
+    # non-secure read goes through the filter region ([blocked,
+    # forwarded] counters: the fast path is not counted)
+    assert d['ns_w'] == [ok, ok, ok, err, 0x31, 1, 1], d
+    # the loader's write is skipped (no RAM behind the filter region,
+    # not counted), the unspecified read forwarded, the write refused
+    assert d['unspecified'] == [0, 0, err], d
+    assert d['ns_rw'] == [ok, ok, err, err, 4, 2], d
+    assert d['ns_r'] == [ok, ok, err, ok, 5, 3], d
+    assert d['s_w'] == [ok, err, ok, ok, 6, 4], d
+    assert d['s_r'] == [err, ok, ok, ok, 7, 5], d
+    assert d['s'] == [err, err, ok, ok, 9, 5], d
+    assert d['ns'] == [ok, ok, err, err], d
+    assert d['or_dir'] == [ok, ok, ok, err], d
+    assert d['open'] == [ok, ok, ok, ok, 0x10ad], d
+    assert d['after_reset'] == [ok, ok, err, err, True], d
+    assert d['released'] == [ok, ok, ok, ok, 'int'], d
+
+
+test_iommu_directions.machine = True
+
+
+def test_iommu_realize():
+    """U395: pyqemu-attrs-iommu refuses a bad size or no downstream."""
+    for props, want in (({'bus': True, 'size': 0x1800}, 'multiple of 4 KiB'),
+                        ({'bus': True, 'size': 0}, 'multiple of 4 KiB'),
+                        ({'size': 0x1000}, 'downstream link')):
+        e = run_child(script=IOMMU_BAD_CHILD % repr(props))
+        assert e and 'pyqemu-attrs-iommu' in e and want in e, (props, e)
+
+
+test_iommu_realize.machine = True
+
+
 # --- U376: the gates' deny levels over a migration -----------------------
 
 MIG_CHILD = r'''
@@ -729,7 +953,9 @@ target, variant, qmp, decprot = sys.argv[1:5]
 GATE = 'pyqemu-attrs-gate'
 ETZPC = 0x5c00_7000
 GE, GL = 0x4000_0000, 0x4000_1000
+GP = 0x4000_2000            # a pyqemu-attrs-iommu port (U395)
 I2C4, OTHER = 5, 6          # DECPROT0[11:10], [13:12]; secure at reset
+RNG1 = 7                    # DECPROT0[15:14], the port's; secure at reset
 S, NS = Attrs(secure=True), Attrs(secure=False)
 
 
@@ -756,6 +982,15 @@ def build(m):
         etzpc._connect_gpio_out(I2C4, name, ge.gpio_in(0, name))
     etzpc._connect_gpio_out(OTHER, 'deny-secure', gl.gpio_in(0))
     etzpc._connect_gpio_out(OTHER, 'deny-nonsecure-write', gl.gpio_in(1))
+    # gp: an IOMMU port in front of a RAM of its own, the exact mapping
+    pbus = m.add_view('pbus', base=None)
+    m.add_ram('pram', 0, 0x1000, container=pbus)
+    gp = Device('pyqemu-attrs-iommu', downstream=pbus, size=0x1000)
+    m.attach(gp, name='gp')
+    gp.mmio[0].map(GP)
+    etzpc._connect_gpio_out(RNG1, 'deny-secure', gp.gpio_in(0))
+    for name in ('deny-nonsecure-read', 'deny-nonsecure-write'):
+        etzpc._connect_gpio_out(RNG1, name, gp.gpio_in(0, name))
 
 
 args = ['-qmp', f'unix:{qmp},server=on,wait=off']
@@ -782,7 +1017,7 @@ def acc(base):
 def state():
     return [acc(GE), acc(GL),
             int.from_bytes(m.memory.read(ETZPC + 0x10, 4, attrs=S),
-                           'little')]
+                           'little'), acc(GP)]
 
 
 if variant == 'source':
@@ -944,7 +1179,7 @@ def test_gate_migration():
     sub = b'pyqemu-attrs-gate/direction'
     # the destination after its reset: both peripherals secure, the
     # ETZPC drove the non-secure lines of both gates high
-    reset = [[ok, err, err], [ok, err, err], 0]
+    reset = [[ok, err, err], [ok, err, err], 0, [ok, err, err]]
     with tempfile.TemporaryDirectory(prefix='pyqemu-u376-') as tmp:
         _check_migration(tmp, ok, err, sub, reset)
 
@@ -953,21 +1188,24 @@ def _check_migration(tmp, ok, err, sub, reset):
     # both non-secure: every level low, no subsection (the stream of a
     # gate with only world-only levels is the first version's); the
     # load must clear the destination's per-direction levels
-    v = (3 << 10) | (3 << 12)
+    v = (3 << 10) | (3 << 12) | (3 << 14)
     src, dst, done, data = migrate(tmp, hex(v))
-    assert src == [[ok, ok, ok], [ok, ok, ok], v], src
+    assert src == [[ok, ok, ok], [ok, ok, ok], v, [ok, ok, ok]], src
     assert dst == reset, dst
     assert sub not in data, data.count(sub)
-    assert done == [[ok, ok, ok], [ok, ok, ok], v], done
+    # the port's levels are always sent (U395)
+    assert data.count(b'pyqemu-attrs-iommu') >= 1
+    assert done == [[ok, ok, ok], [ok, ok, ok], v, [ok, ok, ok]], done
     # I2C4 read non-secure/write secure (0b01), the other one MCU
     # isolated (0b10): the subsection is sent and loaded, the world-only
     # levels of the strict gate too
-    v = (1 << 10) | (2 << 12)
+    # and the port non-secure read only (0b01)
+    v = (1 << 10) | (2 << 12) | (1 << 14)
     src, dst, done, data = migrate(tmp, hex(v))
-    assert src == [[ok, ok, err], [err, err, err], v], src
+    assert src == [[ok, ok, err], [err, err, err], v, [ok, ok, err]], src
     assert dst == reset, dst
     assert data.count(sub) >= 1, data.count(sub)
-    assert done == [[ok, ok, err], [err, err, err], v], done
+    assert done == [[ok, ok, err], [err, err, err], v, [ok, ok, err]], done
 
 
 test_gate_migration.machine = True

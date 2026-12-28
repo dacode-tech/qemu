@@ -1658,6 +1658,25 @@ without a gate nothing changes.
   Placement: map the link-window peripheral only into a view
   (`Machine.add_view(..., base=None)`, `add_peripheral(container=)`)
   and the gate's mmio 0 where the initiator sees the window.
+- **RAM port: `pyqemu-attrs-iommu` (U395).** The IOMMU form of the
+  gate for a memory (`pyqemu/qemu/pyqemu-attrs-iommu.c/.h`, shared
+  core): properties `downstream` and `size` (a non-zero multiple of
+  4 KiB; no `allow-*`, no `raz-wi`), the gate's six inputs, reset
+  clearing and ETZPC mapping, the same world rule (`attrs.secure` only:
+  unspecified is non-secure).  Its mmio 0 is an IOMMU region (4 KiB
+  granule, index 0 secure / 1 non-secure): a world allowed both
+  directions is translated to the downstream itself (TCG fast path,
+  code execution, `address_space_write_rom()` loaders, DMA mapping);
+  otherwise to a filter region that refuses (`MEMTX_ERROR`) or
+  forwards each access by direction, since the TCG IOTLB translates
+  without a direction.  Every level change, the reset hold and a
+  migration load unmap both indices.  Reset window: the hold phase
+  clears the levels and the controller re-drives in its exit phase, so
+  `rom_reset()` blobs (registered after the sysbus tree) reach the RAM
+  at every reset; `-device loader,data=` (registered before it) sees
+  the levels of before the reset.  All six levels always migrate
+  (no subsection).  `blocked`/`forwarded` count only filter-region
+  accesses.  Use it in front of RAM; keep the gate for MMIO.
 - **Tests:** `tests/pyqemu/test_link_port.py` `test_link_port_attrs`
   (validation), `test_port_attrs_and_gate_local` (served attrs from a
   thread without the BQL; gate S/NS, RAZ/WI, deny inputs, deny cleared

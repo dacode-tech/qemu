@@ -497,12 +497,14 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
 - Static secure map G11 narrowed (user decision 2026-12-25) and
   implemented (`7a59d81080`, U380): only the boot ROM is permanently
   secure-view-only (`SECURE_ONLY = ('rom',)`).  SYSRAM sits behind the
-  ETZPC TZMA1 port, all 81 assigned DECPROT indices behind
-  `pyqemu-attrs-gate` driven by the ETZPC (`U383`, `bbfbd607b0`; 13
-  reset-secure at reset, 3 SVD groups), TAMP/BSEC rely on their own
-  register security (no DECPROT index), and the real TZC-400 is in
-  front of DDR (DECERR until firmware opens its filters).  See 6.2 for
-  details, the U395 follow-up and W5 risks.
+  ETZPC TZMA1 port, all 81 assigned DECPROT indices behind a firewall
+  driven by the ETZPC (`U383`, `bbfbd607b0`; 13 reset-secure at reset,
+  3 SVD groups): 75 `pyqemu-attrs-gate` MMIO gates and, since
+  `qemu:U395`, 6 `pyqemu-attrs-iommu` IOMMU ports for the memories with
+  an index of their own (BKPSRAM, SRAM1..4, RETRAM), TAMP/BSEC rely on
+  their own register security (no DECPROT index), and the real TZC-400
+  is in front of DDR (DECERR until firmware opens its filters).  See 6.2
+  for details, 6.7 for the measured cost and W5 risks.
 - Direct kernel/initrd/dtb boot remains an optional machine-definition
   mode (D61, D69), not the W5 gate.
 
@@ -650,7 +652,8 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   SVD hashes are recorded in section 6.3 (G10).
 - W4/W5 tasks are tracked in the todo-mcp store; W4 landed (commits in
   section 8) and the open follow-ups (`qemu:U381`, `U384`, `U385`,
-  `U390`, `U394`, `U395`) are listed in section 8 and section 9;
+  `U390`, `U394`) are listed in section 8 and section 9 (`U395`,
+  the RAM IOMMU ports, is implemented: section 6.2 and 6.7);
   the 2026-12-28 wave closed `U378`, `U379`, `U382`, `U388` and `U396`.
   The review outcomes are in section 9.
 
@@ -795,13 +798,51 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   guest tests, DECPROT open/locks including USART2 index 30 closing on
   `0b00` and reopening `0b01`/`0b10`/`0b11`, DECPROT1..5 cleared closing
   every index, reset restoring and re-driving, TZMA1 guest TLB
-  invalidation red without invalidate, reset state).  RAM DECPROT
-  targets (SRAM1..4/RETRAM, BKPSRAM, and since `qemu:U402` the FDCAN
-  message RAM `fdcan_mram` behind the TT_FDCAN gate) now sit behind
-  MMIO-only attrs gates: TCG
-  code-fetch slow path, ROM loader silently skips writes and DMA bounce
-  are open in `qemu:U395` (user decision between attrs gate and
-  TZMA-style IOMMU port, related D59/D60).
+  invalidation red without invalidate, reset state).
+  RAM DECPROT targets (`qemu:U395`, user choice B of 2026-12-28): the
+  six memories with a DECPROT index of their own (`PORT_MEMORY`:
+  BKPSRAM 1, SRAM1..4 80..83, RETRAM 84) sit behind a
+  `pyqemu-attrs-iommu` port `<id>-port` each (`PORT_TYPE`; fork-local
+  `pyqemu/qemu/pyqemu-attrs-iommu.c`, the IOMMU form of
+  `pyqemu-attrs-gate` with its inputs, reset and wiring), in front of
+  the same `<id>-bus` view, driven by the same three ETZPC deny lines.
+  Translate (the ETZPC TZMA/tz-mpc pattern): 4 KiB granule, IOMMU index
+  0 secure / 1 non-secure, a world allowed both directions goes to the
+  RAM itself (TCG fast path: code runs from it, `address_space_write_
+  rom()` writes it, DMA maps it), any other world to a filter region that decides each
+  access (bus error, or forward: DECPROT `0b01` non-secure reads and
+  fetches run through MMIO, since the TCG IOTLB translates without a
+  direction); every input level change, the reset and a migration load
+  unmap both indices.  Unspecified attributes are non-secure on these
+  ports (D72 rule, as the gates; the "unspecified is secure" exception
+  stays TZMA-only) once the reset is over: an attribute-less write or
+  DMA reaches a port RAM only while its DECPROT lets the non-secure
+  world write.  Reset window: during the system reset's hold phase, between the ports' clearing
+  of their deny levels and the ETZPC's re-drive in its exit phase, the
+  ports are open: the ROM blobs written by `rom_reset()` (registered
+  after the sysbus tree, so it runs after the ports' hold; the images of
+  `-device loader,file=`, ELF or raw) reach all six RAMs at every reset,
+  BKPSRAM at `0b00` included, as the old MMIO gate did not
+  (`test_reset_loaders`).  The `-device loader,data=` write (a reset
+  handler registered at the loader's realize, before the sysbus tree)
+  runs before the ports' hold phase and sees their levels of before the
+  reset (all low at the first reset).
+  Reset order (system reset: all enter, then all hold, then all exit
+  phases): ETZPC enter restores DECPROT; the sysbus hold phases (the
+  ports clear their levels), then the later legacy handlers
+  (`rom_reset()`); ETZPC exit re-drives every line.  `fdcan_mram` stays a RAM behind the TT_FDCAN MMIO
+  gate (it shares that index with the FDCAN register blocks):
+  follow-up if its fast path or DMA ever matters.  Tests:
+  `test_stm32mp157c_secure.py` (`check_ram_ports`: SRAM1 and BKPSRAM
+  under all four DECPROT values in both worlds, unspecified reads and
+  writes after reset, a DECPROT lock on SRAM1; `test_reset_loaders`:
+  real `-device loader` ELF and `data=` writes at the first and later
+  resets; `test_ram_port_guest`: a guest executes from a port RAM
+  through secure and NS=1 mappings under each value, prefetch/data
+  aborts where refused; with the port's unmap disabled by hand it
+  fails, checked twice on 2026-12-28, the source restored) and
+  `test_tz_gates.py` (`test_iommu_directions`, `test_iommu_realize`,
+  the port in `test_gate_migration`).
 - SDMMC2 C qdev: landed in `hw/sd/stm32-sdmmc.c` (`d1ce0b51f4`, U370):
   FIFO, IDMA single-buffer and LLI (ULA/ULS/ABR), DTEN/CMDTRANS Linux
   `mmci-stm32` flow, 32-bit register accesses only, an optional
@@ -882,9 +923,11 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   their own register security, and DDR sits behind the real TZC-400.
   All are openable by secure firmware; the machine docstring does not
   derive the map from ETZPC reset defaults (the old `secure-status` /
-  ETZPC-default wording is superseded).  RAM DECPROT target caveats are
-  in `qemu:U395`; the U396 CCU gate and strict-gate check landed
-  (`690016b215`).
+  ETZPC-default wording is superseded).  Since `qemu:U395` the six
+  memory targets (BKPSRAM, SRAM1..4, RETRAM) sit behind
+  `pyqemu-attrs-iommu` IOMMU ports instead of gates (75 gates, 6 ports;
+  the RAM-target paragraph above); the U396 CCU gate and strict-gate
+  check landed (`690016b215`).
 
 ### 6.3 SVD and firmware provenance (D76, D22, D74)
 
@@ -1134,6 +1177,128 @@ gate-less control (delta 503.250 ms); SVD import median 808.163 ms vs
 are the cited figures; the raw per-commit arrays above back every
 number.
 
+#### U395 re-measurement: RAM IOMMU ports (2026-12-28)
+
+`qemu:U395` puts BKPSRAM, SRAM1..4 and RETRAM behind
+`pyqemu-attrs-iommu` ports (75 gates, 6 ports, 81 `<id>-bus` views).
+The bench gained a `memgates` variant (the pre-U395 topology: the child
+sets `dk2.PORT_MEMORY = ()` before `machine_ir()`, so all 81 firewalls
+are gates) and an `exec` mode: a small machine of its own (one
+cortex-a15 with EL3, 64 KiB boot RAM at 0, a 128 KiB SRAM at
+`0x30000000` driven by an ETZPC's DECPROT 80 lines) where a secure CPU
+runs from the SRAM 100000 iterations of a five-instruction loop (`ldr`,
+`add`, `str` of an SRAM word, `subs`, `bne`), then PSCI SYSTEM_OFF; the
+wall time of `Machine.run()` is measured.  Exec variants: `control`
+(plain RAM in the system memory), `port` (behind the port, DECPROT
+`0b11`), `gate` (behind a `pyqemu-attrs-gate`, `0b11`: the pre-U395
+path) and `port_ro` (DECPROT `0b01`, the SRAM reached through an NS=1
+section: non-secure fetches through the port's filter region; the
+loop's data word is in the boot RAM).  Every exec child checks
+`status == 0` and that the loop word reached 100000.  Same host (Intel
+Core i9-9900K, 16 logical CPUs, Ubuntu 26.04.1), same debug
+ASan+UBSan `-O0` arm-softmmu build configuration as U401 (GCC 15.2.0,
+build tree `qemu-wt-u395-build`, worktree branch `qemu/u395` on
+`17561cf973` plus the staged U395 change), same environment.  Command
+(CWD the source root):
+
+    LD_PRELOAD=$(gcc -print-file-name=libasan.so) \
+    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    PYQEMU_PKGDIR=<build>/pyqemu PYQEMU_MODULE=qemu._qemu_arm \
+    <build>/pyvenv/bin/python3 tests/pyqemu/stm32mp157c_gate_bench.py \
+        --startup-runs 7 --remap-runs 3 --commits 20
+
+(defaults: `--exec-runs 3 --exec-iters 100000`).  The host was shared
+with unrelated jobs: load average 5.39 at start, 3.83 at end, so the
+startup figures are noisy (the first `gates` runs were inflated);
+an earlier default-option run (5/3/10, load 2.22 -> 5.10) was noisier
+still for startup/remap and is not cited; its exec whole-run medians
+(control 1.888 ms, port 2.577 ms, gate 20297.574 ms, port_ro
+19469.472 ms) are fixed-cost dominated like the ones below (see the
+marginal measurement).  Raw values of the cited run, ms (`*_ns` / 1e6; every
+remap child reported `scratch_unmapped` and `gate_read_stable` true;
+counters are the firewall's `[blocked, forwarded]`):
+
+    startup gates    construct_ms [1446.301, 1086.801, 911.773, 909.097, 856.032, 824.656, 835.403]
+    startup gates    prepare_ms [318.728, 213.608, 195.828, 191.614, 189.560, 152.283, 159.240]
+    startup memgates construct_ms [785.177, 895.247, 939.311, 900.990, 1136.606, 836.163, 746.108]
+    startup memgates prepare_ms [153.881, 149.019, 239.892, 181.236, 198.899, 154.780, 152.096]
+    startup nogates  construct_ms [262.883, 262.353, 263.364, 262.891, 273.527, 269.196, 271.903]
+    startup nogates  prepare_ms [101.099, 102.349, 100.935, 106.321, 109.876, 100.231, 102.951]
+    remap gates run0 [4.587, 4.567, 4.427, 4.506, 4.463, 4.439, 4.554, 4.416, 4.407, 4.461, 4.610, 4.515, 4.662, 4.834, 4.681, 4.641, 4.624, 4.498, 4.419, 4.470]
+    remap gates run1 [4.624, 4.699, 4.483, 4.528, 4.583, 4.519, 4.730, 4.496, 4.496, 4.561, 4.499, 4.699, 4.680, 4.683, 4.787, 4.528, 4.696, 4.482, 4.420, 4.661]
+    remap gates run2 [4.713, 4.681, 4.778, 4.882, 4.873, 4.663, 4.658, 4.650, 4.482, 4.710, 4.733, 4.564, 4.520, 4.714, 4.567, 4.738, 4.726, 4.587, 4.531, 4.650]
+    remap memgates run0 [4.496, 4.469, 4.337, 4.303, 4.413, 4.280, 4.339, 4.459, 4.550, 4.349, 4.444, 4.294, 4.333, 4.522, 4.271, 4.426, 4.398, 4.315, 4.325, 4.315]
+    remap memgates run1 [4.386, 4.497, 4.314, 4.352, 4.397, 4.273, 4.259, 4.388, 4.366, 4.454, 4.292, 4.456, 4.336, 4.379, 4.242, 4.287, 4.512, 4.437, 4.275, 4.441]
+    remap memgates run2 [4.479, 4.403, 4.377, 4.273, 4.451, 4.311, 4.366, 4.368, 4.368, 4.525, 4.707, 4.562, 4.469, 4.631, 4.430, 4.355, 4.302, 4.247, 4.306, 4.340]
+    remap nogates run0 [1.788, 2.121, 2.089, 1.961, 1.946, 2.022, 1.943, 1.979, 1.785, 2.213, 2.055, 1.907, 1.590, 1.792, 1.588, 1.621, 1.856, 1.564, 1.550, 1.532]
+    remap nogates run1 [1.730, 1.676, 1.565, 1.594, 1.595, 1.603, 1.625, 1.557, 1.593, 1.533, 1.558, 1.657, 1.568, 1.630, 1.574, 1.916, 1.697, 1.613, 1.598, 1.503]
+    remap nogates run2 [1.857, 1.651, 1.614, 1.599, 1.846, 1.626, 1.592, 1.623, 1.570, 1.565, 1.581, 1.566, 1.551, 1.579, 1.568, 1.610, 2.434, 1.569, 1.553, 1.522]
+    exec control  run_ms [1.394, 1.288, 1.310] counters None
+    exec port     run_ms [1.353, 1.384, 1.455] counters [0, 0]
+    exec gate     run_ms [20149.143, 19971.571, 21226.688] counters [0, 700009]
+    exec port_ro  run_ms [20167.727, 19789.755, 19274.498] counters [0, 500004]
+
+Medians: startup construct 909.097 ms (gates: 75 gates + 6 ports),
+895.247 ms (memgates: 81 gates), 263.364 ms (nogates): the ports'
+startup difference from gates (+13.850 ms) is inside the noise of this
+run; prepare 191.614 / 154.780 / 102.349 ms (noisy likewise).  Remap
+commit median 4.587 ms (range 4.407-4.882, n=60) with the ports,
+4.368 ms (4.242-4.707) with 81 gates, 1.611 ms (1.503-2.434) without
+firewalls: the six ports cost about 0.22 ms more per topology commit
+than six gates (a port has two AddressSpaces of its own, downstream and
+filter, beside its view; a gate one).  The exec values of that run
+(100000 iterations only) are dominated by the fixed cost of
+`Machine.run()` (vCPU start, translation, PSCI off) and are not a
+per-iteration figure; the marginal cost is measured below.
+
+Marginal execution cost (2026-12-28, after review): the same exec mode
+at several iteration counts, the cost per iteration being the slope
+between two counts (the fixed cost cancels).  Same host, build tree
+and environment as above, load average 1.75 at start / 1.99 at end;
+commands (CWD the source root, environment as above):
+
+    for n in 10000 100000 1000000; do
+      <build>/pyvenv/bin/python3 tests/pyqemu/stm32mp157c_gate_bench.py \
+          --variants= --exec-variants control,port --exec-runs 3 \
+          --exec-iters $n
+    done
+    for n in 10000 100000; do
+      <build>/pyvenv/bin/python3 tests/pyqemu/stm32mp157c_gate_bench.py \
+          --variants= --exec-variants gate,port_ro --exec-runs 3 \
+          --exec-iters $n
+    done
+
+Raw `run_ns` / 1e6 (ms), 3 runs each, then the median:
+
+    control    10000 [1.099, 1.103, 1.137] 1.103
+    control   100000 [1.382, 1.302, 1.273] 1.302
+    control  1000000 [3.426, 3.434, 3.347] 3.426
+    port       10000 [1.087, 1.124, 1.062] 1.087
+    port      100000 [1.235, 1.355, 1.299] 1.299
+    port     1000000 [3.503, 3.445, 3.356] 3.445
+    gate       10000 [1949.271, 1946.995, 1986.443] 1949.271
+    gate      100000 [20089.231, 19667.559, 20024.324] 20024.324
+    port_ro    10000 [1899.399, 1897.390, 1937.098] 1899.399
+    port_ro   100000 [19096.412, 18843.978, 19218.987] 19096.412
+
+Slopes of the medians: control 2.36 ns per iteration (100000 ->
+1000000; 2.21 ns for 10000 -> 100000), port 2.38 ns (2.36 ns), so an
+open port RAM runs at plain-RAM speed within the noise of this
+measurement (the fixed cost of a run is about 1.08 ms for both); gate
+200.8 us per iteration and port_ro 191.1 us (10000 -> 100000).  For
+the same quantity (marginal time per iteration of this five-instruction
+loop), the old MMIO gate is about 84000 times slower than the port
+(200.8 us vs 2.38 ns), because every fetch and access of the gate path
+is an MMIO dispatch and TCG executes from MMIO one instruction per
+translation block (seven gate accesses per iteration: 700009 forwarded
+in the run above).  A `0b01` RAM runs non-secure code at nearly the
+gate's speed (five fetches per iteration through the filter region:
+500004 forwarded), the price of exact per-direction semantics under a
+direction-less TCG IOTLB.  The earlier "13.1/13.8 ns per iteration,
+within 6%, about 14500 times" figures of this section divided whole-run
+times including the fixed cost and are withdrawn.
+
 ## 7. Tests and verification approach
 
 - No test, build or serial run was performed for this analysis (see
@@ -1217,11 +1382,10 @@ follow-ups (store nodes, not closed): `qemu:U381` (U368 low nits),
 VSWRST write drops other bits, clock range above ~2 GHz doc, tuple/list
 check, WUTWF gated, rtc_hz constants, `_realize` vtime,
 RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
-DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS) and `U395` (RAM
-DECPROT targets SRAM1..4/RETRAM now behind MMIO-only attrs gates: TCG
-code-fetch slow path, ROM loader silently skips writes, DMA bounce; user
-decision needed between attrs gate and TZMA-style IOMMU port, related
-D59/D60).  Closed on 2026-12-28: `U378` (`317e13f4c8`), `U379`
+DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS).  `U395` (RAM
+DECPROT targets, user choice B 2026-12-28) is implemented: BKPSRAM,
+SRAM1..4 and RETRAM behind `pyqemu-attrs-iommu` IOMMU ports (6.2, cost
+in 6.7).  Closed on 2026-12-28: `U378` (`317e13f4c8`), `U379`
 (`3109fb9740`), `U382` (`b7e626c551`), `U388` (`d45cb95925`, exit-phase
 IRQ re-drive) and `U396` (`690016b215`, strict pinned-SVD gates, CCU in
 the TT_FDCAN 0x3000 window, message RAM deferred, since modelled and
@@ -1436,8 +1600,9 @@ final W4 additions follow the first six items.
    `0x44011000`+`0x2800` (`qemu:U402`, from `stm32mp157c-dk2.dtb`;
    window `0x4400e000`+`0x6000`, `0x44013800`..`0x44013fff` padding;
    `qemu:U396` closed `690016b215`, strict pinned-SVD gates fail
-   closed); RAM behind
-   the attrs gates is `qemu:U395` (user decision needed).
+   closed); the RAM targets BKPSRAM, SRAM1..4 and RETRAM sit behind
+   `pyqemu-attrs-iommu` IOMMU ports since `qemu:U395` (user choice B,
+   2026-12-28; 6.2, 6.7).
 10. **RTC PRER and write rules (U391, D5/D44/D62/D74; `efc6ef50a3`).**
     `ck_spre` derived from `PREDIV_A`/`PREDIV_S`, exact RTCCLK ticks;
     SSR shadow-valid flag (year-2000 calendar, SSR reset 0); two-RTCCLK
@@ -1478,18 +1643,23 @@ final W4 additions follow the first six items.
     low: VSWRST write drops other bits, clock range above ~2 GHz doc,
     tuple/list check, WUTWF gated, rtc_hz constants, `_realize` vtime,
     RCC_RDLSICR/RTCDIVR reset and LSI confirmation, VSWRST backup regs,
-    DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS) and `U395`
-    (RAM DECPROT targets SRAM1..4/RETRAM behind MMIO-only attrs gates:
-    TCG code-fetch slow path, ROM loader silently skips writes, DMA
-    bounce; user decision needed between attrs gate and TZMA-style
-    IOMMU port, related D59/D60).  Closed 2026-12-28: `U378`
+    DBP/TZCR/LSECSSD, W5 handoff RCC program, MAINTAINERS).  `U395`
+    (RAM DECPROT targets behind IOMMU ports, user choice B) is
+    implemented (6.2, 6.7).  Closed 2026-12-28: `U378`
     (`317e13f4c8`), `U379` (`3109fb9740`), `U382` (`b7e626c551`), `U388`
     (`d45cb95925`) and `U396` (`690016b215`).  `U383` (all-81 DECPROT
     gates) is closed with `bbfbd607b0`.
 15. **W5 risks.** `auth_status` vs TF-A `AUTH_NO=0`, signed-image
     checksum tolerance, D68 view loader, RCC reset-domain/LSI
     confirmations, `handoff_boot` RCC program, TZMA1 `R0SIZE` TF-A
-    sp_min pages-1.
+    sp_min pages-1, and (`qemu:U395`) the D72 rule on the RAM IOMMU
+    ports: after the reset an attribute-less access (a DMA master that
+    sets no attributes, a loader write on a ready machine) is
+    non-secure there, so it cannot reach BKPSRAM (`0b00`) nor an SRAM
+    the firmware made secure; during the reset hold window the ports
+    are open, so ROM blobs (`-device loader,file=`) land in every port
+    RAM, BKPSRAM included, at every reset (6.2); a `0b01` RAM executes
+    non-secure code through MMIO (slow path, measured in 6.7).
 
 ### W5 boot image pin (2026-12-28, user)
 

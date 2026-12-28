@@ -71,13 +71,16 @@ SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
 RO, RW = Access.RO, Access.RW
 _SVD = []
 
-# Deliberate pins (U383 review, U396): the number of DECPROT gates over
-# the synthetic test SVD (stm32mp157_synth.py) and over the pinned ST
-# SVD (D22, D76).  Update them together with the fixture/SVD pin.  The
+# Deliberate pins (U383 review, U396, U395): the number of DECPROT gates
+# over the synthetic test SVD (stm32mp157_synth.py) and over the pinned
+# ST SVD (D22, D76).  Update them together with the fixture/SVD pin.  The
 # synthetic count includes TT_FDCAN: its gate is kept over the FDCAN
-# message RAM alone, a memory node of the machine file (U402).
-SYNTH_GATE_COUNT = 20
-ST_GATE_COUNT = 81
+# message RAM alone, a memory node of the machine file (U402).  The six
+# memories with a DECPROT index of their own (BKPSRAM, SRAM1..4, RETRAM)
+# sit behind IOMMU ports since U395 (PORT_COUNT), not gates.
+SYNTH_GATE_COUNT = 14
+ST_GATE_COUNT = 75
+PORT_COUNT = 6
 
 
 def svd():
@@ -472,21 +475,29 @@ def check_plan(s, *, strict_gates=True):
         assert (d.links['memory'].view, d.links['secure-memory'].view) == \
             ('nonsecure', 'secure')
     gates = [i for i in devs if i.endswith('-gate')]
-    # one gate per DECPROT index the machine has a target of (U383): all
-    # 81 over the ST SVD; over the synthetic SVD its 13 reset-secure
+    ports = [i for i in devs if i.endswith('-port')]
+    # one firewall per DECPROT index the machine has a target of (U383):
+    # all 81 over the ST SVD; over the synthetic SVD its 13 reset-secure
     # targets, USART2, the five SRAM1..4/RETRAM memories and TT_FDCAN
-    # over the FDCAN message RAM (U402)
+    # over the FDCAN message RAM (U402); a memory with an index of its
+    # own has an IOMMU port, the others a gate (U395)
     mem_ids = {k for k, *_ in dk2.MEMORY}
     want = [i for _n, i in dk2.GATED if i in mem_ids or
             any(x in devs for x in dk2.GATE_MEMBERS.get(i, ())) or
             i in dk2.GATE_MEMORY]
-    assert sorted(gates) == sorted(f'{i}-gate' for i in want), gates
+    assert sorted(gates) == sorted(f'{i}-gate' for i in want
+                                   if i not in dk2.PORT_MEMORY), gates
+    assert sorted(ports) == sorted(f'{i}-port' for i in dk2.PORT_MEMORY)
+    for i in ports:
+        assert devs[i].qom_type == dk2.PORT_TYPE == 'pyqemu-attrs-iommu'
     want_gates = ST_GATE_COUNT if strict_gates else SYNTH_GATE_COUNT
     assert len(gates) == want_gates, \
         f'gate count pin: {len(gates)} != {want_gates} ({gates})'
+    assert len(ports) == PORT_COUNT, ports
     # U373: the Python peripherals' GIC links come on top
     py_links = [x for x in m.irq_links if x.source.device in py_ids]
-    assert len(m.irq_links) == 9 + 3 * len(gates) + len(py_links)
+    assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
+        len(py_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in
@@ -514,8 +525,9 @@ def check_plan(s, *, strict_gates=True):
     gbase = devs['tt_fdcan-gate'].mmio[0].base
     assert gbase == (0x4400_E000 if 'fdcan1' in devs else 0x4401_1000)
     assert gbase + fd.base == 0x4401_1000, (gbase, fd)
-    for i in ('bkpsram-gate', 'sram1-gate', 'usart2-gate'):
-        assert i in gates, i
+    assert 'usart2-gate' in gates
+    for i in ('bkpsram-port', 'sram1-port'):
+        assert i in ports, i
     assert (devs['usart2'].mmio[0].base,
             devs['usart2'].mmio[0].container) == (0, 'usart2-bus')
     assert (devs['tamp'].mmio[0].base, devs['tamp'].mmio[0].container) \

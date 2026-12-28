@@ -95,11 +95,22 @@ Machine
     ones of `pyqemu.machines.stm32mp15_etzpc.DECPROT`, ``qemu:U383``;
     `GATED`, SVD names through
     `pyqemu.machines.stm32mp15_etzpc.svd_names`) sits in its own view
-    ``<id>-bus`` behind a ``pyqemu-attrs-gate`` ``<id>-gate`` mapped
-    over its 4 KiB pages, whose deny inputs the ETZPC drives:
-    ``deny-secure[n]`` on the gate's input 0 (both directions),
-    ``deny-nonsecure-read[n]`` and ``deny-nonsecure-write[n]`` on its
-    named per-direction inputs.  The indices the ST SVD splits into
+    ``<id>-bus`` behind a firewall mapped over its 4 KiB pages, whose
+    deny inputs the ETZPC drives: ``deny-secure[n]`` on the firewall's
+    input 0 (both directions), ``deny-nonsecure-read[n]`` and
+    ``deny-nonsecure-write[n]`` on its named per-direction inputs.  A
+    peripheral's firewall is a ``pyqemu-attrs-gate`` ``<id>-gate``
+    (`GATE_TYPE`, MMIO); a memory with an index of its own (BKPSRAM,
+    SRAM1..4, RETRAM: `PORT_MEMORY`, ``qemu:U395``) has a
+    ``pyqemu-attrs-iommu`` IOMMU port ``<id>-port`` (`PORT_TYPE`) with
+    the same inputs and rule: a world allowed both directions is
+    translated to the RAM itself (TCG executes from it on the fast path,
+    ``address_space_write_rom()`` writes it, DMA maps it), any other
+    world goes through
+    the port's filter region, access by access (DECPROT ``0b01``:
+    non-secure reads and fetches through MMIO); a deny line change, the
+    reset and a migration load unmap the port's translations.  The
+    indices the ST SVD splits into
     several blocks (TT_FDCAN: FDCAN1 at ``0x4400E000``, FDCAN2 at
     ``0x4400F000`` and CCU at ``0x44010000``; ADC: ADC, ADC2,
     ADC_common; ETH: ETH_MAC_MMC, ETH_MTL, ETH_DMA; `GATE_MEMBERS`)
@@ -165,13 +176,25 @@ Machine
     ms) vs 1.58 ms for the gate-less control (1.52-1.76 ms), so the 81
     gates add about 2.83 ms per commit.  Raw run, command and
     configuration: ``.agents/knowledge/patterns/stm32mp1-bringup.md``
-    section 6.7 (``qemu:U401``).
+    section 6.7 (``qemu:U401``).  Those are 81-gate figures; since
+    ``qemu:U395`` (75 gates, 6 RAM ports, the same section, same host
+    and build, a loaded host) a commit took median 4.59 ms with the
+    ports vs 4.37 ms with 81 gates and 1.61 ms without firewalls.  The
+    execution cost is measured on the bench's own small machine (one
+    Cortex-A15, a 128 KiB SRAM at the SRAM1 address behind a port or a
+    gate driven by an ETZPC; not this DK2 machine): a five-instruction
+    loop running from the SRAM costs, per iteration (the slope between
+    iteration counts, without the ~1.08 ms fixed cost of a run), about
+    2.4 ns behind an open port as in plain RAM, 200.8 us behind the old
+    MMIO gate and 191.1 us for non-secure code at DECPROT ``0b01``
+    (through the port's filter region).
 
-    A firewall refusal is a bus error on the gate (or the TZMA port),
-    not an interrupt: the ETZPC has no interrupt output in RM0436 or the
-    ST SVD and ``pyqemu-attrs-gate`` has none either, so an illegal-access
-    interrupt (IAC) on a refused access is not modelled; only the
-    TZC-400 ``tzcint`` above is modelled (follow-up, ``qemu:U404``).
+    A firewall refusal is a bus error on the gate (or the RAM or TZMA
+    port), not an interrupt: the ETZPC has no interrupt output in RM0436
+    or the ST SVD and ``pyqemu-attrs-gate`` and ``pyqemu-attrs-iommu``
+    have none either, so an illegal-access interrupt (IAC) on a refused
+    access is not modelled; only the TZC-400 ``tzcint`` above is
+    modelled (follow-up, ``qemu:U404``).
   - the ROM is not gated by TZMA0 (secure-only for good).
   - TAMP and BSEC have no DECPROT index (user decision 2026-12-25):
     their security is their own registers (TAMP ``TAMP_SMCR`` and its
@@ -181,7 +204,16 @@ Machine
     writes pages - 1, one secure page less here: a W5 bring-up risk
     (``qemu:U406``).
     It treats unspecified attributes as secure (loaders, DMA), an
-    exception to D72 that the gates and the TZC do not make.
+    exception to D72 that the gates, the RAM ports and the TZC do not
+    make: on a RAM port an unspecified access is non-secure once the
+    reset is over (an attribute-less DMA or write reaches it only while
+    its DECPROT opens it to non-secure writes).  During a system
+    reset's hold phase the ports have cleared their deny levels and the
+    ETZPC re-drives them only in its exit phase, so the ROM blobs of
+    ``rom_reset()`` (``-device loader,file=``) reach every port RAM,
+    BKPSRAM at ``0b00`` included, at every reset;
+    ``-device loader,data=`` runs before the ports' hold phase and sees
+    their levels of before the reset (``qemu:U395``).
 
 The ready and secure overrides are `pyqemu.ir.Override`s in the IR, so
 `prepare` applies them and its merge report names each with its reason.
@@ -222,8 +254,9 @@ from .stm32mp1_peripherals import PERIPHERALS, python_node
 __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'GIC_NUM_IRQ', 'DDR_BASE', 'DDR_SIZE', 'DDR_WINDOW',
            'DDR_MIN_SIZE', 'MEMORY', 'SECURE_ONLY', 'NOT_MAPPED',
-           'ETZPC_BASE', 'ETZPC_TYPE', 'GATE_TYPE', 'TZMA_MEMORY', 'GATED',
-           'GATE_MEMBERS', 'GATE_MEMORY',
+           'ETZPC_BASE', 'ETZPC_TYPE', 'GATE_TYPE', 'PORT_TYPE',
+           'TZMA_MEMORY', 'GATED', 'GATE_MEMBERS', 'GATE_MEMORY',
+           'PORT_MEMORY',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
@@ -285,8 +318,11 @@ TZC_IRQ = 4
 RTC_CLOCK = 'rtc_ck'
 #: SVD peripherals replaced by C devices
 SVD_DEVICES = ('ETZPC', 'TZC')
-#: the firewall in front of a DECPROT-gated peripheral or memory
+#: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
+#: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
+#: IOMMU port, so the RAM stays on the fast path (qemu:U395)
+PORT_TYPE = 'pyqemu-attrs-iommu'
 #: memory node id -> TZMA id; the TZMAi port is ETZPC sysbus region 1 + i
 TZMA_MEMORY = (('sysram', etzpc.TZMA_SYSRAM),)
 _MEMORY_IDS = frozenset(i for i, _k, _b, _s in MEMORY)
@@ -313,6 +349,10 @@ GATE_MEMBERS = types.MappingProxyType({
 #: its view: the FDCAN message RAM is behind the TT_FDCAN gate (DECPROT
 #: 62, qemu:U402), at its offset from the gate base
 GATE_MEMORY = types.MappingProxyType({'tt_fdcan': ('fdcan_mram',)})
+#: the memory nodes with a DECPROT index of their own (`GATED`), each
+#: behind a `PORT_TYPE` IOMMU port ``<id>-port`` instead of a gate
+#: (qemu:U395): BKPSRAM, SRAM1..4 and RETRAM, in DECPROT order
+PORT_MEMORY = tuple(i for _n, i in GATED if i in _MEMORY_IDS)
 _PAGE = 0x1000
 
 #: image slots W5 pins (G1, D74); none is wired yet
@@ -564,14 +604,21 @@ def _stub_size(node: DeviceNode) -> 'int | None':
 
 
 def _gate(node: str, base: int, size: int, prov: Provenance) -> DeviceNode:
+    """The firewall of ``node``: a gate, or for a memory an IOMMU port."""
+    qom_type = PORT_TYPE if node in PORT_MEMORY else GATE_TYPE
     return DeviceNode(
-        f'{node}-gate', impl='qom', qom_type=GATE_TYPE,
+        _firewall(node), impl='qom', qom_type=qom_type,
         props={'size': size}, links={'downstream': LinkRef(view=_bus(node))},
         mmio=(MMIOMapping(0, base, size),),
         irq_in=(IRQInput('deny_s', 0),
                 IRQInput('deny_ns_r', 'deny-nonsecure-read[0]'),
                 IRQInput('deny_ns_w', 'deny-nonsecure-write[0]')),
         provenance=prov)
+
+
+def _firewall(node: str) -> str:
+    """The device id of the firewall of gate id ``node`` (`GATED`)."""
+    return f'{node}-port' if node in PORT_MEMORY else f'{node}-gate'
 
 
 #: (ETZPC list, local suffix, gate input) of the DECPROT wiring (U376)
@@ -665,13 +712,13 @@ def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
                          ViewNode(_bus(name), None, provenance=prov),
                          why, prov),
                 *moved,
-                Override(f'{name}-gate', 'add',
+                Override(_firewall(name), 'add',
                          _gate(name, base, size, prov), why, prov)]
         for line, suffix, gin in _DENY:
             irq_out.append(IRQOutput(f'{name}_{suffix}', f'{line}[{n}]'))
             link = IRQLink(f'etzpc_{name}_{suffix}',
                            IRQRef('etzpc', f'{name}_{suffix}', 'gpio'),
-                           IRQRef(f'{name}-gate', gin, 'gpio'),
+                           IRQRef(_firewall(name), gin, 'gpio'),
                            provenance=prov)
             out.append(Override(f'irq_links.{link.id}', 'add', link, why,
                                 prov))

@@ -6,7 +6,10 @@
 # memory; SYSRAM is behind the ETZPC TZMA1 port, and every peripheral
 # and memory with an ETZPC DECPROT index (all 81 assigned indices, those
 # secure at reset, DECPROT0 indices 0..12, and those non-secure at reset
-# alike) behind a pyqemu-attrs-gate firewall driven by its DECPROT lines.
+# alike) behind a firewall driven by its DECPROT lines: a
+# pyqemu-attrs-gate for a peripheral, a pyqemu-attrs-iommu IOMMU port for
+# the six memories with an index of their own (BKPSRAM, SRAM1..4,
+# RETRAM; qemu:U395).
 #
 # - pure Python: the public DECPROT table (pyqemu.machines.
 #   stm32mp15_etzpc) and the IR of the secure map (views, gates, links,
@@ -28,7 +31,12 @@
 #   again (0b11), and a non-secure write cannot open it; the FDCAN
 #   message RAM (qemu:U402) and, over the ST SVD, FDCAN1/FDCAN2/CCU
 #   follow DECPROT 62 the same way behind the TT_FDCAN gate, whose
-#   padding past the RAM is a decode error; TZMA1 opens the
+#   padding past the RAM is a decode error; SRAM1 (index 80) and
+#   BKPSRAM (index 1) follow all four DECPROT values behind their
+#   IOMMU ports, and a DECPROT lock freezes a port's permission; once
+#   the reset is over an attribute-less access (address_space_write_
+#   rom(), an unspecified read) counts as non-secure there (D72), so it
+#   reaches SRAM1 (0b11) and not BKPSRAM (0b00) (U395); TZMA1 opens the
 #   top of SYSRAM page by page, TZMA0 does not open the ROM; non-secure
 #   ETZPC writes are refused; DECPROT and TZMA locks; DECPROT1..5
 #   cleared close every other index; a system reset restores the reset
@@ -36,6 +44,28 @@
 #   them in its reset exit: U361), so the reset-secure targets are
 #   closed and the others open again, and restores TZMA1, so the TZMA
 #   port's translations are dropped;
+# - guest RAM port (child process, U395): a secure CPU executes code
+#   from a RAM behind a pyqemu-attrs-iommu port driven by ETZPC DECPROT
+#   80 (SRAM1), through a secure and a non-secure (NS=1 section) mapping
+#   of the same page, under each DECPROT value: the code runs where the
+#   world may read (0b01 non-secure: through the port's filter region),
+#   a fetch the port refuses is a prefetch abort and a refused store a
+#   data abort; each DECPROT write after the code ran must reach the
+#   vCPU TLB (the port unmaps its translations); the code is put in the
+#   RAM by address_space_write_rom() on the ready machine (unspecified
+#   attributes, non-secure: SRAM1 is 0b11); the unrealize of a linked,
+#   mapped port under the sanitizers;
+# - reset-time loaders (child process, U395): on the DK2 over the
+#   synthetic SVD, "-device loader,file=" ELF segments (ROM blobs,
+#   written by rom_reset() in the system reset's hold phase, after the
+#   ports cleared their deny levels and before the ETZPC re-drives them
+#   in its exit phase) reach BKPSRAM (DECPROT 0b00) and SRAM1 at the
+#   first reset and at every later one, even with SRAM1 made secure;
+#   "-device loader,data=" (a reset handler registered before the sysbus
+#   tree) runs before the ports' hold phase and sees the levels of
+#   before the reset: all low at the first reset, BKPSRAM's and a
+#   secured SRAM1's high at a later one (refused), BKPSRAM opened
+#   (0b11) before the reset low again;
 # - guest (child process): a secure CPU executes code from a RAM behind
 #   a TZMA port (the IOMMU fast path), a TZMA port without a downstream
 #   answers with a decode error, and the unrealize of an ETZPC with a
@@ -94,12 +124,16 @@ SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
                      'runtime error:')
 _SVD = []
 
-# Deliberate pins (U383 review, U396): gate counts and multi-block gate
-# window sizes are pinned so a change to the synthetic fixture
-# (stm32mp157_synth.py) or the ST SVD pin (D22, D76) is noticed here.
-# Update them together with the fixture/SVD pin, not silently.
-SYNTH_GATE_COUNT = 20
-ST_GATE_COUNT = 81
+# Deliberate pins (U383 review, U396, U395): gate and port counts and
+# multi-block gate window sizes are pinned so a change to the synthetic
+# fixture (stm32mp157_synth.py) or the ST SVD pin (D22, D76) is noticed
+# here.  Update them together with the fixture/SVD pin, not silently.
+# The DECPROT targets are 20 (synthetic) and 81 (ST); the six memories
+# with an index of their own (BKPSRAM, SRAM1..4, RETRAM) are behind an
+# IOMMU port since U395, not a pyqemu-attrs-gate, so 14 and 75 gates.
+SYNTH_GATE_COUNT = 14
+ST_GATE_COUNT = 75
+PORT_COUNT = 6
 GATE_PAGE = 0x1000
 # A single-block peripheral spans one 4 KiB page; the multi-block SVD
 # groups span more: ETH 0x5800A000+0x2000, ADC 0x48003000+0x1000 and
@@ -202,11 +236,21 @@ def test_decprot_table():
     mem = {k for k, *_ in dk2.MEMORY}
     assert {i for i in gids if i in mem} == {
         'bkpsram', 'sram1', 'sram2', 'sram3', 'sram4', 'retram'}
+    # U395: those six behind an IOMMU port each, in DECPROT order
+    assert dk2.PORT_MEMORY == ('bkpsram', 'sram1', 'sram2', 'sram3',
+                               'sram4', 'retram')
+    assert (dk2.GATE_TYPE, dk2.PORT_TYPE) == ('pyqemu-attrs-gate',
+                                              'pyqemu-attrs-iommu')
     assert set(dk2.GATE_MEMBERS) == set(gids) - mem
 
 
 def _ir_gates(m):
-    return {d.id[:-5] for d in m.devices if d.id.endswith('-gate')}
+    return {d.id[:-5] for d in m.devices if d.id.endswith(('-gate', '-port'))}
+
+
+def _fw(i):
+    """The firewall device id of DECPROT target ``i`` (U395)."""
+    return f'{i}-port' if i in dk2.PORT_MEMORY else f'{i}-gate'
 
 
 def test_gated_subset():
@@ -328,13 +372,19 @@ def check_ir(s, *, strict_gates=True):
              any(x in svd_base for x in dk2.GATE_MEMBERS[i]) or
              i in dk2.GATE_MEMORY]
     assert {i for _, i in gated} >= {'bkpsram', 'sram1', 'retram'}
-    assert sorted(f'{i}-gate' for _, i in gated) == \
+    # a gate per peripheral target, an IOMMU port per memory (U395)
+    assert sorted(f'{i}-gate' for _, i in gated
+                  if i not in dk2.PORT_MEMORY) == \
         sorted(i for i in devs if i.endswith('-gate'))
+    assert sorted(f'{i}-port' for _, i in gated if i in dk2.PORT_MEMORY) == \
+        sorted(i for i in devs if i.endswith('-port'))
     links = {link.id: link for link in m.irq_links}
     for n, i in gated:
-        g = devs[f'{i}-gate']
+        g = devs[_fw(i)]
+        kind = dk2.PORT_TYPE if i in dk2.PORT_MEMORY else dk2.GATE_TYPE
         assert (g.qom_type, g.links['downstream'].view) == \
-            (dk2.GATE_TYPE, f'{i}-bus'), g
+            (kind, f'{i}-bus'), g
+        assert i not in dk2.PORT_MEMORY or i in mem, i
         assert views[f'{i}-bus'].base is None
         if i in mem:
             base, size = next((b, z) for k, _t, b, z in dk2.MEMORY if k == i)
@@ -370,7 +420,7 @@ def check_ir(s, *, strict_gates=True):
             out = next(o for o in e.irq_out if o.name == link.source.line)
             assert out.line == f'{line}[{n}]', out
             assert (link.target.device, link.target.line) == \
-                (f'{i}-gate', gin)
+                (_fw(i), gin)
     # + the TZC's tzcint; the U373 Python peripherals' GIC links on top
     py = [x for x in links.values()
           if x.source.device in {'bsec', 'hsem', 'ipcc', 'rng1', 'rng2',
@@ -392,6 +442,9 @@ def check_ir(s, *, strict_gates=True):
                for p in paths)
     # USART2 (index 30, non-secure at reset): gated like the others
     assert 'usart2-gate' in devs
+    # the memories: ports, no gate (U395)
+    for i in dk2.PORT_MEMORY:
+        assert f'{i}-gate' not in devs, i
     assert [(o.name, o.line) for o in e.irq_out
             if o.name.startswith('usart2_')] == [
         ('usart2_s', 'deny-secure[30]'),
@@ -400,14 +453,21 @@ def check_ir(s, *, strict_gates=True):
     return gated
 
 
+def _check_counts(gated, gates):
+    ports = [i for _, i in gated if i in dk2.PORT_MEMORY]
+    assert len(ports) == PORT_COUNT, f'port count pin: {ports}'
+    assert len(gated) - len(ports) == gates, \
+        f'gate count pin: {len(gated) - len(ports)} != {gates}'
+
+
 def test_ir_synthetic():
     """The secure map over the synthetic SVD (pure Python)."""
     gated = check_ir(synth.svd(), strict_gates=False)
     # Deliberate pin: the 13 reset-secure targets, USART2, SRAM1..4,
     # RETRAM and TT_FDCAN (the FDCAN message RAM alone, U402) over the
-    # synthetic SVD (SYNTH_GATE_COUNT).
-    assert len(gated) == SYNTH_GATE_COUNT, \
-        f'gate count pin: {len(gated)} != {SYNTH_GATE_COUNT}'
+    # synthetic SVD; BKPSRAM, SRAM1..4 and RETRAM behind ports (U395),
+    # the 14 others behind gates (SYNTH_GATE_COUNT).
+    _check_counts(gated, SYNTH_GATE_COUNT)
     assert sum(etzpc.reset_secure(n) for n, _ in gated) == 13
 
 
@@ -415,9 +475,9 @@ def test_ir():
     """The secure map over the pinned ST SVD (pure Python)."""
     gated = check_ir(svd())
     # Deliberate pin: every assigned DECPROT index, multi-block ones
-    # included (U383), over the pinned ST SVD (ST_GATE_COUNT).
-    assert len(gated) == ST_GATE_COUNT, \
-        f'gate count pin: {len(gated)} != {ST_GATE_COUNT}'
+    # included (U383), over the pinned ST SVD: 75 gates (ST_GATE_COUNT)
+    # and the 6 memory ports (U395).
+    _check_counts(gated, ST_GATE_COUNT)
     ids = {i for _, i in gated}
     assert {'tim2', 'usart2', 'usart4', 'hdmi_cec', 'quadspi', 'rng2',
             'tt_fdcan', 'adc', 'eth'} <= ids
@@ -447,6 +507,7 @@ S, NS = Attrs(secure=True), Attrs(secure=False)
 ETZPC = dk2.ETZPC_BASE
 SYSRAM = 0x2FFC_0000
 BKPSRAM = 0x5400_0000
+SRAM1 = 0x3000_0000
 MRAM = 0x4401_1000
 out = {}
 
@@ -469,8 +530,12 @@ def wr(v, a, x, attrs):
 with Machine.local('arm', b, **b.local_options()) as m:
     c = b.result
     sv, nv, mem = c.views['secure'], c.views['nonsecure'], m.memory
-    gated = [(n, i) for n, i in dk2.GATED if f'{i}-gate' in c.devices]
-    bases = {i: c.devices[f'{i}-gate'].mmio[0].addr for _, i in gated}
+    def fw(i):
+        return f'{i}-port' if i in dk2.PORT_MEMORY else f'{i}-gate'
+
+    gated = [(n, i) for n, i in dk2.GATED if fw(i) in c.devices]
+    bases = {i: c.devices[fw(i)].mmio[0].addr for _, i in gated}
+    out['kinds'] = {i: c.devices[fw(i)].type for _, i in gated}
     # the reset-secure ones (DECPROT0)
     rs = [(n, i) for n, i in gated if n < 16]
 
@@ -516,6 +581,16 @@ with Machine.local('arm', b, **b.local_options()) as m:
         return [r, ereg(0x01C), {k: access(a) for k, a in where}]
 
     out['gated'] = [[n, i] for n, i in gated]
+    # U395: once the reset is over, an attribute-less access (address_
+    # space_write_rom(), as the loaders use, but after the reset; an
+    # unspecified read) is non-secure on a port (D72): it reaches SRAM1
+    # (0b11), not BKPSRAM (0b00).  The reset-time loaders are
+    # test_reset_loaders.
+    mem.write_rom(SRAM1 + 0x10, (0x10ad_0010).to_bytes(4, 'little'))
+    mem.write_rom(BKPSRAM + 0x10, (0x10ad_0010).to_bytes(4, 'little'))
+    out['attrless'] = [rd(mem, SRAM1 + 0x10, S), rd(mem, BKPSRAM + 0x10, S),
+                     rd(mem, SRAM1 + 0x10, None),
+                     rd(mem, BKPSRAM + 0x10, None)]
     # SYSRAM and BKPSRAM content, written by the secure world
     wr(mem, SYSRAM, 0x5ec0_0000, S)
     wr(mem, SYSRAM + 0x3_FFFC, 0x5ec0_fffc, S)
@@ -554,6 +629,22 @@ with Machine.local('arm', b, **b.local_options()) as m:
         out['tt_fdcan'] = [tt_fdcan(f, where) for f in (0b00, 0b01, 0b10,
                                                         0b11)]
         out['mram_kept'] = rd(mem, MRAM + 8, NS)
+    # U395: SRAM1 (index 80, DECPROT5[1:0]) and BKPSRAM (index 1,
+    # DECPROT0[3:2]) behind their IOMMU ports under the four DECPROT
+    # values; the data is kept; then the reset values again
+    def ram_port(off, shift, field, base, rest):
+        r = ereg(off, rest & ~(3 << shift) | field << shift)
+        return [r, ereg(off) >> shift & 3, access(base),
+                access(base, 0x1_FFFC if base == SRAM1 else 0xFFC),
+                rd(mem, base, None)]
+
+    wr(mem, SRAM1 + 0x20, 0x5a41_0020, S)
+    out['sram1'] = [ram_port(0x024, 0, f, SRAM1, 0xffff_ffff)
+                    for f in (0b00, 0b01, 0b10, 0b11)]
+    out['bkpsram'] = [ram_port(0x010, 2, f, BKPSRAM, 0)
+                      for f in (0b00, 0b01, 0b10, 0b11)]
+    ereg(0x010, 0)
+    out['ram_kept'] = [rd(mem, SRAM1 + 0x20, NS), rd(mem, BKPSRAM + 4, S)]
     # the D74 ready values stay readable by the secure world
     out['ready'] = [rd(mem, 0x5A003004, S), rd(mem, 0x5A00400C, S),
                     rd(mem, 0x5A003004, NS)]
@@ -589,6 +680,13 @@ with Machine.local('arm', b, **b.local_options()) as m:
     # U383: DECPROT1..5 cleared: every other index secure as well
     out['all_closed_w'] = [ereg(0x010 + 4 * k, 0) for k in range(1, 6)]
     out['all_closed'] = {i: access(bases[i])[2:] for _, i in gated}
+    # U395: a lock on a RAM port's index: SRAM1 (80) 0b01, locked
+    # (DECPROT_LOCK2 bit 16); later DECPROT5 writes change nothing
+    lk = [ereg(0x024, 1), ereg(0x038, 1 << 16)]
+    for value in (0xffff_ffff, 0, 0xffff_fffe):
+        lk += [ereg(0x024) & 3, access(SRAM1, 0x40)]
+        lk.append(ereg(0x024, value))
+    out['ram_lock'] = lk[:-1]
     # a system reset: the reset DECPROT values again (U361): the
     # reset-secure indices closed (the DECPROT0 ones reopened first) and
     # the others open; locks released
@@ -692,8 +790,40 @@ def check_tt_fdcan(out, *, svd_blocks):
     assert out['mram_kept'] == 0xfdca_0008, out['mram_kept']
 
 
+def check_ram_ports(out):
+    """
+    U395: BKPSRAM, SRAM1..4 and RETRAM behind IOMMU ports; SRAM1 and
+    BKPSRAM under each DECPROT value; after the reset the D72 rule for
+    unspecified attributes (non-secure), so an attribute-less write
+    reaches a port RAM only while the non-secure world may write it; a
+    DECPROT lock on SRAM1 freezes its port.
+    """
+    for i, kind in out['kinds'].items():
+        want = dk2.PORT_TYPE if i in dk2.PORT_MEMORY else dk2.GATE_TYPE
+        assert kind == want, (i, kind)
+    assert sorted(i for i in out['kinds'] if i in dk2.PORT_MEMORY) == \
+        sorted(dk2.PORT_MEMORY), out['kinds']
+    assert out['attrless'] == [0x10ad_0010, 0, 0x10ad_0010, ERR], \
+        out['attrless']
+    for name in ('sram1', 'bkpsram'):
+        for got, field, want in zip(out[name], (0b00, 0b01, 0b10, 0b11),
+                                    (CLOSED, RO, DENIED, OPEN)):
+            r, value, first, last, unspecified = got
+            assert (r, value) == (OK, field), (name, got)
+            assert first == want and last == want, (name, field, got)
+            # an unspecified read is a non-secure one
+            assert (unspecified == ERR) == (field in (0b00, 0b10)), \
+                (name, field, got)
+    assert out['ram_kept'] == [0x5a41_0020, 0xb4c0_0004], out['ram_kept']
+    # SRAM1 0b01 locked (DECPROT_LOCK2 bit 16): DECPROT5 writes of 0b11
+    # and 0b00 leave the field and the port's permission at 0b01
+    assert out['ram_lock'] == [OK, OK, 1, RO, OK, 1, RO, OK, 1, RO], \
+        out['ram_lock']
+
+
 def check_machine(out):
     gated = out['gated']
+    check_ram_ports(out)
     t = out['reset']
     check_state(t, gated, opened=False)
     # SYSRAM all secure at reset: the secure world reads its data
@@ -747,8 +877,8 @@ def check_machine(out):
 def test_machine_synthetic():
     """The secure map of the DK2 built over the synthetic SVD."""
     out = run_child(CHILD, 'synthetic')
-    assert len(out['gated']) == SYNTH_GATE_COUNT and 'usart2' in out, \
-        (len(out['gated']), out['gated'])
+    assert len(out['gated']) == SYNTH_GATE_COUNT + PORT_COUNT and \
+        'usart2' in out, (len(out['gated']), out['gated'])
     check_machine(out)
     check_tt_fdcan(out, svd_blocks=False)
 
@@ -759,8 +889,9 @@ test_machine_synthetic.machine = True
 def test_machine():
     """The secure map of the DK2 built over the pinned ST SVD."""
     out = run_child(CHILD, os.environ.get(SVD_ENV, ''))
-    assert len(out['gated']) == ST_GATE_COUNT, \
-        f'gate count pin: {len(out["gated"])} != {ST_GATE_COUNT}'
+    assert len(out['gated']) == ST_GATE_COUNT + PORT_COUNT, \
+        f'target count pin: {len(out["gated"])} != ' \
+        f'{ST_GATE_COUNT} + {PORT_COUNT}'
     assert 'usart3' in out
     check_machine(out)
     check_tt_fdcan(out, svd_blocks=True)
@@ -999,6 +1130,332 @@ def test_tlb():
 
 
 test_tlb.machine = True
+
+
+# A guest executing from a RAM behind a DECPROT IOMMU port (U395)
+
+PORT_GUEST = r"""
+import json, struct, sys
+from pyqemu.board import *
+target = sys.argv[1]
+
+CPU = 'cortex-a15-arm-cpu'
+PSCI_CONDUIT_SMC = 1
+PORT = 'pyqemu-attrs-iommu'
+ETZPC = 0x5c00_7000
+SRAM1 = 0x3000_0000        # the port, ETZPC DECPROT 80 (DECPROT5[1:0])
+NS_VA = 0x4000_0000        # SRAM1 again, through an NS = 1 section
+SIZE = 0x2_0000
+TTB = 0x4000
+RESULT = 0x8000            # slot k at RESULT + 8k: [abort, value]
+S, NS = Attrs(secure=True), Attrs(secure=False)
+
+
+def movw(rd, imm):
+    return 0xe3000000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def movt(rd, imm):
+    return 0xe3400000 | ((imm >> 12) & 0xf) << 16 | rd << 12 | imm & 0xfff
+
+
+def li(rd, imm):
+    return [movw(rd, imm & 0xffff), movt(rd, imm >> 16)]
+
+
+def branch(at, to):
+    return 0xea000000 | ((to - at - 8) >> 2) & 0xffffff
+
+
+HANG = 0xeafffffe
+SMC = 0xe1600070
+# the function in SRAM1: r0 = 0xf00d1234; bx lr
+FUNC = struct.pack('<3I', movw(0, 0x1234), movt(0, 0xf00d), 0xe12fff1e)
+
+# vectors: prefetch abort r9 = 1, back to r8 (the return address of the
+# call); data abort r9 = 2, back to the next instruction
+words = [HANG] * 16
+words[0] = branch(0, 0x40)
+words[3] = branch(0x0c, 0x20)
+words[4] = branch(0x10, 0x28)
+words[8:10] = [0xe3a09001, 0xe1b0f008]     # mov r9, #1; movs pc, r8
+words[10:12] = [0xe3a09002, 0xe25ef004]    # mov r9, #2; subs pc, lr, #4
+code = list(words)
+code += li(0, TTB) + [0xee020f10,          # TTBR0
+                      0xe3a00001, 0xee030f10,   # DACR: domain 0 client
+                      0xee110f10, 0xe3800001, 0xee010f10,  # SCTLR.M
+                      0xf57ff06f]          # isb
+code += li(1, RESULT) + li(5, ETZPC) + li(4, SRAM1) + li(6, NS_VA)
+slots = []
+
+
+def call(reg, what):
+    # r9 = 0; r0 = 0xdead; r8 = after; blx reg; after: RESULT[k] = r9, r0
+    k = len(slots)
+    slots.append(what)
+    after = 4 * len(code) + 4 * 5
+    code.extend([0xe3a09000, movw(0, 0xdead)] + li(8, after) +
+                [0xe12fff30 | reg, 0xe5819000 | 8 * k,
+                 0xe5810000 | (8 * k + 4)])
+
+
+def store(reg, what):
+    # r9 = 0; [reg + 0x100 + 4k] = 0x5100 + k; RESULT[k] = r9, 0
+    k = len(slots)
+    slots.append(what)
+    code.extend([0xe3a09000, movw(3, 0x5100 + k),
+                 0xe5803000 | reg << 16 | (0x100 + 4 * k),
+                 0xe5819000 | 8 * k])
+
+
+def decprot(field):
+    # DECPROT5: index 80 = field, the others 0b11
+    code.extend(li(7, 0xffff_fffc | field) + [0xe5857024])
+
+
+call(4, 's 11')
+call(6, 'ns 11')
+decprot(0b00)
+call(4, 's 00')
+call(6, 'ns 00')
+store(6, 'ns store 00')
+decprot(0b01)
+call(6, 'ns 01')
+store(6, 'ns store 01')
+call(4, 's 01')
+decprot(0b10)
+call(4, 's 10')
+call(6, 'ns 10')
+store(4, 's store 10')
+decprot(0b11)
+call(4, 's 11 again')
+call(6, 'ns 11 again')
+store(6, 'ns store 11')
+code += li(0, 0x8400_0008) + [SMC, HANG]     # PSCI SYSTEM_OFF
+PROGRAM = struct.pack(f'<{len(code)}I', *code)
+assert len(PROGRAM) < TTB
+SECTION = 0xc02                            # section, AP full access
+TABLE = {0x000: SECTION, 0x300: SRAM1 | SECTION,
+         0x400: SRAM1 | SECTION | 1 << 19, 0x5c0: 0x5c00_0000 | SECTION}
+keep = {}
+
+
+def build(m):
+    m.add_cpu(CPU, has_el3=True, **{'psci-conduit': PSCI_CONDUIT_SMC})
+    m.add_ram('ram', 0, 0x1_0000)
+    m.memory.write(0, PROGRAM)
+    for idx, desc in TABLE.items():
+        m.memory.write(TTB + 4 * idx, desc.to_bytes(4, 'little'))
+    bus = m.add_view('sram1-bus', base=None)
+    m.add_ram('sram1', 0, SIZE, container=bus)
+    etzpc = Device('stm32mp1-etzpc')
+    m.attach(etzpc, name='etzpc')
+    etzpc.mmio[0].map(ETZPC)
+    port = Device(PORT, downstream=bus, size=SIZE)
+    m.attach(port, name='sram1-port')
+    port.mmio[0].map(SRAM1)
+    etzpc._connect_gpio_out(80, 'deny-secure', port.gpio_in(0))
+    for name in ('deny-nonsecure-read', 'deny-nonsecure-write'):
+        etzpc._connect_gpio_out(80, name, port.gpio_in(0, name))
+    # the unrealize of a linked, mapped port
+    extra = Device(PORT, downstream=bus, size=0x1000)
+    m.attach(extra, name='extra-port')
+    extra.mmio[0].map(0x5d00_0000)
+    extra.destroy()
+    keep['port'] = port
+
+
+m = Machine.local(target, build)
+ext = m._ext
+
+
+def rd(addr, attrs=S):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+out = {}
+# address_space_write_rom() on the ready machine (unspecified
+# attributes: non-secure, D72) fills SRAM1, 0b11 after the reset
+m.memory.write_rom(SRAM1, FUNC)
+out['load'] = [rd(SRAM1 + 8), rd(SRAM1 + 8, NS), rd(SRAM1 + 8, None)]
+port = keep['port']
+out['status'] = m.run()
+out['slots'] = dict(zip(slots, (list(struct.unpack(
+    '<2I', m.memory.read(RESULT + 8 * k, 8))) for k in range(len(slots)))))
+out['stores'] = {w: rd(SRAM1 + 0x100 + 4 * k)
+                 for k, w in enumerate(slots) if 'store' in w}
+out['counters'] = [port.props['blocked'], port.props['forwarded']]
+# a system reset: the port clears its levels, the ETZPC re-drives index
+# 80 at its reset value (0b11): both worlds again
+m.memory.write(ETZPC + 0x24, (0xffff_fffc).to_bytes(4, 'little'), attrs=S)
+out['closed'] = [rd(SRAM1 + 8, S), rd(SRAM1 + 8, NS)]
+m.reset()
+out['after_reset'] = [rd(SRAM1 + 8, S), rd(SRAM1 + 8, NS)]
+keep.clear()
+del port
+m.close()
+print(json.dumps(out))
+"""
+
+
+def test_ram_port_guest():
+    """
+    U395: a guest executes code from a RAM behind a DECPROT IOMMU port,
+    in both worlds, under each DECPROT value, and its TLB sees each
+    change.
+    """
+    out = run_child(PORT_GUEST, MODULE.split('_qemu_', 1)[-1])
+    ret, pabt, dabt = 0xf00d_1234, [1, 0xdead], [2, 0]
+    assert out['load'] == [0xe12f_ff1e] * 3, out['load']
+    assert out['status'] == 0, out
+    assert out['slots'] == {
+        's 11': [0, ret], 'ns 11': [0, ret],
+        # 0b00: the non-secure fetch and store abort (TLB invalidated
+        # after both worlds executed from the page)
+        's 00': [0, ret], 'ns 00': pabt, 'ns store 00': dabt,
+        # 0b01: the non-secure world executes (through the filter), its
+        # store aborts
+        'ns 01': [0, ret], 'ns store 01': dabt, 's 01': [0, ret],
+        # 0b10: secure denied as well
+        's 10': pabt, 'ns 10': pabt, 's store 10': dabt,
+        # 0b11: both worlds again
+        's 11 again': [0, ret], 'ns 11 again': [0, ret],
+        'ns store 11': [0, 0],
+    }, out['slots']
+    # the refused stores never reached the RAM
+    assert out['stores'] == {'ns store 00': 0, 'ns store 01': 0,
+                             's store 10': 0,
+                             'ns store 11': 0x5100 + 13}, out['stores']
+    blocked, forwarded = out['counters']
+    # the filter region refused the six aborted accesses and forwarded
+    # the three instruction fetches of the 0b01 non-secure call; the
+    # fast path is not counted
+    assert (blocked, forwarded) == (6, 3), out['counters']
+    assert out['closed'] == [0xe12f_ff1e, ERR], out['closed']
+    assert out['after_reset'] == [0xe12f_ff1e] * 2, out['after_reset']
+
+
+test_ram_port_guest.machine = True
+
+
+# Reset-time loaders and the RAM ports (U395)
+
+LOADER_CHILD = r"""
+import json, sys
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.peripheral import Attrs
+import stm32mp157_synth
+
+elf = sys.argv[1]
+S, NS = Attrs(secure=True), Attrs(secure=False)
+ETZPC = dk2.ETZPC_BASE
+BKPSRAM, SRAM1 = 0x5400_0000, 0x3000_0000
+ELF_WORD, DATA_BKP, DATA_SRAM = 0x10ad_e1f0, 0x0da7_a0b0, 0x0da7_a051
+args = ['-device', f'loader,file={elf}',
+        '-device', f'loader,data={DATA_BKP:#x},data-len=4,'
+                   f'addr={BKPSRAM + 0x20:#x}',
+        '-device', f'loader,data={DATA_SRAM:#x},data-len=4,'
+                   f'addr={SRAM1 + 0x20:#x}']
+b = IRBuilder(dk2.machine_ir(stm32mp157_synth.svd(), strict_gates=False),
+              warn=None)
+m = Machine._local('arm', b, b.local_options(), args)
+mem = m.memory
+WORDS = (BKPSRAM + 0x10, BKPSRAM + 0x20, SRAM1 + 0x10, SRAM1 + 0x20)
+
+
+def rd(a, attrs=S):
+    try:
+        return int.from_bytes(mem.read(a, 4, attrs=attrs), 'little')
+    except m._ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def state():
+    # the four words (secure reads), then non-secure reads of BKPSRAM and
+    # SRAM1, then DECPROT0 and DECPROT5
+    return [[rd(a) for a in WORDS], rd(BKPSRAM + 0x10, NS),
+            rd(SRAM1 + 0x10, NS), rd(ETZPC + 0x10), rd(ETZPC + 0x24)]
+
+
+def clear():
+    for a in WORDS:
+        mem.write(a, bytes(4), attrs=S)
+
+
+out = {'cold': state()}
+# a warm reset: BKPSRAM 0b00 (reset value), SRAM1 made secure (0b00)
+# before it; the words cleared first
+mem.write(ETZPC + 0x24, (0xffff_fffc).to_bytes(4, 'little'), attrs=S)
+clear()
+out['cleared'] = state()
+m.reset()
+out['warm_closed'] = state()
+# a warm reset with BKPSRAM opened (0b11) before it
+mem.write(ETZPC + 0x10, (3 << 2).to_bytes(4, 'little'), attrs=S)
+clear()
+m.reset()
+out['warm_open'] = state()
+m.close()
+print(json.dumps(out))
+"""
+
+
+def _arm_elf(segments):
+    """A minimal little-endian ELF32 ARM executable of PT_LOAD segments
+    [(address, bytes)], for "-device loader,file=" (load_elf_as)."""
+    import struct  # pylint: disable=import-outside-toplevel
+    ehsize, phsize = 52, 32
+    off = ehsize + phsize * len(segments)
+    phdrs, data = b'', b''
+    for addr, blob in segments:
+        phdrs += struct.pack('<8I', 1, off + len(data), addr, addr,
+                             len(blob), len(blob), 6, 4)
+        data += blob
+    ident = b'\x7fELF' + bytes([1, 1, 1]) + bytes(9)
+    head = ident + struct.pack('<2H5I6H', 2, 40, 1, segments[0][0], ehsize,
+                               0, 0x0500_0000, ehsize, phsize,
+                               len(segments), 40, 0, 0)
+    return head + phdrs + data
+
+
+def test_reset_loaders():
+    """
+    U395: the reset window of the RAM ports.  "-device loader,file="
+    (ROM blobs, rom_reset() in the hold phase after the ports cleared
+    their levels) reaches BKPSRAM at DECPROT 0b00 and a secured SRAM1 at
+    every reset; "-device loader,data=" (registered before the sysbus
+    tree) sees the ports' levels of before the reset.
+    """
+    import tempfile  # pylint: disable=import-outside-toplevel
+    word = (0x10ad_e1f0).to_bytes(4, 'little')
+    with tempfile.TemporaryDirectory(prefix='pyqemu-u395-') as tmp:
+        elf = os.path.join(tmp, 'blobs.elf')
+        with open(elf, 'wb') as f:
+            f.write(_arm_elf([(0x5400_0010, word), (0x3000_0010, word)]))
+        out = run_child(LOADER_CHILD, elf)
+    elf_w, bkp, sram = 0x10ad_e1f0, 0x0da7_a0b0, 0x0da7_a051
+    # first reset: every loader write lands (levels all low before it);
+    # after it BKPSRAM is closed to the non-secure world, SRAM1 open
+    assert out['cold'] == [[elf_w, bkp, elf_w, sram], ERR, elf_w, 0,
+                           0xffff_ffff], out['cold']
+    assert out['cleared'] == [[0] * 4, ERR, ERR, 0, 0xffff_fffc], \
+        out['cleared']
+    # warm reset after BKPSRAM 0b00 and SRAM1 0b00: the ELF blobs land in
+    # both (the hold-phase window), the data= writes see the closed ports
+    # of before the reset and are refused; then the reset values again
+    assert out['warm_closed'] == [[elf_w, 0, elf_w, 0], ERR, elf_w, 0,
+                                  0xffff_ffff], out['warm_closed']
+    # warm reset after BKPSRAM 0b11: its data= write lands as well
+    assert out['warm_open'] == [[elf_w, bkp, elf_w, sram], ERR, elf_w, 0,
+                                0xffff_ffff], out['warm_open']
+
+
+test_reset_loaders.machine = True
 
 
 def main():
