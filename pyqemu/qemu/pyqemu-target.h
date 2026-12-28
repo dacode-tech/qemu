@@ -8,6 +8,7 @@
 #define PYQEMU_TARGET_H
 
 #include "qapi/error.h"
+#include "pyqemu-board.h"
 
 /*
  * Select this extension's target in the process (target-select.c).
@@ -15,5 +16,19 @@
  * or NULL with @errp set if another target is registered or selected.
  */
 const char *pyqemu_select_target(Error **errp);
+
+/*
+ * The target's boot-firmware emulation for a direct boot (D69 amendment
+ * 1A), for pyqemu_board_set_cpu_boot(): the function that puts the
+ * freshly reset @cpu where boot firmware would leave it for a kernel
+ * entered at exception level @level, or NULL with @errp set if the
+ * target has none or @cpu cannot be entered at @level.  Checked here,
+ * once, so that the returned function never fails at reset.  Provided
+ * per target by the extension (pyqemu-arm-boot.c for Arm,
+ * pyqemu-target-nofw.c elsewhere), never by the shared core.
+ */
+PyqemuBoardFirmwareReset pyqemu_target_firmware_reset(CPUState *cpu,
+                                                      int level,
+                                                      Error **errp);
 
 #endif /* PYQEMU_TARGET_H */

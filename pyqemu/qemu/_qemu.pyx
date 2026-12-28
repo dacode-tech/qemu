@@ -429,6 +429,26 @@ cdef extern from "pyqemu-board.h":
                                 uint64_t len, c_bool is_write)
     memory.MemoryRegion *pyqemu_board_cpu_as_root(cpu.CPUState *cpu,
                                                   const PyqemuMemAttrs *a)
+    c_bool pyqemu_board_cpu_get_register(cpu.CPUState *cpu, int reg,
+                                         uint64_t *value,
+                                         unsigned int *width, Error **errp)
+    ctypedef void (*PyqemuBoardFirmwareReset)(cpu.CPUState *cpu,
+                                              int level) noexcept nogil
+    c_bool pyqemu_board_set_cpu_boot(MachineState *ms, cpu.CPUState *cpu,
+                                     unsigned int n, const int *regs,
+                                     const uint64_t *values, c_bool set_pc,
+                                     uint64_t pc, PyqemuBoardFirmwareReset fw,
+                                     int fw_level, Error **errp)
+    c_bool pyqemu_board_add_boot_image(MachineState *ms, uint64_t addr,
+                                       const void *data, uint64_t len,
+                                       Error **errp)
+
+# The target's boot-firmware emulation (D69 1A), from the extension's
+# own objects (pyqemu-arm-boot.c, or pyqemu-target-nofw.c).
+cdef extern from "pyqemu-target.h":
+    PyqemuBoardFirmwareReset pyqemu_target_firmware_reset(cpu.CPUState *cpu,
+                                                          int level,
+                                                          Error **errp)
 
 # The pyqemu-regblock device type (U257), from the shared core
 # (pyqemu-regblock.c): the generic SVD-backed register block.
@@ -1969,6 +1989,88 @@ def cpu_set_pc(ObjectHandle obj not None, uint64_t value):
     if cc.set_pc == NULL:
         raise TypeError(f'{object_get_typename(obj)} has no set_pc')
     cc.set_pc(c, value)
+
+
+def cpu_get_register(ObjectHandle obj not None, int reg):
+    """
+    The CPU's register reg, numbered as its gdb stub numbers it
+    (pyqemu_board_cpu_get_register(), D69); the VM is stopped.
+    QEMUError for a register the CPU does not have.
+    """
+    cdef cpu.CPUState *c = _get_realized_cpu(obj, 'cpu_get_register()')
+    cdef Error *err = NULL
+    cdef uint64_t value = 0
+    if not pyqemu_board_cpu_get_register(c, reg, &value, NULL, &err):
+        _raise_error(err)
+    return value
+
+
+def _board_set_cpu_boot(ObjectHandle machine not None,
+                        ObjectHandle obj not None, object regs,
+                        object pc, int firmware_el=-1):
+    """
+    The register values (regs, a sequence of (gdb register number,
+    value)) and PC (an int, or None to leave the reset PC) that the CPU
+    obj takes at every system reset, after its own reset
+    (pyqemu_board_set_cpu_boot(), D69), and, with firmware_el >= 0, the
+    target's boot-firmware emulation for a kernel entered at that
+    exception level first (pyqemu_target_firmware_reset(), D69 1A).
+    Inside the construction hook only; QEMUError for a register the CPU
+    does not have or cannot write, a value wider than it, or an
+    exception level the CPU (or target) cannot enter.  The arrays are
+    copied by the callee.
+    """
+    _check_machine('_board_set_cpu_boot()')
+    cdef MachineState *ms = _get_board(machine)
+    cdef cpu.CPUState *c = _get_cpu(obj)
+    cdef list items = [(int(r), int(v)) for r, v in regs]
+    cdef Py_ssize_t n = len(items)
+    cdef Error *err = NULL
+    cdef int *nums = NULL
+    cdef uint64_t *values = NULL
+    cdef uint64_t pc_value = 0
+    cdef Py_ssize_t i
+    cdef c_bool ok = False
+    cdef PyqemuBoardFirmwareReset fw = NULL
+    if pc is not None:
+        pc_value = pc
+    if firmware_el >= 0:
+        fw = pyqemu_target_firmware_reset(c, firmware_el, &err)
+        if fw == NULL:
+            _raise_error(err)
+    if n > 4096:
+        raise ValueError('too many boot registers')
+    nums = <int *>g_malloc0(sizeof(int) * (n + 1))
+    values = <uint64_t *>g_malloc0(sizeof(uint64_t) * (n + 1))
+    try:
+        for i in range(n):
+            nums[i] = items[i][0]
+            values[i] = items[i][1]
+        ok = pyqemu_board_set_cpu_boot(ms, c, <unsigned int>n, nums, values,
+                                       pc is not None, pc_value, fw,
+                                       firmware_el, &err)
+    finally:
+        g_free(nums)
+        g_free(values)
+    if not ok:
+        _raise_error(err)
+
+
+def _board_add_boot_image(ObjectHandle machine not None, uint64_t addr,
+                          object data):
+    """
+    Write data (bytes-like) at addr of the system memory now and at every
+    system reset (pyqemu_board_add_boot_image(), D69 2B); the machine
+    keeps a copy.  Inside the construction hook only; QEMUError for an
+    empty or wrapping range or a failed write.
+    """
+    _check_machine('_board_add_boot_image()')
+    cdef bytes b = bytes(data)
+    cdef const char *p = b
+    cdef Error *err = NULL
+    if not pyqemu_board_add_boot_image(_get_board(machine), addr, p,
+                                       len(b), &err):
+        _raise_error(err)
 
 
 def cpu_reset(ObjectHandle obj not None):

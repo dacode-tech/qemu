@@ -294,4 +294,61 @@ MemTxResult pyqemu_board_as_rw(AddressSpace *as, uint64_t addr,
 MemoryRegion *pyqemu_board_cpu_as_root(CPUState *cpu,
                                        const PyqemuMemAttrs *a);
 
+/*
+ * Read register @reg of the realized @cpu, numbered as the CPU's gdb
+ * stub numbers it (gdb_read_register(): core and coprocessor features),
+ * into *@value; its width in bytes into *@width if @width is not NULL.
+ * false with @errp set for a register the CPU does not have or one
+ * wider than 8 bytes.  Target independent: the bytes are decoded in the
+ * target's byte order.  Needs the BQL and a stopped VM.
+ */
+bool pyqemu_board_cpu_get_register(CPUState *cpu, int reg, uint64_t *value,
+                                   unsigned *width, Error **errp);
+
+/*
+ * A target's emulation of the boot firmware's reset work on a CPU (D69
+ * amendment 1A: on Arm, arm_emulate_firmware_reset() dropping a CPU with
+ * EL3 to a non-secure EL), called with a freshly reset @cpu and the
+ * @level its caller chose.  The target glue provides it
+ * (pyqemu_target_firmware_reset(), pyqemu-target.h); the core only
+ * calls it, so it stays target independent.
+ */
+typedef void (*PyqemuBoardFirmwareReset)(CPUState *cpu, int level);
+
+/*
+ * Direct boot (D69): the state the realized @cpu takes at every system
+ * reset of @ms, after its own reset: first @fw(@cpu, @fw_level) if @fw
+ * is not NULL, then the registers.  @n registers @regs
+ * (gdb stub numbers, as above) take @values, written with
+ * gdb_write_register(); then, if @set_pc, the PC takes @pc (CPUClass
+ * set_pc).  Each value must fit the register's width, and each register
+ * must take a write: it is probed by writing its current value back.
+ * A second call for the same CPU replaces the first.  Only inside the
+ * construction hook, after the CPU was registered with the system reset
+ * (as Machine.add_cpu does): the reset handler is registered here,
+ * after the CPU, so it runs after the CPU's reset hold phase
+ * (qemu_register_reset(): registration order).  The state is the
+ * machine's (no global); the CPU is borrowed, as a CPU lives as long
+ * as the machine.  false with @errp set otherwise.  Needs the BQL.
+ */
+bool pyqemu_board_set_cpu_boot(MachineState *ms, CPUState *cpu, unsigned n,
+                               const int *regs, const uint64_t *values,
+                               bool set_pc, uint64_t pc,
+                               PyqemuBoardFirmwareReset fw, int fw_level,
+                               Error **errp);
+
+/*
+ * Direct boot (D69 amendment 2B): copy @len bytes of @data and write
+ * them at @addr of the system memory now and again at every system
+ * reset, as QEMU's ROM blobs are (rom_reset(): address_space_write_rom(),
+ * RAM and ROM alike, MMIO skipped), so a reset undoes a guest's writes
+ * over the kernel, initrd or DTB.  The copy is the machine's, freed by
+ * its finalize.  Only inside the construction hook; false with @errp set
+ * there, for an empty or wrapping range, or a failed write.  Needs the
+ * BQL.
+ */
+bool pyqemu_board_add_boot_image(MachineState *ms, uint64_t addr,
+                                 const void *data, uint64_t len,
+                                 Error **errp);
+
 #endif /* PYQEMU_BOARD_H */

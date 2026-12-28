@@ -180,10 +180,30 @@ foreach target, info : pyqemu_ext_targets
                   ('target-' + info['base_arch'])]
   endif
   pxd_roots += ['-I', meson.project_build_root() / 'pyqemu' / pyqemu_glib]
+  # The target's boot-firmware emulation for the direct boot (D69 1A):
+  # Arm's calls arm_emulate_firmware_reset() and is compiled as the
+  # target/arm common objects are (target/arm/cpu.c: the target's
+  # include directory, CPU_DEFS_H, the system flags); the other targets
+  # take pyqemu-target-nofw.c in the glue, which reports none.
+  fw_src = []
+  fw_whole = []
+  if info['base_arch'] == 'arm'
+    fw_whole += static_library('pyqemu-' + target + '-fw',
+      files('pyqemu-arm-boot.c'), genh,
+      include_directories: include_directories('../../target/arm'),
+      c_args: ['-DCPU_DEFS_H', '-DTARGET_ARCH_PREFIX=target_arm',
+               '-DCOMPILING_SYSTEM_VS_USER', '-DCONFIG_SOFTMMU'],
+      dependencies: link_deps,
+      pic: true,
+      build_by_default: false)
+  else
+    fw_src += files('pyqemu-target-nofw.c')
+  endif
   glue = static_library('pyqemu-' + target + '-glue',
-    files('_qemu.pyx', 'target-select.c'),
+    files('_qemu.pyx', 'target-select.c') + fw_src,
     # the generated trees are cimported, so they are built first
     pxdgen_target_trees[target], pxdgen_library_trees[pyqemu_glib], genh,
+    link_whole: fw_whole,
     cython_args: ['--module-name', 'qemu.' + module] + pxd_roots,
     # qemu/osdep.h comes first in every C file, including Cython's output
     c_args: ['-include', 'qemu/osdep.h',

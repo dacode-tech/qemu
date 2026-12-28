@@ -549,6 +549,77 @@ class CPU(_Wrapper):
         """cpu_reset(); the VM must be stopped."""
         self._machine._ext.cpu_reset(self.handle)
 
+    def register(self, n: int) -> int:
+        """
+        The CPU's register n, numbered as its gdb stub numbers it (on
+        Arm AArch32: r0..r15 are 0..15, the CPSR 25); the VM must be
+        stopped.  ValueError for a number outside 0..2**31-1 (as
+        `set_reset_registers`), QEMUError for a register the CPU does not
+        have (D69).
+        """
+        if isinstance(n, bool) or not isinstance(n, int):
+            raise TypeError('n must be an int')
+        if not 0 <= n < (1 << 31):
+            raise ValueError(f'register number {n} is out of range')
+        return self._machine._ext.cpu_get_register(self.handle, n)
+
+    def set_reset_registers(self, registers: Dict[int, int],
+                            pc: Optional[int] = None) -> None:
+        """
+        Direct boot (D69): at every system reset, after the CPU's own
+        reset, its registers (gdb stub numbers, as `register`) take
+        the values of registers and, unless pc is None, its PC takes pc
+        (CPUClass set_pc: on Arm bit 0 selects Thumb).  Inside the
+        construction hook only, on a CPU of this machine; a second call
+        replaces the first.  TypeError/ValueError for a number or value
+        that is not an int in range (checked before QEMU); QEMUError for
+        a register the CPU does not have, one it does not let the gdb
+        stub write (probed by writing its current value back), or a
+        value wider than it.  It replaces a firmware exception level
+        an earlier private ``_set_boot_state`` call set as well.
+        """
+        self._set_boot_state(registers, pc, None,
+                             'CPU.set_reset_registers()')
+
+    def _set_boot_state(self, registers: Dict[int, int], pc: Optional[int],
+                        firmware_el: Optional[int],
+                        what: str = 'CPU._set_boot_state()') -> None:
+        """
+        `set_reset_registers` plus, unless firmware_el is None, the
+        target's boot-firmware emulation for a kernel entered at that
+        exception level, applied first at every reset (D69 amendment 1A:
+        on Arm, arm_emulate_firmware_reset() drops a CPU with EL3 to a
+        non-secure EL).  QEMUError if the target has none or the CPU has
+        no such level.  Private: the direct-boot lowering's
+        (pyqemu.construct), until a public surface is decided.
+        """
+        m = self._machine
+        m._check_thread(what)
+        m._check_hook(what)
+        if firmware_el is not None and (
+                isinstance(firmware_el, bool) or
+                not isinstance(firmware_el, int) or
+                not 1 <= firmware_el <= 3):
+            raise ValueError(f'firmware_el {firmware_el!r} is not 1..3')
+        items = []
+        for n, v in dict(registers).items():
+            for x, what in ((n, 'register number'), (v, 'register value')):
+                if isinstance(x, bool) or not isinstance(x, int):
+                    raise TypeError(f'a {what} must be an int')
+            if not 0 <= n < (1 << 31):
+                raise ValueError(f'register number {n} is out of range')
+            if not 0 <= v <= _UINT64:
+                raise ValueError(f'register {n}: {v:#x} is out of range')
+            items.append((n, v))
+        if pc is not None:
+            if isinstance(pc, bool) or not isinstance(pc, int):
+                raise TypeError('pc must be an int or None')
+            if not 0 <= pc <= _UINT64:
+                raise ValueError(f'pc {pc:#x} is out of range')
+        m._ext._board_set_cpu_boot(
+            m.handle, self.handle, items, pc,
+            -1 if firmware_el is None else firmware_el)
+
     def _gpio_in(self, n: int, name: Optional[str] = None) -> 'IRQ':
         """
         The CPU's input GPIO line n (of the named list name), the target
@@ -2270,6 +2341,26 @@ class Machine:
             raise TypeError('region must be a Region')
         offset, size = _flush_range(region, offset, size)
         self._ext._board_flush_code(self.handle, region.path, offset, size)
+
+    def _add_boot_image(self, addr: int, data: bytes) -> None:
+        """
+        Direct boot (D69 amendment 2B): write data at addr of the system
+        memory now and again at every system reset, as QEMU's ROM blobs
+        are (RAM and ROM alike; bytes that land on MMIO are skipped), so
+        a reset restores a kernel, initrd or DTB that the guest
+        overwrote.  The machine keeps a copy.  Inside the construction
+        hook only; QEMUError for a failed write.  Private: the
+        direct-boot lowering's (pyqemu.construct).
+        """
+        self._check_thread('_add_boot_image()')
+        self._check_hook('_add_boot_image()')
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError('data must be bytes-like')
+        data = bytes(data)
+        _check_range(addr, max(len(data), 1))
+        if not data:
+            raise ValueError('a boot image is not empty')
+        self._ext._board_add_boot_image(self.handle, addr, data)
 
     def add_view(self, name: str, base: Optional[str] = 'system') -> View:
         """

@@ -32,6 +32,9 @@
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
+#include "system/reset.h"
+#include "exec/gdbstub.h"
+#include "qemu/target-info.h"
 #include "system/tcg.h"
 #ifdef CONFIG_TCG
 #include "exec/translation-block.h"
@@ -102,6 +105,18 @@ struct PyqemuBoardState {
      * with the first RAM_FD region and removed by the finalize
      */
     Error *shared_blocker;
+    /*
+     * D69: the direct-boot CPU reset states of
+     * pyqemu_board_set_cpu_boot(), PyqemuBoardCpuBoot *, each a
+     * registered reset handler until the finalize
+     */
+    GPtrArray *cpu_boot;
+    /*
+     * D69 (2B): the direct-boot images of pyqemu_board_add_boot_image(),
+     * PyqemuBoardBootImage *, written again at every system reset by one
+     * reset handler registered with the first image
+     */
+    GPtrArray *boot_images;
 };
 
 /*
@@ -1054,6 +1069,279 @@ MemoryRegion *pyqemu_board_cpu_as_root(CPUState *cpu,
     return as ? as->root : NULL;
 }
 
+/* the gdb stub register buffer holds the target's byte order */
+static uint64_t pyqemu_board_reg_decode(const uint8_t *buf, unsigned width)
+{
+    uint64_t v = 0;
+    unsigned i;
+
+    for (i = 0; i < width; i++) {
+        unsigned k = target_big_endian() ? i : width - 1 - i;
+
+        v = (v << 8) | buf[k];
+    }
+    return v;
+}
+
+static void pyqemu_board_reg_encode(uint8_t *buf, unsigned width,
+                                    uint64_t v)
+{
+    unsigned i;
+
+    for (i = 0; i < width; i++) {
+        unsigned k = target_big_endian() ? width - 1 - i : i;
+
+        buf[k] = v & 0xff;
+        v >>= 8;
+    }
+}
+
+bool pyqemu_board_cpu_get_register(CPUState *cpu, int reg, uint64_t *value,
+                                   unsigned *width, Error **errp)
+{
+    g_autoptr(GByteArray) buf = NULL;
+    int len;
+
+    assert(bql_locked());
+    /*
+     * gdb_read_register() does not range-check @reg: a negative one
+     * reaches the core register hook (on Arm an out-of-bounds regs[]
+     * read), so the range is checked here.
+     */
+    if (!cpu->gdb_regs || reg < 0 || reg >= cpu->gdb_num_regs) {
+        error_setg(errp, "the CPU type %s has no register %d",
+                   object_get_typename(OBJECT(cpu)), reg);
+        return false;
+    }
+    buf = g_byte_array_new();
+    len = gdb_read_register(cpu, buf, reg);
+    if (len <= 0 || len > 8 || buf->len != (guint)len) {
+        error_setg(errp, "the CPU type %s has no readable register %d of "
+                   "at most 8 bytes", object_get_typename(OBJECT(cpu)),
+                   reg);
+        return false;
+    }
+    *value = pyqemu_board_reg_decode(buf->data, len);
+    if (width) {
+        *width = len;
+    }
+    return true;
+}
+
+/*
+ * One CPU's direct-boot reset state (D69), owned by the machine's
+ * cpu_boot array; registered as a reset handler of its own.
+ */
+typedef struct PyqemuBoardCpuBoot {
+    CPUState *cpu;
+    PyqemuBoardFirmwareReset fw;
+    int fw_level;
+    unsigned n;
+    int *regs;
+    uint64_t *values;
+    unsigned *widths;
+    bool set_pc;
+    uint64_t pc;
+} PyqemuBoardCpuBoot;
+
+static void pyqemu_board_cpu_boot_free(PyqemuBoardCpuBoot *b)
+{
+    g_free(b->regs);
+    g_free(b->values);
+    g_free(b->widths);
+    g_free(b);
+}
+
+/* the hold phase, after the CPU's (registered before this handler) */
+static void pyqemu_board_cpu_boot_reset(void *opaque)
+{
+    PyqemuBoardCpuBoot *b = opaque;
+    uint8_t buf[8];
+    unsigned i;
+
+    /* the target's firmware emulation needs the freshly reset CPU */
+    if (b->fw) {
+        b->fw(b->cpu, b->fw_level);
+    }
+    for (i = 0; i < b->n; i++) {
+        pyqemu_board_reg_encode(buf, b->widths[i], b->values[i]);
+        /*
+         * The result is not checked here: pyqemu_board_set_cpu_boot()
+         * probed that the register takes a write of its width, and a
+         * reset handler has no way to report a failure.
+         */
+        (void)gdb_write_register(b->cpu, buf, b->regs[i]);
+    }
+    if (b->set_pc) {
+        CPU_GET_CLASS(b->cpu)->set_pc(b->cpu, b->pc);
+    }
+}
+
+bool pyqemu_board_set_cpu_boot(MachineState *ms, CPUState *cpu, unsigned n,
+                               const int *regs, const uint64_t *values,
+                               bool set_pc, uint64_t pc,
+                               PyqemuBoardFirmwareReset fw, int fw_level,
+                               Error **errp)
+{
+    PyqemuBoardState *s;
+    PyqemuBoardCpuBoot *b;
+    CPUClass *cc = CPU_GET_CLASS(cpu);
+    unsigned i;
+    guint k;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran ||
+        phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "the CPU boot state is set inside the pyqemu-board "
+                   "construction hook only");
+        return false;
+    }
+    s = PYQEMU_BOARD(ms);
+    if (!DEVICE(cpu)->realized) {
+        error_setg(errp, "the CPU is not realized");
+        return false;
+    }
+    if (set_pc && !cc->set_pc) {
+        error_setg(errp, "the CPU type %s has no set_pc",
+                   object_get_typename(OBJECT(cpu)));
+        return false;
+    }
+    b = g_new0(PyqemuBoardCpuBoot, 1);
+    b->cpu = cpu;
+    b->fw = fw;
+    b->fw_level = fw_level;
+    b->n = n;
+    b->regs = g_new0(int, n);
+    b->values = g_new0(uint64_t, n);
+    b->widths = g_new0(unsigned, n);
+    b->set_pc = set_pc;
+    b->pc = pc;
+    for (i = 0; i < n; i++) {
+        uint64_t cur;
+        unsigned width;
+        uint8_t probe[8];
+
+        if (!pyqemu_board_cpu_get_register(cpu, regs[i], &cur, &width,
+                                           errp)) {
+            pyqemu_board_cpu_boot_free(b);
+            return false;
+        }
+        if (width < 8 && values[i] >> (width * 8)) {
+            error_setg(errp, "register %d is %u bytes wide: 0x%" PRIx64
+                       " does not fit", regs[i], width, values[i]);
+            pyqemu_board_cpu_boot_free(b);
+            return false;
+        }
+        /*
+         * A register can be readable but not writable through the gdb
+         * stub (a feature whose set_reg writes nothing): probe it by
+         * writing its current value back, and refuse it unless the
+         * whole width is taken.  This assumes that writing a register's
+         * own value is idempotent, as for the core and FP registers; a
+         * register with write side effects (write-one-to-clear, a
+         * status register whose write acknowledges an event) is not a
+         * boot register and must not be passed here.
+         */
+        pyqemu_board_reg_encode(probe, width, cur);
+        if (gdb_write_register(cpu, probe, regs[i]) != (int)width) {
+            error_setg(errp, "register %d of the CPU type %s is not "
+                       "writable", regs[i],
+                       object_get_typename(OBJECT(cpu)));
+            pyqemu_board_cpu_boot_free(b);
+            return false;
+        }
+        b->regs[i] = regs[i];
+        b->values[i] = values[i];
+        b->widths[i] = width;
+    }
+    for (k = 0; k < s->cpu_boot->len; k++) {
+        PyqemuBoardCpuBoot *o = g_ptr_array_index(s->cpu_boot, k);
+
+        if (o->cpu == cpu) {
+            qemu_unregister_reset(pyqemu_board_cpu_boot_reset, o);
+            g_ptr_array_remove_index(s->cpu_boot, k);
+            pyqemu_board_cpu_boot_free(o);
+            break;
+        }
+    }
+    g_ptr_array_add(s->cpu_boot, b);
+    qemu_register_reset(pyqemu_board_cpu_boot_reset, b);
+    return true;
+}
+
+/* One direct-boot image (D69, 2B), owned by the machine's boot_images. */
+typedef struct PyqemuBoardBootImage {
+    uint64_t addr;
+    GBytes *data;
+} PyqemuBoardBootImage;
+
+static void pyqemu_board_boot_image_free(gpointer p)
+{
+    PyqemuBoardBootImage *im = p;
+
+    g_bytes_unref(im->data);
+    g_free(im);
+}
+
+static MemTxResult pyqemu_board_boot_image_write(PyqemuBoardBootImage *im)
+{
+    gsize len;
+    const void *data = g_bytes_get_data(im->data, &len);
+
+    /* as rom_reset() does: RAM and ROM alike, MMIO skipped */
+    return address_space_write_rom(&address_space_memory, im->addr,
+                                   MEMTXATTRS_UNSPECIFIED, data, len);
+}
+
+static void pyqemu_board_boot_images_reset(void *opaque)
+{
+    PyqemuBoardState *s = opaque;
+    guint i;
+
+    for (i = 0; i < s->boot_images->len; i++) {
+        /* checked when the image was added; a reset cannot report */
+        (void)pyqemu_board_boot_image_write(
+            g_ptr_array_index(s->boot_images, i));
+    }
+}
+
+bool pyqemu_board_add_boot_image(MachineState *ms, uint64_t addr,
+                                 const void *data, uint64_t len,
+                                 Error **errp)
+{
+    PyqemuBoardState *s;
+    PyqemuBoardBootImage *im;
+
+    assert(bql_locked());
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran ||
+        phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "a boot image is added inside the pyqemu-board "
+                   "construction hook only");
+        return false;
+    }
+    s = PYQEMU_BOARD(ms);
+    if (!len || addr + len - 1 < addr) {
+        error_setg(errp, "a boot image needs a size and must not wrap");
+        return false;
+    }
+    im = g_new0(PyqemuBoardBootImage, 1);
+    im->addr = addr;
+    im->data = g_bytes_new(data, len);
+    if (pyqemu_board_boot_image_write(im) != MEMTX_OK) {
+        error_setg(errp, "the boot image of %" PRIu64 " bytes at 0x%"
+                   PRIx64 " could not be written", len, addr);
+        pyqemu_board_boot_image_free(im);
+        return false;
+    }
+    if (!s->boot_images->len) {
+        qemu_register_reset(pyqemu_board_boot_images_reset, s);
+    }
+    g_ptr_array_add(s->boot_images, im);
+    return true;
+}
+
 static void pyqemu_board_instance_init(Object *obj)
 {
     PyqemuBoardState *s = PYQEMU_BOARD(obj);
@@ -1061,6 +1349,9 @@ static void pyqemu_board_instance_init(Object *obj)
     QTAILQ_INIT(&s->alias_refs);
     s->regions = g_hash_table_new(NULL, NULL);
     s->views = g_ptr_array_new();
+    s->cpu_boot = g_ptr_array_new();
+    s->boot_images = g_ptr_array_new_with_free_func(
+        pyqemu_board_boot_image_free);
 }
 
 static void pyqemu_board_finalize(Object *obj)
@@ -1086,6 +1377,17 @@ static void pyqemu_board_finalize(Object *obj)
      */
     assert(!s->views->len);
     g_ptr_array_free(s->views, true);
+    while (s->cpu_boot->len) {
+        PyqemuBoardCpuBoot *b = g_ptr_array_steal_index(s->cpu_boot, 0);
+
+        qemu_unregister_reset(pyqemu_board_cpu_boot_reset, b);
+        pyqemu_board_cpu_boot_free(b);
+    }
+    g_ptr_array_free(s->cpu_boot, true);
+    if (s->boot_images->len) {
+        qemu_unregister_reset(pyqemu_board_boot_images_reset, s);
+    }
+    g_ptr_array_free(s->boot_images, true);
     /* frees the reason (D70) */
     migrate_del_blocker(&s->shared_blocker);
     error_free(s->hook_err);
