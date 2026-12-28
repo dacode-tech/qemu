@@ -1489,6 +1489,26 @@ cost with hw/arm/boot.c fixup logic as the price of genericity.
 On sign-off: W5 direct-boot task implements Python write_rom loading, DTB
 fixup, reset register setup and secondary-CPU bring-up, plus the FDT
 writer/patcher.
+Note (2026-12-28, user; `qemu:U416`):
+- **Direct-boot EL3 non-secure entry (choice 1A):** the "no
+  arm-specific C helper" rule is narrowed to allow one narrow arm
+  target-side hook that calls QEMU's existing
+  `arm_emulate_firmware_reset()` when a direct-boot Linux kernel is
+  entered non-secure (`secure_boot=False`) on a CPU with EL3 (EL2 if
+  present else EL1), the same call `hw/arm/boot.c` makes; it is
+  CPU-state emulation, not an `arm_load_kernel`/`arm_boot_info` boot
+  helper. `secure_boot=True` keeps the kernel at the highest EL.
+- **Reboot image reload (choice 2B):** the direct-boot kernel, initrd
+  and patched DTB are reloaded on every system reset (ROM semantics
+  matching `arm_load_kernel`'s `rom_add_file_fixed_as`), not written
+  once; the reset registers/PC and the EL/secure state are re-applied
+  on every reset.
+- **Public API (choice 3A):** `CPU.register(n)` and
+  `CPU.set_reset_registers(registers, pc=None)` (gdb-stub register
+  numbering; construction hook only; values re-applied after each CPU
+  reset) and `prepare(..., dtbs=...)` (mapping a catalogue id to its
+  compiled DTB for a `SourceRef` direct DTB) are approved public pyqemu
+  API.
 
 ## D70 — M1 shared RAM: fd|path handoff, migration refusal, explicit code flush on release (DX6)
 Store: qemu:D70

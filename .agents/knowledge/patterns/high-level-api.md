@@ -98,8 +98,14 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   needed because CPUs are not on the qbus tree (`reset.rst:360-366`).
 - **Surface:** `m.cpus` (`qemu_get_cpu(i)`, `_acquire`d), `.index`,
   `.pc` (`cc->get_pc`, `include/hw/core/cpu.h:173`), `.pc = v`
-  (`set_pc`, VM stopped only), `.reset()` (`cpu_reset`). Other
-  registers are not v0 (target headers, F5).
+  (`set_pc`, VM stopped only), `.reset()` (`cpu_reset`). Since U416
+  (D69), `.register(n)` reads a CPU register by gdb-stub register
+  number (for example Arm AArch32 r0..r15 = 0..15 and CPSR = 25), and
+  `.set_reset_registers(registers, pc=None)` is a construction-hook-only
+  call that stores per-machine reset values re-applied after each CPU
+  reset; bad types, register numbers or values raise
+  `TypeError`/`ValueError`, an unknown or unwritable register raises
+  `QEMUError`. Other register access is not v0 (target headers, F5).
 - **Teardown:** machine lifetime; no unrealize (vCPU threads). `close()`
   drops the handle ref only. **Owned:** handle ref; the QOM tree owns
   the creation ref after parenting.

@@ -233,7 +233,7 @@ class MachineIR:
 | `sources` | `tuple[SourceRef]` | no | every DTS/SVD input used; resolved through the catalogue |
 | `memory`, `views`, `shared_memory`, `buses`, `clocks`, `controllers`, `devices`, `irq_links` | tuples | no | cross-references validated as below; the id namespaces of `memory`, `views`, `shared_memory` and `devices` are disjoint (`DuplicateNameError`) |
 | `firmware` | `tuple[FirmwareImage]` | no | construction-time file load, never a D27 machine property |
-| `boot` | `BootSpec \| None` | no | boot schema (D69): `mode` is `firmware` or `direct`; `direct` is required iff `mode == "direct"`, `entry_cpu` names an enabled CPU (required for `direct`), and `images` follow the firmware rules. Schema-only in W2; lowering is W5 |
+| `boot` | `BootSpec \| None` | no | boot schema (D69): `mode` is `firmware` or `direct`; `direct` is required iff `mode == "direct"`, `entry_cpu` names an enabled CPU (required for `direct`), and `images` follow the firmware rules. Direct boot is lowered since U416 (`prepare(..., dtbs=...)` builds a `DirectBootPlan`, see below); firmware (non-direct) boot remains schema-only (D68, W5) |
 | `overrides` | `tuple[Override]` | no | applied in tuple order; see section 4 |
 | `hooks` | `tuple[Hook]` | no | construction-time only at machine level |
 | `ports` | `tuple[PortDecl]` | no | opaque D6/E8 endpoint metadata (section 4.6) |
@@ -253,9 +253,27 @@ loader is W5).
 str | None`, `dtb: str | SourceRef | None`, `cmdline: str | None`,
 `secure_boot: bool` (default False), `psci_conduit:
 Literal["disabled", "smc", "hvc"] | None`. `BootSpec.images` are
-validated like `MachineIR.firmware`; `BootSpec` is schema-only here
-and `construct.build` raises `NotImplementedError` for a machine with
-a `boot` block (D69, W5).
+validated like `MachineIR.firmware`.
+
+Since U416 (D69), `prepare(..., dtbs=...)` builds a `DirectBootPlan`
+(exported from `pyqemu.construct`) for a direct boot; the `dtbs` mapping
+resolves a `SourceRef` direct `dtb` from catalogue id to compiled DTB.
+Direct boot is implemented for arm targets only (`_DIRECT_TARGETS`) and
+still requires a `dtb`. The kernel and initrd are loaded with
+`Memory.write_rom` and reloaded on every system reset; the DTB is
+patched in Python with `pyqemu.dts.fixup_boot_fdt` (`FdtEditor` /
+`write_fdt`, stdlib only, v17 header) including a `/psci` node for
+`smc`/`hvc`. Reset state sets r0 = 0, r1 = 0xffffffff, r2 = dtb and
+PC = kernel. `secure_boot=False` on a CPU with EL3 enters non-secure
+EL2 (if present) else EL1 through the `arm_emulate_firmware_reset`
+target hook; `secure_boot=True` keeps EL3. `psci_conduit` sets the CPU
+`psci-conduit` property and `start-powered-off` on secondary CPUs.
+A direct boot on a CPU with memory/secure-memory view links is refused
+until U417. `boot.images` beside a direct boot and `ir.firmware` with
+`cpu=` beside a direct boot are refused; `ir.firmware` raw ranges are
+overlap-checked with the direct-boot ranges, and `cmdline=''` leaves
+the DT's bootargs. Firmware (non-direct) boot and firmware view loading
+remain schema-only (D68).
 
 ### 2.2 Memory map, buses and devices
 
@@ -1360,8 +1378,9 @@ empty property as `True` (bool), a single NUL-terminated printable-ASCII
 string as `str` before the 4-byte cell (so `"smc"` is a str and
 24000000 is a `u32`), else a 4-byte `u32`; explicit `dts:u32:<prop>`,
 `dts:str:<prop>` and `dts:bool:<prop>` prefixes disambiguate.  Register maps/blocks, impl without an alias, buses,
-views/secure-world placement, non-GIC controllers and actual boot
-lowering remain SVD/alias/L3/W5 work.  The production SVD cross-check
+views/secure-world placement and non-GIC controllers remain
+SVD/alias/L3/W5 work; direct-boot lowering landed in U416 (D69, section
+2.1).  The production SVD cross-check
 expectation builder is `pyqemu.svd.expectations_from_dts` (3.2,
 qemu:U354); it is used by `tests/pyqemu/test_dts.py`, which now has 38
 tests (37 pass plus the system-dtc case skipped when dtc/cpp are
