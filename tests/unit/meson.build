@@ -70,6 +70,8 @@ if get_option('pyqemu_link')
   tests += {
     'test-pyqemu-link-codec': ['../../net/pyqemu-link-pb.c',
                                pyqemu_link_codec],
+    # the 72-byte CAN frame payload of can-host-pyqemu-link (D77 O3)
+    'test-can-pyqemu-link-frame': ['../../net/can/can_pyqemu_link_frame.c'],
   }
 endif
 

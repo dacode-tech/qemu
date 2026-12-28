@@ -3140,6 +3140,7 @@ F: tests/qtest/can-host-socketcan-test.c
 F: tests/qtest/stm32-fdcan-test.c
 F: tests/unit/test-can-socketcan.c
 F: docs/system/devices/can.rst
+F: tests/unit/test-can-pyqemu-link-frame.c
 
 OpenPIC interrupt controller
 M: Mark Cave-Ayland <mark.cave-ayland@ilande.co.uk>

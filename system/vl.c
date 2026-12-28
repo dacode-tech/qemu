@@ -1983,6 +1983,13 @@ static bool object_create_early(const char *type)
         return false;
     }
 
+#ifdef CONFIG_PYQEMU_LINK
+    /* Reason: can-host-pyqemu-link property "chardev" */
+    if (g_str_equal(type, "can-host-pyqemu-link")) {
+        return false;
+    }
+#endif
+
 #if defined(CONFIG_VHOST_USER) && defined(CONFIG_LINUX)
     /* Reason: cryptodev-vhost-user property "chardev" */
     if (g_str_equal(type, "cryptodev-vhost-user")) {

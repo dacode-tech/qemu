@@ -301,6 +301,48 @@
   'if': 'CONFIG_LINUX' }
 
 ##
+# @CanHostPyqemuLinkProperties:
+#     Properties for can-host-pyqemu-link objects: a CAN bus joined
+#     to one PORT_CAN port of a pyqemu link session (fork-only, built
+#     with --enable-pyqemu-link).  Each CAN frame is one STREAM_DATA
+#     message carrying a 72-byte frame in the qemu_can_frame layout.
+#
+# @canbus: object ID of the can-bus object to connect to the link
+#
+# @chardev: ID of the chardev of the link transport (a socket or fd
+#     chardev)
+#
+# @peer-id: peer id this side presents in HELLO
+#
+# @port: name of the PORT_CAN port (default: "can")
+#
+# @auth: authentication scheme: "none", "tls" or "token", the values
+#     of NetdevXPyqemuLinkAuth (a string: qom.json is also part of the
+#     qemu-storage-daemon schema, which does not include net.json)
+#
+# @token-secret: ID of the secret object holding the token; only with
+#     auth "token"
+#
+# @heartbeat-ms: PING interval in milliseconds once the session is up;
+#     0 disables the heartbeat (default: 1000)
+#
+# The object type is experimental: its ObjectType member
+# @can-host-pyqemu-link carries the unstable feature (QAPI types
+# cannot).
+#
+# Since: 11.2
+##
+{ 'struct': 'CanHostPyqemuLinkProperties',
+  'data': { 'canbus': 'str',
+            'chardev': 'str',
+            'peer-id': 'str',
+            '*port': 'str',
+            'auth': 'str',
+            '*token-secret': 'str',
+            '*heartbeat-ms': 'uint32' },
+  'if': 'CONFIG_PYQEMU_LINK' }
+
+##
 # @ColoCompareProperties:
 #     Properties for colo-compare objects.
 #
@@ -1254,8 +1296,8 @@
 #
 # Features:
 #
-# @unstable: Members @x-remote-object and @x-vfio-user-server are
-#     experimental.
+# @unstable: Members @x-remote-object, @x-vfio-user-server and
+#     @can-host-pyqemu-link are experimental.
 #
 # Since: 6.0
 ##
@@ -1270,6 +1312,8 @@
     'can-bus',
     { 'name': 'can-host-socketcan',
       'if': 'CONFIG_LINUX' },
+    { 'name': 'can-host-pyqemu-link',
+      'if': 'CONFIG_PYQEMU_LINK', 'features': [ 'unstable' ] },
     'colo-compare',
     'cryptodev-backend',
     'cryptodev-backend-builtin',
@@ -1349,6 +1393,8 @@
       'authz-simple':               'AuthZSimpleProperties',
       'can-host-socketcan':         { 'type': 'CanHostSocketcanProperties',
                                       'if': 'CONFIG_LINUX' },
+      'can-host-pyqemu-link':       { 'type': 'CanHostPyqemuLinkProperties',
+                                      'if': 'CONFIG_PYQEMU_LINK' },
       'colo-compare':               'ColoCompareProperties',
       'cryptodev-backend':          'CryptodevBackendProperties',
       'cryptodev-backend-builtin':  'CryptodevBackendProperties',
