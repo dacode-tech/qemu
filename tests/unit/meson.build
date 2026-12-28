@@ -160,6 +160,16 @@ if have_system
       genh, qemuutil, qom
     ],
   }
+  if host_os == 'linux'
+    tests += {
+      'test-can-socketcan': [
+        meson.project_source_root() / 'net/can/can_socketcan.c',
+        meson.project_source_root() / 'net/can/can_core.c',
+        meson.project_source_root() / 'net/can/can_host.c',
+        qom,
+      ],
+    }
+  endif
   if config_host_data.get('CONFIG_INOTIFY1')
     tests += {'test-util-filemonitor': []}
   endif

@@ -285,11 +285,19 @@
 # @canbus: object ID of the can-bus object to connect to the host
 #     interface
 #
+# @ensure-fd: if true, fail realize when the host interface cannot
+#     enable CAN FD (default: false) (since 11.2)
+#
+# @error-frames: if true, pass received host error frames to the CAN
+#     bus (default: false) (since 11.2)
+#
 # Since: 2.12
 ##
 { 'struct': 'CanHostSocketcanProperties',
   'data': { 'if': 'str',
-            'canbus': 'str' },
+            'canbus': 'str',
+            '*ensure-fd': 'bool',
+            '*error-frames': 'bool' },
   'if': 'CONFIG_LINUX' }
 
 ##

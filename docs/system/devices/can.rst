@@ -85,6 +85,23 @@ Example for qemu-system-arm::
       -object can-host-socketcan,id=canhost0,if=can0,canbus=canbus0 \
       -device kvaser_pci,canbus=canbus0,host=can0 \
 
+The ``can-host-socketcan`` object supports two optional boolean properties:
+
+``ensure-fd`` (default false)
+  When true, realize fails if the host interface cannot enable CAN FD (its
+  MTU is below the CAN FD frame size).  When false, CAN FD is enabled if the
+  interface supports it and is not required.
+
+``error-frames`` (default false)
+  When true, received SocketCAN error frames are passed to the CAN bus as
+  error frames.  When false, error frames are not requested from the host
+  socket and any received error frame is dropped.
+
+Host frames received while the guest VM is paused are delivered to the bus.
+If the host interface goes down, the bridge marks it down, logs once, avoids
+busy-polling the socket, and retries opening the interface when it returns.
+If the interface is removed (``ENODEV``), the connection is closed.
+
 The CAN interface of the host system has to be configured for proper
 bitrate and set up. Configuration is not propagated from emulated
 devices through bus to the physical host device. Example configuration
