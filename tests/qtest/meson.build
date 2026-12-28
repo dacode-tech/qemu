@@ -283,6 +283,10 @@ qtests_arm = \
    ['stm32-i2c-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_FDCAN_TEST') ? \
    ['stm32-fdcan-test'] : []) + \
+  (host_os == 'linux' and \
+   config_all_devices.has_key('CONFIG_CAN_BUS') and \
+   config_all_devices.has_key('CONFIG_ARM_VIRT') ? \
+   ['can-host-socketcan-test'] : []) + \
   ['arm-cpu-features',
    'boot-serial-test'] + \
   (config_all_devices.has_key('CONFIG_ALLWINNER_A10')? ['allwinner-gpio-test'] : []) + \

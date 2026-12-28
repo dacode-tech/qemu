@@ -31,6 +31,7 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
+#include "migration/blocker.h"
 #include "chardev/char.h"
 #include "qemu/sockets.h"
 #include "qemu/error-report.h"
@@ -70,6 +71,7 @@ struct CanHostSocketCAN {
     bool               retry_error_reported;
     bool               tx_drop_reported;
     QEMUTimer          *retry_timer;
+    Error              *migration_blocker;
 };
 
 /* Check that QEMU and Linux kernel flags encoding and structure matches */
@@ -495,6 +497,7 @@ static void can_host_socketcan_disconnect(CanHostState *ch)
 {
     CanHostSocketCAN *c = CAN_HOST_SOCKETCAN(ch);
 
+    migrate_del_blocker(&c->migration_blocker);
     can_host_socketcan_close_fd(c);
     timer_free(c->retry_timer);
     c->retry_timer = NULL;
@@ -519,8 +522,23 @@ static void can_host_socketcan_connect(CanHostState *ch, Error **errp)
         return;
     }
 
+    /*
+     * A live SocketCAN host bridge has no state that a migration
+     * stream could reproduce, so block migration until the bridge is
+     * torn down.  If the interface cannot be opened, the failed
+     * realization must not leave the blocker behind.
+     */
+    error_setg(&c->migration_blocker,
+               "CAN host socketcan bridge on %s cannot be migrated",
+               c->ifname);
+    if (migrate_add_blocker(&c->migration_blocker, errp) < 0) {
+        /* migrate_add_blocker() freed the reason */
+        return;
+    }
+
     res = can_host_socketcan_open(c, false, &local_err);
     if (res != CAN_SOCKETCAN_OPEN_OK) {
+        migrate_del_blocker(&c->migration_blocker);
         if (local_err) {
             error_propagate(errp, local_err);
         } else {
@@ -645,6 +663,7 @@ static void can_host_socketcan_finalize(Object *obj)
 {
     CanHostSocketCAN *c = CAN_HOST_SOCKETCAN(obj);
 
+    migrate_del_blocker(&c->migration_blocker);
     can_host_socketcan_close_fd(c);
     timer_free(c->retry_timer);
     c->retry_timer = NULL;

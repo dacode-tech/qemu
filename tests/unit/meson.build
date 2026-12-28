@@ -167,6 +167,7 @@ if have_system
         meson.project_source_root() / 'net/can/can_core.c',
         meson.project_source_root() / 'net/can/can_host.c',
         qom,
+        migration,
       ],
     }
   endif

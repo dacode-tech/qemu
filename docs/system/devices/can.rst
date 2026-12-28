@@ -103,6 +103,12 @@ If the host interface goes down, the bridge marks it down, logs once, avoids
 busy-polling the socket, and retries opening the interface when it returns.
 If the interface is removed (``ENODEV``), the connection is closed.
 
+A machine with a ``can-host-socketcan`` object connected to a CAN bus cannot
+be migrated or snapshotted: the live SocketCAN host bridge has no state that
+the migration stream could transfer to another host.  QEMU adds a migration
+blocker for the bridge while it exists and removes it when the object is
+deleted; remove the host bridge before migrating.
+
 The CAN interface of the host system has to be configured for proper
 bitrate and set up. Configuration is not propagated from emulated
 devices through bus to the physical host device. Example configuration
