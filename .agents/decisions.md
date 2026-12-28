@@ -50,6 +50,15 @@ construction-time SVD/DTS preprocessing with hash-keyed resolve/cache
 (OC4-B, sections 3.3-3.4), the strict common CMSIS-SVD 1.3 subset
 (OC5), per-register/field Python hooks allowed (OC6-B, see the D18
 note), and the recommended OC8-OC11 choices.
+Note (2026-12-28, user; `qemu:U381` item 1): an empty
+`<alternateRegister/>` names nothing and is treated as an
+`alternateGroup`-only alternate view: it stays out of the normal form
+with warning `SVD-ALTERNATE-REGISTER` when it overlaps a normal-form
+register, and is `SvdSchemaError` when it overlaps no normal-form
+register (never `SVD-ALTERNATE-UNRESOLVED`).  Choice A: clarify the
+`svd.py` module docstring and error text to state this explicitly; no
+behaviour change, matching `pyqemu/svd.py`, `test_svd.py` and
+`machine-definition-schema.md` 3.1.1.
 
 ## D10 — pxdgen target, generation policy and refactor shape
 Store: qemu:D10
@@ -196,6 +205,13 @@ reads the host kernel CSPRNG (`os.urandom`, user decision 2026-12-25;
 under icount, lockstep or record/replay; the injectable `source` is a
 test hook only.  A deterministic RNG would need a separate record/replay
 decision.
+Note (2026-12-28, user; `qemu:U390` item 8): the U386 PRER/RTCCLK
+fixed-rate question is closed by the 2026-12-25 decision above and the
+landed `qemu:U391`/`qemu:U393`: `ck_spre` derives from `RTC_PRER` and
+`RTCCLK` is the RCC's `rtc_ck` clock, not fixed 1 Hz/32768 Hz.
+DTS/board-derived oscillator rates replacing the `Rcc`
+`hse_hz`/`lse_hz`/`lsi_hz` parameters are a follow-up task, not
+required for W5.
 
 ## D6 — Remote interconnect transport and protocol
 Store: qemu:D6
@@ -441,6 +457,18 @@ a login, so the user downloaded the archive manually and it is seeded
 in the user state cache at
 `~/.local/state/qemu/inputs/sha256/4f70ec44.../FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz`;
 never committed.
+Note (2026-12-28, user; `qemu:U399`, `qemu:U400`): firmware provenance
+and licence records for W5.  `qemu:U399` (choice A): the IR gains a
+`firmware` `SourceKind`; `ResolvedMember.provenance(location)` returns
+`Provenance('firmware', entry.id, location, catalog_sha256=member.sha256)`
+(the member archive path or role as location, the member pin as
+`catalog_sha256`), so a W5 `FirmwareImage`/`BootSpec` cites its pinned
+catalogue member and a mismatched pin fails.  `qemu:U400` (choice A): a
+pinned vendor firmware archive keeps one archive-level licence/provenance
+record on the catalogue entry (top-level SLA plus the `licence_source`
+per-component list) and no per-member licence fields; the D22 per-file
+rule remains for single-file DTS/SVD inputs and `ArchiveMember` stays
+role/path/sha256/size.
 
 ## D23 — U33 shared-library shape: C1 (shared TI core plus per-target modules)
 Store: qemu:D23
@@ -1332,6 +1360,20 @@ is a deferred user decision.  Open follow-ups: `qemu:U395` (RAM DECPROT
 targets SRAM1..4/RETRAM now behind MMIO-only attrs gates: TCG code-fetch
 slow path, ROM loader silently skips writes, DMA bounce; user decision
 needed between attrs gate and TZMA-style IOMMU port, related D59/D60).
+Note (2026-12-28, user; `qemu:U395`, `qemu:U402`, `qemu:U404`):
+- `qemu:U395` (choice B): RAM DECPROT targets (SRAM1..4/RETRAM, and
+  BKPSRAM where applicable) move from the MMIO-only `pyqemu-attrs-gate`
+  to a TZMA-style IOMMU port (generalised from the ETZPC TZMA port's
+  translate path, driven by the same DECPROT deny lines), with
+  both-worlds/secure tests, guest code execution from the gated RAM and
+  a measured startup/execution cost.
+- `qemu:U402` (choice B): the FDCAN message RAM is pinned from a source
+  (RM0436/user-pinned, no invented addresses), modelled and gated in the
+  TT_FDCAN window; the full FDCAN peripheral model is a later follow-up.
+- `qemu:U404`: Renode has no ETZPC IAC model (its `st,stm32-etzpc` entry
+  is a stub); ETZPC has no interrupt output in RM0436 or the ST SVD, so
+  the illegal-access interrupt stays unmodelled and is documented (a
+  firewall refusal is a bus error; only TZC-400 `tzcint` is an IRQ).
 
 ## D66 — IR link-valued properties: DeviceNode.links with typed LinkRef (DX2)
 Store: qemu:D66
@@ -1656,6 +1698,18 @@ STM32MP157C-DK2 OP-TEE SD-card boot set as pinned members (roles
 `InputCache.members`/`member` (D22 note of the same date). The archive was
 downloaded manually (ST login) and is seeded in the user state cache;
 not vendored. The W5 risks above are to be checked against this image.
+Note (2026-12-28, user; `qemu:U394` item 9, `qemu:U385` item 4):
+- `qemu:U394` item 9 (choice A): `handoff_boot` stays faithful to the
+  mask ROM and does not program `RCC_BDCR`; reset leaves the POR values
+  (RTC unclocked).  The optional D69 direct-boot path programs
+  `RCC_BDCR` together with TZC/RCC (see `qemu:U405`); the W5 chain
+  through TF-A relies on firmware programming RCC.
+- `qemu:U385` item 4 (choice A): keep strict STM32 v1 payload-checksum
+  verification.  The pinned W5 FSBL
+  (`tf-a-stm32mp157c-dk2-optee-sdcard.stm32`, 229835 bytes) has header
+  checksum `0x007b21eb` equal to the payload byte sum and 0 trailing
+  bytes, so it passes strictly; no signed-image relaxation is added
+  unless a future pinned image fails.
 
 ## D75 — Multi-core lockstep icount shift: declare(..., cores=N) total-rate shift now, adaptive later (DX11)
 Store: qemu:D75
