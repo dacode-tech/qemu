@@ -162,3 +162,15 @@ config CAN_FLEXCAN
     bool
     depends on IMX_CCM
     select CAN_BUS
+
+config CAN_M_CAN
+    bool
+    select CAN_BUS
+
+# Default y: no SoC model in the tree selects it yet, and boards that
+# instantiate the device at run time need it built in.
+config STM32MP1_FDCAN
+    bool
+    default y
+    depends on ARM
+    select CAN_M_CAN

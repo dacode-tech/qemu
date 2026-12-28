@@ -1129,6 +1129,8 @@ F: hw/misc/stm32mp1_etzpc.c
 F: include/hw/misc/stm32mp1_etzpc.h
 F: hw/misc/tzc400.c
 F: include/hw/misc/tzc400.h
+F: hw/net/can/stm32mp1_fdcan.c
+F: include/hw/net/stm32mp1_fdcan.h
 F: tests/pyqemu/test_stm32mp157c_dk2.py
 
 STM32VLDISCOVERY
@@ -3131,6 +3133,7 @@ W: https://canbus.pages.fel.cvut.cz/
 F: net/can/*
 F: hw/net/can/*
 F: include/net/can_*.h
+F: include/hw/net/m_can.h
 F: docs/system/devices/can.rst
 
 OpenPIC interrupt controller
