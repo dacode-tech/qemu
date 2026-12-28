@@ -3136,6 +3136,7 @@ F: include/net/can_*.h
 F: include/hw/net/m_can.h
 F: hw/arm/stm32mp1-fdcan-test.c
 F: tests/qtest/stm32-fdcan-test.c
+F: tests/unit/test-can-socketcan.c
 F: docs/system/devices/can.rst
 
 OpenPIC interrupt controller

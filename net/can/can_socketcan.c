@@ -77,8 +77,17 @@ QEMU_BUILD_BUG_ON(QEMU_CAN_EFF_FLAG != CAN_EFF_FLAG);
 QEMU_BUILD_BUG_ON(QEMU_CAN_RTR_FLAG != CAN_RTR_FLAG);
 QEMU_BUILD_BUG_ON(QEMU_CAN_ERR_FLAG != CAN_ERR_FLAG);
 QEMU_BUILD_BUG_ON(QEMU_CAN_INV_FILTER != CAN_INV_FILTER);
+QEMU_BUILD_BUG_ON(sizeof(qemu_can_frame) != CANFD_MTU);
+QEMU_BUILD_BUG_ON(offsetof(qemu_can_frame, can_dlc)
+                  != offsetof(struct can_frame, can_dlc));
+QEMU_BUILD_BUG_ON(offsetof(qemu_can_frame, flags)
+                  != offsetof(struct can_frame, __pad));
+QEMU_BUILD_BUG_ON(offsetof(qemu_can_frame, flags)
+                  != offsetof(struct canfd_frame, flags));
 QEMU_BUILD_BUG_ON(offsetof(qemu_can_frame, data)
                   != offsetof(struct can_frame, data));
+QEMU_BUILD_BUG_ON(offsetof(qemu_can_frame, data)
+                  != offsetof(struct canfd_frame, data));
 
 bool can_socketcan_valid_read_len(size_t len, bool fd_mode)
 {
@@ -94,7 +103,10 @@ void can_socketcan_rx_to_qemu(qemu_can_frame *frame, size_t len, bool fd_mode)
         frame->flags &= QEMU_CAN_FRMF_BRS | QEMU_CAN_FRMF_ESI;
         frame->flags |= QEMU_CAN_FRMF_TYPE_FD;
     } else {
-        /* Classic frames carry len8_dlc, not QEMU flags, at byte 5. */
+        /*
+         * In struct can_frame byte 5 is __pad (len8_dlc is byte 7),
+         * so the classic frame carries no QEMU flags.
+         */
         frame->flags = 0;
     }
 }
@@ -118,6 +130,16 @@ bool can_socketcan_check_fd_mtu(int mtu, bool ensure_fd, Error **errp)
         return false;
     }
     return true;
+}
+
+uint32_t can_socketcan_error_filter_mask(bool error_frames)
+{
+    return error_frames ? 0xffffffffu : 0u;
+}
+
+bool can_socketcan_drop_error_frame(bool error_frames, qemu_canid_t can_id)
+{
+    return !error_frames && (can_id & QEMU_CAN_ERR_FLAG);
 }
 
 static void can_host_socketcan_display_msg(struct qemu_can_frame *msg)
@@ -147,6 +169,8 @@ static void can_host_socketcan_close_fd(CanHostSocketCAN *c)
         close(c->fd);
         c->fd = -1;
     }
+
+    c->parent.bus_client.fd_mode = false;
 
     g_free(c->rfilter);
     c->rfilter = NULL;
@@ -276,15 +300,12 @@ static CanSocketCanOpenResult can_host_socketcan_open(CanHostSocketCAN *c,
     }
 
     if (!qemu_set_blocking(s, false, errp)) {
-        err = errno;
+        /* errp describes this failure; do not reclassify a stale errno. */
+        err = 0;
         goto fail;
     }
 
-    if (c->error_frames) {
-        c->err_mask = 0xffffffff; /* Receive error frames. */
-    } else {
-        c->err_mask = 0; /* Drop error frames. */
-    }
+    c->err_mask = can_socketcan_error_filter_mask(c->error_frames);
     setsockopt(s, SOL_CAN_RAW, CAN_RAW_ERR_FILTER,
                &c->err_mask, sizeof(c->err_mask));
 
@@ -310,6 +331,7 @@ static CanSocketCanOpenResult can_host_socketcan_open(CanHostSocketCAN *c,
     return CAN_SOCKETCAN_OPEN_OK;
 
 fail:
+    c->parent.bus_client.fd_mode = false;
     close(s);
     g_free(c->rfilter);
     c->rfilter = NULL;
@@ -369,10 +391,7 @@ static void can_host_socketcan_read(void *opaque)
     CanHostState *ch = CAN_HOST(c);
     ssize_t len;
 
-    /*
-     * Host frames are delivered even while the VM is paused, as before
-     * (D77 O9).
-     */
+    /* Host frames are delivered even while the VM is paused. */
     /* CAN_READ_BUF_LEN for multiple messages syscall is possible for future */
     len = read(c->fd, c->buf, sizeof(qemu_can_frame));
     if (len < 0) {
@@ -396,8 +415,7 @@ static void can_host_socketcan_read(void *opaque)
         return;
     }
 
-    if (!c->error_frames &&
-        (c->buf[0].can_id & QEMU_CAN_ERR_FLAG)) {
+    if (can_socketcan_drop_error_frame(c->error_frames, c->buf[0].can_id)) {
         return;
     }
 
@@ -433,7 +451,9 @@ static ssize_t can_host_socketcan_receive(CanBusClientState *client,
         return 0;
     }
 
-    res = write(c->fd, frames, len);
+    do {
+        res = write(c->fd, frames, len);
+    } while (res < 0 && errno == EINTR);
 
     if (res < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
@@ -519,6 +539,16 @@ static void can_host_socketcan_connect(CanHostState *ch, Error **errp)
     qemu_set_fd_handler(c->fd, can_host_socketcan_read, NULL, c);
 }
 
+static bool can_host_socketcan_check_not_connected(CanHostSocketCAN *c,
+                                                   Error **errp)
+{
+    if (c->parent.bus_client.bus) {
+        error_setg(errp, "CAN interface already connected");
+        return false;
+    }
+    return true;
+}
+
 static bool can_host_socketcan_get_ensure_fd(Object *obj, Error **errp)
 {
     CanHostSocketCAN *c = CAN_HOST_SOCKETCAN(obj);
@@ -531,8 +561,7 @@ static void can_host_socketcan_set_ensure_fd(Object *obj, bool value,
 {
     CanHostSocketCAN *c = CAN_HOST_SOCKETCAN(obj);
 
-    if (c->fd != -1) {
-        error_setg(errp, "CAN interface already connected");
+    if (!can_host_socketcan_check_not_connected(c, errp)) {
         return;
     }
     c->ensure_fd = value;
@@ -550,8 +579,7 @@ static void can_host_socketcan_set_error_frames(Object *obj, bool value,
 {
     CanHostSocketCAN *c = CAN_HOST_SOCKETCAN(obj);
 
-    if (c->fd != -1) {
-        error_setg(errp, "CAN interface already connected");
+    if (!can_host_socketcan_check_not_connected(c, errp)) {
         return;
     }
     c->error_frames = value;
@@ -576,8 +604,7 @@ static void can_host_socketcan_set_if(Object *obj, const char *value,
         return;
     }
 
-    if (c->fd != -1) {
-        error_setg(errp, "CAN interface already connected");
+    if (!can_host_socketcan_check_not_connected(c, errp)) {
         return;
     }
 

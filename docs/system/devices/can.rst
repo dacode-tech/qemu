@@ -88,9 +88,10 @@ Example for qemu-system-arm::
 The ``can-host-socketcan`` object supports two optional boolean properties:
 
 ``ensure-fd`` (default false)
-  When true, realize fails if the host interface cannot enable CAN FD (its
-  MTU is below the CAN FD frame size).  When false, CAN FD is enabled if the
-  interface supports it and is not required.
+  When true, realize fails if the host interface cannot enable CAN FD:
+  either its MTU is below the CAN FD frame size, or enabling
+  ``CAN_RAW_FD_FRAMES`` on the host socket fails.  When false, CAN FD is
+  enabled if the interface supports it and is not required.
 
 ``error-frames`` (default false)
   When true, received SocketCAN error frames are passed to the CAN bus as
