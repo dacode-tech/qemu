@@ -151,12 +151,8 @@ static void stm32mp1_sdmmc_test_machine_init(MachineClass *mc)
         NULL
     };
 
-    /*
-     * This TEST_DEVICES machine, like stm32mp1-i2c-test, is visible in
-     * arm-softmmu -M help.  Hiding test machines needs a separate
-     * MachineClass change and is deferred until the STM32MP1 board lands.
-     */
     mc->desc = "STM32MP1 SDMMC qtest machine (test harness only)";
+    mc->hide_from_help = true;
     mc->init = stm32mp1_sdmmc_test_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a7");
     mc->valid_cpu_types = valid_cpu_types;

@@ -71,9 +71,11 @@ endif
 # QOM module init of one extension in a fresh process: no type is
 # registered twice and the machine classes are the ones that
 # qemu-system-<target> -machine help lists, without its alias lines,
-# plus the fork's pyqemu-board of the shared core (D20, M1).  The counts
-# follow the configured boards; update them with the Kconfig defaults.
-# A target without a count has no test.
+# plus the fork's pyqemu-board of the shared core (D20, M1).  The help
+# list omits machines with MachineClass::hide_from_help set (the
+# TEST_DEVICES harness machines), while their classes are still
+# registered.  The counts follow the configured boards; update them
+# with the Kconfig defaults.  A target without a count has no test.
 pyqemu_machine_classes = {
   'arm-softmmu': 99,
   'aarch64-softmmu': 113,

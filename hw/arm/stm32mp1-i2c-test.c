@@ -114,6 +114,7 @@ static void stm32mp1_i2c_test_machine_init(MachineClass *mc)
     };
 
     mc->desc = "STM32MP1 I2C qtest machine (test harness only)";
+    mc->hide_from_help = true;
     mc->init = stm32mp1_i2c_test_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a7");
     mc->valid_cpu_types = valid_cpu_types;

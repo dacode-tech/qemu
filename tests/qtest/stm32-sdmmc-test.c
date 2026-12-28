@@ -1271,9 +1271,32 @@ static void test_quit_with_active_transfer(void)
     g_free(path);
 }
 
+static void test_machine_hidden_from_help(void)
+{
+    const char *qemu = qtest_qemu_binary(NULL);
+    const char *argvc[] = { qemu, "-M", "help", NULL };
+    g_autofree char *out = NULL;
+    g_autofree char *err = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean ok;
+    int status;
+
+    ok = g_spawn_sync(NULL, (char **)argvc, NULL, G_SPAWN_DEFAULT,
+                      NULL, NULL, &out, &err, &status, &error);
+    g_assert_no_error(error);
+    g_assert_true(ok);
+    ok = g_spawn_check_exit_status(status, &error);
+    g_assert_no_error(error);
+    g_assert_true(ok);
+    g_assert_nonnull(strstr(out, "Supported machines are:"));
+    g_assert_null(strstr(out, "stm32mp1-sdmmc-test"));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/stm32-sdmmc/machine-hidden-from-help",
+                   test_machine_hidden_from_help);
     qtest_add_func("/stm32-sdmmc/registers-reset",
                    test_registers_and_reset);
     qtest_add_func("/stm32-sdmmc/large-ram",

@@ -1099,9 +1099,32 @@ static void test_unrealize_active(void)
     qtest_quit(qts);
 }
 
+static void test_machine_hidden_from_help(void)
+{
+    const char *qemu = qtest_qemu_binary(NULL);
+    const char *argvc[] = { qemu, "-M", "help", NULL };
+    g_autofree char *out = NULL;
+    g_autofree char *err = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean ok;
+    int status;
+
+    ok = g_spawn_sync(NULL, (char **)argvc, NULL, G_SPAWN_DEFAULT,
+                      NULL, NULL, &out, &err, &status, &error);
+    g_assert_no_error(error);
+    g_assert_true(ok);
+    ok = g_spawn_check_exit_status(status, &error);
+    g_assert_no_error(error);
+    g_assert_true(ok);
+    g_assert_nonnull(strstr(out, "Supported machines are:"));
+    g_assert_null(strstr(out, "stm32mp1-i2c-test"));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/stm32-i2c/machine-hidden-from-help",
+                   test_machine_hidden_from_help);
     qtest_add_func("/stm32-i2c/registers-irq", test_registers_and_irq);
     qtest_add_func("/stm32-i2c/pmic-transfers", test_pmic_transfers);
     qtest_add_func("/stm32-i2c/reload-transfers", test_reload_transfers);
