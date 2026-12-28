@@ -467,6 +467,145 @@ class TestFdtReader(unittest.TestCase):
 
 # Importer tests
 
+class TestFdtWriter(unittest.TestCase):
+    """The stdlib FDT writer, editor and boot fixups (D69, D73)."""
+
+    def test_round_trip(self):
+        data = sample_dtb()
+        tree = dts.read_fdt(data)
+        out = dts.write_fdt(tree)
+        # the synthetic writer's layout is write_fdt's: byte-identical
+        self.assertEqual(out, data)
+        self.assertEqual(dts.read_fdt(out), tree)
+        self.assertEqual(dts.read_fdt(out).memreserve, MEMRESERVE)
+        # a v16 blob is written as v17; the tree is otherwise the same
+        v16 = dts.read_fdt(build_dtb(sample_root(), version=16))
+        self.assertEqual(v16.version, 16)
+        again = dts.read_fdt(dts.write_fdt(v16))
+        self.assertEqual(again.version, 17)
+        self.assertEqual(again.root, v16.root)
+        with self.assertRaises(TypeError):
+            dts.write_fdt(data)
+
+    def test_editor_keeps_the_rest(self):
+        tree = dts.read_fdt(sample_dtb())
+        ed = dts.FdtEditor(tree)
+        ed.set_prop('/chosen', 'bootargs', string('quiet'))
+        ed.set_prop('/soc/serial@10000', 'extra', u32(7))
+        self.assertTrue(ed.del_prop('/chosen', 'stdout-path'))
+        self.assertFalse(ed.del_prop('/chosen', 'nope'))
+        ed.add_node('/soc/new@1')
+        ed.set_prop('/soc/new@1', 'reg', u32(1, 2))
+        self.assertTrue(ed.del_node('/soc/rcc@50000'))
+        self.assertFalse(ed.del_node('/soc/nope'))
+        self.assertFalse(ed.del_node('/nope/deeper'))
+        self.assertEqual(ed.prop('/chosen', 'bootargs'), string('quiet'))
+        self.assertTrue(ed.has_node('/soc/new@1'))
+        self.assertEqual(ed.children('/cpus'), ('cpu@0', 'cpu@1', 'cpu@2'))
+        # the RCC's clock consumer keeps its now dangling phandle cell:
+        # the editor does not chase references, only __symbols__
+        new = ed.tree()
+        self.assertEqual(dts.read_fdt(dts.write_fdt(new)), new)
+        self.assertNotIn('rcc', new.symbols)
+        self.assertNotIn('/soc/rcc@50000', new.nodes)
+        chosen = new.node('/chosen')
+        self.assertEqual(list(chosen.properties),
+                         ['bootargs', 'linux,initrd-start'])
+        serial = new.node('/soc/serial@10000')
+        self.assertEqual(list(serial.properties)[-1], 'extra')
+        self.assertEqual(new.node('/soc').children[-1].name, 'new@1')
+        self.assertEqual(new.node('/soc/new@1').path, '/soc/new@1')
+        for path, node in tree.nodes.items():
+            if path == '/' or \
+                    path.startswith(('/chosen', '/soc', '/__symbols__')):
+                continue
+            self.assertEqual(new.node(path), node, path)
+        # the source tree is untouched
+        self.assertEqual(tree, dts.read_fdt(sample_dtb()))
+
+    def test_editor_errors(self):
+        ed = dts.FdtEditor(dts.read_fdt(sample_dtb()))
+        for fn, args in ((ed.set_prop, ('/nope', 'a', b'')),
+                         (ed.set_prop, ('/chosen', '', b'')),
+                         (ed.set_prop, ('/chosen', 'a\x00b', b'')),
+                         (ed.add_node, ('/chosen',)),
+                         (ed.add_node, ('/nope/x',)),
+                         (ed.add_node, ('/soc/',)),
+                         (ed.del_node, ('/',)),
+                         (ed.add_node, ('new',)),
+                         (ed.del_node, ('chosen',)),
+                         (ed.add_node, (None,)),
+                         (ed.prop, ('chosen', 'bootargs'))):
+            with self.assertRaises(DtsCompileError, msg=(fn, args)):
+                fn(*args)
+        # a refused relative path changed nothing
+        self.assertTrue(ed.has_node('/chosen'))
+        self.assertFalse(ed.has_node('/new'))
+        with self.assertRaises(TypeError):
+            ed.set_prop('/chosen', 'a', 'str')
+        with self.assertRaises(TypeError):
+            dts.FdtEditor(sample_dtb())
+        # a duplicate phandle is caught when the tree is frozen
+        ed.set_prop('/soc/serial@10000', 'phandle', u32(GIC_PH))
+        with self.assertRaises(DtsCompileError):
+            ed.tree()
+
+    def test_fixup_boot_fdt(self):
+        tree = dts.read_fdt(sample_dtb())
+        out = dts.fixup_boot_fdt(tree, memory=(0xc000_0000, 0x2000_0000),
+                                 cmdline='console=ttySTM0',
+                                 initrd=(0xc800_0000, 0x1234))
+        chosen = out.node('/chosen')
+        self.assertEqual(chosen.prop_string('bootargs'), 'console=ttySTM0')
+        self.assertEqual(chosen.prop_u32('linux,initrd-start'), 0xc8000000)
+        self.assertEqual(chosen.prop_u32('linux,initrd-end'), 0xc8001234)
+        self.assertEqual(chosen.prop_string('stdout-path'),
+                         '/soc/serial@10000')
+        self.assertNotIn('/memory@80000000', out.nodes)
+        mem = out.node('/memory@c0000000')
+        self.assertEqual(mem.prop_string('device_type'), 'memory')
+        self.assertEqual(mem.prop_u32s('reg'), (0xc0000000, 0x20000000))
+        for path, node in tree.nodes.items():
+            if path in ('/', '/chosen', '/memory@80000000'):
+                continue
+            self.assertEqual(out.node(path), node, path)
+        self.assertEqual(out.memreserve, tree.memreserve)
+        self.assertEqual(dts.read_fdt(dts.write_fdt(out)), out)
+        # None keeps bootargs and drops a stale initrd range; /chosen
+        # and the memory node are added to a tree that has neither
+        kept = dts.fixup_boot_fdt(tree)
+        self.assertEqual(kept.node('/chosen').prop_string('bootargs'),
+                         'console=ttyS0 root=/dev/mmcblk0p2')
+        self.assertFalse(kept.node('/chosen').has_prop('linux,initrd-start'))
+        self.assertIn('/memory@80000000', kept.nodes)
+        bare = dts.read_fdt(build_dtb(Node('', {
+            '#address-cells': u32(2), '#size-cells': u32(2)}, [
+                Node('memory', {'reg': u32(0, 0, 0, 1)}),
+                Node('memory@1', {'reg': u32(0, 1, 0, 1)})])))
+        out = dts.fixup_boot_fdt(bare, memory=(0x1_0000_0000, 0x1000),
+                                 cmdline='', initrd=(0x1_0000_0000, 0x10))
+        self.assertEqual([c.name for c in out.root.children],
+                         ['memory@100000000', 'chosen'])
+        self.assertEqual(out.node('/memory@100000000').prop_u32s('reg'),
+                         (1, 0, 0, 0x1000))
+        self.assertEqual(out.node('/chosen').prop('bootargs'), b'\x00')
+        self.assertEqual(out.node('/chosen').prop_u32s('linux,initrd-end'),
+                         (1, 0x10))
+
+    def test_fixup_errors(self):
+        tree = dts.read_fdt(sample_dtb())
+        for kw in ({'memory': (0x1_0000_0000, 0x1000)},
+                   {'memory': (0, 0x1_0000_0000)},
+                   {'initrd': (0xffff_f000, 0x2000)}):
+            with self.assertRaises(DtsCompileError, msg=kw):
+                dts.fixup_boot_fdt(tree, **kw)
+        for props in ({}, {'#address-cells': u32(1)},
+                      {'#address-cells': u32(0), '#size-cells': u32(1)},
+                      {'#address-cells': u32(3), '#size-cells': u32(1)}):
+            with self.assertRaises(DtsCompileError, msg=props):
+                dts.fixup_boot_fdt(dts.read_fdt(build_dtb(Node('', props))))
+
+
 class TestImport(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

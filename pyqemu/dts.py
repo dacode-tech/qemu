@@ -18,6 +18,12 @@ malformed, truncated, too-deep or unsupported input raises
 or abort escapes.  It exposes paths, raw properties, decoded property
 helpers, phandles, ``/memreserve/`` entries and ``/__symbols__`` labels.
 
+The FDT writer (`write_fdt`) emits a version 17 blob from an `FdtTree`;
+`FdtEditor` sets/deletes properties and adds/deletes nodes of a copy,
+keeping every other node and property; `fixup_boot_fdt` applies the
+direct-boot fixups (``/chosen`` bootargs and initrd range, the memory
+node) that `pyqemu.construct` lowers a direct `BootSpec` with (D69).
+
 What `import_dtb` builds (partial MachineIR)
 =============================================
 
@@ -138,8 +144,9 @@ from .ir import (AliasLookupError, BootSpec, ClockMapper,
                  MachineIR, Provenance, SourceRef, _alias_table)
 
 __all__ = (
-    'FDT_MAGIC', 'MAX_FDT_DEPTH', 'FdtNode', 'FdtTree', 'RegRegion',
-    'DecodedInterrupt', 'DtsImport', 'read_fdt', 'import_dtb',
+    'FDT_MAGIC', 'MAX_FDT_DEPTH', 'FdtEditor', 'FdtNode', 'FdtTree',
+    'RegRegion', 'DecodedInterrupt', 'DtsImport', 'fixup_boot_fdt',
+    'import_dtb', 'read_fdt', 'write_fdt',
 )
 
 FDT_MAGIC = b'\xd0\x0d\xfe\xed'
@@ -453,6 +460,15 @@ def read_fdt(data: bytes) -> FdtTree:
         raise _err('structure block has no FDT_END')
     if depth != 0:
         raise _err(f'structure block ends with {depth} open node(s)')
+    return _freeze_tree(root, tuple(rsv), boot_cpuid, version)
+
+
+def _freeze_tree(root: _RawNode, rsv: tuple, boot_cpuid: int,
+                 version: int) -> FdtTree:
+    """
+    The `FdtTree` of a raw node tree, with the phandle and
+    ``/__symbols__`` validation of `read_fdt` (`DtsCompileError`).
+    """
 
     def freeze(rn: _RawNode) -> FdtNode:
         phandle = None
@@ -509,6 +525,241 @@ def read_fdt(data: bytes) -> FdtTree:
             symbols[label] = target
     return FdtTree(root_node, FrozenMap(nodes),
                    tuple(rsv), FrozenMap(symbols), boot_cpuid, version)
+
+
+# FDT writer and editor (D69, D73: stdlib only)
+
+_FDT_HEADER_V17 = 40
+
+
+def write_fdt(tree: FdtTree) -> bytes:
+    """
+    The flattened device tree (header version 17, last compatible
+    version 16) of ``tree``: the memory-reservation block, the structure
+    block (each node's properties in order, then its children) and the
+    strings block (each property name once, in first-use order).
+    `read_fdt` of the result is ``tree`` again (``write_fdt`` of a
+    parsed FDT round-trips its nodes, properties, reservations and boot
+    CPU; NOPs and the string table's layout are not kept).
+    """
+    if not isinstance(tree, FdtTree):
+        raise TypeError(f'not an FdtTree: {type(tree).__name__}')
+    strings = bytearray()
+    offsets: dict[str, int] = {}
+    struct_blk = bytearray()
+
+    def pad() -> None:
+        struct_blk.extend(b'\x00' * (_align4(len(struct_blk)) -
+                                     len(struct_blk)))
+
+    def emit(node: FdtNode) -> None:
+        struct_blk.extend(struct.pack('>I', 1))
+        struct_blk.extend(node.name.encode('utf-8') + b'\x00')
+        pad()
+        for name, value in node.properties.items():
+            if name not in offsets:
+                offsets[name] = len(strings)
+                strings.extend(name.encode('utf-8') + b'\x00')
+            struct_blk.extend(struct.pack('>3I', 3, len(value),
+                                          offsets[name]))
+            struct_blk.extend(value)
+            pad()
+        for c in node.children:
+            emit(c)
+        struct_blk.extend(struct.pack('>I', 2))
+
+    emit(tree.root)
+    struct_blk.extend(struct.pack('>I', 9))
+    rsv = b''.join(struct.pack('>2Q', a, n) for a, n in tree.memreserve)
+    rsv += b'\x00' * 16
+    off_rsv = _FDT_HEADER_V17
+    off_struct = off_rsv + len(rsv)
+    off_strings = off_struct + len(struct_blk)
+    total = off_strings + len(strings)
+    header = FDT_MAGIC + struct.pack(
+        '>9I', total, off_struct, off_strings, off_rsv, 17, 16,
+        tree.boot_cpuid_phys, len(strings), len(struct_blk))
+    return header + rsv + bytes(struct_blk) + bytes(strings)
+
+
+def _thaw(node: FdtNode) -> _RawNode:
+    rn = _RawNode(node.name, node.path)
+    rn.props = dict(node.properties)
+    rn.children = [_thaw(c) for c in node.children]
+    return rn
+
+
+def _check_name(name: Any, what: str) -> None:
+    if not isinstance(name, str) or not name or '\x00' in name or \
+            '/' in name:
+        raise _err(f'bad {what} {name!r}: a non-empty str without NUL or '
+                   '"/"')
+
+
+class FdtEditor:
+    """
+    Edit a copy of an `FdtTree` (D69): set and delete properties, add
+    and delete nodes, then `tree` freezes the result with the checks of
+    `read_fdt` (phandles, ``/__symbols__``).  Every node and property
+    that is not edited keeps its value and order.  Paths are absolute
+    (``/chosen``); a missing node is `DtsCompileError`.  Not shared:
+    one editor per edit, the source tree is not changed.
+    """
+
+    def __init__(self, tree: FdtTree):
+        if not isinstance(tree, FdtTree):
+            raise TypeError(f'not an FdtTree: {type(tree).__name__}')
+        self._root = _thaw(tree.root)
+        self._rsv = tree.memreserve
+        self._cpu = tree.boot_cpuid_phys
+        self._version = tree.version
+
+    @staticmethod
+    def _check_path(path: Any) -> None:
+        if not isinstance(path, str) or not path.startswith('/'):
+            raise _err(f'bad node path {path!r}: absolute paths only')
+
+    def _find(self, path: str) -> _RawNode | None:
+        self._check_path(path)
+        cur = self._root
+        for part in path.split('/')[1:]:
+            if part == '' and cur is self._root and path == '/':
+                return cur
+            cur = next((c for c in cur.children if c.name == part), None)
+            if cur is None:
+                return None
+        return cur
+
+    def _node(self, path: str) -> _RawNode:
+        n = self._find(path)
+        if n is None:
+            raise _err(f'no node {path}', path)
+        return n
+
+    def has_node(self, path: str) -> bool:
+        return self._find(path) is not None
+
+    def children(self, path: str) -> tuple[str, ...]:
+        """The names of the children of the node at ``path``."""
+        return tuple(c.name for c in self._node(path).children)
+
+    def prop(self, path: str, name: str) -> bytes | None:
+        return self._node(path).props.get(name)
+
+    def set_prop(self, path: str, name: str, value: bytes) -> None:
+        """Set (add or replace, in place) property ``name``."""
+        _check_name(name, 'property name')
+        if not isinstance(value, (bytes, bytearray)):
+            raise TypeError('a property value is bytes')
+        self._node(path).props[name] = bytes(value)
+
+    def del_prop(self, path: str, name: str) -> bool:
+        """Delete property ``name``; whether it existed."""
+        return self._node(path).props.pop(name, None) is not None
+
+    def add_node(self, path: str) -> None:
+        """Add an empty node as the last child of its parent."""
+        self._check_path(path)
+        parent, _, name = path.rpartition('/')
+        _check_name(name, 'node name')
+        pn = self._node(parent or '/')
+        if any(c.name == name for c in pn.children):
+            raise _err(f'node {path} exists', path)
+        pn.children.append(_RawNode(name, path))
+
+    def del_node(self, path: str) -> bool:
+        """
+        Delete the node at ``path`` and its subtree (not the root);
+        whether it existed.  ``/__symbols__`` labels of the deleted
+        nodes go with them.
+        """
+        self._check_path(path)
+        parent, _, name = path.rpartition('/')
+        if not name:
+            raise _err('the root node cannot be deleted', path)
+        pn = self._find(parent or '/')
+        if pn is None:
+            return False
+        kept = [c for c in pn.children if c.name != name]
+        if len(kept) == len(pn.children):
+            return False
+        pn.children = kept
+        sym = next((c for c in self._root.children
+                    if c.name == '__symbols__'), None)
+        if sym is not None:
+            for label, raw in list(sym.props.items()):
+                target = raw.rstrip(b'\x00').decode('utf-8', 'replace')
+                if target == path or target.startswith(path + '/'):
+                    del sym.props[label]
+        return True
+
+    def tree(self) -> FdtTree:
+        """The edited tree (`DtsCompileError` if it is not valid)."""
+
+        def repath(rn: _RawNode, path: str) -> None:
+            rn.path = path
+            for c in rn.children:
+                repath(c, ('' if path == '/' else path) + '/' + c.name)
+        repath(self._root, '/')
+        return _freeze_tree(self._root, self._rsv, self._cpu, self._version)
+
+
+def _cells_value(value: int, cells: int, what: str, at: str) -> bytes:
+    if not 0 <= value < (1 << (32 * cells)):
+        raise _err(f'{what} {value:#x} does not fit {cells} cell(s)', at)
+    return value.to_bytes(4 * cells, 'big')
+
+
+def fixup_boot_fdt(tree: FdtTree, *,
+                   memory: tuple[int, int] | None = None,
+                   cmdline: str | None = None,
+                   initrd: tuple[int, int] | None = None) -> FdtTree:
+    """
+    The direct-boot fixups of a DTB (D69; the subset of hw/arm/boot.c's
+    arm_load_dtb()).  ``memory`` (base, size): every root ``memory`` or
+    ``memory@...`` node is deleted and one ``memory@<base>`` node with
+    ``device_type = "memory"`` and that ``reg`` is added, in the root's
+    ``#address-cells``/``#size-cells`` (both must be present and not
+    zero).  ``cmdline`` (None leaves it): ``/chosen/bootargs``.
+    ``initrd`` (start, size): ``/chosen/linux,initrd-start`` and
+    ``linux,initrd-end`` in ``#address-cells``; None deletes stale ones
+    so that the kernel does not take a range it was not given.
+    ``/chosen`` is added if absent.  Everything else is kept.
+    `DtsCompileError` for a value that does not fit its cells.
+    """
+    root = tree.root
+    acells = root.prop_u32('#address-cells')
+    scells = root.prop_u32('#size-cells')
+    if not acells or not scells or acells > 2 or scells > 2:
+        raise _err('the root needs #address-cells and #size-cells of 1 '
+                   'or 2', '/')
+    ed = FdtEditor(tree)
+    if memory is not None:
+        base, size = memory
+        reg = (_cells_value(base, acells, 'memory base', '/memory') +
+               _cells_value(size, scells, 'memory size', '/memory'))
+        for name in ed.children('/'):
+            if name == 'memory' or name.startswith('memory@'):
+                ed.del_node('/' + name)
+        path = f'/memory@{base:x}'
+        ed.add_node(path)
+        ed.set_prop(path, 'device_type', b'memory\x00')
+        ed.set_prop(path, 'reg', reg)
+    if not ed.has_node('/chosen'):
+        ed.add_node('/chosen')
+    if cmdline is not None:
+        ed.set_prop('/chosen', 'bootargs', cmdline.encode('utf-8') + b'\x00')
+    if initrd is None:
+        ed.del_prop('/chosen', 'linux,initrd-start')
+        ed.del_prop('/chosen', 'linux,initrd-end')
+    else:
+        start, size = initrd
+        ed.set_prop('/chosen', 'linux,initrd-start',
+                    _cells_value(start, acells, 'initrd start', '/chosen'))
+        ed.set_prop('/chosen', 'linux,initrd-end',
+                    _cells_value(start + size, acells, 'initrd end',
+                                 '/chosen'))
+    return ed.tree()
 
 
 # Decoded DTS metadata
