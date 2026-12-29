@@ -1335,10 +1335,12 @@ def _dk2_kclk(m, c):
 def _dk2_idma(c, host):
     """
     U453: SDMMC1's IDMA masters its dma-memory view (`SDMMC_DMA_VIEW`):
-    SYSRAM through the TZMA1 port, the DDR through the TZC-400 (closed
-    at reset, then region 0 opened as the TF-A early setup does, with
-    and without non-secure NSAID 0, which the IDMA's unspecified
-    attributes are to the TZC).
+    SYSRAM through the TZMA1 port, the DDR through the TZC-400: closed
+    at reset; region 0 secure read/write only, the value ST TF-A's
+    stm32mp1_arch_security_setup() programs (TZC_REGION_S_RDWR, no
+    NSAID); then, a test value no firmware is claimed to use, region 0
+    also granting non-secure NSAID 0, which the IDMA's unspecified
+    attributes are to the TZC (the attributes question: qemu:U456).
     """
     # pylint: disable=import-outside-toplevel
     from pyqemu.peripheral import Attrs
@@ -1363,7 +1365,8 @@ def _dk2_idma(c, host):
     wr(tzc + 0x008, 3)
     out['ddr_secure_only'] = [host.idma(1, ddr) & IDMA_ERR,
                               rd(ddr) == bytes(8)]
-    # plus NSAID 0 read/write: the block lands; and back to the card
+    # plus NSAID 0 read/write (a test value): the block lands; and back
+    # to the card
     wr(tzc + 0x114, 0x0001_0001)
     out['ddr_open'] = [host.idma(1, ddr) & IDMA_ERR, rd(ddr).decode()]
     s.write(ddr + 0x200, b'PYQEMU-U453-IDMA' * 32, attrs=sec)

@@ -1817,13 +1817,19 @@ them as secure, the TZC-400 as non-secure NSAID 0.  Proven on the DK2
 in SYSRAM; into the DDR it is a DECERR (``IDMATE``) while the TZC gate
 keeper is closed, silently dropped (RAZ/WI, ACTION 0) with region 0
 secure-only, and lands once region 0 also grants NSAID 0; a CMD24 by
-IDMA from the DDR reaches the card.  Open (not decided here): TF-A
-grants the SDMMC its own NSAID in region 0 (believed to be
-``STM32MP1_TZC_SDMMC_ID``, not verified against a pinned TF-A source);
-with unspecified attributes (NSAID 0) such a firmware's IDMA into the
-DDR would be dropped.  Fixing that needs a per-master ``MemTxAttrs``
-(requester id/secure) on the IDMA, a public device/IR API question for
-the user.
+IDMA from the DDR reaches the card.  What ST TF-A programs (review of
+``qemu:U453``, ST TF-A ``plat/st/stm32mp1/stm32mp1_fconf_firewall.c``
+and ``stm32mp1_security.c``): ``stm32mp1_arch_security_setup`` sets
+region 0 to ``TZC_REGION_S_RDWR`` with no NSAID; the later
+``stm32mp1_security_setup`` sets region 0 to ``TZC_REGION_S_NONE`` and
+opens the non-secure DDR ranges from the DT ``st,mem-firewall``
+memory-ranges; ST's stm32mp1 SDMMC driver defaults to ``use_dma=false``
+(weak default), so TF-A's own reads use the FIFO.  The NSAID-0 grant
+of the test is a test value, not a firmware one.  Whether the IDMA's
+unspecified attributes (non-secure NSAID 0 at the TZC, secure at the
+TZMA1 port) match what a real firmware's region setup expects is open:
+``qemu:U456`` (a per-master ``MemTxAttrs``, requester id/secure, would
+be a public device/IR API question for the user).
 
 W5 layering and loading (``qemu:U446``, D79, 2026-12-29): the SoC is
 `pyqemu/machines/stm32mp157.py` (`soc_ir`), the DK2 board
