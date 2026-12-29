@@ -461,6 +461,11 @@ def check_plan(s, *, strict_gates=True):
         ({'fdcan1', 'fdcan2'} & svd_ids)
     assert all(devs[i].qom_type == dk2.FDCAN_TYPE
                for i in c_ids if i.startswith('fdcan'))
+    # U443: the console UART4 (SVD USART4) is the C stm32l4x5-uart
+    # (test_console.py)
+    c_ids |= {dk2.CONSOLE_UART.lower()} & svd_ids
+    assert all(devs[i].qom_type == dk2.UART_TYPE
+               for i in c_ids if i.startswith('usart'))
     assert stubs == (svd_ids - py_ids - c_ids) | {'dbgmcu'}, \
         stubs ^ svd_ids
     assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
@@ -507,8 +512,11 @@ def check_plan(s, *, strict_gates=True):
                  if x.source.device in ('fdcan1', 'fdcan2')]
     assert len(can_links) == 2 * len([i for i in c_ids
                                       if i.startswith('fdcan')])
+    # U443: the console UART's GIC link (test_console.py)
+    uart_links = [x for x in m.irq_links if x.source.device == 'usart4']
+    assert len(uart_links) == len({'usart4'} & c_ids)
     assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
-        len(py_links) + len(can_links)
+        len(py_links) + len(can_links) + len(uart_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in

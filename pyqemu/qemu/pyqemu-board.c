@@ -21,6 +21,13 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/qapi-commands-char.h"
+#include "qapi/qapi-visit-char.h"
+#include "qapi/qobject-input-visitor.h"
+#include "qobject/qjson.h"
+#include "qobject/qobject.h"
+#include "chardev/char.h"
+#include "qemu/id.h"
 #include "qemu/main-loop.h"
 #include "qom/object.h"
 #include "hw/core/boards.h"
@@ -1814,6 +1821,49 @@ bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
         *info = li;
     }
     return true;
+}
+
+Object *pyqemu_board_chardev_add(const char *id, const char *backend_json,
+                                 Error **errp)
+{
+    QObject *obj;
+    ChardevBackend *backend = NULL;
+    ChardevReturn *ret;
+    Visitor *v;
+    bool ok;
+
+    assert(bql_locked());
+    if (!id_wellformed(id)) {
+        error_setg(errp, "chardev id '%s' is not well formed", id);
+        return NULL;
+    }
+    obj = qobject_from_json(backend_json, errp);
+    if (!obj) {
+        return NULL;
+    }
+    v = qobject_input_visitor_new(obj);
+    ok = visit_type_ChardevBackend(v, NULL, &backend, errp);
+    visit_free(v);
+    qobject_unref(obj);
+    if (!ok) {
+        return NULL;
+    }
+    /* chardev-add's own path: refuses a taken id, opens, parents */
+    ret = qmp_chardev_add(id, backend, errp);
+    qapi_free_ChardevBackend(backend);
+    if (!ret) {
+        return NULL;
+    }
+    qapi_free_ChardevReturn(ret);
+    return OBJECT(qemu_chr_find(id));
+}
+
+char *pyqemu_board_chardev_filename(Object *obj)
+{
+    Chardev *chr = (Chardev *)object_dynamic_cast(obj, TYPE_CHARDEV);
+
+    assert(bql_locked());
+    return chr ? qemu_chr_get_filename(chr) : NULL;
 }
 
 static void pyqemu_board_instance_init(Object *obj)

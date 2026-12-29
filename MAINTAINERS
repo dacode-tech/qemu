@@ -1134,6 +1134,7 @@ F: include/hw/net/stm32mp1_fdcan.h
 F: tests/pyqemu/test_stm32mp157c_dk2.py
 F: tests/pyqemu/test_stm32mp157c_direct.py
 F: tests/pyqemu/test_can.py
+F: tests/pyqemu/test_console.py
 
 STM32VLDISCOVERY
 M: Alexandre Iooss <erdnaxe@crans.org>

@@ -83,6 +83,23 @@ Machine
   interface ``vcan0``, ``{'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus':
   'can0'}}`` puts both on one internal bus.  The CCU stays an SVD
   stub.
+- Console UART (``qemu:U443``, D80 console option A): UART4 (SVD
+  ``USART4`` at ``0x40010000``, GIC SPI 52; the pinned DTB's
+  ``serial0``/``stdout-path``) is QEMU's ``stm32l4x5-uart``
+  (`UART_TYPE`, `uart_node`) in place of its SVD block, behind its
+  DECPROT 32 gate like the stub before it, its ``clk`` the fixed
+  `UART_CLOCK`.  The STM32L4 USART register layout (CR1..TDR at
+  0x00..0x28, the ISR/ICR bits a polled console uses) is the STM32MP15
+  one, so the reuse serves polled bring-up: the TF-A, OP-TEE and U-Boot
+  consoles and Linux earlycon/printk console writes.  It is not a Linux
+  tty console: the MP15 FIFO and interrupt mode that Linux's
+  ``st,stm32h7-uart`` driver uses is not modelled (pending
+  ``qemu:D83``, `uart_node`), nor PRESC and the identification
+  registers.  ``console=``
+  of `build` makes a chardev (`pyqemu.board.Machine.add_chardev`: file,
+  pty or socket) and connects the UART to it; without it the UART has
+  no chardev and its output is dropped.  The other U(S)ARTs stay SVD
+  stubs.
 - RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
   the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
   qdev clock between the two Python peripherals); the RCC derives it
@@ -352,6 +369,8 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
            'FDCAN_TYPE', 'FDCAN', 'FDCAN_MMIO_SIZE', 'FDCAN_MRAM',
            'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
+           'UART_TYPE', 'CONSOLE_UART', 'CONSOLE_CHARDEV', 'UART_MMIO_SIZE',
+           'UART_CLOCK', 'UART_CLOCK_HZ', 'uart_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
            'secure_overrides', 'prepare_machine', 'boot_handoff', 'build',
@@ -431,6 +450,21 @@ FDCAN_MRAM = 'fdcan_mram'
 FDCAN_CLOCK = 'fdcan_k'
 #: (local output name, sysbus IRQ output, SVD interrupt suffix)
 FDCAN_IRQS = (('it0', 0, 'IT0'), ('it1', 1, 'IT1'))
+#: the console UART (D80, U443): QEMU's ``stm32l4x5-uart`` (the
+#: USART v2 IP of RM0351, whose CR1..TDR layout at 0x00..0x28 is the
+#: STM32MP15 one of RM0436 and the ST SVD) in place of the SVD block of
+#: the DK2 console, UART4 (SVD ``USART4``, 0x40010000, SPI 52; the
+#: pinned DTB's ``serial0`` alias and ``stdout-path``)
+UART_TYPE = 'stm32l4x5-uart'
+CONSOLE_UART = 'USART4'
+#: the chardev id `build` gives the console's chardev (``console=``)
+CONSOLE_CHARDEV = 'console'
+UART_MMIO_SIZE = 0x400
+#: the UART kernel clock: a fixed source at the 64 MHz HSI (the
+#: firmware's usual UART24SRC choice); the model uses it only for the
+#: baud rate it reports to the chardev, and it does not follow RCC
+UART_CLOCK = 'uart_k'
+UART_CLOCK_HZ = 64_000_000
 #: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
@@ -595,7 +629,8 @@ def _memory(ddr_size: int) -> tuple:
 
 
 def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
-               strict_gates: bool = True) -> MachineIR:
+               strict_gates: bool = True,
+               console: 'str | None' = None) -> MachineIR:
     """
     The DK2 machine IR from the imported SVD, with `ready_overrides`
     and `secure_overrides` as its ``overrides`` (applied by `prepare`).
@@ -603,8 +638,14 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     ``strict_gates`` (default true, regardless of the SVD's source-id
     label) requires every `GATED` target and `GATE_MEMBERS` block in
     the machine, else `SchemaError`; pass false only for a known subset
-    SVD (the synthetic test fixture).
+    SVD (the synthetic test fixture).  ``console`` is the id of the
+    chardev the console UART (`CONSOLE_UART`, `uart_node`) is connected
+    to, made by the caller inside the hook before the lowering
+    (`build` does); None leaves the UART without one (its output is
+    dropped).
     """
+    if console is not None and not isinstance(console, str):
+        raise TypeError('console must be a chardev id str or None')
     if isinstance(ddr_size, bool) or not isinstance(ddr_size, int) or \
             not DDR_MIN_SIZE <= ddr_size <= DDR_WINDOW or \
             ddr_size & (ddr_size - 1):
@@ -615,8 +656,16 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     spis = GIC_NUM_IRQ - 32
     fdcan = dict(FDCAN)
     fdcan_clocks = ()
+    uart_clocks = ()
     for p in svd.peripherals:
         if p.name in NOT_MAPPED or p.name in SVD_DEVICES:
+            continue
+        if p.name == CONSOLE_UART:
+            node, links = uart_node(p, 'gic', spis, chardev=console)
+            devices.append(node)
+            wires += links
+            uart_clocks = (ClockNode(UART_CLOCK, 'source', hz=UART_CLOCK_HZ,
+                                     provenance=_IR),)
             continue
         if p.name in fdcan:
             node, links = fdcan_node(p, fdcan[p.name], 'gic', spis)
@@ -669,7 +718,7 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
         views=(ViewNode('secure', 'system', provenance=_IR),
                ViewNode('nonsecure', 'system', provenance=_IR),
                ViewNode('ddr-bus', None, provenance=_IR)),
-        clocks=fdcan_clocks,
+        clocks=fdcan_clocks + uart_clocks,
         controllers=(InterruptController('gic-spi', 'gic', spis,
                                           provenance=_IR),),
         devices=tuple(devices), irq_links=wires,
@@ -719,6 +768,52 @@ def fdcan_node(periph, ttcan: bool, gic: str, spis: int) -> tuple:
                           provenance=periph.provenance),),
         irq_out=tuple(outs), provenance=periph.provenance)
     return node, tuple(links)
+
+
+def uart_node(periph, gic: str, spis: int, *,
+              chardev: 'str | None' = None) -> tuple:
+    """
+    The IR node of the UART SVD peripheral ``periph`` as the C
+    `UART_TYPE` (D80, U443), id its SVD name lower-cased, and its IRQ
+    link to the GIC device ``gic``: ``(DeviceNode, links)``.  Its
+    `UART_MMIO_SIZE` window at the SVD base, ``clk`` from `UART_CLOCK`,
+    sysbus IRQ 0 (``irq``) on the GIC SPI of the SVD interrupt of the
+    same name (UART4: 52), and ``chardev`` the chardev id, if any.
+
+    The model covers what a polled console needs (TF-A, OP-TEE, U-Boot,
+    Linux earlycon and printk console writes): UE/TE/RE, BRR,
+    TEACK/REACK, TXE/TC, RXNE/ORE, ICR and RQR.RXFRQ, one-byte RX and
+    TX, and its interrupt on TXEIE/TCIE/RXNEIE (and the other enables
+    of RM0351).  Not modelled, pending ``qemu:D83``: the STM32MP15 FIFO
+    and interrupt mode that Linux's ``st,stm32h7-uart`` driver
+    (``has_fifo``) programs: CR1.FIFOEN/TXFEIE/RXFFIE, CR1.RTOIE with the
+    receiver timeout, CR3.RXFTIE/TXFTIE and ISR TXFT/RXFT/TXFE/RXFF are
+    stored or ignored, so a Linux tty never gets its RX interrupt and its
+    TX is a synchronous PIO drain that stalls on chardev back-pressure;
+    a Linux shell on this UART needs D83.  Neither are PRESC (0x2C), the
+    identification registers 0x3EC..0x3FC (logged guest errors, read as
+    0), DMA and baud-rate timing.  `SchemaError` for an interrupt the
+    SVD lacks or one outside the GIC.
+    """
+    did = _dev_id(periph.name)
+    irqs = {i.name: i.value for i in periph.interrupts}
+    if periph.name not in irqs:
+        raise SchemaError(f'{did}: the SVD has no interrupt {periph.name}',
+                          at=did)
+    spi = irqs[periph.name]
+    if not 0 <= spi < spis:
+        raise SchemaError(f'{did}: interrupt {periph.name} {spi} is not a '
+                          f'GIC SPI below {spis}', at=did)
+    node = DeviceNode(
+        did, impl='qom', qom_type=UART_TYPE,
+        props={} if chardev is None else {'chardev': chardev},
+        clock_in={'clk': ClockRef(clock=UART_CLOCK)},
+        mmio=(MMIOMapping(0, periph.base, UART_MMIO_SIZE,
+                          provenance=periph.provenance),),
+        irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)
+    link = IRQLink(f'{did}_irq', IRQRef(did, 'irq'), IRQRef(gic, spi),
+                   provenance=periph.provenance)
+    return node, (link,)
 
 
 def _reset(target: str, value: int, why: str) -> Override:
@@ -1023,7 +1118,8 @@ def direct_boot_overrides(ir: MachineIR, direct, *,
 
 def prepare_machine(svd: SvdImport | None = None, *,
                     cache: InputCache | None = None, can=None,
-                    direct=None, dtbs=None, **kw) -> ConstructionPlan:
+                    direct=None, dtbs=None, console=None,
+                    **kw) -> ConstructionPlan:
     """
     `pyqemu.construct.prepare` of `machine_ir` (pure Python).  ``can``
     wires the FDCAN controllers (D77 O12): a mapping of controller id
@@ -1038,11 +1134,13 @@ def prepare_machine(svd: SvdImport | None = None, *,
     `prepare`: a mapping of catalogue id to compiled DTB (a
     `pyqemu.catalogue.DtbArtifact` or bytes), needed when ``direct``'s
     ``dtb`` is a `pyqemu.ir.SourceRef`.  None (the default) is the
-    machine a firmware boots.
+    machine a firmware boots.  ``console`` is the id of the chardev the
+    console UART is connected to (`machine_ir`), which the caller makes
+    inside the hook before lowering the plan.
     """
     if svd is None:
         svd = load_svd(cache)
-    ir = machine_ir(svd, **kw)
+    ir = machine_ir(svd, console=console, **kw)
     extra = can_overrides(ir, can, provenance=_l3('can'))
     if direct is not None:
         extra += direct_boot_overrides(ir, direct, before=extra)
@@ -1067,7 +1165,7 @@ def _direct_rcc_construct(ctx) -> dict:
     return {'preset': f'{bdcr.offset:x}:{ctx.config["bdcr"]:x}'}
 
 
-def build(m, can=None, direct=None) -> None:
+def build(m, can=None, direct=None, console=None) -> None:
     """
     The M1 construction hook (an importable ``module:function`` for a
     spawned child): lower the DK2 IR, from the SVD of the default cache
@@ -1077,11 +1175,29 @@ def build(m, can=None, direct=None) -> None:
     ``direct`` selects the direct-boot variant (`prepare_machine`; for a
     spawn a mapping of `pyqemu.ir.DirectBoot` fields, e.g.
     ``build_args={'direct': {'kernel': 'zImage', 'dtb': 'board.dtb'}}``).
+    ``console`` (D80, U443) attaches the console UART (`CONSOLE_UART`)
+    to a chardev made first as `CONSOLE_CHARDEV`: a mapping of
+    `pyqemu.board.Machine.add_chardev` keyword arguments with its
+    ``kind`` (JSON for a spawn: ``build_args={'console': {'kind':
+    'pty'}}``, ``{'kind': 'socket', 'path': '/tmp/dk2.sock'}``,
+    ``{'kind': 'file', 'path': 'console.log'}``); the chardev is
+    ``m.chardevs['console']`` (`pyqemu.board.Chardev.info`) and, for a
+    spawn, ``SpawnedMachine.chardevs()['console']``.  None leaves the
+    UART without a chardev.
     A caller that needs the `Construction` uses
     `pyqemu.construct.IRBuilder` over `machine_ir` (or `prepare_machine`)
     instead; the direct-boot plan needs no further step.
     """
-    construct_from_ir(m, prepare_machine(can=can, direct=direct))
+    chardev = None
+    if console is not None:
+        if not isinstance(console, dict) or 'kind' not in console:
+            raise TypeError('console must be a mapping of add_chardev '
+                            'arguments with its kind')
+        args = dict(console)
+        chardev = m.add_chardev(CONSOLE_CHARDEV, args.pop('kind'),
+                                **args).name
+    construct_from_ir(m, prepare_machine(can=can, direct=direct,
+                                         console=chardev))
 
 
 def boot_handoff(m, construction, image, *, stub_blob=None,

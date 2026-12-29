@@ -596,8 +596,10 @@ def test_dk2_ir():
     mram = {n.id: n for n in plan.machine.memory}['fdcan_mram']
     assert (mram.base, mram.size, mram.container) == \
         (0x3000, 0x2800, 'tt_fdcan-bus'), mram
+    # U443: the console UART's kernel clock beside it (test_console.py)
     assert [(c.id, c.kind, c.hz) for c in plan.machine.clocks] == \
-        [('fdcan_k', 'source', 24_000_000)]
+        [('fdcan_k', 'source', 24_000_000),
+         (dk2.UART_CLOCK, 'source', dk2.UART_CLOCK_HZ)]
     assert plan.machine.can_buses == ()
     # the spawn override: both controllers on one internal bus
     plan = dk2.prepare_machine(svd(), can={'fdcan1': {'bus': 'can0'},

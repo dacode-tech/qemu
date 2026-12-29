@@ -157,6 +157,18 @@ is called).  Both are user-creatable objects of this machine: the
 wrappers hold one reference each, ``/objects`` the other until
 `Machine.close` (``qemu_cleanup()``), which also closes the host
 interface.  No Python runs on the frame path.
+
+Console transport (D80, console option A; U443), inside ``build``:
+`Machine.add_chardev` makes a QEMU chardev (`Chardev`,
+``/chardevs/<name>``) through QMP ``chardev-add``'s own path: a
+``file`` (log capture), a ``pty`` or a ``socket`` server (Unix or TCP)
+that runs on its own beside the machine, for an external terminal to
+attach to.  A UART's ``chardev`` property takes it.  `Chardev.info` (a
+`ChardevInfo`: the pty device, the socket path or TCP port) tells the
+script where; a spawned machine's are `SpawnedMachine.chardevs`, from
+``query-chardev``.  ``/chardevs`` keeps them until `Machine.close`.
+These are primitives: a terminal UI (tmux, an own TUI, a GUI) is a
+later layer over them (D80).
 """
 
 import datetime
@@ -234,10 +246,9 @@ from .rtc import RTCPolicy, struct_tm_to_datetime
 from .shared import PAGE_SIZE, SharedMemory, SharedWindow
 from .sync import SyncPolicy, check_icount, icount_pacing
 
-__all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'CanBus', 'CanHost', 'Clock',
-           'ConstructionError',
-           'Device', 'IRQOut', 'LoadedImage', 'Machine', 'Memory',
-           'Region',
+__all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'CanBus', 'CanHost', 'Chardev',
+           'ChardevInfo', 'Clock', 'ConstructionError',
+           'Device', 'IRQOut', 'LoadedImage', 'Machine', 'Memory', 'Region',
            'RTCPolicy', 'SharedMemory', 'SharedWindow', 'SpawnedMachine',
            'SyncPolicy', 'View',
            # Python peripherals (U27, U217, U300), from pyqemu.peripheral
@@ -255,6 +266,11 @@ _NAME = re.compile(r'[A-Za-z0-9_.-]+$')
 # a QOM /objects id (qemu/id.h id_wellformed())
 _OBJECT_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*\Z')
 _SOCKETCAN_TYPE = 'can-host-socketcan'
+# D80: the chardev kinds Machine.add_chardev makes (QAPI ChardevBackend
+# types), and the id of a spawned child's own QMP chardev, which
+# SpawnedMachine.chardevs leaves out
+_CHARDEV_KINDS = ('file', 'pty', 'socket')
+_QMP_CHARDEV = 'pyqemu-qmp'
 _CAN_BUS_TYPE = 'can-bus'
 _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
 _LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount', 'cpus',
@@ -474,11 +490,21 @@ def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> bool:
     there is none.  A link property also takes a `Region`, `View` or
     `Device` (D65) or a `CanBus` (D77 O12), set with
     object_property_set_link() through its canonical path, or a QOM
-    path str.  Whether the property is a link:
+    path str.  A `Chardev` (D80) sets a string property (a device's
+    ``chardev``) to its id.  Whether the property is a link:
     the caller records a source outside the QOM tree for
     `Device.destroy`, which finds the links in QEMU itself.
     """
     ptype = ext.object_property_get_type(handle, name)
+    if isinstance(value, Chardev):
+        # D80: a chardev property (qdev "str") names the chardev by id
+        if value.closed:
+            raise ValueError(f'{name}: the chardev is closed')
+        if ptype not in _STR_TYPES:
+            raise TypeError(f'property {name} ({ptype}) does not take a '
+                            f'Chardev (a chardev property is a str)')
+        ext.object_property_set_str(handle, name, value.name)
+        return False
     if isinstance(value, (Region, Device, CanBus)):
         if not _is_link(ptype):
             raise TypeError(f'property {name} ({ptype}) is not a link; a '
@@ -1106,8 +1132,10 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
     a `Region`, `View`, `Device` (D65, `_link_path`), a `CanBus` (D77
     O12; QEMU checks the link type) or a QOM path
     string, and a wrapper value on a property that is not a link is a
-    TypeError; properties of other types (enumerations, ...) take a
-    string; QEMU checks its value.  Array ("list") properties are not
+    TypeError; a string property also takes a `Chardev` (D80, a
+    device's ``chardev``); properties of other types (enumerations,
+    ...) take a string; QEMU checks its value.  Array ("list")
+    properties are not
     supported in v0: a str is passed and QEMU refuses it.
     """
     ptype = ext.object_property_get_type(handle, name)
@@ -1129,6 +1157,13 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
             raise TypeError(f'property {name} ({ptype}) is not a link; a '
                             f'{type(value).__name__} is a link value')
         _link_path(ext, name, value)
+    elif isinstance(value, Chardev):
+        # D80: a device's chardev property (qdev "str") takes its id
+        if ptype not in _STR_TYPES:
+            raise TypeError(f'property {name} ({ptype}) does not take a '
+                            f'Chardev (a chardev property is a str)')
+        if value.closed:
+            raise ValueError(f'{name}: the chardev is closed')
     elif not isinstance(value, str):
         raise TypeError(f'property {name} ({ptype}): value must be a str')
 
@@ -1934,6 +1969,156 @@ class CanHost(_Wrapper):
         return f'<CanHost {self._name} {self._kind}:{self._ifname}>'
 
 
+class ChardevInfo:
+    """
+    Where a chardev of a machine can be reached (D80), from QEMU's own
+    description of it: ``filename`` is what QMP ``query-chardev``
+    reports (``pty:/dev/pts/3``, ``disconnected:unix:/run/c.sock,
+    server=on``, ``disconnected:tcp:127.0.0.1:40123,server=on``,
+    ``file``), the rest is parsed from it.  `Chardev.info` (in the
+    process that built the machine) and `SpawnedMachine.chardevs` (in
+    the coordinator) return it.  A snapshot: a socket's ``connected``
+    and its peer change as clients come and go.
+
+    - ``pty``: the pty device a terminal opens (``screen``, ``picocom``,
+      ``minicom -p``), or None;
+    - ``unix``: the path of a Unix socket server (``socat -,raw,echo=0
+      UNIX-CONNECT:<path>``), or None.  QEMU does not escape the path
+      in its description (``unix:<path>[,abstract=on][,tight=on]
+      [,server=on]``), so the known option suffixes are removed from
+      its right end: a path with commas is kept whole, but one that
+      itself ends in such a suffix is ambiguous and comes back cut;
+      `Chardev.host_path` is the exact one in the building process;
+    - ``tcp``: ``(host, port)`` a TCP socket server listens on (the
+      port QEMU bound for a requested port 0), or None;
+    - ``connected``: for a socket, whether a client is attached; None
+      for any other chardev.
+    """
+
+    __slots__ = ('name', 'filename', 'pty', 'unix', 'tcp', 'connected')
+
+    def __init__(self, name: str, filename: str):
+        self.name = name
+        self.filename = filename
+        self.pty: Optional[str] = None
+        self.unix: Optional[str] = None
+        self.tcp: Optional[tuple] = None
+        self.connected: Optional[bool] = None
+        rest = filename
+        disconnected = rest.startswith('disconnected:')
+        if disconnected:
+            rest = rest[len('disconnected:'):]
+        if rest.startswith('pty:'):
+            self.pty = rest[len('pty:'):]
+        elif rest.startswith('unix:'):
+            # "unix:<path>[,abstract=on][,tight=on][,server=on]"
+            # (chardev/char-socket.c): the path is not escaped, so only
+            # the known option suffixes are taken off its right end
+            path = rest[len('unix:'):]
+            for suffix in (',server=on', ',tight=on', ',abstract=on'):
+                if path.endswith(suffix):
+                    path = path[:-len(suffix)]
+            self.unix = path
+            self.connected = not disconnected
+        elif rest.startswith('tcp:'):
+            addr = re.split(r'[, ]', rest[len('tcp:'):], maxsplit=1)[0]
+            host, _, port = addr.rpartition(':')
+            if host.startswith('[') and host.endswith(']'):
+                host = host[1:-1]
+            if host and port.isdigit():
+                self.tcp = (host, int(port))
+            self.connected = not disconnected
+        elif rest == 'socket':
+            self.connected = not disconnected
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ChardevInfo):
+            return NotImplemented
+        return (self.name, self.filename) == (other.name, other.filename)
+
+    def __hash__(self) -> int:
+        return hash((self.name, self.filename))
+
+    def __repr__(self) -> str:
+        return f'<ChardevInfo {self.name} {self.filename!r}>'
+
+
+class Chardev(_Wrapper):
+    """
+    A QEMU character device of this machine (D80, console option A),
+    made by `Machine.add_chardev` as ``/chardevs/<name>``: a ``file``
+    (log capture), a ``pty`` or a ``socket`` server (Unix or TCP) that an
+    external terminal attaches to while the machine runs.  A device's
+    ``chardev`` property takes it (``Device('stm32l4x5-uart',
+    chardev=chr)``, or its name); one chardev has one frontend (QEMU
+    refuses a second).  `info` tells where to attach.
+
+    Lifetime: QEMU's ``/chardevs`` holds it until the machine closes
+    (``qemu_cleanup()`` unparents ``/chardevs``: the file is closed, the
+    pty released, a Unix socket path unlinked); there is no removal
+    before.  The wrapper holds one reference, released by `close` or
+    `Machine.close`.  The I/O runs in QEMU's main loop: guest output to
+    a file is written at once, a socket accepts its client and input
+    reaches the guest only while the machine runs (`Machine.run`, or a
+    spawned machine).
+    """
+
+    def __init__(self, machine: 'Machine', handle: Any, name: str,
+                 kind: str, host_path: Optional[str]):
+        self._name = name
+        self._kind = kind
+        self._host_path = host_path
+        super().__init__(machine, handle)
+
+    @property
+    def name(self) -> str:
+        """The chardev id (``/chardevs/<name>``)."""
+        return self._name
+
+    @property
+    def kind(self) -> str:
+        """``'file'``, ``'pty'`` or ``'socket'``."""
+        return self._kind
+
+    @property
+    def path(self) -> Optional[str]:
+        """The canonical QOM path, ``/chardevs/<name>``."""
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    @property
+    def host_path(self) -> Optional[str]:
+        """
+        The host path given to `Machine.add_chardev`: the output file, the
+        Unix socket or the pty's symlink; None for a TCP socket or a pty
+        without one.
+        """
+        return self._host_path
+
+    @property
+    def filename(self) -> str:
+        """QEMU's description of it, as QMP ``query-chardev`` reports."""
+        return self._machine._ext._chardev_filename(self.handle)
+
+    def info(self) -> ChardevInfo:
+        """Where to attach, now (`ChardevInfo`)."""
+        return ChardevInfo(self._name, self.filename)
+
+    @property
+    def pty(self) -> Optional[str]:
+        """The pty device of a ``pty`` chardev, else None."""
+        return self.info().pty
+
+    @property
+    def tcp(self) -> Optional[tuple]:
+        """``(host, port)`` of a TCP socket server, else None."""
+        return self.info().tcp
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<Chardev closed>'
+        return f'<Chardev {self._name} {self._kind}>'
+
+
 # The process's one live in-process Machine (D1: QEMU allows one machine
 # per process, and Machine.local refuses a second), so that Device() can
 # find it.  A weak reference, set by Machine._hook once the one-machine
@@ -2015,6 +2200,9 @@ class Machine:
         # D77 O12: the CAN buses and hosts this machine made, by their
         # /objects id (add_can_bus, add_can_host); per instance
         self._can: Dict[str, _Wrapper] = {}
+        # D80: the chardevs this machine made (add_chardev), by their
+        # /chardevs id; per instance
+        self._chardevs: Dict[str, 'Chardev'] = {}
 
     @property
     def _ext(self) -> Any:
@@ -2853,6 +3041,131 @@ class Machine:
         self._can[name] = host
         return host
 
+    def add_chardev(self, name: str, kind: str, *,
+                    path: Optional[str] = None,
+                    host: Optional[str] = None,
+                    port: Optional[int] = None,
+                    append: bool = False,
+                    logfile: Optional[str] = None,
+                    logappend: bool = False) -> 'Chardev':
+        """
+        A QEMU character device of this machine (D80, console option A),
+        inside the hook only: ``/chardevs/<name>``, created through QMP
+        ``chardev-add``'s own path, for a UART's ``chardev`` property
+        (``Device(..., chardev=chr)``).  ``kind``:
+
+        - ``'file'``: guest output written to ``path`` (required),
+          truncated unless ``append``; nothing is read from it;
+        - ``'pty'``: a new pty, its device in `Chardev.info` (``pty``);
+          ``path``, if given, is a symlink QEMU makes to it (and
+          removes at close);
+        - ``'socket'``: a server that does not wait for its client: a
+          Unix socket at ``path``, or TCP at ``host`` (default
+          ``'127.0.0.1'``) and ``port`` (0: any free port; `Chardev.tcp`
+          is the one bound).  Exactly one of ``path`` and ``port``.
+          Output while no client is attached is dropped (QEMU's
+          socket chardev).  The socket has no authentication or TLS:
+          whoever connects owns the guest console.  Keep TCP on the
+          loopback default; a ``host`` that is not a loopback address
+          exposes the console to that network.  A Unix socket is
+          guarded only by the file system permissions of ``path``.
+
+        ``logfile`` (any kind) also copies the guest output to that
+        file, truncated unless ``logappend``.  ``name`` is a QEMU id (a
+        letter, then letters, digits, ``-``, ``.``, ``_``), unique in the
+        process (a spawned child's own QMP chardev is ``pyqemu-qmp``).
+
+        Checked before QEMU is called: TypeError for an argument of the
+        wrong type; ValueError for a malformed name, a name this
+        machine's `add_chardev` already used (or ``pyqemu-qmp``), an
+        unknown kind, an empty or NUL-containing ``path``, ``host`` or
+        ``logfile`` and arguments the kind does not take.  QEMU's
+        failure is the extension's QEMUError and fails the construction
+        (D26): a name QEMU already has for a chardev made otherwise
+        (``-chardev``, QMP ``chardev-add``), a path that cannot be opened
+        or bound, a port in use.  There is no removal: ``/chardevs``
+        keeps it until `close` (``qemu_cleanup()``); `Chardev.close`
+        only drops the wrapper's reference.
+        """
+        self._check_thread('add_chardev()')
+        self._check_hook('add_chardev()')
+        if not isinstance(name, str):
+            raise TypeError('name must be a str')
+        if not _OBJECT_ID.match(name):
+            raise ValueError(f'invalid chardev name {name!r} (a letter, '
+                             f'then letters, digits, "-", "." or "_")')
+        if name in self._chardevs or name == _QMP_CHARDEV:
+            raise ValueError(f'the machine has a chardev {name!r} already')
+        if kind not in _CHARDEV_KINDS:
+            raise ValueError(f'unknown chardev kind {kind!r} (one of '
+                             f'{", ".join(_CHARDEV_KINDS)})')
+        for what, v in (('path', path), ('host', host),
+                        ('logfile', logfile)):
+            if v is None:
+                continue
+            if not isinstance(v, str):
+                raise TypeError(f'{what} must be a str')
+            if not v or '\0' in v:
+                raise ValueError(f'{what} must be a non-empty str without '
+                                 f'NUL')
+        if port is not None and (isinstance(port, bool) or
+                                 not isinstance(port, int)):
+            raise TypeError('port must be an int')
+        for what, v in (('append', append), ('logappend', logappend)):
+            if not isinstance(v, bool):
+                raise TypeError(f'{what} must be a bool')
+        if append and kind != 'file':
+            raise ValueError('append is for a file chardev')
+        data: Dict[str, Any] = {}
+        if kind == 'file':
+            if path is None:
+                raise ValueError('a file chardev needs path')
+            if host is not None or port is not None:
+                raise ValueError('a file chardev takes no host or port')
+            data = {'out': path, 'append': append}
+        elif kind == 'pty':
+            if host is not None or port is not None:
+                raise ValueError('a pty chardev takes no host or port')
+            if path is not None:
+                data['path'] = path
+        else:
+            if (path is None) == (port is None):
+                raise ValueError('a socket chardev needs exactly one of '
+                                 'path (Unix) and port (TCP)')
+            if path is not None:
+                if host is not None:
+                    raise ValueError('a Unix socket chardev takes no host')
+                addr = {'type': 'unix', 'data': {'path': path}}
+            else:
+                assert port is not None
+                if not 0 <= port <= 0xffff:
+                    raise ValueError(f'port {port} is out of range')
+                addr = {'type': 'inet',
+                        'data': {'host': host or '127.0.0.1',
+                                 'port': str(port)}}
+            data = {'addr': addr, 'server': True, 'wait': False}
+        if logfile is not None:
+            data['logfile'] = logfile
+            data['logappend'] = logappend
+        elif logappend:
+            raise ValueError('logappend needs logfile')
+        backend = json.dumps({'type': kind, 'data': data})
+        ext = self._ext
+        try:
+            handle = ext._chardev_add(name, backend)
+        except ext.QEMUError as exc:
+            self._construction._poison(exc)
+            raise
+        chr_ = Chardev(self, handle, name, kind,
+                       path if kind != 'socket' or port is None else None)
+        self._chardevs[name] = chr_
+        return chr_
+
+    @property
+    def chardevs(self) -> Dict[str, 'Chardev']:
+        """The chardevs `add_chardev` made, by name (a copy)."""
+        return dict(self._chardevs)
+
     def _derived_clock(self, name: str, source: Clock, period_mul: int,
                        period_div: int) -> Clock:
         """
@@ -3493,6 +3806,7 @@ class Machine:
         self._linked = []
         self._link_sources = []
         self._can = {}
+        self._chardevs = {}
         handle, self._handle = self._handle, None
         if handle is not None and not handle.released:
             self._ext.object_unref(handle)
@@ -4135,6 +4449,16 @@ class SpawnedMachine:
                                    f'{self._launch_timeout} s') from exc
             raise MachineError(f'QMP {command} failed: {type(exc).__name__}: '
                                f'{exc}') from exc
+
+    def chardevs(self) -> Dict[str, ChardevInfo]:
+        """
+        The child's chardevs (D80; its build's `Machine.add_chardev`) by
+        name, as `ChardevInfo`, from QMP ``query-chardev``; the child's
+        own QMP chardev is left out.  Errors as `qmp`.
+        """
+        return {c['label']: ChardevInfo(c['label'], c['filename'])
+                for c in self.qmp('query-chardev')
+                if c['label'] != _QMP_CHARDEV}
 
     def close(self) -> Optional[int]:
         """
@@ -4931,8 +5255,8 @@ def _child_main(argv: List[str]) -> int:
             modname, funcname = config['build'].split(':')
             func = getattr(importlib.import_module(modname), funcname)
             build_args = config['build_args']
-            args = ['-chardev', f'socket,id=pyqemu-qmp,fd={qmp_fd}',
-                    '-mon', 'chardev=pyqemu-qmp,mode=control']
+            args = ['-chardev', f'socket,id={_QMP_CHARDEV},fd={qmp_fd}',
+                    '-mon', f'chardev={_QMP_CHARDEV},mode=control']
             if EXIT_WITH_PARENT:
                 args += ['-run-with', 'exit-with-parent=on']
             # pylint: disable=protected-access

@@ -414,6 +414,61 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   unknown name `KeyError`; already connected/realized `ValueError`;
   setting a driven or device clock `ValueError`.
 
+### Chardev — console transport (owner U443, D80 console option A)
+
+- **Wraps** a QEMU chardev under `/chardevs/<name>`, created by
+  `pyqemu_board_chardev_add()` (`pyqemu/qemu/pyqemu-board.c`): the QAPI
+  `ChardevBackend` JSON goes through QMP `chardev-add`'s own path
+  (`qmp_chardev_add()`). No pyqemu state; the only QEMU global touched
+  is the existing process-wide `/chardevs` container (one machine per
+  process, D1).
+- **Surface:** `m.add_chardev(name, kind, *, path=None, host=None,
+  port=None, append=False, logfile=None, logappend=False) -> Chardev`,
+  inside the hook only. `kind`: `'file'` (needs `path`; `append`),
+  `'pty'` (optional symlink `path`), `'socket'` (a server that does not
+  wait for its client: Unix `path`, or TCP `host` (default
+  `127.0.0.1`) and `port` (0 = any free port)). `logfile` copies guest
+  output for any kind. `m.chardevs` is name -> `Chardev`. `Chardev`
+  has `.name`, `.kind`, `.path` (QOM), `.host_path`, `.filename`
+  (query-chardev's), `.info()`, `.pty` and `.tcp`. `ChardevInfo(name,
+  filename)` parses `pty`, `unix`, `tcp` and `connected` from QEMU's
+  description. A spawned machine reports its chardevs through
+  `SpawnedMachine.chardevs()` (from `query-chardev`, without the child's
+  own `pyqemu-qmp`). A device's `chardev` property takes a `Chardev` (its
+  id is set) or the id str; QEMU refuses a second frontend.
+- **Console pattern:** build creates the chardev, then the UART with
+  `chardev=chr`. The script or user attaches a terminal: `screen
+  <pty>`, `socat -,raw,echo=0 UNIX-CONNECT:<path>`, or a TCP client.
+  On the DK2: `build(m, console={'kind': 'pty'})` (JSON `build_args`
+  for a spawn), which sets up UART4 = `stm32l4x5-uart`.
+- **Security:** the socket has no authentication or TLS. Keep TCP on
+  loopback; a non-loopback `host` exposes an unauthenticated guest
+  console. A Unix socket is protected only by its path permissions.
+- **Teardown:** `/chardevs` owns it until `qemu_cleanup()`
+  (`qemu_chr_cleanup()`: the file is closed, the pty symlink and the
+  Unix socket are removed). The wrapper holds a handle ref only; there
+  is no early removal.
+- **Errors:** bad type `TypeError`. Malformed, empty or NUL-containing
+  values, a name this machine already used, `pyqemu-qmp`, an unknown
+  kind or a wrong argument mix give `ValueError`; these are checked
+  before QEMU and do not poison the construction. A name QEMU already
+  has from `-chardev` or QMP, an unopenable path or a port in use give
+  `QEMUError` and poison the construction (D26).
+- **Limits:** primitives only; a TUI, tmux or GUI layer comes later
+  (D80). Socket clients, telnet, TLS and runtime addition are not
+  supported (use QMP `chardev-add`). The UART I/O runs in QEMU's main
+  loop, so socket and pty input reaches the guest only while the
+  machine runs. The DK2 console UART supports polled bring-up only
+  (TF-A, OP-TEE, U-Boot, Linux earlycon and printk). The MP15
+  FIFO/interrupt mode of Linux `st,stm32h7-uart` (`has_fifo`) is not
+  modelled: CR1.RTOIE and CR3.RXFTIE/TXFTIE are ignored, so a Linux tty
+  gets no RX interrupt and its TX is a PIO drain that stalls on
+  back-pressure. This is pending `qemu:D83`. Other known deviations:
+  the reset ISR is L4's 0x020000C0, PRESC and the ID registers are not
+  modelled, `uart_k` is fixed at 64 MHz, and the other U(S)ARTs are
+  `svd_stub`. A unix path that itself ends in `,server=on`-style
+  suffixes is ambiguous in `ChardevInfo.unix`.
+
 ## 3. Ownership and lifetime rules
 
 1. One wrapper holds exactly one `ObjectHandle`; creating calls adopt,

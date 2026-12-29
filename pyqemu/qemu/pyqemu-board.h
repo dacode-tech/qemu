@@ -423,5 +423,29 @@ bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
                        uint64_t addr, uint64_t file_offset, uint64_t size,
                        int64_t load_address_offset,
                        PyqemuBoardLoadInfo *info, Error **errp);
+/*
+ * Console transport (D80): create the character device @id from
+ * @backend_json, a QAPI ChardevBackend in JSON (the "backend" argument
+ * of the QMP command chardev-add, e.g. {"type": "pty", "data": {}}),
+ * and add it under /chardevs, as chardev-add does: QEMU's chardev
+ * machinery, no state of its own.  /chardevs owns the chardev until
+ * qemu_cleanup() unparents it (qemu_chr_cleanup()); the returned
+ * object is borrowed, and a caller that keeps it takes a reference.
+ * A device's "chardev" property names it by @id.  NULL with @errp set
+ * for an @id that is not well formed (qemu/id.h) or taken, malformed
+ * JSON, a backend QAPI refuses or a backend that fails to open.  Needs
+ * the BQL.
+ */
+Object *pyqemu_board_chardev_add(const char *id, const char *backend_json,
+                                 Error **errp);
+
+/*
+ * The description of the chardev @obj that QMP query-chardev reports
+ * as its "filename" (qemu_chr_get_filename(): "pty:/dev/pts/N",
+ * "disconnected:unix:<path>,server=on", ...), newly allocated (the
+ * caller frees it with g_free()), or NULL if @obj is not a chardev.
+ * Needs the BQL.
+ */
+char *pyqemu_board_chardev_filename(Object *obj);
 
 #endif /* PYQEMU_BOARD_H */

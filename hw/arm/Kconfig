@@ -793,3 +793,9 @@ config STM32MP1_FDCAN_TEST
     default y if TEST_DEVICES
     depends on TCG && ARM
     select STM32MP1_FDCAN
+
+config STM32MP1_USART_TEST
+    bool
+    default y if TEST_DEVICES
+    depends on TCG && ARM
+    select STM32L4X5_USART

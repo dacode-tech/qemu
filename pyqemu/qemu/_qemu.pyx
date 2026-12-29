@@ -185,7 +185,11 @@ D77 O12 (U425): _user_creatable_add() parents a user-creatable object
 made by object_new() under /objects and completes it, as -object does
 (pyqemu.board's can-bus and can-host-socketcan); /objects keeps it until
 qemu_cleanup(), which unparents it.  It needs the BQL and a created
-machine too.
+machine too.  D80 (U443): _chardev_add() creates a chardev under
+/chardevs through QMP chardev-add's own path (qmp_chardev_add()), from
+its QAPI backend in JSON, and _chardev_filename() reports it as
+query-chardev does; /chardevs keeps it until qemu_cleanup()
+(qemu_chr_cleanup()).
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -463,6 +467,11 @@ cdef extern from "pyqemu-board.h":
                              uint64_t addr, uint64_t file_offset,
                              uint64_t size, int64_t load_address_offset,
                              PyqemuBoardLoadInfo *info, Error **errp)
+    # D80: the console transport, QEMU's chardev-add path
+    qom.Object *pyqemu_board_chardev_add(const char *id,
+                                         const char *backend_json,
+                                         Error **errp)
+    char *pyqemu_board_chardev_filename(qom.Object *obj)
 
 # The target's boot-firmware emulation (D69 1A), from the extension's
 # own objects (pyqemu-arm-boot.c, or pyqemu-target-nofw.c).
@@ -1349,6 +1358,45 @@ def _user_creatable_add(ObjectHandle obj not None, str id):
         # the child reference goes; the handle's keeps the object
         qom.object_unparent(o)
         _raise_error(err)
+
+
+def _chardev_add(str id, str backend_json):
+    """
+    Create the chardev id under /chardevs from backend_json, the QAPI
+    ChardevBackend in JSON that QMP chardev-add takes as "backend"
+    (pyqemu_board_chardev_add(), D80); needs the BQL and a created
+    machine.  The handle owns a reference of its own; /chardevs keeps
+    the chardev until qemu_cleanup() unparents it
+    (qemu_chr_cleanup()), whatever the handle does.  QEMUError for an
+    id that is not well formed or is taken, a malformed or refused
+    backend, or a backend that fails to open.
+    """
+    cdef Error *err = NULL
+    cdef qom.Object *chr
+    _check_machine('_chardev_add()')
+    chr = pyqemu_board_chardev_add(id.encode(), backend_json.encode(), &err)
+    if chr == NULL:
+        _raise_error(err)
+    return _acquire(chr)
+
+
+def _chardev_filename(ObjectHandle chr not None):
+    """
+    The chardev's description as QMP query-chardev reports it (its
+    "filename": "pty:/dev/pts/N", "disconnected:unix:<path>,server=on",
+    ...); TypeError if the handle holds no chardev.  Needs the BQL.
+    """
+    cdef qom.Object *obj = _get(chr)
+    cdef char *name
+    _check_bql('_chardev_filename()')
+    name = pyqemu_board_chardev_filename(obj)
+    if name == NULL:
+        raise TypeError(f'{qom.object_get_typename(obj).decode()} is not '
+                        f'a chardev')
+    try:
+        return name.decode(errors='replace')
+    finally:
+        g_free(name)
 
 
 # --- qdev and sysbus construction (the L3 surface) ------------------------

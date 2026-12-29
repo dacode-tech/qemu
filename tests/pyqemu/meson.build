@@ -735,6 +735,31 @@ foreach target, info : pyqemu_import_tests
   endif
 endforeach
 
+# The console transport (U443; D80 console option A): ChardevInfo and
+# the DK2 IR with its console UART4 as stm32l4x5-uart (pure Python);
+# Machine.add_chardev (file, pty, Unix/TCP socket, log file) and a
+# UART's TX, status bits and interrupt in a child; host bytes echoed by
+# a guest through a Unix socket and a pty of a spawned machine; the DK2
+# console chardev on UART4 with its RXNE interrupt on GIC SPI 52.  The
+# DK2 cases skip without the pinned SVD.
+test('pyqemu-console', python,
+     args: [files('test_console.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu' and \
+     config_target_mak[target].has_key('CONFIG_STM32L4X5_USART')
+    test('pyqemu-console-' + target, python,
+         args: [files('test_console.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
+
 # The STM32MP1 TrustZone gates (U371, U361): the TZC-400 (hw/misc/
 # tzc400.c) filtering a DDR by world and NSAID with its faults (DECERR,
 # tzcint, FAIL_* registers, overrun, overlap) and a guest whose TLB sees
