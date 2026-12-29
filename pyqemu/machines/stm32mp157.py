@@ -127,8 +127,12 @@ Machine
   `pyqemu.machines.stm32mp1_media.sdcard_layout` its ``generate_sdcard``
   makes or reuses in the hook through the in-house image API, D86),
   and puts an ``sd-card`` with it on the host's ``sd-bus``; None leaves
-  the slot empty.  The IDMA masters the system memory with unspecified
-  attributes (no ``dma-memory`` link), the RCC kernel clock and the
+  the slot empty.  The IDMA masters the `SDMMC_DMA_VIEW` view
+  (``nonsecure``: the system memory, so the DDR through the TZC-400 and
+  SYSRAM through its TZMA1 port, without the secure-only boot ROM) by
+  its ``dma-memory`` link (``qemu:U453``, a generic IR `LinkRef`), with
+  unspecified transaction attributes (the TZC sees non-secure NSAID 0,
+  the TZMA1 port a secure access).  The RCC kernel clock and the
   card-detect GPIO are not modelled.  On the DK2, SDMMC2 (the Wi-Fi
   SDIO) and SDMMC3 stay SVD stubs (D84).
 - RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
@@ -409,7 +413,7 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'UART_TYPE', 'UART_MMIO_SIZE',
            'UART_CLOCK', 'UART_CLOCK_HZ', 'uart_node',
            'SDMMC_TYPE', 'SDMMC_MMIO_SIZE', 'SDCARD_TYPE',
-           'sdmmc_node',
+           'SDMMC_DMA_VIEW', 'sdmmc_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'ready_overrides',
            'secure_overrides', 'boot_handoff',
@@ -517,6 +521,11 @@ SDMMC_MMIO_SIZE = 0x400
 #: ``sd-bus``, its ``drive`` the slot's block node; its device id is
 #: ``<host id>-card`` unless the board names it (the DK2: ``sdcard``)
 SDCARD_TYPE = 'sd-card'
+#: the view an SD/MMC host's IDMA masters (its ``dma-memory`` link,
+#: qemu:U453): the non-secure view, the system memory every bus master
+#: shares (DDR behind the TZC-400, SYSRAM behind TZMA1, the DECPROT
+#: gates), without the boot ROM only the secure view maps (G11)
+SDMMC_DMA_VIEW = 'nonsecure'
 #: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
@@ -806,7 +815,8 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             nodes, more, links = sdmmc_node(
                 p, 'gic', spis, drive=None if slot is None else slot.drive,
                 card=None if slot is None else slot.card,
-                bus=None if slot is None else slot.bus)
+                bus=None if slot is None else slot.bus,
+                dma_view=SDMMC_DMA_VIEW)
             devices.extend(nodes)
             buses += more
             wires += links
@@ -983,15 +993,19 @@ def uart_node(periph, gic: str, spis: int, *,
 
 def sdmmc_node(periph, gic: str, spis: int, *,
                drive: 'str | None' = None, card: 'str | None' = None,
-               bus: 'str | None' = None) -> tuple:
+               bus: 'str | None' = None,
+               dma_view: 'str | None' = None) -> tuple:
     """
     The IR nodes of the SD/MMC SVD peripheral ``periph`` as the C
     `SDMMC_TYPE` (D74, U370; U444), id its SVD name lower-cased, its
     card and its IRQ link to the GIC device ``gic``: ``(devices, buses,
     links)``.  Its `SDMMC_MMIO_SIZE` window at the SVD base, sysbus IRQ
     0 (``irq``) on the GIC SPI of the SVD interrupt of the same name
-    (SDMMC1: 49); no ``dma-memory`` link, so its IDMA masters the system
-    memory with unspecified attributes.  With ``drive`` (a block node
+    (SDMMC1: 49).  With ``dma_view`` (a view id; `soc_ir` passes
+    `SDMMC_DMA_VIEW`) its ``dma-memory`` link is ``LinkRef(view=
+    dma_view)`` and its IDMA masters that view (U453); without it the
+    model masters the system memory.  Either way the IDMA's transaction
+    attributes are unspecified.  With ``drive`` (a block node
     name), a `SDCARD_TYPE` device ``card`` (default ``<id>-card``) on
     the host's ``sd-bus`` (the bus ``bus``, default ``<id>-sd``: the
     DK2's ``sdmmc1-sd``) with that ``drive``; without it the slot is
@@ -1008,8 +1022,10 @@ def sdmmc_node(periph, gic: str, spis: int, *,
     if not 0 <= spi < spis:
         raise SchemaError(f'{did}: interrupt {periph.name} {spi} is not a '
                           f'GIC SPI below {spis}', at=did)
+    links = {} if dma_view is None else \
+        {'dma-memory': LinkRef(view=dma_view)}
     host = DeviceNode(
-        did, impl='qom', qom_type=SDMMC_TYPE,
+        did, impl='qom', qom_type=SDMMC_TYPE, links=links,
         mmio=(MMIOMapping(0, periph.base, SDMMC_MMIO_SIZE,
                           provenance=periph.provenance),),
         irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)

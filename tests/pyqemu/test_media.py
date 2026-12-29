@@ -72,7 +72,7 @@ sys.dont_write_bytecode = True
 # pylint: disable=wrong-import-position
 from pyqemu import media  # noqa: E402
 from pyqemu import catalogue as cat  # noqa: E402
-from pyqemu.ir import ProvenanceError, SchemaError  # noqa: E402
+from pyqemu.ir import LinkRef, ProvenanceError, SchemaError  # noqa: E402
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines import stm32mp1_media as stm  # noqa: E402
 from pyqemu.media import MediaLayout, MemberSource, Partition  # noqa: E402
@@ -566,6 +566,9 @@ def test_dk2_ir():
         assert (h.impl, h.qom_type) == ('qom', dk2.SDMMC_TYPE), h
         assert [(x.region, x.base, x.size) for x in h.mmio] == \
             [(0, 0x5800_5000, dk2.SDMMC_MMIO_SIZE)], h.mmio
+        # U453: the IDMA masters the SoC's DMA view (a generic link)
+        assert dict(h.links) == {'dma-memory': LinkRef(view='nonsecure')}
+        assert dk2.SDMMC_DMA_VIEW == 'nonsecure'
         links = [x for x in plan.machine.irq_links
                  if x.source.device == 'sdmmc1']
         assert [(x.source.line, x.target.device, x.target.line)
@@ -953,6 +956,7 @@ class SdHost:
 
     ARGR, CMDR, RESP1, DTIMER, DLENR, DCTRL, STAR, ICR, IDMACTRL, FIFOR = (
         0x08, 0x0c, 0x14, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x50, 0x80)
+    IDMABASE = 0x58
     CPSMEN, CMDTRANS = 1 << 12, 1 << 6
     DTDIR, BLK512 = 1 << 1, 9 << 4
     DATAEND, DBCKEND, DPSMACT = 1 << 8, 1 << 10, 1 << 12
@@ -1001,6 +1005,22 @@ class SdHost:
     def arg(self, lba):
         return lba if self.block else lba * 512
 
+    def idma(self, lba, addr, write=False):
+        """CMD17 (CMD24 with ``write``) of one block by the IDMA in
+        single-buffer mode, from/to bus address ``addr``; returns STAR."""
+        self.wr(self.ICR, 0x1fe00fff)
+        self.wr(self.IDMABASE, addr)
+        self.wr(self.DTIMER, 0xffffffff)
+        self.wr(self.DLENR, 512)
+        self.wr(self.DCTRL, self.BLK512 | (0 if write else self.DTDIR))
+        self.wr(self.IDMACTRL, 1)
+        self.wr(self.ARGR, self.arg(lba))
+        self.wr(self.CMDR, (24 if write else 17) | 1 << 8 | self.CPSMEN |
+                self.CMDTRANS)
+        sta = self.rd(self.STAR)
+        self.wr(self.IDMACTRL, 0)
+        return sta
+
     def read(self, lba):
         self._data(True)
         self.cmd(17, self.arg(lba), 1, True)
@@ -1019,6 +1039,10 @@ class SdHost:
 
 
 SDMMC1 = 0x5800_5000
+# STAR: the IDMA transfer error and the data errors it comes with
+STA_RXOVERR, STA_TXUNDERR, STA_DTIMEOUT, STA_IDMATE = \
+    1 << 5, 1 << 4, 1 << 3, 1 << 27
+IDMA_ERR = STA_IDMATE | STA_RXOVERR | STA_TXUNDERR | STA_DTIMEOUT
 
 
 def scenario_drive_api(tmp):
@@ -1243,14 +1267,58 @@ def scenario_dk2(tmp, source, mode):
             im = dk2.generate_sdcard(m, directory=tmp)
         out['regenerated'] = im.regenerated
         drive = m.add_drive(dk2.SDCARD_DRIVE, im.path, snapshot=True)
-        construct_from_ir(m, dk2.prepare_machine(
-            dk2.load_svd(local=source or None), sdcard=drive.name))
+        built.append(construct_from_ir(m, dk2.prepare_machine(
+            dk2.load_svd(local=source or None), sdcard=drive.name)))
 
+    built = []
     with Machine.local('arm', build, cpus=2) as m:
         host = SdHost(m.memory, SDMMC1)
         out['sdhc'] = host.block
         out['lba1'] = host.read(1)[:8].decode()
         out['size'] = m.drives['sdcard'].size
+        if mode == 'synthetic':
+            out.update(_dk2_idma(built[0], host))
+    return out
+
+
+def _dk2_idma(c, host):
+    """
+    U453: SDMMC1's IDMA masters its dma-memory view (`SDMMC_DMA_VIEW`):
+    SYSRAM through the TZMA1 port, the DDR through the TZC-400 (closed
+    at reset, then region 0 opened as the TF-A early setup does, with
+    and without non-secure NSAID 0, which the IDMA's unspecified
+    attributes are to the TZC).
+    """
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.peripheral import Attrs
+    s, sec = c.views['secure'], Attrs(secure=True)
+    tzc, ddr, sysram = 0x5C00_6000, 0xC000_0000, 0x2FFC_1000
+
+    def rd(a, n=8):
+        return s.read(a, n, attrs=sec)
+
+    def wr(a, v):
+        s.write(a, v.to_bytes(4, 'little'), attrs=sec)
+
+    out = {'dma_link': [c.devices['sdmmc1'].props['dma-memory'],
+                        c.views[dk2.SDMMC_DMA_VIEW].path]}
+    sta = host.idma(1, sysram)
+    out['sysram'] = [sta & IDMA_ERR, rd(sysram).decode()]
+    # TZC gate keeper closed: the DDR answers a DECERR to the IDMA
+    out['ddr_closed'] = host.idma(1, ddr) & IDMA_ERR
+    # region 0 secure read/write only (TF-A's early value): a refused
+    # non-secure access is RAZ/WI with ACTION 0, the block never lands
+    wr(tzc + 0x110, 0xC000_0003)
+    wr(tzc + 0x008, 3)
+    out['ddr_secure_only'] = [host.idma(1, ddr) & IDMA_ERR,
+                              rd(ddr) == bytes(8)]
+    # plus NSAID 0 read/write: the block lands; and back to the card
+    wr(tzc + 0x114, 0x0001_0001)
+    out['ddr_open'] = [host.idma(1, ddr) & IDMA_ERR, rd(ddr).decode()]
+    s.write(ddr + 0x200, b'PYQEMU-U453-IDMA' * 32, attrs=sec)
+    out['to_card'] = [host.idma(0x700000 // 512, ddr + 0x200, write=True) &
+                      IDMA_ERR,
+                      host.read(0x700000 // 512)[:16].decode()]
     return out
 
 
@@ -1259,8 +1327,14 @@ def test_dk2_sdcard():
     with tempfile.TemporaryDirectory(prefix='u444-') as tmp:
         out = run_scenario('dk2', tmp, os.environ.get(SVD_ENV, ''),
                            'synthetic', local=False)
+    link, view = out.pop('dma_link')
+    assert link == view and link is not None, (link, view)
     assert out == {'regenerated': True, 'sdhc': False, 'lba1': 'EFI PART',
-                   'size': 16 * MIB}, out
+                   'size': 16 * MIB, 'sysram': [0, 'EFI PART'],
+                   'ddr_closed': STA_IDMATE | STA_RXOVERR,
+                   'ddr_secure_only': [0, True],
+                   'ddr_open': [0, 'EFI PART'],
+                   'to_card': [0, 'PYQEMU-U453-IDMA']}, out
 
 
 test_dk2_sdcard.machine = True

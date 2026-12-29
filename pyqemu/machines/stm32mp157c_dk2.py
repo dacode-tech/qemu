@@ -83,7 +83,7 @@ from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
     TZC_IRQ, SVD_DEVICES, FDCAN_TYPE, FDCAN, FDCAN_MMIO_SIZE, FDCAN_MRAM,
     FDCAN_CLOCK, FDCAN_IRQS, fdcan_node, UART_TYPE, UART_MMIO_SIZE,
     UART_CLOCK, UART_CLOCK_HZ, uart_node, SDMMC_TYPE, SDMMC_MMIO_SIZE,
-    SDCARD_TYPE, sdmmc_node, DBGMCU_BASE, DBGMCU_IDC,
+    SDCARD_TYPE, SDMMC_DMA_VIEW, sdmmc_node, DBGMCU_BASE, DBGMCU_IDC,
     RTC_CLOCK, BOOT_PLACEHOLDERS, load_svd, ready_overrides,
     secure_overrides, boot_handoff, DIRECT_ENTRY_CPU, DIRECT_PSCI_CONDUIT,
     DIRECT_RCC_HOOK, DIRECT_ETZPC_DECPROT0, direct_rcc_construct, _gate_id,

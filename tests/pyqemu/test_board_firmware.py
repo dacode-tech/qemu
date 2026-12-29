@@ -163,7 +163,9 @@ def ir_digest(machine):
 #: console='console', sdcard='sdcard'; ``direct`` the direct-boot
 #: variant of test_stm32mp157c_direct.direct.  The pinned digests were
 #: recomputed after U450 added the DK2 UART props ``usart=False`` (the
-#: synthetic SVD has no UART4, so its digests are unchanged).
+#: synthetic SVD has no UART4, so its digests are unchanged), and again
+#: after U453 added SDMMC1's ``dma-memory`` link (``LinkRef(view=
+#: 'nonsecure')``; the digests with that link removed are the U450 ones).
 PRE_U446_DIGESTS = {
     'synth/default':
         '5245bbb4d0d37b4b9c9f16484f20c443c16d998c4b439c9e5a03edb7de0f7dac',
@@ -172,15 +174,15 @@ PRE_U446_DIGESTS = {
     'synth/direct':
         '02a5929432aff32c39c95a03c5f9db52fd42da744f470603ab7705b1902b968d',
     'pinned/default':
-        '108dafe309fafeef4106c8d3695e55bfce89eaecf4dde06c50afe7219739e743',
+        'c20c058377f952d1b57b5e5e50913bc436b8e42c15b69e1b8f4e33722a286183',
     'pinned/media':
-        'af384b3d31fb1bdfadd6d7d10dd77fc9a01254e72973ee9917ff8d102c0ed8ff',
+        '1e8994c28801861a3e8031777d135d3785563de2e4446b031cfa6e329b09f9d6',
     'pinned/direct':
-        '7883b144e5cb49cf8231442bf8c38e666a737cc282e106ef524e26838eee106d',
+        'c19389987719acaac1203ff2ecf30c648756e099ddd82445badbad7e4b93b55c',
     'pinned/can':
-        '501784aad48438f35341aeaee8d64f453d9ddb31d262861637ec30282c616a85',
+        '56410c69122304ce6376a890ed2d07bf3d2d4662474cb21d9613945133c7d9d7',
     'pinned/direct_can':
-        'f5a7c1ffa7a91e6504199e4c2020f99ff1d9db8ab4b68b1d216e8dd84023ae73',
+        '6c3bdc31429708339edfeb3bd578cc960894464ab59a25a35b4a5d14f957e401',
 }
 
 

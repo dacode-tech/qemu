@@ -1778,10 +1778,30 @@ reuses it in the hook.
 The pinned DTB puts the microSD on SDMMC1 (``mmc@58005000``, SPI 49,
 ``cd-gpios``); SDMMC2 is the Wi-Fi SDIO (``wifi@1``; D84).  So the DK2
 machine maps SDMMC1 as ``stm32mp1-sdmmc`` and ``build(sdcard=...)`` puts
-an ``sd-card`` (SDHC at this size) on its ``sd-bus``; the IDMA has no
-``dma-memory`` link (system memory, unspecified attributes), and
-neither the RCC kernel clock nor card detect is modelled.  Boot-chain
-loading from the card is U446/W5.
+an ``sd-card`` (SDHC at this size) on its ``sd-bus``; neither the RCC
+kernel clock nor card detect is modelled.  Boot-chain loading from the
+card is U446/W5.
+
+SDMMC1 IDMA view (``qemu:U453``, 2026-12-29): the host's QOM
+``dma-memory`` link is a plain IR link, ``links={'dma-memory':
+LinkRef(view=SDMMC_DMA_VIEW)}``, lowered by the generic `construct`
+link path (no SDMMC-specific API).  The SoC chooses the view
+(`SDMMC_DMA_VIEW` = ``nonsecure``, `sdmmc_node(dma_view=)`): the system
+memory every bus master shares (DDR through the TZC-400, SYSRAM through
+the TZMA1 port, the DECPROT gates), without the secure-only ROM.  The
+IDMA keeps unspecified transaction attributes: the TZMA1 port takes
+them as secure, the TZC-400 as non-secure NSAID 0.  Proven on the DK2
+(`tests/pyqemu/test_media.py` `test_dk2_sdcard`): a CMD17 by IDMA lands
+in SYSRAM; into the DDR it is a DECERR (``IDMATE``) while the TZC gate
+keeper is closed, silently dropped (RAZ/WI, ACTION 0) with region 0
+secure-only, and lands once region 0 also grants NSAID 0; a CMD24 by
+IDMA from the DDR reaches the card.  Open (not decided here): TF-A
+grants the SDMMC its own NSAID in region 0 (believed to be
+``STM32MP1_TZC_SDMMC_ID``, not verified against a pinned TF-A source);
+with unspecified attributes (NSAID 0) such a firmware's IDMA into the
+DDR would be dropped.  Fixing that needs a per-master ``MemTxAttrs``
+(requester id/secure) on the IDMA, a public device/IR API question for
+the user.
 
 W5 layering and loading (``qemu:U446``, D79, 2026-12-29): the SoC is
 `pyqemu/machines/stm32mp157.py` (`soc_ir`), the DK2 board

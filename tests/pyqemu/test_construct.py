@@ -2382,6 +2382,12 @@ ir = MachineIR(
                                      container='s'),)),
         DeviceNode('intc', impl='qom', qom_type='or-irq',
                    props={'num-lines': 2}),
+        # U453: an optional DMA link of a QOM device, resolved by the
+        # same generic lowering: to a view, and to a memory node
+        DeviceNode('sdmmc0', impl='qom', qom_type='stm32mp1-sdmmc',
+                   links={'dma-memory': LinkRef(view='ns')}),
+        DeviceNode('sdmmc1', impl='qom', qom_type='stm32mp1-sdmmc',
+                   links={'dma-memory': LinkRef(memory='ram')}),
     ),
     controllers=(InterruptController('intc', 'intc', 2,
                                      line_names=('timer', 'uart')),),
@@ -2420,6 +2426,8 @@ out = {
         board._get_prop(ext, c.devices['gcr'].handle, 'sram'),
         board._get_prop(ext, c.devices['gcr'].handle, 'uart0')],
     'ram_path': c.regions['ram'].path,
+    'sdmmc_dma': [c.devices['sdmmc0'].props['dma-memory'],
+                  c.devices['sdmmc1'].props['dma-memory']],
     'serial_path': c.devices['serial'].path,
     'viewdev_container': c.devices['viewdev'].mmio[0].container,
     'intc': ext._gpio_in_refs(c.devices['intc'].handle),
@@ -2446,6 +2454,7 @@ def test_views_links_cpu_irq_machine():
     assert out['dma1'] == out['tgt_win_path'], out
     assert out['tgt_win_alias'] == out['tgt_region'], out
     assert out['gcr_links'] == [out['ram_path'], out['serial_path']], out
+    assert out['sdmmc_dma'] == [out['view_paths'][0], out['ram_path']], out
     assert out['viewdev_container'] == out['view_paths'][1], out
     assert out['intc'] == {'(unnamed)[0]': 1, '(unnamed)[1]': 1}, out
     assert out['fw'] == '78563412', out
