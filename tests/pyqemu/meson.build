@@ -791,6 +791,36 @@ foreach target, info : pyqemu_import_tests
   endif
 endforeach
 
+# The D79 SoC/board/script layering and the unified firmware-loading
+# API (U446): the DK2 board IR as the STM32MP157 SoC constructor with
+# the board's choices, the SoC's board parameters, FirmwareLoad, the
+# board argument checks and the media target over an in-memory GPT card
+# (pure Python); in children, over the pinned SVD, the full boot through
+# the board (raw and ELF images into the secure view's boot ROM, reset
+# reload, a raw image into an SD-card GPT partition read through
+# SDMMC1, the console chardev, load errors), the direct boot through the
+# board API with a full-mode load over its initrd, a failing firmware=
+# load, the sdcard generate branch over a synthetic generator, and
+# build(firmware=..., sdcard=...) of a spawned child; plus the prepared
+# DK2 IR against digests of the pre-U446 single-file module.
+test('pyqemu-board-firmware', python,
+     args: [files('test_board_firmware.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu' and \
+     config_target_mak[target].has_key('CONFIG_STM32_SDMMC')
+    test('pyqemu-board-firmware-' + target, python,
+         args: [files('test_board_firmware.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
+
 # The STM32MP1 TrustZone gates (U371, U361): the TZC-400 (hw/misc/
 # tzc400.c) filtering a DDR by world and NSAID with its faults (DECERR,
 # tzcint, FAIL_* registers, overrun, overlap) and a guest whose TLB sees

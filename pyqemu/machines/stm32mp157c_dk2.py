@@ -1,668 +1,144 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-pyqemu.machines.stm32mp157c_dk2: the STM32MP157C-DK2 L3 machine file
-(E11 W4, U368; D59, D61, D65, D74, D76, G1, G7, G11).
+pyqemu.machines.stm32mp157c_dk2: the STM32MP157C-DK2 board definition
+(E11 W4/W5, U368, U446; D59, D61, D65, D74, D76, D79, D80, D81, D84,
+D86, G1, G7, G11).
 
-The Cortex-A7 side of the board in one pyqemu instance (D59; the
-Cortex-M4 runs in a second instance after A7 boot, G9), as a
-`pyqemu.ir.MachineIR` built from the pinned ST SVD (catalogue entry
-``stm32mp157-svd``, D76) plus this file's hand-written parts and L3
-overrides.  Pure Python: building and preparing the IR touches no
-extension and no QEMU (`prepare_machine`); `build` is the M1
-construction hook.
+Layering (D79)
+--------------
 
-Inputs
-------
+The board layer of the D79 SoC/board/script layering.  The chip is the
+SoC file `pyqemu.machines.stm32mp157` (`soc_ir`: CPUs, GIC, memories,
+TrustZone controllers, peripherals; its module doc describes the
+machine, its secure map and its direct-boot variant).  This file
+imports it and adds what the DK2 board decides:
 
-`load_svd` resolves the pinned ``STM32MP157x.svd`` (ST v1.7,
-Apache-2.0) through a `pyqemu.catalogue.InputCache`, by default the
-per-user cache with fetching disabled: the catalogue URL is ST's zip
-archive, which the catalogue cannot extract, so seed the cache with the
-extracted file (``<state>/qemu/inputs/sha256/<sha256>/STM32MP157x.svd``)
-or pass ``local=``.  The SVD states no endianness; the SoC is
-little-endian, passed as ``default_endian`` (``SVD-ENDIAN-CALLER``).
+- the DDR fitted (`DDR_SIZE`, 512 MiB) and the crystals (HSE 24 MHz, LSE
+  32.768 kHz; `pyqemu.machines.stm32mp1`), so the direct boot's
+  ``RCC_BDCR`` selects the LSE (`DIRECT_RCC_BDCR`);
+- the console: UART4 (`CONSOLE_UART`, the pinned DTB's ``serial0``/
+  ``stdout-path``) is the C UART, connected to the chardev
+  `CONSOLE_CHARDEV` that ``console=`` makes (D80; D83 FIFO mode is
+  ``qemu:U450``);
+- the microSD slot: SDMMC1 (`SDCARD_SDMMC`, ``mmc@58005000``) is the C
+  host, with the card of ``sdcard=`` (D81, D84, D86): a given image or
+  the OP-TEE card `generate_sdcard` makes or reuses; SDMMC2 (the Wi-Fi
+  SDIO) and SDMMC3 stay SVD stubs (D84);
+- the board constructors: `machine_ir`/`prepare_machine` (pure Python,
+  the IR and its plan) and `construct` (the live board, inside a
+  `pyqemu.board.Machine` construction hook), with `build` its
+  importable ``module:function`` form for `Machine.spawn`.
 
-Machine
--------
+Every SoC constant and function stays importable from this module
+(``dk2.MEMORY``, ``dk2.secure_overrides``, ...) for existing callers.
 
-- CPUs: two ``cortex-a7-arm-cpu`` (D59, D67) with EL3/EL2, the generic
-  timer at `CNTFRQ_HZ` (the 24 MHz HSE that clocks STGEN on the DK2)
-  and ``reset-cbar`` the MPCore base; PSCI is the firmware's (TF-A/
-  OP-TEE, D61), so no ``psci-conduit``.  Their ``memory`` link is the
-  ``nonsecure`` view and ``secure-memory`` the ``secure`` view (D65).
-- GIC: ``a15mpcore_priv`` at `GIC_BASE` (GICD at +0x1000, GICC at
-  +0x2000), 256 interrupts (QEMU's limit; the SoC's highest SVD
-  interrupt is 213, so all SPIs fit); its IRQ/FIQ/VIRQ/VFIQ outputs
-  drive the CPUs; it wires the CPU timers itself.  The SVD's GICC/GICD/
-  GICH/GICV blocks are not mapped, nor the Cortex-M4 NVIC.
-- Memory (`MEMORY`): ROM, SYSRAM, MCU SRAM1-4 and RETRAM at their A7
-  addresses, BKPSRAM, the FDCAN message RAM (``qemu:U402``, below),
-  and the DDR (`DDR_SIZE`, 512 MiB on the DK2)
-  repeated by aliases over the 1 GiB DDR window (the container
-  ``ddr-window`` in the view ``ddr-bus``), so TF-A's DDR size check
-  sees the aliasing of a real part (D74 3(a)).
-- TZC: the DDR window is reached only through the Arm TZC-400
-  (``tzc400``, the C device of ``qemu:U371``, D74, in place of the SVD
-  block): its registers at `TZC_BASE`, its filter 0 port mapped at
-  `DDR_BASE` over the whole window (``base-address`` `DDR_BASE`), its
-  ``tzcint`` on GIC SPI `TZC_IRQ`.  Its gate keeper is closed at reset:
-  until the secure firmware programs it, the DDR answers a DECERR.
-  Filter 1 (the second DDR port used by the SoC's other bus masters)
-  stays unmapped: the machine is filter-0-only (the CPU path) until a
-  non-CPU DDR master is modelled (deferred ``qemu:U420``, user decision
-  2026-12-28; ``qemu:U405`` a2).  Because the gate keeper is closed at
-  reset, a D69 direct boot does not go through the TZC: it uses the
-  direct-boot variant of the machine (`Direct boot` below; D78), which
-  has no TZC.  The TZC-400 illegal-access interrupt (``ACTION`` INT,
-  ``tzcint`` on GIC SPI `TZC_IRQ`) is wired and exercised by the DK2
-  runtime test.
-- Devices: every SVD peripheral is an ``svd_stub`` register block that
-  answers its SVD reset values (Renode ApplySVD-style, G7), except RCC,
-  a Python peripheral (`pyqemu.machines.stm32mp1.Rcc`; user decision
-  2026-12-25), BSEC, HSEM, IPCC, RNG1/2, RTC and TAMP, Python
-  peripherals (`pyqemu.machines.stm32mp1_peripherals`, G9, U373) whose
-  A7 interrupts go to the GIC SPIs of RM0436's interrupt list
-  (`pyqemu.machines.stm32mp1_peripherals.PERIPHERALS`), the ETZPC and
-  the TZC, C devices (`SVD_DEVICES`), FDCAN1/FDCAN2 (below), and the
-  blocks above; DBGMCU, absent from the SVD, is a hand-written block
-  (`DBGMCU_IDC`).
-- FDCAN (``qemu:U425``, D77): FDCAN1 and FDCAN2 are the C
-  ``stm32mp1-fdcan`` (Bosch M_CAN 3.2.1, `FDCAN_TYPE`, `fdcan_node`)
-  in place of their SVD blocks: a 0x400 window each at the SVD base
-  (``0x4400E000``, ``0x4400F000``; behind the TT_FDCAN gate like the
-  stubs before them), interrupt lines 0/1 on GIC SPIs 19/21 (FDCAN1)
-  and 20/22 (FDCAN2), the TTCAN register stub on FDCAN1 only (O11),
-  and both ``mram`` links to the whole shared message RAM
-  (`FDCAN_MRAM`) at ``mram-offset`` 0 (below).  Their ``kclk`` is the
-  fixed source clock `FDCAN_CLOCK` at the 24 MHz HSE, the reset choice
-  of RCC_FDCANCKSELR; it does not follow a later FDCANSRC write.  By
-  default neither joins a CAN bus (O10): each runs alone and completes
-  its transmissions with a virtual acknowledge (O4).  ``can=`` of
-  `prepare_machine`/`build` (`pyqemu.overrides.can_overrides`) wires
-  them: ``{'fdcan1': 'vcan0'}`` bridges FDCAN1 to the host SocketCAN
-  interface ``vcan0``, ``{'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus':
-  'can0'}}`` puts both on one internal bus.  The CCU stays an SVD
-  stub.
-- Console UART (``qemu:U443``, D80 console option A): UART4 (SVD
-  ``USART4`` at ``0x40010000``, GIC SPI 52; the pinned DTB's
-  ``serial0``/``stdout-path``) is QEMU's ``stm32l4x5-uart``
-  (`UART_TYPE`, `uart_node`) in place of its SVD block, behind its
-  DECPROT 32 gate like the stub before it, its ``clk`` the fixed
-  `UART_CLOCK`.  The STM32L4 USART register layout (CR1..TDR at
-  0x00..0x28, the ISR/ICR bits a polled console uses) is the STM32MP15
-  one, so the reuse serves polled bring-up: the TF-A, OP-TEE and U-Boot
-  consoles and Linux earlycon/printk console writes.  It is not a Linux
-  tty console: the MP15 FIFO and interrupt mode that Linux's
-  ``st,stm32h7-uart`` driver uses is not modelled (pending
-  ``qemu:D83``, `uart_node`), nor PRESC and the identification
-  registers.  ``console=``
-  of `build` makes a chardev (`pyqemu.board.Machine.add_chardev`: file,
-  pty or socket) and connects the UART to it; without it the UART has
-  no chardev and its output is dropped.  The other U(S)ARTs stay SVD
-  stubs.
-- microSD slot (``qemu:U444``, D74, D81): SDMMC1 (SVD ``SDMMC1`` at
-  ``0x58005000``, GIC SPI 49; the pinned DTB's ``mmc@58005000``, the
-  DK2's card slot) is the C ``stm32mp1-sdmmc`` (`SDMMC_TYPE`,
-  `sdmmc_node`) in place of its SVD block (not DECPROT-gated: SDMMC1
-  has no ETZPC index; D84).  ``sdcard=`` of `build` opens a media image
-  (`pyqemu.board.Machine.add_drive`): a given one, or the qcow2 of
-  `pyqemu.machines.stm32mp1_media.sdcard_layout` that `generate_sdcard`
-  makes or reuses in the hook through the in-house image API (D86),
-  and puts an
-  ``sd-card`` with it on the host's ``sd-bus``; without it the slot is
-  empty.  The IDMA masters the system memory with unspecified
-  attributes (no ``dma-memory`` link), the RCC kernel clock and the
-  card-detect GPIO are not modelled.  SDMMC2 (the Wi-Fi SDIO) and
-  SDMMC3 stay SVD stubs.
-- RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
-  the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
-  qdev clock between the two Python peripherals); the RCC derives it
-  from ``RCC_BDCR``/``RCC_RTCDIVR`` and the board oscillators (HSE
-  24 MHz, LSE 32.768 kHz, LSI 32 kHz), so at reset (``RTCSRC=0``,
-  ``RTCCKEN=0``) the RTC has no clock until the firmware selects and
-  enables one (`pyqemu.machines.stm32mp1`).
-- Ready values and hooks (`ready_overrides`, D74 3(a), G7): DDRCTRL
-  STAT=1 (normal mode), DBGCAM=0x36000000 (queues and pipelines
-  empty), SWSTAT=1, DDRPHYC PGSR.IDONE=1, SYSCFG CMPCR.READY=1 as
-  read-only reset values; PWR CR2/CR3 ready bits follow their enable
-  bits (`pyqemu.machines.stm32mp1.mirror_ready`); the TZC-400 model
-  reports its own gate keeper status.
-  STGEN and the rest answer their SVD reset values.
-- Static secure map (`secure_overrides`, G11, narrowed by the user on
-  2026-12-25): only what is secure-only for good is mapped into the
-  ``secure`` view alone, permanently: the boot ROM.  Everything else is
-  in the system memory both views show, and its security is the ETZPC's
-  (``stm32mp1-etzpc`` at `ETZPC_BASE`, the C device of ``qemu:U371``,
-  in place of the SVD block), set by its reset values and reprogrammed
-  by the secure firmware (``qemu:U380``):
+Board instance and firmware loading (D79)
+------------------------------------------
 
-  - SYSRAM sits in its own view ``sysram-bus``, behind the ETZPC's
-    TZMA1 port (sysbus region 2, ``tzma1-downstream``) mapped at the
-    SYSRAM address: the first ``TZMA1_SIZE.R0SIZE`` 4 KiB pages are
-    secure (all of it at reset, R0SIZE 0x3FF), the rest open to both
-    worlds; a non-secure access to the secure part is a bus error.
-  - each peripheral and memory with a DECPROT index (all 81 assigned
-    ones of `pyqemu.machines.stm32mp15_etzpc.DECPROT`, ``qemu:U383``;
-    `GATED`, SVD names through
-    `pyqemu.machines.stm32mp15_etzpc.svd_names`) sits in its own view
-    ``<id>-bus`` behind a firewall mapped over its 4 KiB pages, whose
-    deny inputs the ETZPC drives: ``deny-secure[n]`` on the firewall's
-    input 0 (both directions), ``deny-nonsecure-read[n]`` and
-    ``deny-nonsecure-write[n]`` on its named per-direction inputs.  A
-    peripheral's firewall is a ``pyqemu-attrs-gate`` ``<id>-gate``
-    (`GATE_TYPE`, MMIO); a memory with an index of its own (BKPSRAM,
-    SRAM1..4, RETRAM: `PORT_MEMORY`, ``qemu:U395``) has a
-    ``pyqemu-attrs-iommu`` IOMMU port ``<id>-port`` (`PORT_TYPE`) with
-    the same inputs and rule: a world allowed both directions is
-    translated to the RAM itself (TCG executes from it on the fast path,
-    ``address_space_write_rom()`` writes it, DMA maps it), any other
-    world goes through
-    the port's filter region, access by access (DECPROT ``0b01``:
-    non-secure reads and fetches through MMIO); a deny line change, the
-    reset and a migration load unmap the port's translations.  The
-    indices the ST SVD splits into
-    several blocks (TT_FDCAN: FDCAN1 at ``0x4400E000``, FDCAN2 at
-    ``0x4400F000`` and CCU at ``0x44010000``; ADC: ADC, ADC2,
-    ADC_common; ETH: ETH_MAC_MMC, ETH_MTL, ETH_DMA; `GATE_MEMBERS`)
-    have one gate over the pages of all their blocks, which share its
-    view.  The FDCAN message RAM (``fdcan_mram``, `MEMORY`), absent
-    from the ST SVD, is one 10 KiB RAM at ``0x44011000``+``0x2800``
-    shared by FDCAN1 and FDCAN2 (the pinned catalogue DTB member
-    ``stm32mp157c-dk2.dtb``: both ``bosch,m_can`` nodes have their
-    message RAM at the shared base ``0x44011000``, CAN2's ``reg`` size
-    ``0x2800`` is the boundary, and ``bosch,mram-cfg`` gives the element
-    offsets ``0x0`` (CAN1) and ``0x1400`` (CAN2), which the Linux m_can
-    driver programs into each controller's start-address registers); it
-    shares the TT_FDCAN
-    view at offset ``0x3000`` (`GATE_MEMORY`, ``qemu:U402``), so the
-    TT_FDCAN gate covers ``0x4400E000``+``0x6000``: the FDCAN1, FDCAN2
-    and CCU pages and the three message RAM pages; the upper half of the
-    last page (``0x44013800``..``0x44013FFF``, past the RAM's last byte
-    ``0x440137FF``) is page-rounding padding with nothing behind it in
-    the view, so an access there is a decode error.  The RAM keeps its
-    true size ``0x2800``, not a page multiple (a RAM node needs only a
-    4 KiB aligned base, ``qemu:U411``).  The FDCAN controllers are the
-    C ``stm32mp1-fdcan`` (`FDCAN`, below); both master the whole RAM
-    (``mram-offset`` 0), not a fixed per-controller slice: the guest's
-    start addresses select its part.  The message RAM is a node of this
-    file, not of the SVD, so it is gated over any SVD: over a subset
-    SVD without the FDCAN blocks (and so without the controllers) the
-    TT_FDCAN gate covers it alone
-    (``0x44011000``+``0x3000``).  At reset
-    DECPROT0 (indices 0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
-    GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6,
-    `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`) is 0b00, denying
-    non-secure reads and writes, and the other indices are 0b11, open
-    to both worlds; any secure DECPROT write later closes or opens an
-    index, and its gate enforces it.  The gate clears its inputs in its
-    reset and the ETZPC re-drives them in its reset exit (U361).  With
-    ``strict_gates`` (the default, independent of the SVD's source-id
-    label) every `GATED` target and every `GATE_MEMBERS` block is
-    required: a missing one is a ``SchemaError`` rather than being
-    skipped, so an SVD rename or a table typo fails closed
-    (``qemu:U396``).  Only an explicit subset build
-    (``strict_gates=False``, the synthetic test SVD) skips the DECPROT
-    targets it lacks (`secure_overrides`).
+`construct` returns a `Dk2Board` (`pyqemu.firmware.Board`): the
+`Construction`, its devices by IR id, its chardev (`Dk2Board.console`)
+and its load targets, which a target script uses to load firmware
+without reaching into private structures:
 
-    Each gate is a view of its own, hence an extra AddressSpace whose
-    FlatView is rebuilt on a topology commit.  Measured with
-    ``tests/pyqemu/stm32mp157c_gate_bench.py`` on the pinned ST SVD
-    (ST v1.7, sha256 ``141e7a4f...ed14f``; 81 gates and 81
-    ``<id>-bus`` views): on an Intel Core i9-9900K (16 logical CPUs),
-    host load average 2.3, in a debug ``-O0`` ASan+UBSan
-    ``arm-softmmu`` build (GCC 15.2.0; not an optimized build),
-    constructing and realizing the whole machine in a fresh child
-    (``Machine.local``) took median 773 ms (5 runs, 750-817 ms),
-    503 ms more than the same IR with only the 81 DECPROT gate
-    overrides removed (median 270 ms, 270-272 ms; the boot-ROM
-    secure-only and TZMA1 sysram-bus overrides kept; U401 dropped 492
-    overrides, the current IR 493: 81 view adds, 81 gate devices, 88
-    target moves since the FDCAN message RAM move of ``qemu:U402``
-    (87 before), 243 IRQ links; the timings are U401's, not re-run
-    with the 88th move); before that the pinned SVD import took
-    median 808 ms and pure-Python override preparation 148 ms (101 ms
-    without the gates); one topology commit (``Region.unmap()`` of a 4 KiB RAM
-    region from the system memory on a ready machine:
-    ``memory_region_del_subregion()`` ->
-    ``memory_region_transaction_commit()`` -> ``flatviews_reset()``; an
-    ETZPC DECPROT write only drives the deny GPIO lines and commits no
-    topology) took median 4.41 ms (60 commits over 3 runs, 4.26-4.87
-    ms) vs 1.58 ms for the gate-less control (1.52-1.76 ms), so the 81
-    gates add about 2.83 ms per commit.  Raw run, command and
-    configuration: ``.agents/knowledge/patterns/stm32mp1-bringup.md``
-    section 6.7 (``qemu:U401``).  Those are 81-gate figures; since
-    ``qemu:U395`` (75 gates, 6 RAM ports, the same section, same host
-    and build, a loaded host) a commit took median 4.59 ms with the
-    ports vs 4.37 ms with 81 gates and 1.61 ms without firewalls.  The
-    execution cost is measured on the bench's own small machine (one
-    Cortex-A15, a 128 KiB SRAM at the SRAM1 address behind a port or a
-    gate driven by an ETZPC; not this DK2 machine): a five-instruction
-    loop running from the SRAM costs, per iteration (the slope between
-    iteration counts, without the ~1.08 ms fixed cost of a run), about
-    2.4 ns behind an open port as in plain RAM, 200.8 us behind the old
-    MMIO gate and 191.1 us for non-secure code at DECPROT ``0b01``
-    (through the port's filter region).
+- ``'secure'``, ``'nonsecure'`` (the CPUs' ``secure-memory``/``memory``
+  views) and ``'system'`` (the system memory):
+  `pyqemu.firmware.MemoryTarget` over `pyqemu.board.Machine.load` (D68,
+  U442): raw blobs at an address, ELF images with a
+  ``load_address_offset``, reloaded at every reset;
+- ``'sdcard'`` (with ``sdcard=``): `pyqemu.firmware.MediaTarget` over
+  the card's `pyqemu.board.Drive` (`Dk2Board.sdcard`): raw images
+  written at a byte offset or into a GPT partition by name, persisting
+  in the image unless it is a fresh-run ``snapshot``.
 
-    A firewall refusal is a bus error on the gate (or the RAM or TZMA
-    port), not an interrupt: the ETZPC has no interrupt output in RM0436
-    or the ST SVD and ``pyqemu-attrs-gate`` and ``pyqemu-attrs-iommu``
-    have none either, so an illegal-access interrupt (IAC) on a refused
-    access is not modelled; only the TZC-400 ``tzcint`` above is
-    modelled (follow-up, ``qemu:U404``).
-  - the ROM is not gated by TZMA0 (secure-only for good).
-  - TAMP and BSEC have no DECPROT index (user decision 2026-12-25):
-    their security is their own registers (TAMP ``TAMP_SMCR`` and its
-    backup-register zones, the BSEC OTP rules), the work of their
-    peripheral models (``qemu:U373``); they stay in the system memory.
-  - the TZMA1 port counts R0SIZE in 4 KiB pages (OP-TEE); TF-A sp_min
-    writes pages - 1, one secure page less here: a W5 bring-up risk
-    (``qemu:U406``).
-    It treats unspecified attributes as secure (loaders, DMA), an
-    exception to D72 that the gates, the RAM ports and the TZC do not
-    make: on a RAM port an unspecified access is non-secure once the
-    reset is over (an attribute-less DMA or write reaches it only while
-    its DECPROT opens it to non-secure writes).  During a system
-    reset's hold phase the ports have cleared their deny levels and the
-    ETZPC re-drives them only in its exit phase, so the ROM blobs of
-    ``rom_reset()`` (``-device loader,file=``) reach every port RAM,
-    BKPSRAM at ``0b00`` included, at every reset;
-    ``-device loader,data=`` runs before the ports' hold phase and sees
-    their levels of before the reset (``qemu:U395``).
-
-The ready and secure overrides are `pyqemu.ir.Override`s in the IR, so
-`prepare` applies them and its merge report names each with its reason.
-
-Boot (W4/W5)
-------------
-
-`BOOT_PLACEHOLDERS` names the images W5 pins (G1: prebuilt ST images,
-BL32 is OP-TEE); the machine a firmware boots (`machine_ir`) has no
-`pyqemu.ir.BootSpec` and loads no firmware (only the direct-boot
-variant below adds one, a direct boot).  `boot_handoff` is the W4
-handoff helper (D74 2(a'), G2, U374): it parses an STM32 v1 image,
-loads the rewritten mask-ROM stub at address 0 with its CPU0 entry
-pointed at the image entry, loads the
-image at ``load_address - sizeof(header)`` (the 256-byte header
-directly before the payload, so the payload starts at ``load_address``)
-and writes BootAPIContext at 0x2FFC0000.  W5 calls it once the prebuilt
-ST images are pinned.
-
-Direct boot (D69, D78; ``qemu:U417``)
--------------------------------------
-
-``direct=`` of `prepare_machine` and `build` (a `pyqemu.ir.DirectBoot`,
-or for `build` a mapping of its fields, a JSON value for a spawn) selects
-the direct-boot variant: a Linux kernel, initrd and DTB loaded by the
-generic D69 lowering of `pyqemu.construct`, which is unchanged (no
-schema field and no reset-time register list of its own).  The SoC IR
-of `machine_ir` is the same; `direct_boot_overrides` changes only the
-assembly, as L3 overrides after the machine's own and any earlier
-extra overrides (the CAN wiring; each named in the merge report with
-its reason), which stand in for what the secure firmware (TF-A, OP-TEE)
-would have set up.  Everything is in the plan: the RCC step is a D43
-construction hook of the plan (below), so `build` and any caller that
-lowers the plan itself (`IRBuilder`, `construct_from_ir` over
-`prepare_machine(direct=...)`) get the same machine.
-
-- DDR: the ``ddr-window`` container (the DDR and its aliases) is mapped
-  in the system memory at `DDR_BASE`, without the TZC-400 (the ``tzc``
-  device, its ``tzcint`` link and the ``ddr-bus`` view are deleted): the
-  DDR is the largest system RAM, which the lowering picks as the boot
-  RAM (D69), and plain RAM to every bus master.  Nothing answers at
-  `TZC_BASE`.
-- CPUs: no ``memory``/``secure-memory`` view links (the lowering loads
-  the system memory, which is then their address space); the CPUs keep
-  EL3, and a ``secure_boot=False`` boot drops them to non-secure Hyp
-  through the Arm firmware reset (D69 1A).  `DirectBoot.psci_conduit`
-  None becomes `DIRECT_PSCI_CONDUIT` (``smc``, QEMU's PSCI, which the
-  lowering also writes to ``/psci``) for a non-secure boot.  A secure
-  boot (``secure_boot=True``, EL3) keeps an explicit conduit
-  (``disabled``; ``smc``/``hvc`` are refused by the lowering at EL3)
-  and must name one: with None, CPU1 would start at its reset vector,
-  where nothing is mapped any more (the ROM is not on its path), so
-  that combination is `SchemaError`.
-- Security profile: the boot ROM stays permanently secure-only in the
-  ``secure`` view, which no CPU links any more, so no CPU reaches it
-  (nothing at address 0 of the system memory).  SYSRAM is in the
-  system memory (no TZMA1 port).  The ETZPC resets DECPROT0 to
-  `DIRECT_ETZPC_DECPROT0` (its ``decprot0-reset`` property): the
-  indices of `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE` (DECPROT0
-  0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4, GPIOZ, RNG1,
-  HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6) are ``0b11`` (non-secure
-  read/write), the reserved 13..15 keep ``0b00``.  The ETZPC still
-  drives every gate and RAM port, so the registers and the firewalls
-  agree: those targets pass both worlds, DECPROT0 reads the open value
-  to a Linux that consults the ETZPC (the ``st,stm32-etzpc``
-  access-controller of the pinned DTB, e.g. ``hash@54002000`` (index
-  8) and ``cryp@54001000`` (index 9)), and every system reset restores
-  that value and re-drives the lines.  The registers stay write-secure
-  and unlocked (a secure world may still close an index until the next
-  reset).  TZMA1_SIZE keeps its reset value 0x3FF although SYSRAM has
-  no port; the other indices are open at reset (``0b11``) as on the
-  normal machine, and TAMP/BSEC keep their own rules.
-- RCC: a construction hook on ``rcc`` (`DIRECT_RCC_HOOK`, D43; it
-  returns the `pyqemu.machines.stm32mp1.Rcc` init key ``preset``)
-  gives ``RCC_BDCR`` the value `DIRECT_RCC_BDCR` (``LSEON``, ``RTCSRC``
-  LSE, ``RTCCKEN``; ``LSEDRV`` at its reset value) as a firmware would
-  have written it, so ``rtc_ck`` runs at the LSE's 32768 Hz from the
-  first reset.  ``RCC_BDCR`` is in the VSW domain: a system reset keeps
-  it (``RTCSRC`` is write-once), a VSW domain reset (``VSWRST``)
-  restores its SVD reset value; the direct-boot images and reset
-  registers are re-applied by the lowering at every reset (D69 2B).
-
-Not emulated: the ST SiP and OP-TEE (SCMI) services a firmware would
-answer by SMC; QEMU's PSCI answers the standard PSCI calls only.
+The two boot modes differ only in how firmware arrives: ``direct=`` (a
+`pyqemu.ir.DirectBoot`) is the D69/D78 direct boot through the IR, and
+``firmware=`` (a list of `pyqemu.firmware.FirmwareLoad`, or loads made
+by the script with `Dk2Board.load` after `construct`) is the full boot
+through the targets above.  Both can be given (e.g. a direct-booted
+Linux with a blob in RETRAM); `Dk2Board.mode` is ``'direct'`` whenever
+``direct=`` is.  A full-mode load that overlaps a direct-boot image is
+not refused (the direct boot's images are not `Machine.load` ROM
+blobs): the load's bytes are what memory holds at machine-ready and
+after every reset (``tests/pyqemu/test_board_firmware.py``).  The
+mask-ROM handoff of an STM32 image (`boot_handoff`, W4) stays a separate
+helper until the W5 boot chain wires it.
 """
-
-import dataclasses
-import os
-import types
 
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
-from ..ir import (
-    Access, AddressBlock, BootSpec, ClockNode, ClockRef, DeviceNode,
-    DirectBoot, Field, Hook, InterruptController,
-    BusNode, IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR,
-    MemoryNode,
-    MMIOMapping, Override, Provenance, PythonImpl, Register, RegisterBlock,
-    SchemaError, SourceRef, ViewNode,
-)
+from ..firmware import Board, FirmwareLoad, MediaTarget, MemoryTarget
+from ..ir import MachineIR, Provenance
 from ..media import generate_media
-from ..overrides import apply_overrides, can_overrides
-from ..svd import SvdImport, parse_svd
-from . import stm32mp15_etzpc as etzpc
-from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, rcc_init
-from .stm32mp1_boot import handoff_boot
+from ..overrides import can_overrides
+from ..svd import SvdImport
+from . import stm32mp157 as soc
+# the SoC layer, re-exported for the callers of this module (D79)
+from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
+    SOC_NAME, SOC_COMPATIBLE, SdSlot, soc_ir,
+    SVD_ID, SVD_ENDIAN, CPU_TYPE, NUM_CPUS, CNTFRQ_HZ, GIC_BASE,
+    GIC_NUM_IRQ, DDR_BASE, DDR_WINDOW, DDR_MIN_SIZE, MEMORY, SECURE_ONLY,
+    NOT_MAPPED, ETZPC_BASE, ETZPC_TYPE, GATE_TYPE, PORT_TYPE, TZMA_MEMORY,
+    GATED, GATE_MEMBERS, GATE_MEMORY, PORT_MEMORY, TZC_BASE, TZC_TYPE,
+    TZC_IRQ, SVD_DEVICES, FDCAN_TYPE, FDCAN, FDCAN_MMIO_SIZE, FDCAN_MRAM,
+    FDCAN_CLOCK, FDCAN_IRQS, fdcan_node, UART_TYPE, UART_MMIO_SIZE,
+    UART_CLOCK, UART_CLOCK_HZ, uart_node, SDMMC_TYPE, SDMMC_MMIO_SIZE,
+    SDCARD_TYPE, sdmmc_node, DBGMCU_BASE, DBGMCU_IDC,
+    RTC_CLOCK, BOOT_PLACEHOLDERS, load_svd, ready_overrides,
+    secure_overrides, boot_handoff, DIRECT_ENTRY_CPU, DIRECT_PSCI_CONDUIT,
+    DIRECT_RCC_HOOK, DIRECT_ETZPC_DECPROT0, direct_rcc_construct, _gate_id,
+    _decprot0_open,
+)
+from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ
 from .stm32mp1_media import sdcard_layout
-from .stm32mp1_peripherals import PERIPHERALS, python_node
 
-__all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
-           'GIC_NUM_IRQ', 'DDR_BASE', 'DDR_SIZE', 'DDR_WINDOW',
-           'DDR_MIN_SIZE', 'MEMORY', 'SECURE_ONLY', 'NOT_MAPPED',
-           'ETZPC_BASE', 'ETZPC_TYPE', 'GATE_TYPE', 'PORT_TYPE',
-           'TZMA_MEMORY', 'GATED', 'GATE_MEMBERS', 'GATE_MEMORY',
-           'PORT_MEMORY',
-           'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
-           'FDCAN_TYPE', 'FDCAN', 'FDCAN_MMIO_SIZE', 'FDCAN_MRAM',
-           'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
-           'UART_TYPE', 'CONSOLE_UART', 'CONSOLE_CHARDEV', 'UART_MMIO_SIZE',
-           'UART_CLOCK', 'UART_CLOCK_HZ', 'uart_node',
-           'SDMMC_TYPE', 'SDMMC_MMIO_SIZE', 'SDCARD_SDMMC', 'SDCARD_TYPE',
-           'SDCARD_DRIVE', 'SDCARD_BUS', 'sdmmc_node',
-           'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
-           'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
-           'secure_overrides', 'prepare_machine', 'boot_handoff', 'build',
-           'DIRECT_ENTRY_CPU', 'DIRECT_PSCI_CONDUIT', 'DIRECT_RCC_BDCR',
-           'DIRECT_RCC_HOOK', 'DIRECT_ETZPC_DECPROT0',
-           'direct_boot_overrides', 'generate_sdcard')
+__all__ = tuple(x for x in soc.__all__
+                if x != 'direct_boot_overrides') + (
+    'NAME', 'COMPATIBLE', 'DDR_SIZE', 'CONSOLE_UART', 'CONSOLE_CHARDEV',
+    'SDCARD_SDMMC', 'SDCARD_DRIVE', 'SDCARD_BUS', 'SDCARD_CARD',
+    'SDCARD_TARGET',
+    'VIEW_TARGETS', 'DIRECT_RCC_BDCR', 'machine_ir',
+    'direct_boot_overrides', 'prepare_machine', 'Dk2Board', 'construct',
+    'build', 'generate_sdcard')
 
 NAME = 'stm32mp157c-dk2'
-SVD_ID = 'stm32mp157-svd'
-SVD_ENDIAN = 'little'
-CPU_TYPE = 'cortex-a7-arm-cpu'
-NUM_CPUS = 2
-CNTFRQ_HZ = 24_000_000
-GIC_BASE = 0xA002_0000
-GIC_NUM_IRQ = 256
-DDR_BASE = 0xC000_0000
+COMPATIBLE = ('st,stm32mp157c-dk2', SOC_COMPATIBLE)
+#: the DDR fitted on the DK2 (512 MiB)
 DDR_SIZE = 512 << 20
-DDR_WINDOW = 1 << 30
-#: the smallest DDR accepted: at most 15 aliases tile the window
-DDR_MIN_SIZE = 64 << 20
-DBGMCU_BASE = 0x5008_1000
-#: DBGMCU_IDC: REV_ID 0x2000 (revision B), DEV_ID 0x500 (STM32MP15x)
-DBGMCU_IDC = 0x2000_0500
-
-#: (id, kind, base, size): the A7 view of the on-chip memories
-MEMORY = (
-    ('rom', 'rom', 0x0000_0000, 0x2_0000),
-    ('sysram', 'ram', 0x2FFC_0000, 0x4_0000),
-    ('sram1', 'ram', 0x3000_0000, 0x2_0000),
-    ('sram2', 'ram', 0x3002_0000, 0x2_0000),
-    ('sram3', 'ram', 0x3004_0000, 0x1_0000),
-    ('sram4', 'ram', 0x3005_0000, 0x1_0000),
-    ('retram', 'ram', 0x3800_0000, 0x1_0000),
-    ('bkpsram', 'ram', 0x5400_0000, 0x1000),
-    # the FDCAN message RAM shared by FDCAN1 and FDCAN2 (qemu:U402): not
-    # in the ST SVD; from the pinned catalogue DTB member
-    # stm32mp157c-dk2.dtb, can@4400e000 reg <0x44011000 0x1400> and
-    # can@4400f000 reg <0x44011000 0x2800> share the base 0x44011000,
-    # the boundary 0x2800 (10 KiB) is the whole RAM, and bosch,mram-cfg
-    # gives the element offsets 0x0 (CAN1) and 0x1400 (CAN2), which the
-    # Linux m_can driver writes into each controller's start-address
-    # registers itself; one RAM behind the TT_FDCAN gate (`GATE_MEMORY`),
-    # linked whole by both controllers at mram-offset 0 (`FDCAN`, U425)
-    ('fdcan_mram', 'ram', 0x4401_1000, 0x2800),
-)
-
-#: permanently secure-only (G11, narrowed 2026-12-25): memory node ids
-SECURE_ONLY = ('rom',)
-
-#: SVD peripherals this instance does not map as register blocks
-NOT_MAPPED = ('GICC', 'GICD', 'GICH', 'GICV', 'NVIC')
-
-#: the ETZPC: a C device (U371) instead of its SVD block
-ETZPC_BASE = 0x5C00_7000
-ETZPC_TYPE = 'stm32mp1-etzpc'
-#: the TZC-400 in front of the DDR: a C device (U371, D74) instead of
-#: its SVD block; TZC_IT is SPI 4 (SVD)
-TZC_BASE = 0x5C00_6000
-TZC_TYPE = 'tzc400'
-TZC_IRQ = 4
-#: the RTC kernel clock: the RCC's output, the RTC's input (U393)
-RTC_CLOCK = 'rtc_ck'
-#: SVD peripherals replaced by C devices
-SVD_DEVICES = ('ETZPC', 'TZC')
-#: the FDCAN controllers (D77, U423/U425): the C ``stm32mp1-fdcan``
-#: (Bosch M_CAN 3.2.1) in place of the SVD blocks, as (SVD name, TTCAN);
-#: TTCAN (stubbed, O11) on FDCAN1 only
-FDCAN_TYPE = 'stm32mp1-fdcan'
-FDCAN = (('FDCAN1', True), ('FDCAN2', False))
-#: the size of one controller's register window (M_CAN_MMIO_SIZE)
-FDCAN_MMIO_SIZE = 0x400
-#: the message RAM node both controllers link whole (``mram``, offset 0)
-FDCAN_MRAM = 'fdcan_mram'
-#: the FDCAN kernel clock: RCC_FDCANCKSELR resets to hse_ck (RM0436),
-#: so a fixed source clock at the board's HSE; it does not follow a
-#: later FDCANSRC write (the RCC model has no fdcan_k output)
-FDCAN_CLOCK = 'fdcan_k'
-#: (local output name, sysbus IRQ output, SVD interrupt suffix)
-FDCAN_IRQS = (('it0', 0, 'IT0'), ('it1', 1, 'IT1'))
-#: the console UART (D80, U443): QEMU's ``stm32l4x5-uart`` (the
-#: USART v2 IP of RM0351, whose CR1..TDR layout at 0x00..0x28 is the
-#: STM32MP15 one of RM0436 and the ST SVD) in place of the SVD block of
-#: the DK2 console, UART4 (SVD ``USART4``, 0x40010000, SPI 52; the
-#: pinned DTB's ``serial0`` alias and ``stdout-path``)
-UART_TYPE = 'stm32l4x5-uart'
+#: the DK2 console: UART4 (the pinned DTB's ``serial0`` alias and
+#: ``stdout-path``)
 CONSOLE_UART = 'USART4'
-#: the chardev id `build` gives the console's chardev (``console=``)
+#: the chardev id `build`/`construct` give the console's chardev
+#: (``console=``)
 CONSOLE_CHARDEV = 'console'
-UART_MMIO_SIZE = 0x400
-#: the UART kernel clock: a fixed source at the 64 MHz HSI (the
-#: firmware's usual UART24SRC choice); the model uses it only for the
-#: baud rate it reports to the chardev, and it does not follow RCC
-UART_CLOCK = 'uart_k'
-UART_CLOCK_HZ = 64_000_000
-#: the SD/MMC host (D74, D81, U444): the C ``stm32mp1-sdmmc`` (SDMMC v2
-#: IP, ``hw/sd/stm32-sdmmc.c``, U370) in place of the SVD block of the
-#: DK2's microSD slot, SDMMC1 (SVD ``SDMMC1``, 0x58005000, SPI 49; the
-#: pinned DTB's ``mmc@58005000`` with ``cd-gpios``; SDMMC2 is the
-#: on-board Wi-Fi's SDIO, ``wifi@1``, and SDMMC3 is disabled, both stay
-#: SVD stubs)
-SDMMC_TYPE = 'stm32mp1-sdmmc'
-#: the host's register window: the C model's MMIO region (its registers
-#: end at the ID registers 0x3F4..0x3FC).  The pinned DTB's reg is
-#: 0x1000; 0x58005400..0x58005FFF (reserved) stays unmapped, as for
-#: UART4, because the lowering maps a device region at its own size
-SDMMC_MMIO_SIZE = 0x400
+#: the DK2's microSD slot (D84): SDMMC1; SDMMC2 is the on-board Wi-Fi's
+#: SDIO (``wifi@1``) and SDMMC3 is disabled, both SVD stubs
 SDCARD_SDMMC = 'SDMMC1'
-#: the card in the slot (``build(sdcard=...)``): QEMU's ``sd-card`` on
-#: the host's ``sd-bus``, its ``drive`` the block node `SDCARD_DRIVE`
-SDCARD_TYPE = 'sd-card'
+#: the card's block node (``build(sdcard=...)``, ``m.drives['sdcard']``)
 SDCARD_DRIVE = 'sdcard'
+#: the SDMMC1 host's ``sd-bus`` the card sits on, and the card's device
+#: id (``/machine/sdcard``)
 SDCARD_BUS = 'sdmmc1-sd'
-#: the firewall in front of a DECPROT-gated peripheral
-GATE_TYPE = 'pyqemu-attrs-gate'
-#: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
-#: IOMMU port, so the RAM stays on the fast path (qemu:U395)
-PORT_TYPE = 'pyqemu-attrs-iommu'
-#: memory node id -> TZMA id; the TZMAi port is ETZPC sysbus region 1 + i
-TZMA_MEMORY = (('sysram', etzpc.TZMA_SYSRAM),)
-_MEMORY_IDS = frozenset(i for i, _k, _b, _s in MEMORY)
-
-
-def _gate_id(name: str) -> str:
-    """The gate id of DECPROT firmware name ``name`` (`GATED`)."""
-    if name.lower() in _MEMORY_IDS or name in etzpc.SVD_GROUP:
-        return name.lower()
-    return etzpc.svd_name(name).lower()
-
-
-#: (DECPROT index, gate id): what the ETZPC gates, every assigned index
-#: of `pyqemu.machines.stm32mp15_etzpc.DECPROT` (module doc, U383); the
-#: gate id is a memory node id (MEMORY), the device id of a one-block SVD
-#: peripheral (its SVD name lower-cased) or, for an SVD group, the
-#: firmware name lower-cased (`GATE_MEMBERS`)
-GATED = tuple((n, _gate_id(name)) for n, name in etzpc.DECPROT)
-#: gate id -> the device ids behind it (`GATED`; memory nodes not listed)
-GATE_MEMBERS = types.MappingProxyType({
-    _gate_id(name): tuple(x.lower() for x in etzpc.svd_names(name))
-    for _n, name in etzpc.DECPROT if name.lower() not in _MEMORY_IDS})
-#: gate id of an SVD group -> the memory nodes (`MEMORY`) that share
-#: its view: the FDCAN message RAM is behind the TT_FDCAN gate (DECPROT
-#: 62, qemu:U402), at its offset from the gate base
-GATE_MEMORY = types.MappingProxyType({'tt_fdcan': ('fdcan_mram',)})
-#: the memory nodes with a DECPROT index of their own (`GATED`), each
-#: behind a `PORT_TYPE` IOMMU port ``<id>-port`` instead of a gate
-#: (qemu:U395): BKPSRAM, SRAM1..4 and RETRAM, in DECPROT order
-PORT_MEMORY = tuple(i for _n, i in GATED if i in _MEMORY_IDS)
-_PAGE = 0x1000
-
-#: image slots W5 pins (G1, D74); none is wired yet
-BOOT_PLACEHOLDERS = (
-    ('rom_stub', 'rewritten A32 mask-ROM stub blob at address 0 (D74 2(a\'))'),
-    ('fsbl', 'TF-A BL2 STM32 image (eMMC boot partition or file)'),
-    ('fip', 'FIP with OP-TEE BL32 and U-Boot BL33 (eMMC user area)'),
-)
-
-#: the direct-boot variant (module doc, D78): its entry CPU, the PSCI
-#: conduit of a non-secure boot that names none, and its RCC_BDCR
-#: (LSEON, LSEDRV medium-high as at reset, RTCSRC LSE, RTCCKEN)
-DIRECT_ENTRY_CPU = 'cpu0'
-DIRECT_PSCI_CONDUIT = 'smc'
-DIRECT_RCC_BDCR = 0x0011_0021
-#: the id of the variant's construction hook on ``rcc`` (D43)
-DIRECT_RCC_HOOK = 'direct-rcc-bdcr'
-
-
-def _decprot0_open(indices) -> int:
-    """DECPROT0 with ``indices`` 0b11; ValueError for one not 0..15."""
-    value = 0
-    for n in indices:
-        if not 0 <= n < 16:
-            raise ValueError(f'DECPROT index {n} is not in DECPROT0 '
-                             '(0..15)')
-        value |= 3 << 2 * n
-    return value & 0xffff_ffff
-
-
-#: the variant's ETZPC DECPROT0 reset value: the reset-secure indices
-#: (`pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`, all in DECPROT0)
-#: non-secure read/write (0b11), the reserved 13..15 kept at 0b00
-#: (0x03FFFFFF; `_decprot0_open` refuses an index outside DECPROT0)
-DIRECT_ETZPC_DECPROT0 = _decprot0_open(n for n, _ in etzpc.RESET_SECURE)
-
+SDCARD_CARD = 'sdcard'
+#: the `Dk2Board` load target of the card's media
+SDCARD_TARGET = 'sdcard'
+#: the `Dk2Board` memory load targets: target name -> view id (None:
+#: the system memory)
+VIEW_TARGETS = (('secure', 'secure'), ('nonsecure', 'nonsecure'),
+                ('system', None))
+#: the direct boot's RCC_BDCR on the DK2 (its LSE crystal; LSEON,
+#: LSEDRV medium-high as at reset, RTCSRC LSE, RTCCKEN)
+DIRECT_RCC_BDCR = soc.DIRECT_RCC_BDCR
 
 _HERE = 'pyqemu/machines/stm32mp157c_dk2.py'
-_IR = Provenance('ir', NAME, _HERE)
 
 
 def _l3(what: str) -> Provenance:
     return Provenance('override', NAME, f'{_HERE}:{what}')
 
 
-def load_svd(cache: InputCache | None = None, *,
-             local: 'str | os.PathLike | None' = None) -> SvdImport:
-    """
-    Resolve, verify and import the pinned STM32MP157 SVD (module doc).
-    ``cache`` defaults to ``InputCache.user(allow_fetch=False)``.
-    """
-    if cache is None:
-        cache = InputCache.user(allow_fetch=False)
-    resolved, data = cache.resolve_bytes(SVD_ID, local=local)
-    return parse_svd(data, source_id=SVD_ID,
-                     catalog_sha256=resolved.sha256,
-                     origin=resolved.entry.path,
-                     default_endian=SVD_ENDIAN)
-
-
-def _dev_id(name: str) -> str:
-    return name.lower()
-
-
-def _dbgmcu() -> DeviceNode:
-    ro, rw = Access.RO, Access.RW
-    block = RegisterBlock(
-        id='dbgmcu-block', peripheral='dbgmcu', endian='little', width=32,
-        address_blocks=(AddressBlock(DBGMCU_BASE, 0x1000),),
-        registers=(
-            Register('DBGMCU_IDC', 0x0, 32, ro, DBGMCU_IDC, _U32,
-                     fields=(Field('DEV_ID', 0, 12, ro),
-                             Field('REV_ID', 16, 16, ro)),
-                     provenance=_IR),
-            Register('DBGMCU_CR', 0x4, 32, rw, 0, _U32,
-                     fields=(Field('DBGSLEEP', 0, 1, rw),
-                             Field('DBGSTOP', 1, 1, rw),
-                             Field('DBGSTBY', 2, 1, rw)),
-                     provenance=_IR),
-        ),
-        provenance=_IR)
-    return DeviceNode('dbgmcu', impl='svd_stub', registers=block,
-                      mmio=(MMIOMapping(0, DBGMCU_BASE),), provenance=_IR)
-
-
-_U32 = 0xffff_ffff
-
-
-def _cpus_and_gic() -> tuple:
-    links = {'memory': LinkRef(view='nonsecure'),
-             'secure-memory': LinkRef(view='secure')}
-    props = {'has_el3': True, 'cntfrq': CNTFRQ_HZ, 'reset-cbar': GIC_BASE}
-    lines = ('irq', 'fiq', 'virq', 'vfiq')
-    cpus = tuple(
-        DeviceNode(f'cpu{i}', role='cpu', impl='qom', qom_type=CPU_TYPE,
-                   props=props, links=links,
-                   irq_in=tuple(IRQInput(n, k) for k, n in enumerate(lines)),
-                   provenance=_IR)
-        for i in range(NUM_CPUS))
-    outs = tuple(IRQOutput(f'{n}{i}', k * NUM_CPUS + i)
-                 for k, n in enumerate(lines) for i in range(NUM_CPUS))
-    gic = DeviceNode('gic', impl='qom', qom_type='a15mpcore_priv',
-                     props={'num-cpu': NUM_CPUS, 'num-irq': GIC_NUM_IRQ},
-                     mmio=(MMIOMapping(0, GIC_BASE),), irq_out=outs,
-                     irq_in=(IRQInput('spi_tzc', TZC_IRQ),),
-                     provenance=_IR)
-    wires = tuple(
-        IRQLink(f'gic_{n}{i}', IRQRef('gic', f'{n}{i}'),
-                IRQRef(f'cpu{i}', n), provenance=_IR)
-        for n in lines for i in range(NUM_CPUS))
-    return cpus + (gic,), wires
-
-
-def _memory(ddr_size: int) -> tuple:
-    nodes = [MemoryNode(i, k, b, s, provenance=_IR)
-             for i, k, b, s in MEMORY]
-    # the DDR window behind the TZC: in a view of its own, at offset 0
-    nodes.append(MemoryNode('ddr-window', 'container', 0, DDR_WINDOW,
-                            container='ddr-bus', provenance=_IR))
-    nodes.append(MemoryNode('ddr', 'ram', 0, ddr_size,
-                            container='ddr-window', provenance=_IR))
-    for n in range(1, DDR_WINDOW // ddr_size):
-        nodes.append(MemoryNode(f'ddr.alias{n}', 'alias', n * ddr_size,
-                                ddr_size, container='ddr-window',
-                                alias_of='ddr', provenance=_IR))
-    return tuple(nodes)
+#: the direct boot's RCC construction hook (D43): the SoC's, looked up
+#: here by its ``module:function`` path when the plan is lowered
+_direct_rcc_construct = soc.direct_rcc_construct
 
 
 def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
@@ -670,542 +146,42 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
                console: 'str | None' = None,
                sdcard: 'str | None' = None) -> MachineIR:
     """
-    The DK2 machine IR from the imported SVD, with `ready_overrides`
-    and `secure_overrides` as its ``overrides`` (applied by `prepare`).
+    The board constructor's IR (D79): `pyqemu.machines.stm32mp157.soc_ir`
+    of the imported SVD with the DK2's choices (module doc).
     ``ddr_size`` is a power of two from `DDR_MIN_SIZE` to `DDR_WINDOW`.
-    ``strict_gates`` (default true, regardless of the SVD's source-id
-    label) requires every `GATED` target and `GATE_MEMBERS` block in
-    the machine, else `SchemaError`; pass false only for a known subset
-    SVD (the synthetic test fixture).  ``console`` is the id of the
-    chardev the console UART (`CONSOLE_UART`, `uart_node`) is connected
-    to, made by the caller inside the hook before the lowering
-    (`build` does); None leaves the UART without one (its output is
-    dropped).  ``sdcard`` is the block node name of the media in the
-    microSD slot (`SDCARD_SDMMC`, `sdmmc_node`), opened by the caller
-    inside the hook before the lowering (`build` does,
-    `pyqemu.board.Machine.add_drive`); None leaves the slot empty.
+    ``strict_gates`` (default true) requires every DECPROT target (pass
+    false only for a known subset SVD).  ``console`` is the id of the
+    chardev the console UART (`CONSOLE_UART`) is connected to, made by
+    the caller inside the hook before the lowering (`construct` does);
+    None leaves the UART without one (its output is dropped).
+    ``sdcard`` is the block node name of the media in the microSD slot
+    (`SDCARD_SDMMC`), opened by the caller inside the hook before the
+    lowering (`construct` does, `pyqemu.board.Machine.add_drive`); None
+    leaves the slot empty.
     """
     if console is not None and not isinstance(console, str):
         raise TypeError('console must be a chardev id str or None')
     if sdcard is not None and not isinstance(sdcard, str):
         raise TypeError('sdcard must be a block node name str or None')
-    if isinstance(ddr_size, bool) or not isinstance(ddr_size, int) or \
-            not DDR_MIN_SIZE <= ddr_size <= DDR_WINDOW or \
-            ddr_size & (ddr_size - 1):
-        raise ValueError(f'ddr_size {ddr_size!r} is not a power of two in '
-                         f'[{DDR_MIN_SIZE:#x}, {DDR_WINDOW:#x}]')
-    devices, wires = _cpus_and_gic()
-    devices = list(devices)
-    spis = GIC_NUM_IRQ - 32
-    fdcan = dict(FDCAN)
-    fdcan_clocks = ()
-    uart_clocks = ()
-    buses = ()
-    for p in svd.peripherals:
-        if p.name in NOT_MAPPED or p.name in SVD_DEVICES:
-            continue
-        if p.name == SDCARD_SDMMC:
-            nodes, buses, links = sdmmc_node(p, 'gic', spis, drive=sdcard)
-            devices.extend(nodes)
-            wires += links
-            continue
-        if p.name == CONSOLE_UART:
-            node, links = uart_node(p, 'gic', spis, chardev=console)
-            devices.append(node)
-            wires += links
-            uart_clocks = (ClockNode(UART_CLOCK, 'source', hz=UART_CLOCK_HZ,
-                                     provenance=_IR),)
-            continue
-        if p.name in fdcan:
-            node, links = fdcan_node(p, fdcan[p.name], 'gic', spis)
-            devices.append(node)
-            wires += links
-            fdcan_clocks = (ClockNode(FDCAN_CLOCK, 'source', hz=HSE_HZ,
-                                provenance=_IR),)
-            continue
-        did = _dev_id(p.name)
-        block = dataclasses.replace(p.registers, id=f'{did}-block',
-                                    peripheral=did)
-        mmio = (MMIOMapping(0, p.base, provenance=p.provenance),)
-        if p.name == 'RCC':
-            devices.append(DeviceNode(
-                did, impl='python', registers=block, mmio=mmio,
-                clock_out={RTC_CLOCK: RTC_CLOCK},
-                python=PythonImpl('pyqemu.machines.stm32mp1:Rcc',
-                                  rcc_init(block, hse_hz=HSE_HZ,
-                                           lse_hz=LSE_HZ, lsi_hz=LSI_HZ)),
-                provenance=p.provenance))
-        elif p.name in PERIPHERALS:
-            clocks = {RTC_CLOCK: ClockRef(device='rcc', output=RTC_CLOCK)} \
-                if p.name == 'RTC' else None
-            node, links = python_node(did, p, block, mmio, 'gic', spis,
-                                      clock_in=clocks)
-            devices.append(node)
-            wires += links
-        else:
-            devices.append(DeviceNode(did, impl='svd_stub', registers=block,
-                                      mmio=mmio, provenance=p.provenance))
-    devices.append(_dbgmcu())
-    devices.append(DeviceNode('etzpc', impl='qom', qom_type=ETZPC_TYPE,
-                              mmio=(MMIOMapping(0, ETZPC_BASE, 0x400),),
-                              provenance=_IR))
-    devices.append(DeviceNode(
-        'tzc', impl='qom', qom_type=TZC_TYPE,
-        props={'base-address': DDR_BASE},
-        links={'downstream': LinkRef(memory='ddr-window')},
-        mmio=(MMIOMapping(0, TZC_BASE, 0x1000),
-              MMIOMapping(1, DDR_BASE, DDR_WINDOW)),
-        irq_out=(IRQOutput('tzcint', 0),), provenance=_IR))
-    wires += (IRQLink('tzc_tzcint', IRQRef('tzc', 'tzcint'),
-                      IRQRef('gic', 'spi_tzc'), provenance=_IR),)
-    return MachineIR(
-        name=NAME, target='arm',
-        compatible=('st,stm32mp157c-dk2', 'st,stm32mp157'),
+    return soc_ir(
+        svd, name=NAME, compatible=COMPATIBLE,
         description='STM32MP157C-DK2, Cortex-A7 instance (U368)',
-        sources=(SourceRef(SVD_ID, 'svd'),),
-        memory=_memory(ddr_size),
-        views=(ViewNode('secure', 'system', provenance=_IR),
-               ViewNode('nonsecure', 'system', provenance=_IR),
-               ViewNode('ddr-bus', None, provenance=_IR)),
-        buses=buses,
-        clocks=fdcan_clocks + uart_clocks,
-        controllers=(InterruptController('gic-spi', 'gic', spis,
-                                          provenance=_IR),),
-        devices=tuple(devices), irq_links=wires,
-        overrides=ready_overrides() + secure_overrides(
-            devices, strict=strict_gates))
-
-
-def fdcan_node(periph, ttcan: bool, gic: str, spis: int) -> tuple:
-    """
-    The IR node of FDCAN SVD peripheral ``periph`` as the C
-    `FDCAN_TYPE` (U425, D77 O1/O10/O11), id its SVD name lower-cased,
-    and its IRQ links to the GIC device ``gic``: ``(DeviceNode,
-    links)``.  Its `FDCAN_MMIO_SIZE` window at the SVD base; ``ttcan``
-    (the TTCAN register stub, FDCAN1 only); the whole `FDCAN_MRAM` as
-    its ``mram`` link at ``mram-offset`` 0 (the Linux m_can driver
-    programs the controller's element offsets, ``bosch,mram-cfg``, in
-    its start-address registers itself); ``kclk`` from `FDCAN_CLOCK`;
-    sysbus IRQ outputs 0/1 (unnamed lines; the IR outputs ``it0``/
-    ``it1``, selected by ILS/ILE) on the GIC SPIs of
-    the SVD's ``<NAME>_IT0``/``_IT1`` (FDCAN1 19/21, FDCAN2 20/22).
-    No ``canbus`` link (O10: unconnected by default; a controller alone
-    completes its transmissions with a virtual acknowledge, O4), which
-    `pyqemu.overrides.can_overrides` adds.  `SchemaError` for an
-    interrupt the SVD lacks or one outside the GIC.
-    """
-    did = _dev_id(periph.name)
-    irqs = {i.name: i.value for i in periph.interrupts}
-    outs, links = [], []
-    for out, line, suffix in FDCAN_IRQS:
-        name = f'{periph.name}_{suffix}'
-        if name not in irqs:
-            raise SchemaError(f'{did}: the SVD has no interrupt {name}',
-                              at=did)
-        spi = irqs[name]
-        if not 0 <= spi < spis:
-            raise SchemaError(f'{did}: interrupt {name} {spi} is not a GIC '
-                              f'SPI below {spis}', at=did)
-        outs.append(IRQOutput(out, line))
-        links.append(IRQLink(f'{did}_{out}', IRQRef(did, out),
-                             IRQRef(gic, spi), provenance=periph.provenance))
-    node = DeviceNode(
-        did, impl='qom', qom_type=FDCAN_TYPE,
-        props={'ttcan': ttcan, 'mram-offset': 0},
-        links={'mram': LinkRef(memory=FDCAN_MRAM)},
-        clock_in={'kclk': ClockRef(clock=FDCAN_CLOCK)},
-        mmio=(MMIOMapping(0, periph.base, FDCAN_MMIO_SIZE,
-                          provenance=periph.provenance),),
-        irq_out=tuple(outs), provenance=periph.provenance)
-    return node, tuple(links)
-
-
-def uart_node(periph, gic: str, spis: int, *,
-              chardev: 'str | None' = None) -> tuple:
-    """
-    The IR node of the UART SVD peripheral ``periph`` as the C
-    `UART_TYPE` (D80, U443), id its SVD name lower-cased, and its IRQ
-    link to the GIC device ``gic``: ``(DeviceNode, links)``.  Its
-    `UART_MMIO_SIZE` window at the SVD base, ``clk`` from `UART_CLOCK`,
-    sysbus IRQ 0 (``irq``) on the GIC SPI of the SVD interrupt of the
-    same name (UART4: 52), and ``chardev`` the chardev id, if any.
-
-    The model covers what a polled console needs (TF-A, OP-TEE, U-Boot,
-    Linux earlycon and printk console writes): UE/TE/RE, BRR,
-    TEACK/REACK, TXE/TC, RXNE/ORE, ICR and RQR.RXFRQ, one-byte RX and
-    TX, and its interrupt on TXEIE/TCIE/RXNEIE (and the other enables
-    of RM0351).  Not modelled, pending ``qemu:D83``: the STM32MP15 FIFO
-    and interrupt mode that Linux's ``st,stm32h7-uart`` driver
-    (``has_fifo``) programs: CR1.FIFOEN/TXFEIE/RXFFIE, CR1.RTOIE with the
-    receiver timeout, CR3.RXFTIE/TXFTIE and ISR TXFT/RXFT/TXFE/RXFF are
-    stored or ignored, so a Linux tty never gets its RX interrupt and its
-    TX is a synchronous PIO drain that stalls on chardev back-pressure;
-    a Linux shell on this UART needs D83.  Neither are PRESC (0x2C), the
-    identification registers 0x3EC..0x3FC (logged guest errors, read as
-    0), DMA and baud-rate timing.  `SchemaError` for an interrupt the
-    SVD lacks or one outside the GIC.
-    """
-    did = _dev_id(periph.name)
-    irqs = {i.name: i.value for i in periph.interrupts}
-    if periph.name not in irqs:
-        raise SchemaError(f'{did}: the SVD has no interrupt {periph.name}',
-                          at=did)
-    spi = irqs[periph.name]
-    if not 0 <= spi < spis:
-        raise SchemaError(f'{did}: interrupt {periph.name} {spi} is not a '
-                          f'GIC SPI below {spis}', at=did)
-    node = DeviceNode(
-        did, impl='qom', qom_type=UART_TYPE,
-        props={} if chardev is None else {'chardev': chardev},
-        clock_in={'clk': ClockRef(clock=UART_CLOCK)},
-        mmio=(MMIOMapping(0, periph.base, UART_MMIO_SIZE,
-                          provenance=periph.provenance),),
-        irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)
-    link = IRQLink(f'{did}_irq', IRQRef(did, 'irq'), IRQRef(gic, spi),
-                   provenance=periph.provenance)
-    return node, (link,)
-
-
-def sdmmc_node(periph, gic: str, spis: int, *,
-               drive: 'str | None' = None) -> tuple:
-    """
-    The IR nodes of the SD/MMC SVD peripheral ``periph`` as the C
-    `SDMMC_TYPE` (D74, U370; U444), id its SVD name lower-cased, its
-    card and its IRQ link to the GIC device ``gic``: ``(devices, buses,
-    links)``.  Its `SDMMC_MMIO_SIZE` window at the SVD base, sysbus IRQ
-    0 (``irq``) on the GIC SPI of the SVD interrupt of the same name
-    (SDMMC1: 49); no ``dma-memory`` link, so its IDMA masters the system
-    memory with unspecified attributes.  With ``drive`` (a block node
-    name), a `SDCARD_TYPE` ``sdcard`` on the host's ``sd-bus`` (the bus
-    `SDCARD_BUS`) with that ``drive``; without it the slot is empty (no
-    card answers).  The model has no kernel clock input (RCC gating of
-    ``sdmmc1_k`` is not modelled) and no card-detect GPIO.
-    `SchemaError` for an interrupt the SVD lacks or one outside the GIC.
-    """
-    did = _dev_id(periph.name)
-    irqs = {i.name: i.value for i in periph.interrupts}
-    if periph.name not in irqs:
-        raise SchemaError(f'{did}: the SVD has no interrupt {periph.name}',
-                          at=did)
-    spi = irqs[periph.name]
-    if not 0 <= spi < spis:
-        raise SchemaError(f'{did}: interrupt {periph.name} {spi} is not a '
-                          f'GIC SPI below {spis}', at=did)
-    host = DeviceNode(
-        did, impl='qom', qom_type=SDMMC_TYPE,
-        mmio=(MMIOMapping(0, periph.base, SDMMC_MMIO_SIZE,
-                          provenance=periph.provenance),),
-        irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)
-    link = IRQLink(f'{did}_irq', IRQRef(did, 'irq'), IRQRef(gic, spi),
-                   provenance=periph.provenance)
-    if drive is None:
-        return (host,), (), (link,)
-    bus = BusNode(SDCARD_BUS, 'sd-bus', provider=did, local_name='sd-bus',
-                  provenance=_IR)
-    card = DeviceNode('sdcard', impl='qom', qom_type=SDCARD_TYPE,
-                      props={'drive': drive}, bus=SDCARD_BUS,
-                      provenance=_IR)
-    return (host, card), (bus,), (link,)
-
-
-def _reset(target: str, value: int, why: str) -> Override:
-    return Override(target, 'merge', {'reset': value}, why,
-                    _l3('ready_overrides'))
-
-
-def _mirror(device: str, reg: str, pairs: str, why: str) -> Override:
-    hook = Hook(f'{reg.lower()}_rdy', 'runtime', f'{device}.{reg}',
-                'pyqemu.machines.stm32mp1:mirror_ready', 'after',
-                {'pairs': pairs}, _l3('ready_overrides'))
-    return Override(device, 'add', hook, why, _l3('ready_overrides'))
-
-
-def ready_overrides() -> tuple:
-    """The D74 ready values and hooks (module doc), in order."""
-    return (
-        _reset('ddrctrl.DDRCTRL_STAT', 0x1,
-               'D74: DDR controller in normal operating mode'),
-        _reset('ddrctrl.DDRCTRL_DBGCAM', 0x3600_0000,
-               'D74: DDR queues and data pipelines empty'),
-        _reset('ddrctrl.DDRCTRL_SWSTAT', 0x1,
-               'D74: quasi-dynamic register programming done'),
-        _reset('ddrphyc.DDRPHYC_PGSR', 0x1,
-               'D74: DDR PHY initialization done (IDONE)'),
-        _reset('syscfg.SYSCFG_CMPCR', 0x0087_0100,
-               'G7: I/O compensation cell ready (READY, bit 8)'),
-        _reset('pwr.PWR_CR3', 0xF000_0000,
-               'G7: REG18/REG11 enabled at reset report ready'),
-        _mirror('pwr', 'PWR_CR2', '0:16,1:17',
-                'G7: backup/retention regulators ready follow enable'),
-        _mirror('pwr', 'PWR_CR3', '24:26,28:29,30:31',
-                'G7: USB33/REG18/REG11 ready follow enable'),
-    )
-
-
-def _bus(node: str) -> str:
-    return f'{node}-bus'
-
-
-def _window(nodes: list, extents: tuple = ()) -> tuple:
-    """
-    (base, size) in bytes of the 4 KiB pages that hold the MMIO region 0
-    of each device of ``nodes`` (at least the page of its base) and each
-    ``(base, size)`` of ``extents`` (the memory nodes of `GATE_MEMORY`).
-    """
-    spans = []
-    for node in nodes:
-        x = node.mmio[0]
-        size = x.size
-        if size is None and node.registers is not None and \
-                node.registers.address_blocks:
-            size = max(b.base + b.size
-                       for b in node.registers.address_blocks) - x.base
-        spans.append((x.base, size))
-    lo = hi = None
-    for base, size in (*spans, *extents):
-        end = base + max(size or 0, 1)
-        lo = base if lo is None else min(lo, base)
-        hi = end if hi is None else max(hi, end)
-    lo -= lo % _PAGE
-    return lo, -(-(hi - lo) // _PAGE) * _PAGE
-
-
-def _stub_size(node: DeviceNode) -> 'int | None':
-    """
-    The region size of ``node``'s MMIO region 0 once it moves into a gate
-    view: its mapping's, else for a register block the extent of its
-    absolute address blocks from its base (the view does not put it at
-    that base any more), else None (a Python peripheral's own size).
-    """
-    x = node.mmio[0]
-    if x.size is not None or node.impl != 'svd_stub' or \
-            node.registers is None or not node.registers.address_blocks:
-        return x.size
-    return max(b.base + b.size for b in node.registers.address_blocks) - \
-        x.base
-
-
-def _gate(node: str, base: int, size: int, prov: Provenance) -> DeviceNode:
-    """The firewall of ``node``: a gate, or for a memory an IOMMU port."""
-    qom_type = PORT_TYPE if node in PORT_MEMORY else GATE_TYPE
-    return DeviceNode(
-        _firewall(node), impl='qom', qom_type=qom_type,
-        props={'size': size}, links={'downstream': LinkRef(view=_bus(node))},
-        mmio=(MMIOMapping(0, base, size),),
-        irq_in=(IRQInput('deny_s', 0),
-                IRQInput('deny_ns_r', 'deny-nonsecure-read[0]'),
-                IRQInput('deny_ns_w', 'deny-nonsecure-write[0]')),
-        provenance=prov)
-
-
-def _firewall(node: str) -> str:
-    """The device id of the firewall of gate id ``node`` (`GATED`)."""
-    return f'{node}-port' if node in PORT_MEMORY else f'{node}-gate'
-
-
-#: (ETZPC list, local suffix, gate input) of the DECPROT wiring (U376)
-_DENY = (('deny-secure', 's', 'deny_s'),
-         ('deny-nonsecure-read', 'ns_r', 'deny_ns_r'),
-         ('deny-nonsecure-write', 'ns_w', 'deny_ns_w'))
-
-
-def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
-    """
-    The G11 secure map (module doc), in order: each `SECURE_ONLY` memory
-    node moved into the ``secure`` view; each `TZMA_MEMORY` node moved
-    into its own view behind its ETZPC TZMA port; and, for each `GATED`
-    index, its memory node or the devices of ``devices`` (the machine's,
-    before the overrides) among its `GATE_MEMBERS`, moved into one view
-    ``<gate id>-bus`` behind one `GATE_TYPE` gate ``<gate id>-gate``
-    driven by the ETZPC (node ``etzpc``) and mapped over the 4 KiB pages
-    of those devices and of the group's `GATE_MEMORY` nodes, which move
-    into the same view at their offset from the gate base (the FDCAN
-    message RAM, ``qemu:U402``).
-
-    Missing targets: with ``strict`` true (the default, `machine_ir`),
-    a missing target or a missing member of a multi-block group is
-    `SchemaError`, so a typo or SVD rename cannot fail open; with
-    ``strict`` false (the synthetic subset fixture) a `GATED` index none
-    of whose targets the machine has (no memory node, no member in
-    ``devices``, no `GATE_MEMORY` node) is skipped, so it has no gate
-    and no DECPROT lines; a group with only its `GATE_MEMORY` nodes
-    keeps its gate over them.  A
-    member the machine has without exactly one MMIO mapping (none, or
-    several the gate would not cover) is always `SchemaError`.
-    """
-    prov = _l3('secure_overrides')
-    out = [Override(f'memory.{name}', 'merge', {'container': 'secure'},
-                    'G11: permanently secure-only (boot ROM)', prov)
-           for name in SECURE_ONLY]
-    mem = {i: (b, s) for i, _k, b, s in MEMORY}
-    devs = {d.id: d for d in devices}
-    links, mmio, irq_out = {}, [], []
-    for name, tzma in TZMA_MEMORY:
-        why = f'G11: {name} security is the ETZPC TZMA{tzma} (U380)'
-        base, size = mem[name]
-        out += [Override(f'views.{_bus(name)}', 'add',
-                         ViewNode(_bus(name), None, provenance=prov),
-                         why, prov),
-                Override(f'memory.{name}', 'merge',
-                         {'container': _bus(name), 'base': 0}, why, prov)]
-        links[f'tzma{tzma}-downstream'] = LinkRef(view=_bus(name))
-        mmio.append(MMIOMapping(1 + tzma, base, size))
-    for n, name in GATED:
-        why = f'G11: {name} security is ETZPC DECPROT {n} (U380, U383)'
-        if name in mem:
-            base, size = mem[name]
-            moved = [Override(f'memory.{name}', 'merge',
-                              {'container': _bus(name), 'base': 0}, why,
-                              prov)]
-        else:
-            member_ids = GATE_MEMBERS.get(name)
-            if member_ids is None:
-                if strict:
-                    raise SchemaError(
-                        f'G11: ETZPC DECPROT {n} gates {name!r}, which '
-                        'has no GATE_MEMBERS entry', at=f'GATED.{name}')
-                continue
-            missing = [i for i in member_ids if i not in devs]
-            if strict and missing:
-                raise SchemaError(
-                    f'G11: ETZPC DECPROT {n} gates {name!r}, whose SVD '
-                    f'block(s) {", ".join(missing)} the machine lacks '
-                    '(strict DECPROT gate check)', at=f'devices.{missing[0]}')
-            members = [devs[i] for i in member_ids if i in devs]
-            # the group's memory nodes are this file's, always present:
-            # a subset SVD without the group's blocks still gates them
-            extents = tuple((i, *mem[i]) for i in GATE_MEMORY.get(name, ()))
-            if not members and not extents:
-                continue
-            for d in members:
-                if len(d.mmio) != 1:
-                    raise SchemaError(f'G11: ETZPC DECPROT {n} gates '
-                                      f'{d.id!r}, a device with '
-                                      f'{len(d.mmio)} MMIO mappings, not '
-                                      'one', at=f'devices.{d.id}')
-            base, size = _window(members, tuple(x[1:] for x in extents))
-            moved = [Override(d.id, 'merge', {'mmio': (MMIOMapping(
-                0, d.mmio[0].base - base, _stub_size(d),
-                container=_bus(name)),)}, why, prov) for d in members]
-            moved += [Override(f'memory.{i}', 'merge',
-                               {'container': _bus(name), 'base': b - base},
-                               why, prov) for i, b, _s in extents]
-        out += [Override(f'views.{_bus(name)}', 'add',
-                         ViewNode(_bus(name), None, provenance=prov),
-                         why, prov),
-                *moved,
-                Override(_firewall(name), 'add',
-                         _gate(name, base, size, prov), why, prov)]
-        for line, suffix, gin in _DENY:
-            irq_out.append(IRQOutput(f'{name}_{suffix}', f'{line}[{n}]'))
-            link = IRQLink(f'etzpc_{name}_{suffix}',
-                           IRQRef('etzpc', f'{name}_{suffix}', 'gpio'),
-                           IRQRef(_firewall(name), gin, 'gpio'),
-                           provenance=prov)
-            out.append(Override(f'irq_links.{link.id}', 'add', link, why,
-                                prov))
-    out.insert(len(SECURE_ONLY), Override(
-        'etzpc', 'merge', {'links': links, 'mmio': tuple(mmio),
-                           'irq_out': tuple(irq_out)},
-        'G11: the ETZPC TZMA ports and DECPROT lines (U380, U383)', prov))
-    return tuple(out)
-
-
-def _direct(direct) -> DirectBoot:
-    """``direct`` as a `DirectBoot`: one, or a mapping of its fields."""
-    if isinstance(direct, DirectBoot):
-        return direct
-    if isinstance(direct, dict) or hasattr(direct, 'keys'):
-        try:
-            return DirectBoot(**dict(direct))
-        except TypeError as e:
-            raise SchemaError(f'direct: {e}', at='boot.direct') from e
-    raise TypeError(f'direct must be a DirectBoot or a mapping of its '
-                    f'fields, not {type(direct).__name__}')
+        ddr_size=ddr_size, strict_gates=strict_gates, hse_hz=HSE_HZ,
+        lse_hz=LSE_HZ, lsi_hz=LSI_HZ, cntfrq_hz=CNTFRQ_HZ,
+        uarts={CONSOLE_UART: console},
+        sdmmc={SDCARD_SDMMC: None if sdcard is None else SdSlot(
+            sdcard, card=SDCARD_CARD, bus=SDCARD_BUS)})
 
 
 def direct_boot_overrides(ir: MachineIR, direct, *,
                           before: tuple = ()) -> tuple:
     """
-    The direct-boot variant of the machine ``ir`` (`machine_ir`) as L3
-    overrides to apply after its own and after the extra overrides
-    ``before`` (module doc, D78): the DDR window in the system memory at
-    `DDR_BASE` without the TZC, CPUs without view links, SYSRAM in the
-    system memory, the ETZPC's DECPROT0 reset value
-    `DIRECT_ETZPC_DECPROT0` (the
-    `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE` indices open), the
-    `DIRECT_RCC_HOOK` construction hook on ``rcc`` (``RCC_BDCR`` =
-    `DIRECT_RCC_BDCR`), and the direct boot ``direct`` (a `DirectBoot`
-    or a mapping of its fields) on `DIRECT_ENTRY_CPU`, its
-    ``psci_conduit`` None made `DIRECT_PSCI_CONDUIT` for a non-secure
-    boot.
-
-    The ETZPC loses its TZMA1 port and gains its ``decprot0-reset``
-    property by a ``replace`` of its node as ``ir.overrides + before``
-    leave it, so ``before`` must hold every extra override applied
-    before these (`prepare_machine` passes its CAN wiring): an earlier
-    extra left out of ``before`` that changes the ``etzpc`` node would
-    be undone.  Extras applied after these are not affected.
-
-    Pure Python.  TypeError for a ``direct`` that is neither a
-    `DirectBoot` nor a mapping; `SchemaError` for a mapping that is not
-    one of its fields, and for a secure boot (``secure_boot=True``)
-    without a ``psci_conduit`` (module doc: CPU1 would start at a reset
-    vector with nothing mapped; name ``'disabled'``).  The lowering
-    (`prepare`) checks the rest.
+    `pyqemu.machines.stm32mp157.direct_boot_overrides` with the DK2's
+    ``RCC_BDCR`` (`DIRECT_RCC_BDCR`) and this module's RCC hook path.
     """
-    d = _direct(direct)
-    if d.psci_conduit is None:
-        if d.secure_boot:
-            raise SchemaError(
-                'the DK2 direct-boot variant needs boot.direct.psci_conduit '
-                'for a secure boot (secure_boot=True): with None, CPU1 '
-                'starts at its reset vector, where no ROM is mapped in '
-                'this variant; set psci_conduit="disabled" (CPU1 stays '
-                'powered off) or boot non-secure', at='boot.direct')
-        d = dataclasses.replace(d, psci_conduit=DIRECT_PSCI_CONDUIT)
-    prov = _l3('direct_boot_overrides')
-    final = apply_overrides(ir, extra=tuple(before)).machine
-    etz = next(x for x in final.devices if x.id == 'etzpc')
-    why_ddr = ('D78: direct boot, the DDR is plain RAM at DDR_BASE '
-               '(no TZC-400 firewall, no firmware to open it)')
-    why_cpu = ('D78: direct boot, the CPUs see the system memory the '
-               'D69 lowering loads (no view links)')
-    why_open = ('D78: direct boot, open to non-secure Linux at every reset '
-                '(no secure firmware to program the ETZPC)')
-    out = [Override('irq_links.tzc_tzcint', 'delete', None, why_ddr, prov),
-           Override('tzc', 'delete', None, why_ddr, prov),
-           Override('memory.ddr-window', 'merge',
-                    {'container': None, 'base': DDR_BASE}, why_ddr, prov),
-           Override('views.ddr-bus', 'delete', None, why_ddr, prov)]
-    out += [Override(f'cpu{i}', 'merge',
-                     {'links': {'memory': None, 'secure-memory': None}},
-                     why_cpu, prov) for i in range(NUM_CPUS)]
-    # SYSRAM: back in the system memory, its TZMA1 port and view gone
-    base = next(b for i, _k, b, _s in MEMORY if i == 'sysram')
-    tzma = f'tzma{etzpc.TZMA_SYSRAM}-downstream'
-    out += [Override('memory.sysram', 'merge',
-                     {'container': None, 'base': base}, why_open, prov),
-            Override(f'views.{_bus("sysram")}', 'delete', None, why_open,
-                     prov)]
-    # the reset-secure DECPROT indices open in the ETZPC itself, which
-    # keeps driving their firewalls (registers and gates agree)
-    out.append(Override('etzpc', 'replace', dataclasses.replace(
-        etz, props={**etz.props, 'decprot0-reset': DIRECT_ETZPC_DECPROT0},
-        links={k: v for k, v in etz.links.items() if k != tzma},
-        mmio=tuple(x for x in etz.mmio
-                   if x.region != 1 + etzpc.TZMA_SYSRAM)),
-        why_open, prov))
-    out.append(Override('rcc', 'add', Hook(
-        DIRECT_RCC_HOOK, 'construct', 'rcc',
-        f'{__name__}:_direct_rcc_construct', 'construct',
-        {'bdcr': DIRECT_RCC_BDCR}),
-        'D78: direct boot, RCC_BDCR as the firmware would leave it (LSE, '
-        'RTC clock on)', prov))
-    out.append(Override('boot', 'add', BootSpec(
-        'direct', entry_cpu=DIRECT_ENTRY_CPU, direct=d, provenance=prov),
-        'D78/D69: the direct boot of the direct-boot variant', prov))
-    return tuple(out)
+    return soc.direct_boot_overrides(
+        ir, direct, before=before, rcc_bdcr=DIRECT_RCC_BDCR,
+        rcc_hook=f'{__name__}:_direct_rcc_construct')
 
 
 def prepare_machine(svd: SvdImport | None = None, *,
@@ -1219,18 +195,16 @@ def prepare_machine(svd: SvdImport | None = None, *,
     None, as `pyqemu.overrides.can_overrides` takes it, applied after
     the machine's own overrides; None leaves them unconnected (O10).
     ``direct`` (a `pyqemu.ir.DirectBoot` or a mapping of its fields)
-    selects the direct-boot variant (module doc, `direct_boot_overrides`,
-    D78), its overrides applied after the CAN ones; the plan is
-    complete (its RCC step is a construction hook), so a caller may
-    lower it with `construct_from_ir` itself.  ``dtbs`` is passed to
-    `prepare`: a mapping of catalogue id to compiled DTB (a
+    selects the direct-boot variant (`direct_boot_overrides`, D78), its
+    overrides applied after the CAN ones; the plan is complete (its RCC
+    step is a construction hook), so a caller may lower it with
+    `construct_from_ir` itself.  ``dtbs`` is passed to `prepare`: a
+    mapping of catalogue id to compiled DTB (a
     `pyqemu.catalogue.DtbArtifact` or bytes), needed when ``direct``'s
     ``dtb`` is a `pyqemu.ir.SourceRef`.  None (the default) is the
-    machine a firmware boots.  ``console`` is the id of the chardev the
-    console UART is connected to (`machine_ir`), which the caller makes
-    inside the hook before lowering the plan; ``sdcard`` the block node
-    name of the microSD card's media (`machine_ir`), which the caller
-    opens there too.
+    machine a firmware boots.  ``console`` and ``sdcard`` as
+    `machine_ir`: the chardev id and block node name the caller makes
+    inside the hook before lowering the plan.
     """
     if svd is None:
         svd = load_svd(cache)
@@ -1241,93 +215,182 @@ def prepare_machine(svd: SvdImport | None = None, *,
     return prepare(ir, extra=extra, dtbs=dtbs)
 
 
-def _direct_rcc_construct(ctx) -> dict:
+class Dk2Board(Board):
     """
-    The `DIRECT_RCC_HOOK` construction hook (D43, module doc): the
-    `pyqemu.machines.stm32mp1.Rcc` init key ``preset`` that gives
-    ``RCC_BDCR`` of the ``rcc`` node ``ctx.node`` the value
-    ``ctx.config["bdcr"]`` (`DIRECT_RCC_BDCR`).  `SchemaError` for a
-    block without ``RCC_BDCR`` (the `Rcc` refuses a register outside
-    its VSW domain with ValueError at construction).
+    The live STM32MP157C-DK2 (`construct`; `pyqemu.firmware.Board`):
+    its memory load targets `secure`, `nonsecure`, `system`, its microSD
+    media target `sdcard` (None without a card) and its `console`
+    chardev (None without ``console=``).
     """
-    regs = ctx.node.registers
-    bdcr = None if regs is None else next(
-        (r for r in regs.registers if r.name == 'RCC_BDCR'), None)
-    if bdcr is None:
-        raise SchemaError('RCC: no RCC_BDCR in the SVD block',
-                          at=f'{ctx.node.id}.RCC_BDCR')
-    return {'preset': f'{bdcr.offset:x}:{ctx.config["bdcr"]:x}'}
+
+    @property
+    def secure(self) -> MemoryTarget:
+        """The CPUs' ``secure-memory`` view as a load target."""
+        return self.target('secure')
+
+    @property
+    def nonsecure(self) -> MemoryTarget:
+        """The CPUs' (non-secure) ``memory`` view as a load target."""
+        return self.target('nonsecure')
+
+    @property
+    def system(self) -> MemoryTarget:
+        """The system memory as a load target."""
+        return self.target('system')
+
+    @property
+    def sdcard(self) -> 'MediaTarget | None':
+        """The card in the microSD slot (SDMMC1), or None."""
+        return self.targets.get(SDCARD_TARGET)
+
+    @property
+    def console(self):
+        """The console `pyqemu.board.Chardev` on UART4, or None."""
+        return self.chardevs.get('console')
 
 
-def build(m, can=None, direct=None, console=None, sdcard=None) -> None:
-    """
-    The M1 construction hook (an importable ``module:function`` for a
-    spawned child): lower the DK2 IR, from the SVD of the default cache
-    (`load_svd`), into ``m``, which must be configured with ``cpus=2``.
-    ``can`` is the CAN wiring of `prepare_machine` (a JSON value, so a
-    spawn passes it as ``build_args={'can': {'fdcan1': 'vcan0'}}``).
-    ``direct`` selects the direct-boot variant (`prepare_machine`; for a
-    spawn a mapping of `pyqemu.ir.DirectBoot` fields, e.g.
-    ``build_args={'direct': {'kernel': 'zImage', 'dtb': 'board.dtb'}}``).
-    ``console`` (D80, U443) attaches the console UART (`CONSOLE_UART`)
-    to a chardev made first as `CONSOLE_CHARDEV`: a mapping of
-    `pyqemu.board.Machine.add_chardev` keyword arguments with its
-    ``kind`` (JSON for a spawn: ``build_args={'console': {'kind':
-    'pty'}}``, ``{'kind': 'socket', 'path': '/tmp/dk2.sock'}``,
-    ``{'kind': 'file', 'path': 'console.log'}``); the chardev is
-    ``m.chardevs['console']`` (`pyqemu.board.Chardev.info`) and, for a
-    spawn, ``SpawnedMachine.chardevs()['console']``.  None leaves the
-    UART without a chardev.
-    ``sdcard`` (D81, D84, D86, U444) puts a card in the microSD slot
-    (SDMMC1, `sdmmc_node`): a mapping of
-    `pyqemu.board.Machine.add_drive` keyword arguments (``format``,
-    ``read_only``, ``snapshot``, ``tmpdir``) with either the image
-    ``path`` (JSON for a spawn: ``build_args={'sdcard': {'path':
-    image.path, 'format': 'qcow2'}}``) or ``generate``, a mapping of
-    `generate_sdcard` keyword arguments, without ``format`` (always a
-    qcow2; ValueError otherwise) (``{'generate': {}}``: the DK2
-    OP-TEE card generated or reused in the user state, here in the hook
-    through the in-house image API; ``'snapshot': True`` for a fresh
-    run), opened first as the drive `SDCARD_DRIVE` (``m.drives
-    ['sdcard']``).  ``add_drive`` makes ``path`` absolute in the process
-    that runs ``build``: a spawned child inherits the spawning
-    process's working directory (``Machine.spawn`` does not change it),
-    so a relative path names the same file there, but pass an absolute
-    one when the build runs elsewhere (``build_args`` are opaque JSON
-    to ``Machine.spawn``); the image is typically
-    `pyqemu.media.generate_media` of
-    `pyqemu.machines.stm32mp1_media.sdcard_layout`.  None leaves the slot
-    empty.
-    A caller that needs the `Construction` uses
-    `pyqemu.construct.IRBuilder` over `machine_ir` (or `prepare_machine`)
-    instead; the direct-boot plan needs no further step.
-    """
-    chardev = None
+def _check_args(console, sdcard, firmware) -> tuple:
+    """The board arguments checked before the machine is touched:
+    (add_chardev args or None, add_drive args or None, generate args or
+    None, the `FirmwareLoad` tuple)."""
+    chardev = drive = generate = None
     if console is not None:
         if not isinstance(console, dict) or 'kind' not in console:
             raise TypeError('console must be a mapping of add_chardev '
                             'arguments with its kind')
-        args = dict(console)
-        chardev = m.add_chardev(CONSOLE_CHARDEV, args.pop('kind'),
-                                **args).name
-    drive = None
+        chardev = dict(console)
     if sdcard is not None:
         if not isinstance(sdcard, dict) or \
                 ('path' in sdcard) == ('generate' in sdcard):
             raise TypeError('sdcard must be a mapping of add_drive '
                             'arguments with its path or generate')
-        args = dict(sdcard)
-        if 'generate' in args:
-            if 'format' in args:
+        drive = dict(sdcard)
+        if 'generate' in drive:
+            if 'format' in drive:
                 raise ValueError('sdcard: a generated card is a qcow2; '
                                  'generate takes no format')
-            path = generate_sdcard(m, **(args.pop('generate') or {})).path
-            args['format'] = 'qcow2'
+            generate = drive.pop('generate') or {}
+            if not isinstance(generate, dict):
+                raise TypeError('sdcard generate must be a mapping of '
+                                'generate_sdcard arguments')
+    if firmware is None:
+        firmware = ()
+    if isinstance(firmware, (str, bytes, dict)):
+        raise TypeError('firmware must be a sequence of FirmwareLoad or '
+                        'mappings of its fields')
+    loads = tuple(FirmwareLoad.from_value(x) for x in firmware)
+    for x in loads:
+        if not isinstance(x.target, str):
+            raise TypeError('a firmware load target is a str')
+        if x.target == SDCARD_TARGET and sdcard is None:
+            raise ValueError('firmware: a load into the sdcard needs '
+                             'sdcard=')
+        if x.target != SDCARD_TARGET and \
+                x.target not in dict(VIEW_TARGETS):
+            raise ValueError(f'firmware: no load target {x.target!r} (has '
+                             f'{", ".join(t for t, _v in VIEW_TARGETS)}, '
+                             f'{SDCARD_TARGET})')
+    return chardev, drive, generate, loads
+
+
+def construct(m, *, can=None, direct=None, console=None, sdcard=None,
+              firmware=None, svd: SvdImport | None = None,
+              cache: InputCache | None = None, dtbs=None,
+              **kw) -> Dk2Board:
+    """
+    The board constructor (D79): build the DK2 into ``m`` inside its
+    construction hook (``m`` configured with ``cpus=2``) and return the
+    `Dk2Board`.  ``svd`` (default `load_svd` of ``cache``, the user
+    cache) and ``kw`` (``ddr_size``, ``strict_gates``) are those of
+    `machine_ir`; ``can``, ``direct`` and ``dtbs`` those of
+    `prepare_machine`.
+
+    ``console`` (D80, U443) attaches the console UART (`CONSOLE_UART`)
+    to a chardev made first as `CONSOLE_CHARDEV`: a mapping of
+    `pyqemu.board.Machine.add_chardev` keyword arguments with its
+    ``kind`` (``{'kind': 'pty'}``, ``{'kind': 'socket', 'path':
+    '/tmp/dk2.sock'}``, ``{'kind': 'file', 'path': 'console.log'}``);
+    it is `Dk2Board.console` (``m.chardevs['console']``).
+
+    ``sdcard`` (D81, D84, D86, U444) puts a card in the microSD slot
+    (SDMMC1): a mapping of `pyqemu.board.Machine.add_drive` keyword
+    arguments (``format``, ``read_only``, ``snapshot``, ``tmpdir``) with
+    either the image ``path`` or ``generate``, a mapping of
+    `generate_sdcard` keyword arguments, without ``format`` (always a
+    qcow2; ValueError otherwise; ``{'generate': {}}`` is the DK2 OP-TEE
+    card generated or reused in the user state, through the in-house
+    image API; ``'snapshot': True`` for a fresh run), opened first as
+    the drive `SDCARD_DRIVE`.  ``add_drive`` makes ``path`` absolute in
+    the process that runs the hook.  It is `Dk2Board.sdcard`, the load
+    target `SDCARD_TARGET` (its ``image`` the generated
+    `pyqemu.media.MediaImage`).
+
+    ``firmware`` (full boot, D79) is a sequence of
+    `pyqemu.firmware.FirmwareLoad` (or mappings of its fields), loaded
+    in order through `Dk2Board.load` once the machine is lowered; a
+    target script may also call `Dk2Board.load` itself, in the hook.
+
+    The arguments are checked before ``m`` is used: TypeError for a
+    ``console``/``sdcard``/``firmware`` of the wrong shape, ValueError
+    for a generated card with a ``format`` or a load into a target the
+    board will not have.  Then the errors of each step (D26: a QEMU
+    failure fails the construction).
+    """
+    chardev_args, drive_args, generate, loads = _check_args(
+        console, sdcard, firmware)
+    chardevs = {}
+    chardev = None
+    if chardev_args is not None:
+        kind = chardev_args.pop('kind')
+        chardevs['console'] = m.add_chardev(CONSOLE_CHARDEV, kind,
+                                            **chardev_args)
+        chardev = chardevs['console'].name
+    drive = image = None
+    if drive_args is not None:
+        if generate is not None:
+            image = generate_sdcard(m, **generate)
+            drive_args['format'] = 'qcow2'
+            path = image.path
         else:
-            path = args.pop('path')
-        drive = m.add_drive(SDCARD_DRIVE, path, **args).name
-    construct_from_ir(m, prepare_machine(can=can, direct=direct,
-                                         console=chardev, sdcard=drive))
+            path = drive_args.pop('path')
+        drive = m.add_drive(SDCARD_DRIVE, path, **drive_args)
+    plan = prepare_machine(svd, cache=cache, can=can, direct=direct,
+                           dtbs=dtbs, console=chardev,
+                           sdcard=None if drive is None else drive.name,
+                           **kw)
+    construction = construct_from_ir(m, plan)
+    targets = {}
+    for name, view in VIEW_TARGETS:
+        region = m.memory if view is None else construction.views[view]
+        targets[name] = MemoryTarget(m, name, region)
+    if drive is not None:
+        targets[SDCARD_TARGET] = MediaTarget(SDCARD_TARGET, drive, image)
+    board = Dk2Board(NAME, construction, targets=targets,
+                     chardevs=chardevs, supports_direct=True)
+    board.load_all(loads)
+    return board
+
+
+def build(m, can=None, direct=None, console=None, sdcard=None,
+          firmware=None) -> None:
+    """
+    The M1 construction hook (an importable ``module:function`` for a
+    spawned child): `construct` with JSON arguments, the board instance
+    dropped.  ``can`` (``build_args={'can': {'fdcan1': 'vcan0'}}``),
+    ``direct`` (a mapping of `pyqemu.ir.DirectBoot` fields,
+    ``build_args={'direct': {'kernel': 'zImage', 'dtb': 'board.dtb'}}``),
+    ``console`` (``{'console': {'kind': 'pty'}}``; the chardev is
+    ``SpawnedMachine.chardevs()['console']``), ``sdcard``
+    (``{'sdcard': {'path': image.path, 'format': 'qcow2'}}`` or
+    ``{'sdcard': {'generate': {}}}``; pass an absolute path when the
+    build runs elsewhere: ``build_args`` are opaque JSON to
+    ``Machine.spawn``) and ``firmware`` (a list of mappings of
+    `pyqemu.firmware.FirmwareLoad` fields) as `construct` takes them,
+    the SVD from the default user cache (`load_svd`).  A caller that
+    needs the board instance uses `construct` in its own hook.
+    """
+    construct(m, can=can, direct=direct, console=console, sdcard=sdcard,
+              firmware=firmware)
 
 
 def generate_sdcard(m, *, directory=None, regenerate: bool = False,
@@ -1348,18 +411,3 @@ def generate_sdcard(m, *, directory=None, regenerate: bool = False,
                           regenerate=regenerate,
                           local=None if local is None
                           else {layout.inputs[0].entry: local})
-
-
-def boot_handoff(m, construction, image, *, stub_blob=None,
-                 stub_path=None):
-    """
-    Apply the W4 mask-ROM handoff to a built DK2 machine (D74 2(a'),
-    G2): parse the STM32 v1 ``image`` (bytes or path), load the
-    rewritten ROM stub at 0 with CPU0's entry patched, load the image at
-    ``load_address - sizeof(header)`` and write BootAPIContext at
-    0x2FFC0000 through the ``secure`` view.  `stub_blob` or `stub_path`
-    supplies the generated stub; by default it is found next to the
-    extension.  Returns the parsed `Stm32Image`.
-    """
-    return handoff_boot(m, construction, image, stub_blob=stub_blob,
-                        stub_path=stub_path, view_id='secure')

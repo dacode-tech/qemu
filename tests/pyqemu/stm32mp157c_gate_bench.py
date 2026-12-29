@@ -29,7 +29,8 @@
 #     with its view <id>-bus;
 #   - memgates: the topology before U395, the six memories behind
 #     pyqemu-attrs-gate as well (81 gates, no port; the child sets
-#     dk2.PORT_MEMORY to () before machine_ir(), in its own process);
+#     PORT_MEMORY of the SoC module, pyqemu.machines.stm32mp157, to ()
+#     before machine_ir(), in its own process);
 #   - nogates control: the same machine IR with only the 81 DECPROT
 #     firewall overrides removed (their <id>-bus views, moved memory/
 #     device mappings, <id>-gate/<id>-port devices and 243 ETZPC IRQ
@@ -149,7 +150,10 @@ def prepare_plan():
     t0 = time.perf_counter_ns()
     svd = dk2.load_svd(local=SVD_PATH or None)
     if VARIANT == 'memgates':
-        # the pre-U395 topology: every firewall a pyqemu-attrs-gate
+        # the pre-U395 topology: every firewall a pyqemu-attrs-gate (the
+        # SoC module's table, which secure_overrides reads; U446)
+        from pyqemu.machines import stm32mp157 as soc
+        soc.PORT_MEMORY = ()
         dk2.PORT_MEMORY = ()
     t1 = time.perf_counter_ns()
     ir = dk2.machine_ir(svd, strict_gates=True)

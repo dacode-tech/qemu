@@ -311,6 +311,15 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   that loads a blob maps something into the system memory. The ELF is
   read twice (pre-scan, then `load_elf_as()` by path). Test:
   `pyqemu-firmware-load-<target>`.
+- **Board load targets (U446, D79):** a board constructor returns a
+  `pyqemu.firmware.Board` whose `targets` share one `load(path, *,
+  format, address=None, offset=0, size=None, load_address_offset=0,
+  partition=None) -> Loaded`: `MemoryTarget` wraps `m.load` into a view,
+  `MediaTarget` writes a raw file range to a `Drive` at a byte address
+  or GPT partition; `Board.load(target, ...)`, `Board.load_all(
+  [FirmwareLoad...])`, `Board.mode` (`'full'`/`'direct'`). The DK2's is
+  `stm32mp157c_dk2.construct(m, ...) -> Dk2Board`
+  (machine-definition-schema.md "U446").
 - **Unmap/remove (U270):** `Region.unmap()` takes a region the machine
   created (`pyqemu_board_add_region()` records each one in a per-machine
   set on `PyqemuBoardState`) out of its container with

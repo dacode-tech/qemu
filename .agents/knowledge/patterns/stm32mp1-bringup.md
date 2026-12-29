@@ -1783,6 +1783,34 @@ an ``sd-card`` (SDHC at this size) on its ``sd-bus``; the IDMA has no
 neither the RCC kernel clock nor card detect is modelled.  Boot-chain
 loading from the card is U446/W5.
 
+W5 layering and loading (``qemu:U446``, D79, 2026-12-29): the SoC is
+`pyqemu/machines/stm32mp157.py` (`soc_ir`), the DK2 board
+`pyqemu/machines/stm32mp157c_dk2.py` (`machine_ir` over `soc_ir`,
+`construct` -> `Dk2Board`; old names re-exported).  A target script
+builds the board in its hook and loads firmware through the board's
+targets (`pyqemu/firmware.py`)::
+
+    from pyqemu.machines import stm32mp157c_dk2 as dk2
+
+    def build(m):
+        board = dk2.construct(m, console={'kind': 'pty'},
+                              sdcard={'generate': {},
+                                      'snapshot': True})
+        # snapshot: a fresh run; without it the load below persists in
+        # the cached generated card, which the D81 manifest still
+        # treats as matching (reused as is, guest writes included)
+        board.secure.load('bl2.elf', format='elf')   # into SYSRAM
+        board.sdcard.load('fip.bin', format='raw', partition='fip-a')
+
+    # or: dk2.construct(m, direct={'kernel': ..., 'dtb': ...})  (D69)
+
+``'secure'``/``'nonsecure'``/``'system'`` are `MemoryTarget`s
+(`Machine.load`, reset reload, hook only); ``'sdcard'`` is the
+`MediaTarget` of the SDMMC1 card (`Drive.write`, by byte address or GPT
+partition name, persistent unless ``snapshot``).  `build(firmware=[...])`
+takes the same loads as JSON for `Machine.spawn`.  The real TF-A/FIP
+boot through the mask-ROM handoff is still W5 work (`boot_handoff`).
+
 ## References
 
 - `.agents/decisions.md` — D18-D22 (`pyqemu-adoption-plan.md:328-348`),

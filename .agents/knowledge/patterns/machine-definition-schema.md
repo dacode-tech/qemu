@@ -3714,6 +3714,70 @@ schema-only sections.
   pyqemu-ir pyqemu-construct pyqemu-overrides pyqemu-construct-arm-softmmu`
   4/4 OK.
 
+### U446 W5 SoC/board/script layering and unified firmware loading (2026-12-29)
+
+Implements D79 (with D68, D69, D81, D84, D86). The user signed the
+names and semantics below on 2026-12-29.
+
+- **SoC layer** (`pyqemu/machines/stm32mp157.py`, new): the STM32MP157
+  chip moved out of the DK2 file unchanged (CPUs, GIC, memories, DDR
+  window, TZC-400, ETZPC and the 81 DECPROT gates, Python/C peripherals,
+  ready/secure/direct-boot overrides, `boot_handoff`). The SoC
+  constructor is `soc_ir(svd, *, name, ddr_size, compatible=
+  ('st,stm32mp157',), description=..., strict_gates=True, hse_hz,
+  lse_hz, lsi_hz, cntfrq_hz, uarts=None, sdmmc=None) -> MachineIR`:
+  ``uarts`` maps a U(S)ART SVD name to a chardev id or None (that UART
+  is `stm32l4x5-uart`), ``sdmmc`` maps an SD/MMC host SVD name to an
+  `SdSlot(drive, card=None, bus=None)` (card id default ``<host
+  id>-card``, bus ``<host id>-sd``) or None (that host is
+  `stm32mp1-sdmmc`); every other block stays an SVD stub. With
+  ``strict_gates`` a ``uarts``/``sdmmc`` name the SVD lacks is
+  `SchemaError` (checked after the DECPROT check, so a subset SVD still
+  fails on its gates first); without it the name is not modelled.
+  `direct_boot_overrides(ir, direct, *, before=(), rcc_bdcr=
+  DIRECT_RCC_BDCR, rcc_hook=None)` takes the board's ``RCC_BDCR`` and
+  hook path; the hook function is `direct_rcc_construct`. SoC IR
+  provenance is `Provenance('ir'|'override', 'stm32mp157',
+  'pyqemu/machines/stm32mp157.py[:what]')`.
+- **Board layer** (`pyqemu/machines/stm32mp157c_dk2.py`): `machine_ir`
+  is `soc_ir` with the DK2 choices (name/compatible, 512 MiB DDR, HSE
+  24 MHz/LSE 32.768 kHz, ``uarts={'USART4': console}``, ``sdmmc=
+  {'SDMMC1': SdSlot(sdcard, card='sdcard', bus='sdmmc1-sd')}``); the
+  prepared IR is identical to the pre-U446 one except provenance
+  (checked over the synthetic and pinned SVDs, every variant; the RCC
+  hook path stays `pyqemu.machines.stm32mp157c_dk2:_direct_rcc_construct`).
+  `prepare_machine`, `generate_sdcard` and `direct_boot_overrides` (DK2
+  wrapper: `DIRECT_RCC_BDCR` and that hook path, so a test can still
+  patch it) keep their signatures; `build` keeps its parameters and
+  gains a trailing ``firmware=None``; every SoC name is re-exported
+  (`dk2.MEMORY is soc.MEMORY`). New: `construct(m, *, can, direct,
+  console, sdcard, firmware, svd, cache, dtbs, **kw) -> Dk2Board` (the
+  board constructor in the hook; `build` calls it), `Dk2Board`
+  (`secure`, `nonsecure`, `system`, `sdcard`, `console`), `COMPATIBLE`,
+  `SDCARD_CARD` (moved from the SoC to the board), `SDCARD_TARGET`,
+  `VIEW_TARGETS`.
+  `tests/pyqemu/stm32mp157c_gate_bench.py` ``memgates`` now patches the
+  SoC module's `PORT_MEMORY` (where `secure_overrides` reads it).
+- **Loading API** (`pyqemu/firmware.py`, new, pure Python): one
+  ``load(path, *, format, address=None, offset=0, size=None,
+  load_address_offset=0, partition=None) -> Loaded(target, kind,
+  format, path, low, high, size, entry)`` on every `FirmwareTarget`;
+  `MemoryTarget` (``kind='memory'``) is `Machine.load` into a view (hook
+  only, reset reload; refuses ``partition``); `MediaTarget`
+  (``kind='media'``) writes a raw file range through `Drive.write` at a
+  byte address or into a GPT partition (`partitions()` reads the primary
+  GPT, CRCs checked) and refuses ELF/``load_address_offset``; an
+  embedded-flash target is a `FirmwareTarget` subclass with
+  ``kind='flash'`` (contract only, none implemented). `Board(name,
+  construction, *, targets, chardevs, supports_direct)` gives `mode`
+  (``'direct'`` iff the plan has a direct boot), `direct_boot`,
+  `targets`, `target(name)`, `devices`, `chardevs`, `load(target, path,
+  ...)` and `load_all(FirmwareLoad...)`; `FirmwareLoad` is the
+  JSON-able spec (``from_value`` takes a mapping). Direct boot stays the
+  D69 IR path; there is no `BootSpec(mode='firmware')` lowering.
+- **Tests**: `tests/pyqemu/test_board_firmware.py` (meson
+  `pyqemu-board-firmware`, `pyqemu-board-firmware-arm-softmmu`).
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority

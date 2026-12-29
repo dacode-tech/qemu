@@ -1125,6 +1125,7 @@ M: Anton Burticica <anton@dacode.ro>
 L: qemu-arm@nongnu.org
 S: Maintained
 F: pyqemu/machines/
+F: pyqemu/firmware.py
 F: hw/misc/stm32mp1_etzpc.c
 F: include/hw/misc/stm32mp1_etzpc.h
 F: hw/misc/tzc400.c
@@ -1136,6 +1137,7 @@ F: tests/pyqemu/test_stm32mp157c_direct.py
 F: tests/pyqemu/test_can.py
 F: tests/pyqemu/test_console.py
 F: tests/pyqemu/test_media.py
+F: tests/pyqemu/test_board_firmware.py
 
 STM32VLDISCOVERY
 M: Alexandre Iooss <erdnaxe@crans.org>
