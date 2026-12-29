@@ -5,10 +5,10 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. 85 dossiers are signed and 1 is superseded: all 41
+Open decisions: none. 86 dossiers are signed and 1 is superseded: all 41
 earlier dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47,
 D48-D50 on 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23,
-D65-D76 on 2026-12-24, D77 on 2026-12-28, and D78-D84 and D86 on
+D65-D76 on 2026-12-24, D77 on 2026-12-28, and D78-D84, D86 and D87 on
 2026-12-29; D85 is superseded by D86 (its qemu-img-based options were
 rejected in favour of the in-house qcow API); the signed record follows.
 
@@ -2192,6 +2192,58 @@ On sign-off: qemu:U453/U454 implemented and integrated; qemu:U455
 implement the SDBus `card-inserted` + GPIOB (PB7) path; qemu:U458 gate
 U375; qemu:U456 only on gate failure. Keep the mechanisms generic
 (shared IR/construct/board), with SoC/board values in the SoC/board.
+
+## D87 — U375 W5 STM32MP1 boot-chain bring-up choices
+Store: qemu:D87
+Signed: 2026-12-29, user
+Resolution: Choices for the W5 STM32MP1 full boot chain from the stage-0
+analysis (qemu:U459) of the pinned OpenSTLinux 7.0.0 image. D1 is not a
+decision: keep strict STM32 v1 checksum checking (the pinned FSBL is
+unsigned and its checksum 0x7B21EB passes; no tolerance flag).
+D2(a): the DK2 board carries a `BOOT_CONTEXT` constant
+(`boot_interface_selected=1` SD, `boot_interface_instance=1` SDMMC1)
+passed by `boot_handoff` (`context=` passthrough); the SoC/default
+`boot_api_context` values stay unchanged, since SD vs eMMC is a board
+choice. D3: the STM32MP1 handoff keeps `auth_status=0x7CFDD351` (D74/G2)
+for unsigned images; signed images are assumed valid for now — no ROM
+signature verification (the ROM is not emulated); optional ECDSA
+verification is recorded as debt qemu:U464. D4: keep the 160-byte
+BootAPIContext; record the pinned-BL2 binary evidence as BSD-3 facts:
+interface at 0/2, `boot_action` at 0x4C, `auth_status` at 0x58, boot
+partition at 0x90; nothing past 0x93 is read. D5(a): keep the one-shot
+debug writes for S1; revisit reset-reloaded `Machine.load` loading by S4
+(when OP-TEE overwrites SYSRAM and resets become useful). D6: add a
+generic `pyqemu.firmware.MaskRomTarget` load target: target `'rom'`
+(`Dk2Board.rom`, `FirmwareLoad` target `'rom'`, format `'stm32-v1'`) with
+the STM32MP1 adapter in `stm32mp1_boot` (header parse, patch, context,
+stub), so a script owns the handoff through the board API. D7(a): build
+the ROM stub blob by default when llvm-mc/llvm-objcopy are found
+(`build_by_default: have_stm32mp1_rom_stub`). D8(a): generic SoC `i2c`
+map for I2C4 with `stpmic1` at 0x33, the model's one IRQ on EVT SPI 95,
+and ERR SPI 96 left unwired as debt qemu:U465. D9: pin the debug
+catalogue members `fsbl-elf`, `bl32-elf`, `uboot-elf` and `bl2-dts` for
+symbolized debugging (D22 review). D10: close or defer qemu:U406 (the
+sp_min TZMA1 pages-1 risk: the pinned chain is OP-TEE and has no sp_min,
+so it is deferred), downgrade the "handoff must program RCC_BDCR" W5
+risk (TF-A programs RCC_BDCR itself; only boots without TF-A need it,
+D78), and record the qemu:U458 expectation from the pinned fw-config
+(`nsaid_permissions` 0x87FB87FB grants NSAID 0 in non-secure DDR; the
+gate stays open until the boot log shows it).
+On sign-off: wave qemu:W67 runs the staged work in order. S1 (qemu:U460):
+stub blob built by default, DK2 `BOOT_CONTEXT`/`context=`/boot handoff
+through the generic `MaskRomTarget` (`rom`, `stm32-v1`), `BOOT_PLACEHOLDERS`
+text and a target boot script. S2 (qemu:U461): I2C4/STPMIC1 wiring in the
+SoC/board (one IRQ on EVT SPI 95; ERR debt qemu:U465). S3: BL2 through SD
+(GPT, FWU metadata, FIP), DDR init, TZC setup. S4: OP-TEE (pager in
+SYSRAM, pageable in secure DDR, ETZPC/TZMA1, GIC, CPU1 wake, SCMI
+services) and the D5(a) reset-reloaded loading revisit. S5: U-Boot,
+including the qemu:U458 gate (SDMMC1 IDMA through the TZC as non-secure
+NSAID 0); qemu:U456 only if the gate fails. S6: Linux to login on UART4
+(D83 USART FIFO, PB7 card detect). qemu:U462 records this decision and
+the stage-0 facts in `.agents/knowledge/patterns/stm32mp1-bringup.md`;
+qemu:U463 pins the debug catalogue members; qemu:U464 is the
+signature-verify debt; qemu:U406 is deferred; qemu:U458 stays an open
+exit gate.
 
 Format for a signed decision:
 

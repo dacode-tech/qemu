@@ -1,11 +1,15 @@
 # STM32MP1 bring-up: multi-CPU, TrustZone views, shared memory, boot, DTS/DTB, devices
 
-Store: qemu:U342/U344 · Epic: E11 · Decisions: D18-D22, D1, D4, D5,
-D20, D27, D44, D59-D64, D65-D76 · Status: design analysis from
-heavy-explorer report, user-reviewed 2026-12-24; DX1-DX12 signed as
-qemu:D65-D76; W4 landed 2026-12-25 (sections 4.4, 6.2, 8), W5 open;
-W4 follow-up U383 (all 81 DECPROT gates) landed 2026-12-27 (section
-6.2); W4/W5 review outcomes in section 9.
+Store: qemu:U342/U344/U459 · Epic: E11 · Decisions: D18-D22, D1, D4, D5,
+D20, D27, D44, D59-D64, D65-D76, D78-D84, D86, D87 · Status: design
+analysis from heavy-explorer report, user-reviewed 2026-12-24; DX1-DX12
+signed as qemu:D65-D76; W4 landed 2026-12-25 (sections 4.4, 6.2, 8), W5
+open; W4 follow-up U383 (all 81 DECPROT gates) landed 2026-12-27
+(section 6.2); W4/W5 review outcomes in section 9. W5 stage-0 analysis
+done 2026-12-29 (qemu:U459, sections 4.5 and 8) and D87 signed
+(qemu:D87, section 9); W5 stage 1/2 S1/S2 in progress (qemu:U460 stub/SD
+context/MaskRomTarget/boot script, qemu:U461 I2C4/STPMIC1) in wave
+qemu:W67.
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -472,7 +476,9 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   to check against the pinned image in W5 where TF-A STM32MP15 spells
   `AUTH_NO=0`), and loads stub at 0, image at `load_address - 0x100`
   and context at `0x2FFC0000`.  D68 view loader, signed-image checksum
-  tolerance and blob `build_by_default` remain W5.  This keeps D74 2(a')
+  tolerance and blob `build_by_default` remain W5 (stage 0 and D87
+  resolve them in section 4.5: `MaskRomTarget`, strict checksum,
+  stub built by default).  This keeps D74 2(a')
   and is needed so secondary cores boot through TF-A to Linux entry.
 - Boot chain milestone (G13): bring up step by step from FSBL/TF-A
   (BL2) into OP-TEE (BL32), U-Boot and Linux.  BL2 loads the FIP
@@ -527,6 +533,223 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   SVC and OP-TEE services are not emulated — attempt a kernel boot
   first and add a direct-boot-only mock SMC handler only for ST SIP
   calls actually observed.  Implementation: `qemu:U417`.
+
+### 4.5 W5 stage-0 pinned-image and boot-chain facts (`qemu:U459`, D87, 2026-12-29)
+
+Stage-0 static analysis of the DK2 OP-TEE SD chain in the pinned
+OpenSTLinux 7.0.0 archive (section 6.3). No machine was booted: every
+boot outcome below is a prediction from the pinned binaries, DTS/DTB and
+disassembly of the pinned BL2. Facts are **R** (read or command run in
+`qemu:U459`) unless marked **I**/**U**.
+
+**Pinned FSBL and FSBL STM32 v1 header** (`stm32mp1_boot.stm32_image_v1`
+run on the member):
+
+| item | value |
+|---|---|
+| member | `arm-trusted-firmware/tf-a-stm32mp157c-dk2-optee-sdcard.stm32` (229835 B, sha256 `dd2f3a8a…`) |
+| magic / header version | 0x324D5453 / 0x00010000 |
+| entry point | **0x2FFE8000** |
+| load address | **0x2FFC2500**; the STM32 header sits at 0x2FFC2400 |
+| image length | 229579; loaded image end 0x2FFFA5CB |
+| payload_checksum | 0x007B21EB (= byte sum, **passes**) |
+| option_flags / ecdsa_algorithm | 1 / 1; signature and public key all zero (**unsigned**) |
+| binary_type | 0x10; TF-A `v2.14.8-stm32mp1-r1.0(debug):lts-v2.14.8-dirty(af70f52a)` |
+
+The pinned FSBL is a **debug** build (INFO lines and the "debugging
+purpose" banner are compiled in). Payload layout: 0x2FFC2500..0x2FFE1000
+is zero padding; the BL2 DTB (FDT, 15700 B) sits at **0x2FFE1000**; the
+BL2 code at 0x2FFE8000 is byte-identical to the ELF `.ro`+`.data`, and
+the ELF RW/BSS reaches 0x2FFFF000. The image does not overlap the stub at
+0 or the BootAPIContext at 0x2FFC0000..0x2FFC009F. The debug variant
+`debug/debug-tf-a-…-sdcard.stm32` has load address 0 and is refused by
+the parser (irrelevant to the chain). No checksum tolerance is needed
+(D1: keep strict checksums).
+
+**FIP** (`fip/fip-stm32mp157c-dk2-optee-sdcard.bin`, 2037510 B, sha256
+`7da57045…`; TOC name 0xAA640001; entries match the pinned members):
+
+| TOC offset | size | image (UUID prefix) | load address (fw-config `dtb-registry`) |
+|---|---|---|---|
+| 0x128 | 44 | tos-fw / BL32 OP-TEE header (89e1d005) | `tos_fw` 0x2FFC0000 (max 0x21000) |
+| 0x154 | 94232 | extra1 / pager (9bc2700b) | OP-TEE header v2: pager at 0x2FFC0000 |
+| 0x1716C | 487424 | extra2 / pageable (b17ba88e) | none (0xFFFFFFFF_FFFFFFFF) |
+| 0x8E16C | 1330824 | nt-fw / BL33 U-Boot (a7eed0d6) | `nt_fw` 0xC0100000 |
+| 0x1D2FF4 | 490 | fw-config (6ae10758) | — |
+| 0x1D31DE | 124200 | hw-config / U-Boot DTB (d9f1b808) | `hw-config` 0xC0500000 |
+
+The OP-TEE pager entry at 0x2FFC0000 overwrites the BootAPIContext area
+once BL32 runs.
+
+**FlashLayout, GPT and how TF-A finds images.** The pinned `flashlayout`
+TSV matches `stm32mp1_media.py:60-66`: `fsbl1` 0x4400, `fsbl2`
+0x44400, `metadata1`/`metadata2` 0x84400/0xC4400, `fip-a` 0x104400,
+`fip-b` 0x504400 (empty), `u-boot-env` 0x904400, `bootfs` 0x984400,
+then `vendorfs`/`rootfs`/`userfs`/`shrink`. TF-A reads the medium
+**through the GPT, not fixed offsets**: `load_partition_table`,
+`get_partition_entry` and `get_partition_entry_by_guid` are present;
+the strings "metadata1" and "No partition with the uuid mentioned in
+metadata" show metadata is found by partition name and the FIP by the
+bank UUID in the FWU metadata (fip-a 4fd84c93). The FSBL itself is never
+read from the card by BL2 (the mask ROM reads fsbl1/fsbl2; here
+`handoff_boot` stands in). The TF-A SDMMC driver uses the FIFO only:
+`plat_sdmmc2_use_dma` returns 0 (0x2fff3b3e), so BL2 does not use the
+IDMA. The BL2 DTS has `chosen/stdout-path = "serial0:115200n8"` (UART4
+`serial@40010000`), `mmc@58005000` okay (`bus-width 4`, vmmc-supply an
+STPMIC1 regulator, **no `cd-gpios`**, so BL2 ignores card detect),
+`i2c@5c002000` (`st,stm32mp15-i2c`, interrupts plus EXTI 0x18) with
+`pmic@33` `st,stpmic1` okay, and `memory@c0000000` 0x20000000. The
+U-Boot DTS uses SCMI over OP-TEE (`linaro,scmi-optee`), so U-Boot needs
+a running OP-TEE; U-Boot is `2026.04-stm32mp-r1`.
+
+**Firewall (fw-config `st-mem-firewall`).** 0xC0000000+0x1E000000 is
+non-secure with `nsaid_permissions` 0x87FB87FB (bit 0 set: NSAID 0 may
+read/write); 0xDE000000+0x02000000 is secure. So the SDMMC IDMA reaches
+the TZC-400 as non-secure NSAID 0, which is allowed in non-secure DDR:
+the `qemu:U458` expectation is that U-Boot and Linux IDMA pass without
+`qemu:U456`. This is a prediction; the gate stays open until the S5 boot
+log shows it.
+
+**BootAPIContext from the pinned BL2 binary.** The 160-byte layout
+(D74/G2) is read by pinned BL2 at only four places:
+
+| BL2 location | offset | use |
+|---|---|---|
+| `stm32mp_save_boot_ctx_address` 0x2fff0dbc | 0..1 | boot interface |
+| same | **0x4C (76)** | boot_action; only 0x0B (standby) is checked (0x2fff4338) |
+| `bl2_el3_plat_arch_setup` 0x2fff1984 | **0x58 (88)** | auth_status |
+| `stm32mp_io_setup` 0x2fff091a/0x2fff092a | 2..3, **0x90 (144)** | instance and boot partition |
+
+Nothing past 0x93 is read, so the 160-byte size versus the public
+148-byte layout does not matter. The D74/G2 private layout
+(`boot_action` at 76, `stm32mp1_boot.py:116`) matches the pinned ST
+TF-A; `boot_action` 0x09 is harmless (not 0x0B). `boot_interface` must
+be **1** (SD): `cmp r5,#1` at 0x2fff099e, else "Boot interface %d not
+supported" and a panic; instance 1 selects SDMMC1 0x58005000 (2 ->
+0x58007000, 3 -> 0x48004000). The handoff defaults are wrong for this
+image (`boot_interface_selected` 2 at `stm32mp1_boot.py:128`, `:243`;
+`boot_interface_instance` 2 at `:244`); D2(a) fixes that with a DK2
+board `BOOT_CONTEXT` (SD=1, instance=1) passed by `boot_handoff`
+(`context=` passthrough in `stm32mp157.py:1532`; the script-level
+`context=` already exists at `stm32mp1_boot.py:399`), with the SoC
+defaults unchanged. `auth_status` is only logged: 0 is silent, 1 logs
+"Bootrom authentication failed", any other value logs "…succeeded"
+(0x2fff19a2..0x2fff19b0), so 0x7CFDD351 is non-fatal and prints
+"succeeded" for the unsigned image (a real ROM on an open part with
+option_flags=1 would report `AUTH_NO=0`). D3 keeps 0x7CFDD351 (D74/G2)
+for unsigned images; signed images are assumed valid, with no ROM
+signature verification now (optional ECDSA verification is debt
+`qemu:U464`). D4 keeps the 160-byte context and this binary evidence as
+BSD-3 facts.
+
+**Boot flow.** TF-A programs `RCC_BDCR` itself (VSWRST pulse
+0x2fff18cc-0x2fff18f2; `stm32mp1_clk_init` 0x2ffec604-0x2ffec634 writes
+RTCSRC 17:16, RTCCKEN 20, LSECSSON 8); the `Rcc` model handles VSWRST
+(`stm32mp1.py:462-467`) and write-once RTCSRC, so the old "`handoff_boot`
+does not program `RCC_BDCR`" W5 risk is **downgraded** (D10): it matters
+only for boots without TF-A, which D78 covers. Earlier no-timeout waits
+before the console: PWR_CR1.DBP readback (0x2fff18c0-0x2fff18ca; the
+`svd_stub` Register API keeps RW bits); BSEC_VERR 0x11/0x20 and
+BSEC_IPIDR 0x00100032 (`bsec_probe` 0x2ffeb3a0; SVD reset values match);
+TZC-400 part number 0x460 (`hw/misc/tzc400.c:91`). BL2 **never touches
+the ETZPC** (no reference to 0x5C007000). BL2 configures the TZC:
+`stm32mp1_arch_security_setup` sets region 0 S_RDWR before DDR init and
+`stm32mp1_security_setup` sets region 0 S_NONE plus the fw-config
+ranges; BL2 loads BL33 into non-secure DDR through non-secure MMU
+mappings, so the TZC sees non-secure NSAID 0 and allows it. In this
+chain BL32 is OP-TEE (there is no sp_min image), so the sp_min "R0SIZE
+= pages-1" TZMA1 risk (`qemu:U406`) is **deferred / not exercised**
+(D87/D10); OP-TEE writes TZMA1, verified at S4. SDMMC1 has no DECPROT
+index; I2C4 is DECPROT 5 (`stm32mp15_etzpc.py:76`, reset-secure),
+reachable by secure BL2 and OP-TEE. The ROM is secure-view-only. Console:
+`dk2.construct(console={'kind': 'file'|'pty'|'socket', …})`
+(`stm32mp157c_dk2.py:356-362`) connects UART4 (`stm32mp1-usart`, polled
+when FIFOEN=0) to the `console` chardev; `build(console=…)` does the same
+over spawn JSON (`SpawnedMachine.chardevs()['console']`). Without
+`console=` output is dropped (`stm32mp157.py:117-118`) and spawn does not
+attach one by default.
+
+**Implementation choices (D87, section 9).**
+
+- D5(a): S1 keeps the one-shot debug writes (`stm32mp1_boot.py:349-371`,
+  secure view). They are not reloaded on reset (`Machine.load`,
+  `firmware.py:201-217`, takes file paths only), and the model stores
+  `RCC_MP_GRSTCSETR` without acting on it, so a guest reboot is not
+  reproducible either way. Revisit reset-reloaded loading by S4, when
+  OP-TEE overwrites SYSRAM.
+- D6: generic `pyqemu.firmware.MaskRomTarget`, target `'rom'`
+  (`Dk2Board.rom`, `FirmwareLoad` target `'rom'`, format `'stm32-v1'`),
+  with the STM32MP1 adapter in `stm32mp1_boot`; a script owns the
+  handoff through the board API (`qemu:U460`).
+- D7(a): the ROM stub blob `build_by_default` flips to
+  `have_stm32mp1_rom_stub` (llvm-mc/llvm-objcopy found).
+  `pyqemu/machines/meson.build:28,34` are false today, so
+  `default_stub_path` (`stm32mp1_boot.py:314-334`) raises unless the
+  target was compiled or `PYQEMU_STM32MP1_ROM_STUB` is set. The stub
+  source `stm32mp1_rom_stub.S` assembles to 212 bytes with the entry
+  slot at 0x20.
+- D8(a): generic SoC `i2c` map for I2C4 with `stpmic1` at 0x33 (like
+  `uarts`/`sdmmc`), the model's one IRQ on EVT SPI 95, and ERR SPI 96
+  unwired as debt `qemu:U465` (`qemu:U461`). `soc_ir` has no I2C map
+  today (`stm32mp157.py:825-1015`): I2C4 is an `svd_stub` behind the
+  DECPROT 5 gate, while `stm32-i2c-v2` (`hw/i2c/stm32-i2c-v2.c:668`,
+  one IRQ at `:710`) and `stpmic1` (`hw/misc/stpmic1.c:48-78`,
+  VERSION_SR 0x21) are built in. BL2 runs `dt_pmic_status`,
+  `initialize_pmic` and `pmic_voltages_init` at 0x2fff1a2e-0x2fff1a4a
+  after the console; the SDMMC vmmc regulator also goes through the
+  PMIC; OP-TEE has `stm32_i2c_init`/`stpmic1_bind_i2c`; BL2 strings are
+  "I2C device not ready", "Cannot initialize I2C", "Failed to access
+  PMIC". Without I2C4 expect "ERROR: I2C device not ready" then a
+  panic; with I2C4/STPMIC1 expect "INFO: PMIC version = 0x21",
+  "INFO: Using SDMMC", "Instance 1", "Boot used partition fsbl1", the
+  BL2 banner and "BL2: Booting BL32".
+- D9: pin debug catalogue members `fsbl-elf`, `bl32-elf`, `uboot-elf`
+  and `bl2-dts` (`qemu:U463`) for symbolized debugging. The unpinned
+  evidence members are `arm-trusted-firmware/debug/tf-a-bl2-stm32mp15-stm32mp157c-dk2-optee-sdcard.elf`
+  (sha `4a3a3253…`), `arm-trusted-firmware/dts/stm32mp157c-dk2-bl2-optee-sdcard.dts`
+  (facd3824…), `arm-trusted-firmware/bl2/stm32mp157c-dk2-bl2-optee-sdcard.dtb`
+  (c7e78654…), `optee/debug/tee-stm32mp157c-dk2-optee.elf` (entry
+  0x2FFC0000, 922ccefc…) and the U-Boot/kernel DTS members.
+- `BOOT_PLACEHOLDERS` (`stm32mp157.py:609-613`) still says "eMMC boot
+  partition"/"eMMC user area"; S1 updates the text for the SD boot.
+
+**First boot-attempt script shape (S1).** The hook builds the board with
+the `console=` file chardev and the generated/snapshot SD card, then
+loads the FSBL through the board's mask-ROM target with the DK2
+`BOOT_CONTEXT`. The driver spawns `cpus=2` under `<build>/run python3 -m
+pyqemu`, waits 30-120 s (the ASan+UBSan build is slow), reads the log,
+and maps a silent PC with `info registers` against `llvm-nm -n` of the
+pinned debug ELF:
+
+```python
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+
+def build(m):
+    log, stub = ...   # build_args from the driver
+    board = dk2.construct(m, console={'kind': 'file', 'path': log},
+                          sdcard={'generate': {}, 'snapshot': True})
+    board.rom.load(fsbl_member, format='stm32-v1', stub_path=stub)
+    # MaskRomTarget: STM32 header parse, patch, BootAPIContext with the
+    # DK2 BOOT_CONTEXT (SD=1, SDMMC1=1), stub at 0, image into SYSRAM.
+```
+
+Log lines that prove BL2 started: "NOTICE:  CPU: STM32MP157… Rev.B",
+"NOTICE:  Model: STMicroelectronics STM32MP157C-DK2 Discovery Board",
+and "Bootrom authentication succeeded" only when auth_status is not 0
+or 1. The silent pre-console steps are `bsec_probe`, the PWR DBP wait,
+VSWRST, `stm32mp1_clk_init` and the TAMP nvram setup.
+
+**Ordered stages (report section 4; S1/S2 = `qemu:U460`/`qemu:U461`,
+wave `qemu:W67`):**
+
+| stage | scope | verify |
+|---|---|---|
+| S1 | stub build default, DK2 `BOOT_CONTEXT`, `context=`/`boot_handoff`, `MaskRomTarget` (`rom`, `stm32-v1`), boot script, `BOOT_PLACEHOLDERS`; `pyqemu/machines/meson.build`, `stm32mp1_boot.py`, `stm32mp157.py`, new target script, `tests/pyqemu/test_stm32mp1_boot.py` | `meson test pyqemu-stm32mp1-boot-arm`; manual or opt-in (`PYQEMU_OSTL_TEST=1`) console shows the Model line |
+| S2 | I2C4 `stm32-i2c-v2` in place of its stub (keep id and DECPROT 5 gate), `i2c-bus` BusNode, `stpmic1` at 0x33, IRQ on SPI 95 (D8); DK2 passes it; `tests/pyqemu/test_stm32mp157c_dk2.py` plan digests, new built-machine I2C test | `pyqemu-stm32mp157c-dk2-arm`, `stm32-i2c-test`; BL2 log "PMIC version = 0x21", "Using SDMMC / Instance 1" |
+| S3 | BL2 through SD (GPT, FWU metadata, FIP), DDR init (D74 ready values, alias size check), TZC setup; fix model gaps found (SD short FIFO reads — ACMD51 8-byte SCR and CMD6 64-byte reads, not shown covered by `fifo-idma` at `tests/qtest/stm32-sdmmc-test.c:501`; DDR polls) | "BL2: Booting BL32"; `stm32-sdmmc-test` gains a short-DLEN read case |
+| S4 | OP-TEE: pager in SYSRAM, pageable in secure DDR, ETZPC/TZMA1 (OP-TEE semantics), GIC, CPU1 wake via BKP4/BKP5 + SGI 8, RNG/HASH/CRYP stubs, SCMI server; revisit D5(a) reset-reloaded `Machine.load` | OP-TEE "I/TC: OP-TEE version", "Primary CPU switching to normal world boot"; CPU1 leaves the stub |
+| S5 | U-Boot: IDMA into non-secure DDR (`qemu:U458` gate; `qemu:U456` only if it fails), SCMI via OP-TEE, env, extlinux from bootfs | "U-Boot 2026.04-stm32mp-r1", reaches the kernel; `U458` recorded |
+| S6 | Linux to login: D83 USART FIFO (landed in `qemu:U450`), card detect PB7 (`qemu:U455`), remaining devices | kernel log and login prompt on UART4 |
 
 ## 5. DTS importer and cached prebuilt DTB (D63)
 
@@ -778,7 +1001,9 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   one secure page less here: a W5 risk carried into the W5 firmware run
   (`qemu:U375`) to verify against the pinned ST OpenSTLinux TF-A
   sp_min, with no model change now (`qemu:U406` a, user decision
-  2026-12-28).
+  2026-12-28).  Stage 0 (`qemu:U459`, section 4.5) shows the pinned
+  chain is OP-TEE (no sp_min image), so the risk is not exercised and
+  `qemu:U406` is deferred per D87/D10.
   Unspecified attributes count as secure on the TZMA ports only
   (loaders and SDMMC DMA), a documented D72 exception in
   `include/hw/misc/stm32mp1_etzpc.h`; the ETZPC registers, the gates and the
@@ -967,7 +1192,9 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   models.  W5 note: `handoff_boot` does not program `RCC_BDCR`, so a
   boot without TF-A must program the RCC first (D78's direct-boot
   variant pre-configures RCC/clocks and `RCC_BDCR` = `0x00110021` in
-  the machine definition construction path).  The M4 second instance
+  the machine definition construction path).  Pinned TF-A programs
+  `RCC_BDCR` itself (section 4.5, D87/D10), so the full boot does not
+  depend on the handoff doing it; only no-TF-A boots do.  The M4 second instance
   runs after A7 boot, not in the W4/W5 first boot.
 - EXTI: per-core outputs over link `irq` ports.
 - I2C v2 on I2C4 and STPMIC1 landed (`5d0db15dd0`, U372; G8;
@@ -979,7 +1206,9 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   `VMSTATE_I2C_SLAVE`) because Python cannot be an I2C slave.  Tests:
   `tests/qtest/stm32-i2c-test.c` (registers, IRQ/ICR, PMIC, repeated
   start, reload, autoend, ADD10 rejection, mid-transfer migration).
-  Machine wiring of I2C4/STPMIC1 is W5.
+  Machine wiring of I2C4/STPMIC1 is W5 stage S2 (`qemu:U461`, D87/D8(a)):
+  a generic SoC `i2c` map with `stpmic1` at 0x33, one model IRQ on EVT
+  SPI 95, ERR SPI 96 unwired as debt `qemu:U465` (section 4.5).
 - Static secure map (G11, approved; narrowed by the user 2026-12-25;
   implemented `7a59d81080`, U380; all 81 DECPROT gates `bbfbd607b0`,
   U383): only the boot ROM is permanently secure-only in the machine
@@ -1093,8 +1322,11 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   cache slot no longer matches its pin (`ResolvedMember.read_bytes`,
   `InputCache.member`) is a `ProvenanceError`
   (`tests/pyqemu/test_catalogue.py` `test_member_provenance`).  The W5
-  loader that turns a pinned member into a `FirmwareImage` and its
-  tests are `qemu:U375`.  Licence records stay archive-level
+  loader that turns a pinned member into a firmware load is the generic
+  `MaskRomTarget` with the STM32MP1 adapter (D87/D6, `qemu:U460`);
+  its tests are `qemu:U460`.  The debug members `fsbl-elf`,
+  `bl32-elf`, `uboot-elf` and `bl2-dts` are pinned for symbolized
+  debugging (D87/D9, `qemu:U463`).  Licence records stay archive-level
   (`qemu:U400`, D22 note).
 
 ### 6.4 Link mapping for the M4 second instance (D59/D60)
@@ -1406,7 +1638,7 @@ heavy implementer roles. Dependent work waits for the next wave.
 | W3 | E8 | heavy | M2 sync proxy (hybrid) (done, U358) and per-port `Attrs` template plus initiator gate (D71, D72; D72 done U357) | — (covered by the two-child + doorbell tests); section 3.2 status |
 | W3 | E10 | default | Multi-core icount shift | — (SMP tests under icount RR) |
 | W4 | E6/E11 | — | STM32MP1 `svd_stub` blocks (RCC as Python peripheral, PWR, TAMP, STGEN, DDRCTRL/PHY, SYSCFG, DBGMCU, RSTSCLRR; unlisted -> SVD reset values) with D74 ready hooks; Python ports (BSEC/HSEM/RNG/RTC/IPCC/TAMP) with virtual-time/timer/clock facilities; eMMC hardware partitions, `file(+offset)`, 0xFF erased fill, sparse writes, volatile-backing warning; SDMMC2 C qdev (FIFO, IDMA single+LLI, `STA`/`ICR`/`MASK`); ETZPC/TZC-400 real faults (violation IRQ + bus error, DECPROT -> gate deny, U361 reset re-drive, TZMA ports); minimal I2C v2/STPMIC1; narrowed G11 secure map (ROM permanent; rest gate/TZMA U380; all 81 DECPROT gates U383 `bbfbd607b0`, landed 2026-12-27); rewritten A32 ROM stub source/blob; C devices in `hw/` — landed 2026-12-25 | device tests added (`test_tz_gates`, `stm32-i2c-test`, `stm32-sdmmc-test`, `emmc-partition-test`, `test_stm32mp157c_dk2`, `test_stm32mp1_boot`, `test_stm32mp1_peripherals`, `test_peripheral_timer`, `test_peripheral_clock`) |
-| W5 | E11 | — | Boot handoff from FSBL/TF-A -> OP-TEE -> U-Boot -> Linux step by step (D61, D68, D74); D68 firmware view loader, pin exact prebuilt MP157C-DK2 image; machine wiring of SDMMC2/I2C4/STPMIC1 and ROM stub `build()`; RCC programming before boot without TF-A; D69 direct boot optional, not the gate | manual: boot log reaches BL2/BL32, U-Boot, Linux step by step; no direct-boot smoke |
+| W5 | E11 | — | Boot handoff from FSBL/TF-A -> OP-TEE -> U-Boot -> Linux step by step (D61, D68, D74); pin exact prebuilt MP157C-DK2 image; machine wiring of SDMMC1/I2C4/STPMIC1 and boot media image; ROM stub `build()` and mask-ROM `MaskRomTarget`; RCC programming before boot without TF-A; D69 direct boot optional, not the gate.  Stage 0 done (`qemu:U459`), D87 signed, staged S1-S6 in section 4.5, S1/S2 in `qemu:W67` | manual: boot log reaches BL2/BL32, U-Boot, Linux step by step; no direct-boot smoke |
 
 W3 status, D72 part (`qemu:U357`, 2026-12-24, staged on `qemu/u357`):
 `LinkPort(attrs=Attrs(...))` serving-side template and the generic
@@ -1460,24 +1692,45 @@ IRQ re-drive) and `U396` (`690016b215`, strict pinned-SVD gates, CCU in
 the TT_FDCAN 0x3000 window, message RAM deferred, since modelled and
 gated by `qemu:U402` in a 0x6000 window; 81-gate cost measured
 by `qemu:U401`, section 6.7).  `qemu:U383` is closed with `bbfbd607b0`.
-W5 risks:
-`auth_status` vs TF-A `AUTH_NO=0`, signed-image checksum tolerance,
-D68 view loader, RCC reset-domain/LSI confirmations, `handoff_boot`
-does not program `RCC_BDCR`, TZMA1 `R0SIZE` TF-A sp_min pages-1.
-The W4 user decisions and confirmations of 2026-12-25 are in section
-9.
+W5 risks (as recorded at the 2026-12-25 W4 final pass, with the
+2026-12-29 stage-0 outcome; history kept):
+`auth_status` vs TF-A `AUTH_NO=0` — **resolved choice D3** (keep
+`0x7CFDD351` for unsigned images; BL2 only logs it: 0 silent, 1
+failed, other "succeeded"; signed verification deferred `qemu:U464`);
+signed-image checksum tolerance — **closed for the pinned image** (D1
+keeps strict; the unsigned FSBL checksum 0x7B21EB passes);
+D68 view loader — **replaced for W5** by D79/D87/D6: the generic
+`MaskRomTarget` (`qemu:U460`), with `handoff_boot`'s one-shot debug
+writes for S1 (D5(a), reset-reloaded loading revisited by S4);
+RCC reset-domain/LSI confirmations — open (verify at S3/S4);
+`handoff_boot` does not program `RCC_BDCR` — **downgraded** (D10):
+pinned TF-A programs `RCC_BDCR` itself; only no-TF-A boots need it
+(D78); TZMA1 `R0SIZE` TF-A sp_min pages-1 — **deferred / not
+exercised** (`qemu:U406` deferred per D87/D10: the pinned chain is
+OP-TEE, no sp_min).  The W4 user decisions and confirmations of
+2026-12-25 are in section 9.
 
-W5 status (open): not started as a boot chain.  Blockers recorded:
-D68 firmware view loader (U374 `handoff_boot` writes the stub/image via
-the secure view in the meantime), pinning the exact prebuilt
-OpenSTLinux/TF-A/OP-TEE image (G1), ROM stub blob `build_by_default`
-(now false; W5 calls `build()`), machine wiring of SDMMC2/I2C4/STPMIC1
-and the boot media image, and RCC_BDCR programming when booting without
-TF-A.  W5 risks to verify against the pinned image/firmware:
-`auth_status` `0x7CFDD351` (D74/G2) vs TF-A STM32MP15 `AUTH_NO=0`;
-160-byte BootAPIContext vs public TF-A 148-byte layout; signed-image
-checksum tolerance; TZMA1 `R0SIZE` (4 KiB pages vs TF-A sp_min pages-1);
-RCC reset-domain and LSI rate confirmations.
+W5 status (open): stage 0 analysis done 2026-12-29 (`qemu:U459`, section
+4.5) and D87 signed (`qemu:D87`); S1/S2 in progress (`qemu:U460` stub
+blob default/SD context/`MaskRomTarget`/boot script, `qemu:U461`
+I2C4/STPMIC1) in wave `qemu:W67`.  Blockers recorded before stage 0 and
+their outcome: D68 firmware view loader (replaced by D79/D87/D6
+`MaskRomTarget`); pinning the exact prebuilt OpenSTLinux/TF-A/OP-TEE
+image (G1, pinned 2026-12-28, section 6.3); ROM stub blob
+`build_by_default` (D7(a): flip by S1); machine wiring of SDMMC1/I2C4/
+STPMIC1 and the boot media image (SDMMC1/media landed `qemu:U444`/`U446`,
+I2C4 is S2 `qemu:U461`); and RCC_BDCR programming when booting without
+TF-A (downgraded: TF-A programs it; only D78's no-TF-A path needs it).
+W5 risks to verify against the pinned image/firmware: `auth_status`
+`0x7CFDD351` (resolved D3); 160-byte BootAPIContext vs public TF-A
+148-byte layout (pinned BL2 only reads up to 0x93; D4 keeps 160);
+signed-image checksum tolerance (closed strict, D1); TZMA1 `R0SIZE`
+(deferred, `qemu:U406`); RCC reset-domain/LSI confirmations (open);
+`qemu:U458` NSAID-0 expectation from the pinned fw-config (bit 0 of
+`nsaid_permissions` 0x87FB87FB set; gate stays open until the S5 boot
+log); I2C4 ERR SPI 96 unwired debt `qemu:U465`; ROM signature
+verification debt `qemu:U464`.  The W5 ordered stages S1-S6 and their
+verification are in section 4.5.
 
 ## 9. Resolved decisions (DX1-DX12)
 
@@ -1730,7 +1983,43 @@ final W4 additions follow the first six items.
     the firmware made secure; during the reset hold window the ports
     are open, so ROM blobs (`-device loader,file=`) land in every port
     RAM, BKPSRAM included, at every reset (6.2); a `0b01` RAM executes
-    non-secure code through MMIO (slow path, measured in 6.7).
+    non-secure code through MMIO (slow path, measured in 6.7).  D87
+    (2026-12-29) resolves or defers the first five; see the W5 stage-0
+    subsection below and section 4.5.
+
+### W5 stage-0 decisions and risk updates (2026-12-29, `qemu:U459`, D87)
+
+User sign-off D87 (`qemu:D87`, recorded in `.agents/decisions.md`):
+D1 strict STM32 v1 checksum checking stays (the unsigned FSBL checksum
+0x7B21EB passes); D2(a) DK2 `BOOT_CONTEXT` (`boot_interface_selected=1`
+SD, `boot_interface_instance=1` SDMMC1) passed by `boot_handoff`, SoC
+defaults unchanged; D3 `auth_status=0x7CFDD351` for unsigned images,
+signed images assumed valid with no ROM signature verification now,
+optional ECDSA verify as debt `qemu:U464`; D4 keep the 160-byte
+BootAPIContext with the pinned-BL2 evidence (interface 0/2,
+`boot_action` 0x4C, `auth_status` 0x58, partition 0x90); D5(a) keep the
+one-shot debug writes for S1, revisit reset-reloaded `Machine.load` by
+S4; D6 generic `pyqemu.firmware.MaskRomTarget` (target `'rom'`,
+`Dk2Board.rom`, format `'stm32-v1'`) with the SoC adapter in
+`stm32mp1_boot`; D7(a) build the ROM stub blob by default when
+llvm-mc/llvm-objcopy are found; D8(a) generic SoC `i2c` map for I2C4
+with `stpmic1` at 0x33, one model IRQ on EVT SPI 95, ERR SPI 96 debt
+`qemu:U465`; D9 pin debug catalogue members `fsbl-elf`, `bl32-elf`,
+`uboot-elf`, `bl2-dts`; D10 `qemu:U406` deferred (OP-TEE chain, no
+sp_min), RCC_BDCR risk downgraded (TF-A programs it), `qemu:U458`
+NSAID-0 expectation recorded from the pinned fw-config.
+
+Risk outcomes (history kept in section 8 and item 15 above):
+`auth_status` resolved D3; signed checksum tolerance closed D1; D68 view
+loader replaced by D79/D87/D6 `MaskRomTarget`; `handoff_boot` RCC
+program downgraded D10; TZMA1 sp_min `R0SIZE` deferred `qemu:U406`; RCC
+reset-domain/LSI confirmations remain open; `qemu:U458` gate remains
+open until the S5 boot log.  Work order in wave `qemu:W67`: S1
+`qemu:U460` (stub default, SD context, `MaskRomTarget`, boot script), S2
+`qemu:U461` (I2C4/STPMIC1), S3-S6 as in section 4.5; `qemu:U462` is the
+documentation update; `qemu:U463` pins the debug catalogue members;
+`qemu:U464` is the signature-verify debt; `qemu:U465` is the I2C4 ERR
+IRQ debt.
 
 ### W5 boot image pin (2026-12-28, user)
 
@@ -1924,7 +2213,10 @@ targets (`pyqemu/firmware.py`)::
 `MediaTarget` of the SDMMC1 card (`Drive.write`, by byte address or GPT
 partition name, persistent unless ``snapshot``).  `build(firmware=[...])`
 takes the same loads as JSON for `Machine.spawn`.  The real TF-A/FIP
-boot through the mask-ROM handoff is still W5 work (`boot_handoff`).
+boot through the mask-ROM handoff is still W5 work: `boot_handoff`
+exists, and D87/D6 replaces the script-level call with a generic
+`MaskRomTarget` (`Dk2Board.rom`, format `'stm32-v1'`, `qemu:U460`;
+section 4.5).
 
 ## References
 
@@ -1934,8 +2226,8 @@ boot through the mask-ROM handoff is still W5 work (`boot_handoff`).
   resolutions in store `qemu:D65`-`qemu:D76`) plus the 2026-12-24
   W4/W5 review notes and the 2026-12-25 W4 final-pass notes on D5,
   D44, D61, D62, D65, D72, D74 and D76, plus the 2026-12-27 W55 note
-  on D65 (`qemu:U383`, `bbfbd607b0`), and D77/D78 (signed 2026-12-28
-  and 2026-12-29)
+  on D65 (`qemu:U383`, `bbfbd607b0`), and D77-D84, D86 and D87 (signed
+  2026-12-28 and 2026-12-29)
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — layering
   (lines 208-263), signed D18-D22, risk register
 - [`machine-definition-schema.md`](machine-definition-schema.md) — IR
