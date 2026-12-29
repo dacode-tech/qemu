@@ -1,7 +1,7 @@
 # STM32MP1 bring-up: multi-CPU, TrustZone views, shared memory, boot, DTS/DTB, devices
 
 Store: qemu:U342/U344/U459 · Epic: E11 · Decisions: D18-D22, D1, D4, D5,
-D20, D27, D44, D59-D64, D65-D76, D78-D84, D86, D87 · Status: design
+D20, D27, D44, D59-D64, D65-D76, D78-D84, D86, D87, D88 · Status: design
 analysis from heavy-explorer report, user-reviewed 2026-12-24; DX1-DX12
 signed as qemu:D65-D76; W4 landed 2026-12-25 (sections 4.4, 6.2, 8); W4
 follow-up U383 (all 81 DECPROT gates) landed 2026-12-27 (section 6.2);
@@ -12,9 +12,14 @@ recorded by U462 (`5e4efe5eb1`); debug catalogue pins landed by U463
 mask-ROM target/BOOT_CONTEXT/boot script/stub default), U461
 (`e8f003189f`, I2C4/STPMIC1) and U469 (`0a9ec78be3`, DDRPHYC ZQ0SR0
 ready value, BL2 through `BL2: Booting BL32` and OP-TEE early console);
-U468/U469 closed. S4+ open in wave qemu:W67: next stop is `qemu:U470`
-(OP-TEE data abort `0x33806ff0`, forced-reset loop). This docs pass is
-`qemu:U471`; section 4.5 has the S1-S3 results.
+U468/U469 closed. S4 diagnosis (`qemu:U472`, 2026-12-30): the OP-TEE
+`0x33806ff0` abort is fixed by a staged TZC-400 narrow-read fix; OP-TEE
+then stops in TIM15 clock calibration, and the guest system-reset write
+is not acted on. D88 signed (qemu:D88, section 9): RCC tim15 kernel
+clock output plus a TIM15 input-capture peripheral, and a generic pyqemu
+guest reset-request path; `qemu:U472` implements them. S4+ stays open in
+wave qemu:W67; this docs pass is `qemu:U473` (U471 was S1-S3); section
+4.5 has the S1-S3 results and the S4 stop point.
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -835,19 +840,52 @@ PMIC/SD/DDR/BL32/OP-TEE-early-console lines and limits its PANIC/ERROR
 guard to BL2 output before OP-TEE's `I/TC: Early console on UART#4`
 (OP-TEE's own output after the handoff is a later stage).
 
-**Next stop — S4 (`qemu:U470`).** After `I/TC: WARNING: Embeds insecure
-stm32mp_provisioning driver`, OP-TEE hits `Core data-abort at address
+**S4 stop point (`qemu:U470`, diagnosed in `qemu:U472`, D88).**
+Original symptom (`qemu:U470`): after `I/TC: WARNING: Embeds insecure
+stm32mp_provisioning driver`, OP-TEE hit `Core data-abort at address
 0x33806ff0 (Synchronous external abort)` (fsr `0x00000008`, pc
 `0x3002440e`, lr `0x30020285`, `cpu #0`) and `Panic 'external abort'`,
-then repeats `I/TC: Forced system reset Panic` / `E/TC:0 0 Panic` in a
-loop that does not reset the machine (the guest's RCC system reset
-request appears unmodelled).  Related open nodes: `qemu:U467` (BL2 prints
+then repeated `I/TC: Forced system reset Panic` / `E/TC:0 0 Panic` in a
+loop that did not reset the machine.
+
+`qemu:U472` diagnosis (2026-12-30):
+
+- **Abort fixed (fix staged on `qemu/u472`).** The abort at pc
+  `0x3002440e` (VA `0x33806ff0`) was a byte read of TZC-400 CID0
+  (`0x5C006FF0`) in `io_read8`/`tzc_read_component_id`; the model
+  accepted 4-byte accesses only, so the access external-aborted.  The
+  fix makes aligned 1/2-byte TZC register reads return the correct byte
+  lanes; narrower writes log and return `DECODE_ERROR`;
+  `tests/pyqemu/test_tz_gates.py` covers narrow reads and writes.
+  After the fix OP-TEE reaches `I/TC: OP-TEE ST profile:
+  secure_and_system_services`.
+- **TIM15 calibration stop.** OP-TEE then stops in clock calibration:
+  `stm32_tim_counter_get_value` polls TIM15 (base `0x44006000`)
+  `SR.CC1IF` for 500 ms; TIM15 is an SVD register stub, returns 0
+  capture, and `clk-stm32mp1-cal.c:144` panics; under icount CNTPCT
+  rose only 2.6M of 12M ticks in 1200 s host.  D88 option A supersedes
+  this with an RCC `tim15` kernel clock output (PLL3/APB2DIV/TIMG2PRER
+  path, following the `rtc_ck` precedent) and a TIM15 timer peripheral
+  with TI1 input capture (CCR1 sampled from the configured timer clock
+  and the modelled HSI/CSI oscillators; TISEL HSI 7 / CSI 8).
+- **Guest reset not acted on.** `stm32_reset_system` writes
+  `RCC_MP_GRSTCSETR = 1` (+0x404); the RCC stores it without acting on
+  it and no guest reset-request API existed.  D88 option A adds a
+  generic pyqemu guest reset-request path (`PeripheralHandle` reset
+  request through a C helper calling
+  `qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET)`, or wiring
+  the existing C `gpio-pwr` device), not RCC-specific, and wires the RCC
+  write to it; tested that a guest RCC write resets the machine.
+- **Open:** the next S4 stop point after D88 is being explored by
+  `qemu:U472`; not yet verified here.
+
+Related open nodes: `qemu:U467` (BL2 prints
 `CPU: STM32MP157CAC Rev.?` / "Cannot get CPU version" / "debug
 disabled": BSEC OTP/debug profile mismatch, BL2 continues),
 `qemu:U464` (optional ECDSA verify), `qemu:U465` (I2C4 ERR SPI 96),
 `qemu:U466` (EXTI line 24 / runtime GIC delivery); `qemu:U406`
-deferred.  `qemu:W67` remains in_work for S4+; this S1-S3 docs pass is
-`qemu:U471`.
+deferred.  `qemu:W67` remains in_work for S4+; this S4 docs pass is
+`qemu:U473` (`qemu:U471` was the S1-S3 pass).
 
 ## 5. DTS importer and cached prebuilt DTB (D63)
 
@@ -1062,8 +1100,12 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   by `tests/pyqemu/test_tz_gates.py`. TZC-400 has two filters, nine
   regions, NSAID checks, a DECERR bus error response, violation IRQ and
   FAIL_* records; its registers are secure-only and the gate keeper is
-  closed at reset (DECERR until firmware opens it).  The machine wires
-  the real `tzc400` in front of the DDR window (`qemu:U380`,
+  closed at reset (DECERR until firmware opens it).  Narrow-access fix
+  (staged by `qemu:U472`, 2026-12-30): aligned 1/2-byte register reads
+  return the correct byte lanes (OP-TEE's `io_read8` of CID0 at
+  `0x5C006FF0`), and narrower writes log and return `DECODE_ERROR`;
+  `tests/pyqemu/test_tz_gates.py` covers narrow reads and writes.  The
+  machine wires the real `tzc400` in front of the DDR window (`qemu:U380`,
   `7a59d81080`; D74): registers at `TZC_BASE`, filter 0 mapped at
   `DDR_BASE` over the whole 1 GiB window, `tzcint` on GIC SPI 4 (the
   DK2 runtime test checks GICD_ISPENDR1 bit 4), filter 1 stays unmapped
@@ -1813,21 +1855,35 @@ RCC reset-domain/LSI confirmations — open (verify at S3/S4);
 pinned TF-A programs `RCC_BDCR` itself; only no-TF-A boots need it
 (D78); TZMA1 `R0SIZE` TF-A sp_min pages-1 — **deferred / not
 exercised** (`qemu:U406` deferred per D87/D10: the pinned chain is
-OP-TEE, no sp_min).  The W4 user decisions and confirmations of
+OP-TEE, no sp_min); TIM15 clock calibration and guest system reset —
+**resolved choice D88** (2026-12-30, option A: RCC `tim15` kernel clock
+output plus a TIM15 input-capture peripheral, and a generic pyqemu
+guest reset-request path wired from `RCC_MP_GRSTCSETR`; implemented by
+`qemu:U472`); TZC-400 narrow reads — **fixed staged** by `qemu:U472`
+(1/2-byte aligned reads return the byte lanes; narrower writes log and
+return `DECODE_ERROR`).  The W4 user decisions and confirmations of
 2026-12-25 are in section 9.
 
-W5 status (in work: S1-S3 landed 2026-12-29/30, S4+ open in wave
-`qemu:W67`): stage 0 analysis done 2026-12-29 (`qemu:U459`, section
-4.5) and D87 signed (`qemu:D87`).  S1 (`qemu:U460`, `b15c2fb94f`: stub
-blob default/SD context/`MaskRomTarget`/boot script), S2 (`qemu:U461`,
+W5 status (in work: S1-S3 landed 2026-12-29/30, S4 diagnosed and D88
+signed 2026-12-30, S4+ open in wave `qemu:W67`): stage 0 analysis done
+2026-12-29 (`qemu:U459`, section 4.5) and D87 signed (`qemu:D87`).  S1
+(`qemu:U460`, `b15c2fb94f`: stub blob default/SD context/`MaskRomTarget`
+/boot script), S2 (`qemu:U461`,
 `e8f003189f`: I2C4/STPMIC1), debug pins (`qemu:U463`, `d03a9b6c91`)
 and S3 (`qemu:U469`, `0a9ec78be3`: DDRPHYC ZQ0SR0 ready value, BL2
 `Memory size = 0x20000000 (512 MB)`, `BL2: Booting BL32`, OP-TEE early
-console) landed; `qemu:U468`/`U469` closed.  Next stop is S4
-`qemu:U470` (OP-TEE data abort `0x33806ff0` pc `0x3002440e` and a
-forced-reset loop), with `qemu:U467` (BL2 `Rev.?`/BSEC) open; this
-S1-S3 docs pass is `qemu:U471`.  Section 4.5 has the full S1-S3
-results and the next-stop detail.  Blockers recorded before stage 0 and
+console) landed; `qemu:U468`/`U469` closed.  S4 diagnosis (`qemu:U472`):
+the `0x33806ff0` data abort was a byte read of TZC-400 CID0 and is
+fixed (staged); OP-TEE then reaches `OP-TEE ST profile:
+secure_and_system_services` and stops polling TIM15 `SR.CC1IF` (SVD
+stub, 0 capture, `clk-stm32mp1-cal.c:144` panic), and the
+`RCC_MP_GRSTCSETR` reset write is stored without resetting the machine.
+D88 signed (`qemu:D88`, section 9); active S4 work is `qemu:U472`
+(TIM15 clock + input capture, generic guest reset request), and the
+`qemu:U470` abort is fixed.  `qemu:U467` (BL2 `Rev.?`/BSEC) is open;
+this S4 docs pass is `qemu:U473` (`qemu:U471` was the S1-S3 pass).
+Section 4.5 has the full S1-S3 results and the S4 stop-point detail.
+Blockers recorded before stage 0 and
 their outcome: D68 firmware view loader (replaced by D79/D87/D6
 `MaskRomTarget`); pinning the exact prebuilt OpenSTLinux/TF-A/OP-TEE
 image (G1, pinned 2026-12-28, section 6.3); ROM stub blob
@@ -1847,8 +1903,11 @@ signed-image checksum tolerance (closed strict, D1); TZMA1 `R0SIZE`
 log); I2C4 ERR SPI 96 unwired debt `qemu:U465`; EXTI line 24 / runtime
 GIC delivery S6 risk `qemu:U466`; ROM signature
 verification debt `qemu:U464`; `qemu:U467` (BL2 `Rev.?`/BSEC);
-`qemu:U470` (OP-TEE S4 abort and reset loop).  The W5 ordered stages
-S1-S6 and their verification are in section 4.5.
+`qemu:U470` S4 segment: the OP-TEE `0x33806ff0` abort is fixed (TZC-400
+narrow-read fix staged in `qemu:U472`); active work is TIM15 clock
+calibration and guest reset under D88 (`qemu:U472`), with the next S4
+stop point after D88 still open.  The W5 ordered stages S1-S6 and their
+verification are in section 4.5.
 
 ## 9. Resolved decisions (DX1-DX12)
 
@@ -2162,13 +2221,62 @@ are in section 4.5.
 - The opt-in test's `icount='shift=0,sleep=off'` + single-thread TCG
   `cpus=2` is **test-only** (the product default is unchanged); BL2's
   2 s SDMMC FIFO read times out under sanitizer-slowed host time.
-- Next stop S4 (`qemu:U470`): OP-TEE data abort at `0x33806ff0`
-  (Synchronous external abort, pc `0x3002440e`) after `Embeds insecure
-  stm32mp_provisioning driver`, then a `Forced system reset Panic` loop
-  that does not reset the machine (guest RCC system reset appears
-  unmodelled).  `qemu:U467` (BL2 `Rev.?`/BSEC) is open;
-  `qemu:U406` is deferred.  `qemu:W67` remains in_work for S4+; this
-  S1-S3 docs pass is `qemu:U471`.
+- Next stop S4 (`qemu:U470`, original symptom): OP-TEE data abort at
+  `0x33806ff0` (Synchronous external abort, pc `0x3002440e`) after
+  `Embeds insecure stm32mp_provisioning driver`, then a `Forced system
+  reset Panic` loop that did not reset the machine (guest RCC system
+  reset appeared unmodelled).  Diagnosed in `qemu:U472` (next
+  subsection): the abort is fixed (staged TZC-400 narrow-read fix); the
+  active S4 work is TIM15 clock calibration and the generic guest reset
+  request under D88.  `qemu:U467` (BL2 `Rev.?`/BSEC) is open;
+  `qemu:U406` is deferred.  `qemu:W67` remains in_work for S4+; the
+  S1-S3 docs pass was `qemu:U471`.
+
+### W5 S4 diagnosis and D88 decisions (2026-12-30, `qemu:U470`, `qemu:U472`, D88)
+
+User sign-off D88 (`qemu:D88`, recorded in `.agents/decisions.md`):
+
+- **TIM15 calibration: option A.** Model the RCC `tim15` kernel clock
+  output (PLL3/APB2DIV/TIMG2PRER path, following the `rtc_ck` clock
+  precedent) plus a TIM15 timer peripheral with TI1 input capture (CCR1
+  sampled from the configured timer clock and the modelled HSI/CSI
+  oscillators; TISEL selects HSI on 7 and CSI on 8, recorded in D88 as
+  confirmed against RM0436/SVD — re-check the pinned ST SVD v1.7 when
+  implementing `qemu:U472`), truthful and reusable for Linux timers.
+- **Guest system reset: option A.** Implement a generic pyqemu guest
+  reset-request path (`PeripheralHandle` reset request through a C
+  helper calling `qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET)`,
+  or wiring the existing C `gpio-pwr` device) so a guest
+  `RCC_MP_GRSTCSETR` write resets the machine; generic, not RCC-specific,
+  and tested that a guest RCC write resets the machine.
+- **Work order.** `qemu:U472` continues S4 (the TZC-400 narrow-read fix
+  is already staged) with TIM15/clock + reset request; `qemu:U473`
+  records D88 and the S4 diagnosis.
+
+S4 diagnosis from `qemu:U472` (2026-12-30):
+
+- **TZC-400 narrow-read abort (fixed, staged on `qemu/u472`).** The
+  abort at pc `0x3002440e` (VA `0x33806ff0`) was a byte read of TZC-400
+  CID0 (`0x5C006FF0`) in `io_read8`/`tzc_read_component_id`; the model
+  accepted 4-byte accesses only, so it external-aborted.  The fix makes
+  aligned 1/2-byte TZC register reads return the correct byte lanes;
+  narrower writes log and return `DECODE_ERROR`;
+  `tests/pyqemu/test_tz_gates.py` covers narrow reads and writes.
+  After the fix OP-TEE reaches `I/TC: OP-TEE ST profile:
+  secure_and_system_services`.
+- **TIM15 calibration stop (active work).** OP-TEE stops in clock
+  calibration: `stm32_tim_counter_get_value` polls TIM15 (base
+  `0x44006000`) `SR.CC1IF` for 500 ms; TIM15 is an SVD register stub,
+  returns 0 capture, and `clk-stm32mp1-cal.c:144` panics; under icount
+  CNTPCT rose only 2.6M of 12M ticks in 1200 s host.  D88 option A
+  supersedes the stub with the RCC `tim15` clock output and TIM15
+  input-capture peripheral.
+- **Forced-reset loop (active work).** `stm32_reset_system` writes
+  `RCC_MP_GRSTCSETR = 1` (+0x404); the RCC stored it without acting on
+  it and no guest reset-request API existed.  D88 option A adds the
+  generic pyqemu reset request and wires the RCC write to it.
+- **Open.** The next S4 stop point after D88 is being explored by
+  `qemu:U472`; not yet verified in this documentation pass.
 
 ### W5 boot image pin (2026-12-28, user)
 
@@ -2375,8 +2483,8 @@ section 4.5).
   resolutions in store `qemu:D65`-`qemu:D76`) plus the 2026-12-24
   W4/W5 review notes and the 2026-12-25 W4 final-pass notes on D5,
   D44, D61, D62, D65, D72, D74 and D76, plus the 2026-12-27 W55 note
-  on D65 (`qemu:U383`, `bbfbd607b0`), and D77-D84, D86 and D87 (signed
-  2026-12-28 and 2026-12-29)
+  on D65 (`qemu:U383`, `bbfbd607b0`), D77-D84, D86 and D87 (signed
+  2026-12-28 and 2026-12-29), and D88 (signed 2026-12-30)
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — layering
   (lines 208-263), signed D18-D22, risk register
 - [`machine-definition-schema.md`](machine-definition-schema.md) — IR

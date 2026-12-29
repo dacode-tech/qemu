@@ -5,12 +5,13 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. 86 dossiers are signed and 1 is superseded: all 41
+Open decisions: none. 87 dossiers are signed and 1 is superseded: all 41
 earlier dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47,
 D48-D50 on 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23,
-D65-D76 on 2026-12-24, D77 on 2026-12-28, and D78-D84, D86 and D87 on
-2026-12-29; D85 is superseded by D86 (its qemu-img-based options were
-rejected in favour of the in-house qcow API); the signed record follows.
+D65-D76 on 2026-12-24, D77 on 2026-12-28, D78-D84, D86 and D87 on
+2026-12-29, and D88 on 2026-12-30; D85 is superseded by D86 (its
+qemu-img-based options were rejected in favour of the in-house qcow
+API); the signed record follows.
 
 ---
 
@@ -2257,6 +2258,35 @@ the stage-0 facts in `.agents/knowledge/patterns/stm32mp1-bringup.md`;
 qemu:U463 pins the debug catalogue members; qemu:U464 is the
 signature-verify debt; qemu:U406 is deferred; qemu:U458 stays an open
 exit gate.
+
+## D88 — U375 W5 TIM15 clock model and guest reset decision
+Store: qemu:D88
+Signed: 2026-12-30, user
+Resolution: TIM15 calibration: option A — model the RCC tim15 kernel
+clock output (PLL3/APB2DIV/TIMG2PRER path, following the rtc_ck clock
+precedent) plus a TIM15 timer peripheral with TI1 input capture (CCR1
+sampled from the configured timer clock and the modelled HSI/CSI
+oscillators; TISEL HSI 7 / CSI 8 confirmed against RM0436/SVD),
+truthful and reusable for Linux timers. Guest system reset: option A —
+implement a generic pyqemu guest reset-request path (PeripheralHandle
+reset request through a C helper calling
+qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET), or wiring the
+existing C gpio-pwr device) so a guest RCC_MP_GRSTCSETR write resets
+the machine; generic, not RCC-specific, tested that a guest RCC write
+resets the machine. Rationale: after the U472 TZC-400 narrow-read fix,
+OP-TEE no longer aborts at `0x33806ff0` and stops in clock calibration
+polling TIM15 (`0x44006000`) `SR.CC1IF` for 500 ms, which the SVD
+register stub leaves 0 (panic at `clk-stm32mp1-cal.c:144`); the RCC
+system-reset write (`RCC_MP_GRSTCSETR` +0x404) is stored without
+acting on it, so the forced-reset loop cannot reset the machine.  A
+truthful TIM15 timer driven by a modelled RCC kernel clock is reusable
+for Linux timers, and a generic guest reset request keeps the mechanism
+outside the STM32 RCC model.
+On sign-off: qemu:U472 continues S4 (the TZC-400 narrow-read fix is
+already staged) with the TIM15 clock + input-capture peripheral and the
+generic guest reset request + RCC wiring; qemu:U473 records this
+decision and the U472 S4 diagnosis in
+`.agents/knowledge/patterns/stm32mp1-bringup.md` (sections 4.5, 8, 9).
 
 Format for a signed decision:
 
