@@ -1138,6 +1138,8 @@ F: tests/pyqemu/test_can.py
 F: tests/pyqemu/test_console.py
 F: tests/pyqemu/test_media.py
 F: tests/pyqemu/test_board_firmware.py
+F: hw/arm/stm32mp1-usart-test.c
+F: tests/qtest/stm32-usart-test.c
 
 STM32VLDISCOVERY
 M: Alexandre Iooss <erdnaxe@crans.org>

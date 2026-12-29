@@ -161,7 +161,9 @@ def ir_digest(machine):
 #: provenance moved to the SoC file).  ``synth`` is the synthetic SVD
 #: (``strict_gates=False``), ``pinned`` the ST SVD; ``media`` is
 #: console='console', sdcard='sdcard'; ``direct`` the direct-boot
-#: variant of test_stm32mp157c_direct.direct.
+#: variant of test_stm32mp157c_direct.direct.  The pinned digests were
+#: recomputed after U450 added the DK2 UART props ``usart=False`` (the
+#: synthetic SVD has no UART4, so its digests are unchanged).
 PRE_U446_DIGESTS = {
     'synth/default':
         '5245bbb4d0d37b4b9c9f16484f20c443c16d998c4b439c9e5a03edb7de0f7dac',
@@ -170,15 +172,15 @@ PRE_U446_DIGESTS = {
     'synth/direct':
         '02a5929432aff32c39c95a03c5f9db52fd42da744f470603ab7705b1902b968d',
     'pinned/default':
-        '858e285b3f6ccbd43a514b1c28bfacb5cccdd626ce2a985c2d20b69f98490129',
+        '108dafe309fafeef4106c8d3695e55bfce89eaecf4dde06c50afe7219739e743',
     'pinned/media':
-        '3e77ca4f65bb5a1c288b7aa9219b7b08d34cc680aafb3a4596c366bcff5652c5',
+        'af384b3d31fb1bdfadd6d7d10dd77fc9a01254e72973ee9917ff8d102c0ed8ff',
     'pinned/direct':
-        '4ffb73a5897e2730c8f2a0e7c2d908009dc59067448cde9db3ef9b6e3f1c327a',
+        '7883b144e5cb49cf8231442bf8c38e666a737cc282e106ef524e26838eee106d',
     'pinned/can':
-        'fa2ecd19e3d35178c37f1596390907e98e75a817ad859d65d197991d696f87a9',
+        '501784aad48438f35341aeaee8d64f453d9ddb31d262861637ec30282c616a85',
     'pinned/direct_can':
-        'd6844e2ccf25e150254a7f370eb63bffd8b83a8b7d7b41b4953ba93194bfa342',
+        'f5a7c1ffa7a91e6504199e4c2020f99ff1d9db8ab4b68b1d216e8dd84023ae73',
 }
 
 
@@ -282,7 +284,8 @@ def test_soc_parameters():
                         cntfrq_hz=1_000_000, hse_hz=8_000_000, **kw)
         devs = {d.id: d for d in ir.devices}
         assert devs[uart.lower()].qom_type == soc.UART_TYPE
-        assert dict(devs[uart.lower()].props) == {'chardev': 'tty'}
+        assert dict(devs[uart.lower()].props) == \
+            {'chardev': 'tty', 'usart': False}
         assert devs[sdmmc.lower()].qom_type == soc.SDMMC_TYPE
         card = devs['card0']
         assert (card.qom_type, dict(card.props), card.bus) == \

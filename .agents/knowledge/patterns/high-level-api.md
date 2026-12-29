@@ -450,7 +450,7 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `chardev=chr`. The script or user attaches a terminal: `screen
   <pty>`, `socat -,raw,echo=0 UNIX-CONNECT:<path>`, or a TCP client.
   On the DK2: `build(m, console={'kind': 'pty'})` (JSON `build_args`
-  for a spawn), which sets up UART4 = `stm32l4x5-uart`.
+  for a spawn), which sets up UART4 = `stm32mp1-usart` (U450, D83).
 - **Security:** the socket has no authentication or TLS. Keep TCP on
   loopback; a non-loopback `host` exposes an unauthenticated guest
   console. A Unix socket is protected only by its path permissions.
@@ -468,14 +468,16 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   (D80). Socket clients, telnet, TLS and runtime addition are not
   supported (use QMP `chardev-add`). The UART I/O runs in QEMU's main
   loop, so socket and pty input reaches the guest only while the
-  machine runs. The DK2 console UART supports polled bring-up only
-  (TF-A, OP-TEE, U-Boot, Linux earlycon and printk). The MP15
-  FIFO/interrupt mode of Linux `st,stm32h7-uart` (`has_fifo`) is not
-  modelled: CR1.RTOIE and CR3.RXFTIE/TXFTIE are ignored, so a Linux tty
-  gets no RX interrupt and its TX is a PIO drain that stalls on
-  back-pressure. This is pending `qemu:D83`. Other known deviations:
-  the reset ISR is L4's 0x020000C0, PRESC and the ID registers are not
-  modelled, `uart_k` is fixed at 64 MHz, and the other U(S)ARTs are
+  machine runs. The DK2 console UART (`stm32mp1-usart`, the STM32MP15
+  subtype of `stm32l4x5_usart`, U450/D83) is polled with FIFOEN clear
+  (TF-A, OP-TEE, U-Boot, earlycon) and has the FIFO/interrupt mode of
+  Linux `st,stm32h7-uart` with FIFOEN set: 16-entry FIFOs (`fifo-depth`),
+  TXFT/RXFT/TXFE/RXFF, RTOF raised as soon as RX bytes are in (no baud
+  timing), reset ISR 0xC0, PRESC, and the RM0436 ID registers (UART4 is
+  a UARTx: `usart=false`, HWCFGR1 0x40110110; the SVD's 0x14 is wrong).
+  Register semantics: `tests/qtest/stm32-usart-test.c`. Other known
+  deviations:
+  no DMA, `uart_k` is fixed at 64 MHz, and the other U(S)ARTs are
   `svd_stub`. A unix path that itself ends in `,server=on`-style
   suffixes is ambiguous in `ChardevInfo.unix`.
 

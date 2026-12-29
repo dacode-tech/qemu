@@ -17,9 +17,10 @@ imports it and adds what the DK2 board decides:
   32.768 kHz; `pyqemu.machines.stm32mp1`), so the direct boot's
   ``RCC_BDCR`` selects the LSE (`DIRECT_RCC_BDCR`);
 - the console: UART4 (`CONSOLE_UART`, the pinned DTB's ``serial0``/
-  ``stdout-path``) is the C UART, connected to the chardev
-  `CONSOLE_CHARDEV` that ``console=`` makes (D80; D83 FIFO mode is
-  ``qemu:U450``);
+  ``stdout-path``) is the C ``stm32mp1-usart`` (`UART_TYPE`; the MP15
+  subtype with polling plus the D83 FIFO/interrupt mode, `usart=False`
+  for this UARTx instance), connected to the chardev `CONSOLE_CHARDEV`
+  that ``console=`` makes (D80, U443; D83, U450);
 - the microSD slot: SDMMC1 (`SDCARD_SDMMC`, ``mmc@58005000``) is the C
   host, with the card of ``sdcard=`` (D81, D84, D86): a given image or
   the OP-TEE card `generate_sdcard` makes or reuses; SDMMC2 (the Wi-Fi

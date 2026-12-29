@@ -122,5 +122,6 @@ arm_common_ss.add(files('boot.c'))
 arm_common_ss.add(when: 'CONFIG_STM32MP1_SDMMC_TEST', if_true: files('stm32mp1-sdmmc-test.c'))
 arm_common_ss.add(when: 'CONFIG_STM32MP1_I2C_TEST', if_true: files('stm32mp1-i2c-test.c'))
 arm_common_ss.add(when: 'CONFIG_STM32MP1_FDCAN_TEST', if_true: files('stm32mp1-fdcan-test.c'))
+arm_common_ss.add(when: 'CONFIG_STM32MP1_USART_TEST', if_true: files('stm32mp1-usart-test.c'))
 
 hw_common_arch += {'arm': arm_common_ss}

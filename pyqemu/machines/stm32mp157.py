@@ -99,24 +99,22 @@ Machine
   'vcan0'}`` bridges FDCAN1 to the host SocketCAN interface ``vcan0``,
   ``{'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus': 'can0'}}`` puts both
   on one internal bus.  The CCU stays an SVD stub.
-- Console UART (``qemu:U443``, D80 console option A): each U(S)ART the
-  board names in ``uarts`` (the DK2: UART4, SVD ``USART4`` at
-  ``0x40010000``, GIC SPI 52; the pinned DTB's
-  ``serial0``/``stdout-path``) is QEMU's ``stm32l4x5-uart``
-  (`UART_TYPE`, `uart_node`) in place of its SVD block, behind its
-  DECPROT 32 gate like the stub before it, its ``clk`` the fixed
-  `UART_CLOCK`.  The STM32L4 USART register layout (CR1..TDR at
-  0x00..0x28, the ISR/ICR bits a polled console uses) is the STM32MP15
-  one, so the reuse serves polled bring-up: the TF-A, OP-TEE and U-Boot
-  consoles and Linux earlycon/printk console writes.  It is not a Linux
-  tty console: the MP15 FIFO and interrupt mode that Linux's
-  ``st,stm32h7-uart`` driver uses is not modelled (pending
-  ``qemu:D83``, `uart_node`), nor PRESC and the identification
-  registers.  The ``uarts`` value is the id of a chardev the board
-  makes (`pyqemu.board.Machine.add_chardev`: file, pty or socket; the
-  DK2's ``console=``) and the UART is connected to it; None leaves the
-  UART without a chardev (its output is dropped).  The other U(S)ARTs
-  stay SVD stubs.
+- Console UART (``qemu:U443``, D80 console option A; ``qemu:U450``,
+  D83): each U(S)ART the board names in ``uarts`` (the DK2: UART4, SVD
+  ``USART4`` at ``0x40010000``, GIC SPI 52; the pinned DTB's
+  ``serial0``/``stdout-path``) is QEMU's ``stm32mp1-usart``
+  (`UART_TYPE`, `uart_node`), the STM32MP15 subtype of the STM32L4x5
+  USART model, in place of its SVD block, behind its DECPROT 32 gate
+  like the stub before it, its ``clk`` the fixed `UART_CLOCK`.  With
+  FIFOEN clear it is the polled one-byte console of the TF-A, OP-TEE
+  and U-Boot consoles and Linux earlycon/printk; with FIFOEN set it has
+  the 16-entry TX/RX FIFOs, thresholds, RTOF and interrupts that Linux's
+  ``st,stm32h7-uart`` tty driver uses (`uart_node`).  The ``uarts``
+  value is the id of a chardev the board makes
+  (`pyqemu.board.Machine.add_chardev`: file, pty or socket; the DK2's
+  ``console=``) and the UART is connected to it; None leaves the UART
+  without a chardev (its output is dropped).  The other U(S)ARTs stay
+  SVD stubs.
 - SD/MMC slots (``qemu:U444``, D74, D81): each SD/MMC host the board
   names in ``sdmmc`` (the DK2: SDMMC1, SVD ``SDMMC1`` at
   ``0x58005000``, GIC SPI 49; the pinned DTB's ``mmc@58005000``, the
@@ -493,12 +491,12 @@ FDCAN_MRAM = 'fdcan_mram'
 FDCAN_CLOCK = 'fdcan_k'
 #: (local output name, sysbus IRQ output, SVD interrupt suffix)
 FDCAN_IRQS = (('it0', 0, 'IT0'), ('it1', 1, 'IT1'))
-#: a board's console UART (D80, U443): QEMU's ``stm32l4x5-uart`` (the
-#: USART v2 IP of RM0351, whose CR1..TDR layout at 0x00..0x28 is the
-#: STM32MP15 one of RM0436 and the ST SVD) in place of the SVD block of
+#: a board's console UART (D80, U443; D83, U450): QEMU's
+#: ``stm32mp1-usart`` (the STM32MP15 USART of RM0436 and the ST SVD,
+#: a subtype of the STM32L4x5 USART model) in place of the SVD block of
 #: each U(S)ART the board names (``uarts`` of `soc_ir`; the DK2 console
 #: is UART4, SVD ``USART4``, 0x40010000, SPI 52)
-UART_TYPE = 'stm32l4x5-uart'
+UART_TYPE = 'stm32mp1-usart'
 UART_MMIO_SIZE = 0x400
 #: the UART kernel clock: a fixed source at the 64 MHz HSI (the
 #: firmware's usual UART24SRC choice); the model uses it only for the
@@ -942,20 +940,24 @@ def uart_node(periph, gic: str, spis: int, *,
     sysbus IRQ 0 (``irq``) on the GIC SPI of the SVD interrupt of the
     same name (UART4: 52), and ``chardev`` the chardev id, if any.
 
-    The model covers what a polled console needs (TF-A, OP-TEE, U-Boot,
-    Linux earlycon and printk console writes): UE/TE/RE, BRR,
-    TEACK/REACK, TXE/TC, RXNE/ORE, ICR and RQR.RXFRQ, one-byte RX and
-    TX, and its interrupt on TXEIE/TCIE/RXNEIE (and the other enables
-    of RM0351).  Not modelled, pending ``qemu:D83``: the STM32MP15 FIFO
-    and interrupt mode that Linux's ``st,stm32h7-uart`` driver
-    (``has_fifo``) programs: CR1.FIFOEN/TXFEIE/RXFFIE, CR1.RTOIE with the
-    receiver timeout, CR3.RXFTIE/TXFTIE and ISR TXFT/RXFT/TXFE/RXFF are
-    stored or ignored, so a Linux tty never gets its RX interrupt and its
-    TX is a synchronous PIO drain that stalls on chardev back-pressure;
-    a Linux shell on this UART needs D83.  Neither are PRESC (0x2C), the
-    identification registers 0x3EC..0x3FC (logged guest errors, read as
-    0), DMA and baud-rate timing.  `SchemaError` for an interrupt the
-    SVD lacks or one outside the GIC.
+    With FIFOEN clear the model is what a polled console needs (TF-A,
+    OP-TEE, U-Boot, Linux earlycon and printk console writes): UE/TE/RE,
+    BRR, TEACK/REACK, TXE/TC, RXNE/ORE, ICR and RQR.RXFRQ, one-byte RX
+    and TX, and its interrupt on TXEIE/TCIE/RXNEIE.  With FIFOEN set
+    (D83, U450) it is the FIFO and interrupt mode that Linux's
+    ``st,stm32h7-uart`` driver (``has_fifo``) programs: 16-entry TX and
+    RX FIFOs (RXFNE/TXFNF on the RXNE/TXE bits), ISR TXFT/RXFT
+    (CR3.TXFTCFG/RXFTCFG, TXFTIE/RXFTIE), TXFE/RXFF (CR1.TXFEIE/RXFFIE,
+    ICR.TXFECF), RQR.TXFRQ/RXFRQ, and RTOF (CR2.RTOEN, CR1.RTOIE,
+    ICR.RTOCF) raised as soon as received bytes are in, since there is no
+    baud-rate timing.  The reset ISR is 0xC0, PRESC (0x2C) scales the
+    baud rate reported to the chardev, and HWCFGR2/HWCFGR1/VERR/IPIDR/
+    SIDR (0x3EC..0x3FC) read the RM0436 reset values; ``usart`` is False
+    because UART4 is a UARTx instance (HWCFGR1 0x40110110, RM0436
+    53.8.16), which the ST SVD names USART4.  Not modelled: DMA,
+    baud-rate timing, the synchronous/smartcard/LIN/IrDA modes.
+    `SchemaError` for an interrupt the SVD lacks or one outside the
+    GIC.
     """
     did = _dev_id(periph.name)
     irqs = {i.name: i.value for i in periph.interrupts}
@@ -968,7 +970,8 @@ def uart_node(periph, gic: str, spis: int, *,
                           f'GIC SPI below {spis}', at=did)
     node = DeviceNode(
         did, impl='qom', qom_type=UART_TYPE,
-        props={} if chardev is None else {'chardev': chardev},
+        props={'usart': False,
+               **({} if chardev is None else {'chardev': chardev})},
         clock_in={'clk': ClockRef(clock=UART_CLOCK)},
         mmio=(MMIOMapping(0, periph.base, UART_MMIO_SIZE,
                           provenance=periph.provenance),),

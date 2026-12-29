@@ -283,6 +283,8 @@ qtests_arm = \
    ['stm32-i2c-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_FDCAN_TEST') ? \
    ['stm32-fdcan-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_STM32MP1_USART_TEST') ? \
+   ['stm32-usart-test'] : []) + \
   (host_os == 'linux' and \
    config_all_devices.has_key('CONFIG_CAN_BUS') and \
    config_all_devices.has_key('CONFIG_ARM_VIRT') ? \
@@ -317,6 +319,8 @@ qtests_aarch64 = \
    ['stm32-i2c-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_FDCAN_TEST') ? \
    ['stm32-fdcan-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_STM32MP1_USART_TEST') ? \
+   ['stm32-usart-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',

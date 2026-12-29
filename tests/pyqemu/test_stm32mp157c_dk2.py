@@ -461,7 +461,7 @@ def check_plan(s, *, strict_gates=True):
         ({'fdcan1', 'fdcan2'} & svd_ids)
     assert all(devs[i].qom_type == dk2.FDCAN_TYPE
                for i in c_ids if i.startswith('fdcan'))
-    # U443: the console UART4 (SVD USART4) is the C stm32l4x5-uart
+    # U443/U450: the console UART4 (SVD USART4) is the C stm32mp1-usart
     # (test_console.py)
     c_ids |= {dk2.CONSOLE_UART.lower()} & svd_ids
     assert all(devs[i].qom_type == dk2.UART_TYPE

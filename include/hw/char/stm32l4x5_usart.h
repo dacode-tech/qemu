@@ -13,6 +13,11 @@
  * by Alistair Francis.
  * The reference used is the STMicroElectronics RM0351 Reference manual
  * for STM32L4x5 and STM32L4x6 advanced Arm ® -based 32-bit MCUs.
+ *
+ * TYPE_STM32MP1_USART is the STM32MP15 variant of the same USART IP
+ * (RM0436): it adds the TX/RX FIFOs and their thresholds, the receiver
+ * timeout flag, PRESC and the hardware configuration and identification
+ * registers.
  */
 
 #ifndef HW_STM32L4X5_USART_H
@@ -20,6 +25,7 @@
 
 #include "hw/core/sysbus.h"
 #include "chardev/char-fe.h"
+#include "qemu/fifo8.h"
 #include "qom/object.h"
 
 #define TYPE_STM32L4X5_USART_BASE "stm32l4x5-usart-base"
@@ -33,6 +39,7 @@ typedef enum {
     STM32L4x5_USART,
     STM32L4x5_UART,
     STM32L4x5_LPUART,
+    STM32MP15_USART,
 } Stm32l4x5UsartType;
 
 struct Stm32l4x5UsartBaseState {
@@ -62,6 +69,30 @@ struct Stm32l4x5UsartBaseClass {
     SysBusDeviceClass parent_class;
 
     Stm32l4x5UsartType type;
+    /* The register interface; the base one when NULL */
+    const MemoryRegionOps *mmio_ops;
+};
+
+#define TYPE_STM32MP1_USART "stm32mp1-usart"
+OBJECT_DECLARE_TYPE(Stm32mp1UsartState, Stm32mp1UsartClass, STM32MP1_USART)
+
+struct Stm32mp1UsartState {
+    Stm32l4x5UsartBaseState parent_obj;
+
+    uint32_t presc;
+    /* Depth of each FIFO when CR1.FIFOEN is set (property) */
+    uint32_t fifo_depth;
+    /* A USARTx instance; false for UARTx (property, HWCFGR1) */
+    bool usart;
+    Fifo8 rx_fifo;
+    Fifo8 tx_fifo;
+};
+
+struct Stm32mp1UsartClass {
+    Stm32l4x5UsartBaseClass parent_class;
+
+    DeviceRealize parent_realize;
+    ResettablePhases parent_phases;
 };
 
 #endif /* HW_STM32L4X5_USART_H */

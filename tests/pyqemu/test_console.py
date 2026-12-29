@@ -6,7 +6,8 @@
 #
 # - pure Python: pyqemu.board.ChardevInfo, parsed from QEMU's
 #   query-chardev descriptions; the STM32MP157C-DK2 IR with its console
-#   UART4 (SVD USART4) as the C stm32l4x5-uart, gated, on GIC SPI 52,
+#   UART4 (SVD USART4) as the C stm32mp1-usart (U450, D83), gated, on
+#   GIC SPI 52,
 #   with and without a console chardev (over the pinned ST SVD when it
 #   is available; the synthetic SVD has no USART4);
 # - Machine.local in a fresh child: Machine.add_chardev (file, pty with
@@ -17,7 +18,11 @@
 #   file, TXE/TC, and the UART interrupt line (TXEIE, TCIE, ICR.TCCF)
 #   seen by a Python peripheral's GPIO input; at close the pty symlink
 #   and the Unix socket are gone; a chardev QEMU cannot open fails the
-#   construction (D26);
+#   construction (D26); a stm32mp1-usart (the STM32MP15 subtype,
+#   U450) on a file chardev: reset ISR 0xC0, PRESC and the ID registers
+#   (HWCFGR1 of a USARTx and of a UARTx instance),
+#   FIFO-mode TX (TXFNF/TXFT/TXFE/TC with TE clear and set, TXFTIE and
+#   TXFEIE on the interrupt line, ICR.TXFECF, RQR.TXFRQ) and a reset;
 # - Machine.spawn: a guest that echoes two UARTs (the case of each byte
 #   swapped) on a Unix socket chardev and on a pty, found through
 #   SpawnedMachine.chardevs(), so host bytes reach the guest (RXNE, RDR)
@@ -26,7 +31,10 @@
 #   {'kind': 'socket', 'path': ...}}: the console chardev on UART4
 #   (QOM chardev property), a secure guest at the ROM that echoes it,
 #   and UART4's RXNE interrupt pending on GIC SPI 52 (RXNEIE) until the
-#   guest reads RDR.
+#   guest reads RDR; the same in FIFO mode as Linux's st,stm32h7-uart
+#   sets it (FIFOEN, RTOEN/RTOIE, RXFTIE): RTOF pends SPI 52 until the
+#   guest clears it with ICR.RTOCF.  The FIFO/threshold register
+#   semantics in detail are the qtest tests/qtest/stm32-usart-test.c.
 #
 # Run, with the build tree's pyvenv (on an ASan/UBSan build, with the
 # environment of tests/pyqemu/meson.build):
@@ -75,8 +83,21 @@ import stm32mp157_synth as synth  # noqa: E402
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
                      'runtime error:')
 UART = 'stm32l4x5-uart'
+MP1_UART = 'stm32mp1-usart'
 # USART v2 registers and bits (RM0351, RM0436)
 CR1, ISR, ICR, RDR, TDR = 0x00, 0x1c, 0x20, 0x24, 0x28
+CR2, CR3, RQR, PRESC = 0x04, 0x08, 0x18, 0x2c
+# STM32MP15 (the ST STM32MP157x SVD, USART1/USART4)
+FIFOEN, TXFEIE, RTOIE = 1 << 29, 1 << 30, 1 << 26
+RTOEN = 1 << 23
+TXFTIE, RXFTIE = 1 << 23, 1 << 28
+TXFE, TXFT = 1 << 23, 1 << 27
+TXFECF, RTOCF, TXFRQ = 1 << 5, 1 << 11, 1 << 4
+MP1_ISR_RESET = 0xc0
+# RM0436 53.8.15..19 (HWCFGR1 of a USARTx; MP1_UART_HWCFGR1 of a UARTx)
+MP1_IDS = ((0x3ec, 0x14), (0x3f0, 0x4011_1111), (0x3f4, 0x23),
+           (0x3f8, 0x0013_0003), (0x3fc, 0xa3c5_dd01))
+MP1_UART_HWCFGR1 = 0x4011_0110
 UE, RE, TE, RXNEIE, TCIE, TXEIE = 1, 4, 8, 0x20, 0x40, 0x80
 RXNE, TC, TXE = 0x20, 0x40, 0x80
 TEACK, REACK = 1 << 21, 1 << 22
@@ -142,8 +163,11 @@ def test_dk2_ir_synthetic():
 
 
 def test_dk2_ir():
-    """UART4 is the C stm32l4x5-uart, gated, on SPI 52 (pure Python)."""
-    for console, props in ((None, {}), ('console', {'chardev': 'console'})):
+    """UART4 is the C stm32mp1-usart, gated, on SPI 52 (pure Python)."""
+    assert dk2.UART_TYPE == MP1_UART
+    for console, props in ((None, {'usart': False}),
+                           ('console', {'usart': False,
+                                        'chardev': 'console'})):
         plan = dk2.prepare_machine(svd(), console=console)
         assert not plan.diagnostics, plan.diagnostics
         devs = {d.id: d for d in plan.machine.devices}
@@ -322,10 +346,94 @@ except Exception as e:  # pylint: disable=broad-except
 print(json.dumps(out))
 '''
 
+CHILD_MP1 = PROBE + r'''
+import json, os, sys
+D = sys.argv[1]
+out = {}
+BASE, PROBE_BASE, UARTX_BASE = 0x4001_0000, 0x5000_0000, 0x4002_0000
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu')
+    m.add_ram('ram', 0, 0x10000)
+    con = m.add_chardev('con', 'file', path=os.path.join(D, 'out.txt'))
+    k = m.clock('uart_k', 64_000_000)
+    uart = Device(MP1_UART, chardev=con)
+    uart.clock_in('clk').connect(k)
+    m.attach(uart, name='uart')
+    uart.mmio[0].map(BASE)
+    probe = m.add_peripheral(Probe(), name='probe', base=PROBE_BASE)
+    uart.irq_out[0].connect(probe.gpio_in(0))
+    # a UARTx instance, as the DK2 UART4
+    other = Device(MP1_UART, usart=False)
+    other.clock_in('clk').connect(k)
+    m.attach(other, name='uartx')
+    other.mmio[0].map(UARTX_BASE)
+
+
+with Machine.local('arm', build) as m:
+    def rd(off):
+        return int.from_bytes(m.memory.read(BASE + off, 4), 'little')
+
+    def wr(off, v):
+        m.memory.write(BASE + off, v.to_bytes(4, 'little'))
+
+    def irq():
+        return int.from_bytes(m.memory.read(PROBE_BASE, 4), 'little')
+
+    out['reset'] = [rd(CR1), rd(ISR), rd(PRESC), irq()]
+    out['ids'] = [rd(off) for off, _ in MP1_IDS]
+    out['uartx_hwcfgr1'] = int.from_bytes(
+        m.memory.read(UARTX_BASE + 0x3f0, 4), 'little')
+    wr(PRESC, 0xffff_ffff)
+    out['presc'] = rd(PRESC)
+    # polled, FIFOEN clear
+    wr(CR1, UE | RE | TE)
+    for ch in b'poll ':
+        wr(TDR, ch)
+    out['polled'] = [rd(ISR), irq()]
+    # FIFO mode, TE clear: the 16-entry FIFO fills (TXFTCFG 2: half)
+    wr(CR3, 2 << 29)
+    wr(CR1, UE | RE | FIFOEN)
+    out['fifo_empty'] = rd(ISR)
+    levels = []
+    for ch in b'0123456789abcdef':
+        wr(TDR, ch)
+        levels.append(rd(ISR) & (TXE | TXFT | TXFE | TC))
+    out['levels'] = levels
+    wr(CR3, (2 << 29) | TXFTIE)
+    out['txft_full'] = irq()
+    # TE: the FIFO drains, TXFT raises TXFTIE's interrupt
+    wr(CR1, UE | RE | TE | FIFOEN)
+    out['drained'] = [rd(ISR) & (TXE | TXFT | TXFE | TC), irq()]
+    wr(CR3, 2 << 29)
+    wr(CR1, UE | RE | TE | FIFOEN | TXFEIE)
+    out['txfeie'] = irq()
+    wr(ICR, TXFECF)
+    out['txfecf'] = [rd(ISR) & TXFE, irq()]
+    # RQR.TXFRQ drops what TE clear left unsent
+    wr(CR1, UE | RE | FIFOEN)
+    wr(TDR, ord('X'))
+    wr(RQR, TXFRQ)
+    wr(CR1, UE | RE | TE | FIFOEN)
+    wr(TDR, ord('\n'))
+    out['flushed'] = rd(ISR) & (TXE | TXFE | TC)
+    m.reset()
+    out['after_reset'] = [rd(CR1), rd(CR3), rd(ISR), rd(PRESC), irq()]
+with open(os.path.join(D, 'out.txt'), 'rb') as fh:
+    out['out.txt'] = fh.read().decode()
+print(json.dumps(out))
+'''
+
 CONSTANTS = (f'CR1, ISR, ICR, RDR, TDR = {CR1}, {ISR}, {ICR}, {RDR}, {TDR}\n'
              f'UE, RE, TE, RXNEIE, TCIE, TXEIE = {UE}, {RE}, {TE}, '
              f'{RXNEIE}, {TCIE}, {TXEIE}\n'
-             f'RXNE, TC, TXE, TCCF = {RXNE}, {TC}, {TXE}, {TCCF}\n')
+             f'RXNE, TC, TXE, TCCF = {RXNE}, {TC}, {TXE}, {TCCF}\n'
+             f'CR2, CR3, RQR, PRESC = {CR2}, {CR3}, {RQR}, {PRESC}\n'
+             f'FIFOEN, TXFEIE, TXFTIE = {FIFOEN}, {TXFEIE}, {TXFTIE}\n'
+             f'TXFE, TXFT, TXFECF, TXFRQ = {TXFE}, {TXFT}, {TXFECF}, '
+             f'{TXFRQ}\n'
+             f'MP1_UART, MP1_IDS = {MP1_UART!r}, {MP1_IDS!r}\n')
 
 
 def _skip_machine():
@@ -403,6 +511,36 @@ def test_chardev_refused():
 test_chardev_refused.machine = True
 
 
+def test_mp1_usart():
+    """stm32mp1-usart: reset ISR, IDs, PRESC, FIFO-mode TX and IRQ."""
+    d = tempfile.mkdtemp(prefix='u450-')
+    try:
+        out, _err = run_child(CHILD_MP1, d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    assert out['reset'] == [0, MP1_ISR_RESET, 0, 0], out
+    assert out['ids'] == [v for _, v in MP1_IDS], out
+    assert out['uartx_hwcfgr1'] == MP1_UART_HWCFGR1, out
+    assert out['presc'] == 0xf, out
+    assert out['polled'] == [MP1_ISR_RESET | TEACK | REACK, 0], out
+    # FIFOEN, TE clear: TXFNF, TXFT, TXFE and TC of the empty FIFO
+    assert out['fifo_empty'] == (MP1_ISR_RESET | REACK | TXFE | TXFT), out
+    # TXFT while 8 of 16 entries are free; TXFNF until the 16th
+    want = [(TXE if n < 16 else 0) | (TXFT if n <= 8 else 0)
+            for n in range(1, 17)]
+    assert out['levels'] == want, out
+    assert out['txft_full'] == 0, out
+    assert out['drained'] == [TXE | TXFT | TXFE | TC, 1], out
+    assert out['txfeie'] == 1, out
+    assert out['txfecf'] == [0, 0], out
+    assert out['flushed'] == TXE | TXFE | TC, out
+    assert out['after_reset'] == [0, 0, MP1_ISR_RESET, 0, 0], out
+    assert out['out.txt'] == 'poll 0123456789abcdef\n', out
+
+
+test_mp1_usart.machine = True
+
+
 # --- guests ----------------------------------------------------------------
 
 def _movw(rd, imm):
@@ -436,13 +574,16 @@ def _branch(cond, at, target):
 EQ, NE, AL = 0x0, 0x1, 0xe
 
 
-def echo_program(bases, result=None, pending=None):
+def echo_program(bases, result=None, pending=None, cr1=None, cr2=0,
+                 cr3=0, icr=0):
     """
-    A32 words: CPU0 enables each USART v2 at ``bases`` (UE, TE, RE,
-    RXNEIE) and echoes every received byte with its case bit (0x20)
-    flipped, polling RXNE and TXE; other CPUs spin.  With ``result``,
-    it stores the word at ``pending`` (a GIC pending register) there
-    after the enable, when RXNE is seen and after the RDR read, then
+    A32 words: CPU0 enables each USART v2 at ``bases`` (``cr2`` and
+    ``cr3`` when not 0, then ``cr1``, default UE, TE, RE, RXNEIE) and
+    echoes every received byte with its case bit (0x20) flipped, polling
+    RXNE and TXE, and writing ``icr`` (when not 0) to ICR after each RDR
+    read; other CPUs spin.  With ``result``, it stores the word at
+    ``pending`` (a GIC pending register) there after the enable, when
+    RXNE is first seen and after the last RDR read (and ICR write), then
     the count of bytes echoed.
     """
     code = []
@@ -456,9 +597,13 @@ def echo_program(bases, result=None, pending=None):
          0xe3510000)                    # cmp r1, #0
     fix.append((len(code), NE, 'hang'))
     emit(0)
-    emit(0xe3a02000 | UE | TE | RE | RXNEIE)    # mov r2, #cr1
+    emit(*_li(2, UE | TE | RE | RXNEIE if cr1 is None else cr1))
     for b in bases:
-        emit(*_li(0, b), _str(2, 0, CR1))
+        emit(*_li(0, b))
+        for off, value in ((CR2, cr2), (CR3, cr3)):
+            if value:
+                emit(*_li(5, value), _str(5, 0, off))
+        emit(_str(2, 0, CR1))
     if result is not None:
         emit(*_li(7, result), *_li(6, pending), 0xe3a08000)  # mov r8, #0
         emit(_ldr(3, 6, 0), _str(3, 7, 0))
@@ -468,8 +613,13 @@ def echo_program(bases, result=None, pending=None):
         fix.append((len(code), EQ, f'next{i}'))
         emit(0)
         if result is not None:
-            emit(_ldr(3, 6, 0), _str(3, 7, 4))
+            # the first byte only: later ones may already be in a FIFO
+            emit(_ldr(3, 6, 0),
+                 0xe3580000,                # cmp r8, #0
+                 _str(3, 7, 4) & 0x0fffffff)    # streq r3, [r7, #4]
         emit(_ldr(4, 0, RDR))
+        if icr:
+            emit(*_li(5, icr), _str(5, 0, ICR))
         if result is not None:
             emit(_ldr(3, 6, 0), _str(3, 7, 8),
                  0xe2888001,            # add r8, r8, #1
@@ -584,22 +734,31 @@ test_spawn_echo.machine = True
 
 
 # The DK2 console: a secure A32 guest at the ROM (CPU1 spins) echoes
-# UART4 with RXNEIE set and records GICD_ISPENDR2 (GIC ids 64..95; SPI
-# 52 is id 84, bit 20) in SYSRAM: after the enable, when RXNE is seen,
-# after the RDR read, and the byte count.  A host read of the 2-CPU
+# UART4 (polled with RXNEIE set, or in FIFO mode, DK2_FIFO) and records
+# GICD_ISPENDR2 (GIC ids 64..95; SPI 52 is id 84, bit 20) in SYSRAM:
+# after the enable, when RXNE is first seen, after the last RDR read (and
+# ICR write), and the byte count.  A host read of the 2-CPU
 # GIC distributor has no current_cpu (qemu:U407), hence the guest.
 DK2_RESULT = 0x2FFC_0100
 DK2_PENDING = dk2.GIC_BASE + 0x1000 + 0x200 + 4 * (84 // 32)
 SPI52 = 1 << (84 % 32)
 
 
-def _dk2_build(m, source, sock):
+# What Linux's st,stm32h7-uart sets for an RX interrupt in FIFO mode
+# (no DMA): FIFOEN, RTOEN with RTOIE, RXFTIE (RXFTCFG 5: a full FIFO, so
+# the receiver timeout interrupts here); the handler clears RTOF.
+DK2_FIFO = {'cr1': UE | TE | RE | FIFOEN | RTOIE, 'cr2': RTOEN,
+            'cr3': (5 << 25) | RXFTIE, 'icr': RTOCF}
+
+
+def _dk2_build(m, source, sock, fifo=False):
     """Spawned child build: the DK2 with a console, the echo guest."""
     # pylint: disable=import-outside-toplevel
     from pyqemu.construct import IRBuilder
     from pyqemu.peripheral import Attrs
     chr_ = m.add_chardev(dk2.CONSOLE_CHARDEV, 'socket', path=sock)
-    words = echo_program((0x4001_0000,), DK2_RESULT, DK2_PENDING)
+    words = echo_program((0x4001_0000,), DK2_RESULT, DK2_PENDING,
+                         **(DK2_FIFO if fifo else {}))
     b = IRBuilder(dk2.prepare_machine(dk2.load_svd(local=source or None),
                                       console=chr_.name), warn=None)
     b(m)
@@ -616,7 +775,7 @@ def _xp(p, addr, n):
     return words
 
 
-def test_dk2_console():
+def _dk2_console(fifo):
     """DK2: the console chardev on UART4, RX/TX and SPI 52."""
     # pylint: disable=import-outside-toplevel
     import pyqemu.board as board
@@ -628,10 +787,12 @@ def test_dk2_console():
                 target, 'test_console:_dk2_build', cpus=2,
                 pythonpath=[PKGDIR, SRCROOT, TESTS],
                 build_args={'source': os.environ.get(SVD_ENV, ''),
-                            'sock': sock_path}) as p:
+                            'sock': sock_path, 'fifo': fifo}) as p:
             prop = p.qmp('qom-get', path='/machine/usart4',
                          property='chardev')
             typ = p.qmp('qom-get', path='/machine/usart4', property='type')
+            usart = p.qmp('qom-get', path='/machine/usart4',
+                          property='usart')
             info = p.chardevs()
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.connect(info['console'].unix)
@@ -644,16 +805,34 @@ def test_dk2_console():
             p.output
     finally:
         shutil.rmtree(d, ignore_errors=True)
-    assert prop == dk2.CONSOLE_CHARDEV and typ == dk2.UART_TYPE, (prop, typ)
+    assert (prop, typ) == (dk2.CONSOLE_CHARDEV, MP1_UART), (prop, typ)
+    # UART4 is a UARTx instance (HWCFGR1 0x40110110)
+    assert usart is False, usart
     assert sorted(info) == ['console'], info
     assert got == b'dKx', got
+    # polled: RXNEIE pends SPI 52 until RDR is read; FIFO mode: RTOF
+    # (RTOIE) pends it until the ICR.RTOCF write
     assert [bool(w & SPI52) for w in words[:3]] == [False, True, False], \
         [hex(w) for w in words]
     assert words[3] == 3, words
 
 
+def test_dk2_console():
+    """DK2: the console on UART4, polled (RXNEIE), RX/TX and SPI 52."""
+    _dk2_console(False)
+
+
 test_dk2_console.machine = True
 test_dk2_console.skip = _skip_svd
+
+
+def test_dk2_console_fifo():
+    """DK2: UART4 in Linux's FIFO mode, RTOF on SPI 52 until RTOCF."""
+    _dk2_console(True)
+
+
+test_dk2_console_fifo.machine = True
+test_dk2_console_fifo.skip = _skip_svd
 
 
 def test_dk2_build_console():

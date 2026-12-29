@@ -2082,7 +2082,7 @@ class Chardev(_Wrapper):
     made by `Machine.add_chardev` as ``/chardevs/<name>``: a ``file``
     (log capture), a ``pty`` or a ``socket`` server (Unix or TCP) that an
     external terminal attaches to while the machine runs.  A device's
-    ``chardev`` property takes it (``Device('stm32l4x5-uart',
+    ``chardev`` property takes it (``Device('stm32mp1-usart',
     chardev=chr)``, or its name); one chardev has one frontend (QEMU
     refuses a second).  `info` tells where to attach.
 

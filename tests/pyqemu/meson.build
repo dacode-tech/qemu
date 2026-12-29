@@ -77,8 +77,8 @@ endif
 # registered.  The counts follow the configured boards; update them
 # with the Kconfig defaults.  A target without a count has no test.
 pyqemu_machine_classes = {
-  'arm-softmmu': 100,
-  'aarch64-softmmu': 114,
+  'arm-softmmu': 101,
+  'aarch64-softmmu': 115,
 }
 foreach target, info : pyqemu_import_tests
   if target in pyqemu_machine_classes
@@ -736,12 +736,15 @@ foreach target, info : pyqemu_import_tests
 endforeach
 
 # The console transport (U443; D80 console option A): ChardevInfo and
-# the DK2 IR with its console UART4 as stm32l4x5-uart (pure Python);
-# Machine.add_chardev (file, pty, Unix/TCP socket, log file) and a
-# UART's TX, status bits and interrupt in a child; host bytes echoed by
-# a guest through a Unix socket and a pty of a spawned machine; the DK2
-# console chardev on UART4 with its RXNE interrupt on GIC SPI 52.  The
-# DK2 cases skip without the pinned SVD.
+# the DK2 IR with its console UART4 as stm32mp1-usart (U450, D83; pure
+# Python); Machine.add_chardev (file, pty, Unix/TCP socket, log file)
+# and a UART's TX, status bits and interrupt in a child, also for the
+# STM32MP15 subtype (reset ISR, ID registers of a USARTx and a UARTx,
+# PRESC, FIFO-mode TX);
+# host bytes echoed by a guest through a Unix socket and a pty of a
+# spawned machine; the DK2 console chardev on UART4 with its RXNE
+# (polled) or RTOF (FIFO mode) interrupt on GIC SPI 52.  The DK2 cases
+# skip without the pinned SVD.
 test('pyqemu-console', python,
      args: [files('test_console.py')],
      suite: 'pyqemu',
