@@ -66,12 +66,14 @@ OSTL_PINS = (    # sha256 prefix and size per role, in OSTL_ROLES order
     ('8a1a2d7319d5', 9744896), ('b46c35a808bc', 122737),
     ('9e09f1923565', 120), ('50c1f4b793ee', 1173),
     ('eb0e4ecee6d3', 67108864), ('74ccdf8e7ea0', 16777216),
-    ('daac9bb08648', 557473792), ('a18a0a296de5', 62939136))
+    ('daac9bb08648', 557473792), ('a18a0a296de5', 62939136),
+    ('4a3a3253a836', 912084), ('922ccefc3e6d', 7232280),
+    ('74ef4a18f99c', 12805752), ('facd3824ab29', 20422))
 OSTL_ROLES = (
     'fsbl', 'fw-config', 'fip', 'fip-manifest', 'optee-header',
     'optee-pager', 'optee-pageable', 'uboot', 'uboot-dtb', 'kernel',
     'kernel-zimage', 'dtb', 'metadata', 'flashlayout', 'bootfs', 'vendorfs',
-    'rootfs', 'userfs')
+    'rootfs', 'userfs', 'fsbl-elf', 'bl32-elf', 'uboot-elf', 'bl2-dts')
 
 RECORD = {
     'revision': 'v1', 'licence': 'Apache-2.0',

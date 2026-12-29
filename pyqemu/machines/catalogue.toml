@@ -52,7 +52,7 @@ path = "FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz"
 licence = "STMicroelectronics OpenSTLinux licensing: a top-level ST software licence agreement (SLA) for the package plus the per-component licences listed on the licence_source page; not reviewed clause by clause here; metadata only, do not vendor (D22)"
 licence_source = "https://wiki.st.com/stm32mpu/wiki/OpenSTLinux_licenses"
 copyright = "STMicroelectronics and the respective component copyright holders"
-provenance = "STMicroelectronics STM32MP1 OpenSTLinux Starter Package 7.0.0, archive FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz; members are the SD-card boot set for STM32MP157C-DK2 (OP-TEE) under images/stm32mp1/"
+provenance = "STMicroelectronics STM32MP1 OpenSTLinux Starter Package 7.0.0, archive FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz; members are the SD-card boot set for STM32MP157C-DK2 (OP-TEE) plus its debug ELF and BL2 DTS counterparts for symbolized debugging, under images/stm32mp1/"
 reviewed_by = "user"
 reviewed_date = "2026-12-28"
 notes = "Downloaded manually by the user: the ST site requires a login, so an automatic fetch of the url does not return the archive and fails the hash check.  Seed the user state cache with the archive (<cache>/inputs/sha256/<sha256>/FLASH-stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06.tar.gz) or pass it as a local input outside the QEMU tree; members are extracted into their own hash-keyed cache slots by pyqemu.catalogue.InputCache.member.  Never committed (D22)."
@@ -164,3 +164,27 @@ role = "userfs"
 path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/st-image-weston-openstlinux-weston-stm32mp1.splitted-userfs.ext4"
 sha256 = "a18a0a296de5cdb0bb95d5c2fd3c64fe239c37bc68c74e8bb7b9c6fb6bd3a35a"
 size = 62939136
+
+[[inputs.members]]
+role = "fsbl-elf"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/arm-trusted-firmware/debug/tf-a-bl2-stm32mp15-stm32mp157c-dk2-optee-sdcard.elf"
+sha256 = "4a3a3253a8367ab4f3cea848b98261fbea7bd324d8e1da9320330bf9bb6e3246"
+size = 912084
+
+[[inputs.members]]
+role = "bl32-elf"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/optee/debug/tee-stm32mp157c-dk2-optee.elf"
+sha256 = "922ccefc3e6de5d8becfef70d96f30939df123d53fc9657e40f8a042c6b90e3a"
+size = 7232280
+
+[[inputs.members]]
+role = "uboot-elf"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/u-boot/debug/u-boot-stm32mp15-default.elf"
+sha256 = "74ef4a18f99cc61e6fe03f306be9be751ae87061382ba77859735a36820c8391"
+size = 12805752
+
+[[inputs.members]]
+role = "bl2-dts"
+path = "stm32mp1-openstlinux-6.18-yocto-wrynose-mpu-v26.11.06/images/stm32mp1/arm-trusted-firmware/dts/stm32mp157c-dk2-bl2-optee-sdcard.dts"
+sha256 = "facd3824ab29a3589c3512c823cdb05f70f4a8bb09844e8b38c3024ab119a44f"
+size = 20422
