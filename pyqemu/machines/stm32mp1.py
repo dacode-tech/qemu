@@ -110,8 +110,13 @@ clear gives 0 Hz.  The rate is the reset source selection
 clock, not its rate, so a later ``SDMMC12SRC``, ``HSIDIV`` or PLL write is
 not followed.  The MCU's enables (``RCC_MC_AHB6ENSETR``) are not part of
 the gate (the machine models the Cortex-A7 side), nor are the
-low-power (``LPEN``) enables.  SDMMC3 (``RCC_MP_AHB2ENSETR`` bit 16,
-``SDMMC3SRC`` reset 0, ``hclk2``) has no gate here.
+low-power (``LPEN``) enables.  RM0436 ``SDMMCxEN`` gates both the
+host's bus (AHB) clock and its kernel clock; only the kernel clock is
+modelled, so a write to a gated host's registers still lands (only its
+command and data path wait).  The UART and FDCAN kernel clocks are not
+RCC outputs: the SoC keeps them fixed sources (``qemu:U457``).  SDMMC3
+(``RCC_MP_AHB2ENSETR`` bit 16, ``SDMMC3SRC`` reset 0, ``hclk2``) has no
+gate here.
 """
 
 import re
@@ -355,7 +360,8 @@ class Rcc(Peripheral):
 
     def reset(self, kind) -> None:
         """A system reset: every register but the VSW domain's
-        (`RCC_BACKUP`) to its reset value; publish ``rtc_ck``."""
+        (`RCC_BACKUP`) to its reset value; publish ``rtc_ck`` and the
+        kernel clock gates (`RCC_KERNEL_GATES`)."""
         kept = {off: self._values[off] for off in self._backup}
         self._values = dict(self._reset)
         self._values.update(kept)
@@ -363,7 +369,8 @@ class Rcc(Peripheral):
 
     def backup_reset(self) -> None:
         """A VSW (backup) domain reset: the `RCC_BACKUP` registers to
-        their reset values; publish ``rtc_ck``."""
+        their reset values; publish ``rtc_ck`` and the kernel clock
+        gates (`RCC_KERNEL_GATES`; unchanged by this reset)."""
         for off in self._backup:
             self._values[off] = self._reset[off]
         self._publish()

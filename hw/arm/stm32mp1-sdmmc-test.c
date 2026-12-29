@@ -4,13 +4,16 @@
  * Maps one STM32MP1 SDMMC controller, guest RAM for IDMA and a small
  * register that latches the controller interrupt line for the qtest.
  * With "kclk-gated" the controller's kernel clock input is connected to
- * a stopped machine clock (an RCC gate left closed).
+ * a machine clock, stopped (an RCC gate left closed) until "kclk-hz"
+ * starts it; reading "kclk-hz" returns the controller's input clock.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/qapi-builtin-type-infos.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
 #include "hw/core/clock.h"
@@ -43,6 +46,8 @@ struct STM32MP1SDMMCTestMachineState {
     MemoryRegion dma_mem;
     MemoryRegion ram_alias;
     Clock *kclk;
+    DeviceState *sdmmc;
+    uint32_t kclk_hz;
     uint32_t irq_level;
     bool use_dma_mem;
     bool kclk_gated;
@@ -130,8 +135,10 @@ static void stm32mp1_sdmmc_test_init(MachineState *machine)
     if (s->kclk_gated) {
         /* a source clock that never runs: the controller stays gated */
         s->kclk = clock_new(OBJECT(machine), "sdmmc-kclk");
+        clock_set_hz(s->kclk, s->kclk_hz);
         qdev_connect_clock_in(dev, "kclk", s->kclk);
     }
+    s->sdmmc = dev;
     irq = qemu_allocate_irq(irq_latch_set, s, 0);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, SDMMC2_BASE);
@@ -164,6 +171,35 @@ static void stm32mp1_sdmmc_test_set_kclk_gated(Object *obj, bool value,
                                                Error **errp)
 {
     STM32MP1_SDMMC_TEST_MACHINE(obj)->kclk_gated = value;
+}
+
+static void stm32mp1_sdmmc_test_get_kclk_hz(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    STM32MP1SDMMCTestMachineState *s = STM32MP1_SDMMC_TEST_MACHINE(obj);
+    uint32_t hz = s->kclk_hz;
+
+    if (s->sdmmc) {
+        hz = clock_get_hz(qdev_get_clock_in(s->sdmmc, "kclk"));
+    }
+    visit_type_uint32(v, name, &hz, errp);
+}
+
+static void stm32mp1_sdmmc_test_set_kclk_hz(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    STM32MP1SDMMCTestMachineState *s = STM32MP1_SDMMC_TEST_MACHINE(obj);
+    uint32_t hz;
+
+    if (!visit_type_uint32(v, name, &hz, errp)) {
+        return;
+    }
+    s->kclk_hz = hz;
+    if (s->kclk) {
+        clock_update_hz(s->kclk, hz);
+    }
 }
 
 static void stm32mp1_sdmmc_test_machine_init(MachineClass *mc)
@@ -209,7 +245,12 @@ static void stm32mp1_sdmmc_test_class_init(ObjectClass *oc, const void *data)
                                    stm32mp1_sdmmc_test_get_kclk_gated,
                                    stm32mp1_sdmmc_test_set_kclk_gated);
     object_class_property_set_description(oc, "kclk-gated",
-        "Connect the controller kernel clock to a stopped clock");
+        "Connect the controller kernel clock to a machine clock");
+    object_class_property_add(oc, "kclk-hz", "uint32", &uint32_type_info,
+                              stm32mp1_sdmmc_test_get_kclk_hz,
+                              stm32mp1_sdmmc_test_set_kclk_hz, NULL, NULL);
+    object_class_property_set_description(oc, "kclk-hz",
+        "Kernel clock rate in Hz (0: stopped), settable at run time");
 }
 
 static const TypeInfo stm32mp1_sdmmc_test_machine_info = {

@@ -634,9 +634,16 @@ static void stm32_sdmmc_kclk_update(void *opaque, ClockEvent event)
     if (!stm32_sdmmc_clocked(s)) {
         return;
     }
+    /*
+     * Both state machines waited for the clock.  The command goes first:
+     * with CMDTRANS it starts the data transfer itself, which then either
+     * runs (data_active) or ends and clears DTEN, so the DPSM is started
+     * below only if DTEN still waits.
+     */
     if (s->cmd & CMDR_CPSMEN) {
         stm32_sdmmc_do_command(s);
-    } else if ((s->dctrl & DCTRL_DTEN) && !s->data_active) {
+    }
+    if ((s->dctrl & DCTRL_DTEN) && !s->data_active) {
         stm32_sdmmc_start_data(s);
     }
     stm32_sdmmc_update_irq(s);
@@ -920,6 +927,12 @@ static bool stm32_sdmmc_kclk_needed(void *opaque)
     return clock_has_source(s->kclk);
 }
 
+/*
+ * No pre_load default (docs/devel/clocks.rst): the subsection is sent
+ * whenever the input is connected, which is board wiring and so the same
+ * on both sides; without it the destination keeps the period its own
+ * clock source propagated at machine creation.
+ */
 static const VMStateDescription vmstate_stm32_sdmmc_kclk = {
     .name = TYPE_STM32MP1_SDMMC "/kclk",
     .version_id = 1,

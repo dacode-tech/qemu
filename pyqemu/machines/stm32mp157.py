@@ -495,7 +495,8 @@ FDCAN_MMIO_SIZE = 0x400
 FDCAN_MRAM = 'fdcan_mram'
 #: the FDCAN kernel clock: RCC_FDCANCKSELR resets to hse_ck (RM0436),
 #: so a fixed source clock at the board's HSE; it does not follow a
-#: later FDCANSRC write (the RCC model has no fdcan_k output)
+#: later FDCANSRC write nor an RCC enable gate (the RCC model has no
+#: fdcan_k output, unlike the SDMMC's sdmmc1_k; qemu:U457)
 FDCAN_CLOCK = 'fdcan_k'
 #: (local output name, sysbus IRQ output, SVD interrupt suffix)
 FDCAN_IRQS = (('it0', 0, 'IT0'), ('it1', 1, 'IT1'))
@@ -509,6 +510,7 @@ UART_MMIO_SIZE = 0x400
 #: the UART kernel clock: a fixed source at the 64 MHz HSI (the
 #: firmware's usual UART24SRC choice); the model uses it only for the
 #: baud rate it reports to the chardev, and it does not follow RCC
+#: (no RCC gate, unlike the SDMMC's sdmmc1_k; qemu:U457)
 UART_CLOCK = 'uart_k'
 UART_CLOCK_HZ = 64_000_000
 #: the SD/MMC host (D74, D81, U444): the C ``stm32mp1-sdmmc`` (SDMMC v2

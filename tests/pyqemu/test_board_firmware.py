@@ -333,6 +333,23 @@ def test_soc_parameters():
     else:
         # a subset SVD: a name it lacks is not modelled
         soc.soc_ir(source, uarts={'USART99': None}, **kw)
+    if sdmmc in soc.SDMMC_KERNEL_CLOCKS:
+        # U454: a named host whose kernel clock gate the SVD RCC lacks
+        def no_gate(p):
+            if p.name != 'RCC':
+                return p
+            regs = tuple(r for r in p.registers.registers
+                         if r.name != 'RCC_MP_AHB6ENSETR')
+            return dataclasses.replace(p, registers=dataclasses.replace(
+                p.registers, registers=regs))
+        bare = dataclasses.replace(source, peripherals=tuple(
+            no_gate(p) for p in source.peripherals))
+        rcc = next(d for d in soc.soc_ir(bare, **kw).devices
+                   if d.id == 'rcc')
+        assert dict(rcc.clock_out) == {'rtc_ck': 'rtc_ck'}, rcc.clock_out
+        check_raises(SchemaError, soc.soc_ir, bare,
+                     sdmmc={sdmmc: None}, **kw,
+                     text=soc.SDMMC_KERNEL_CLOCKS[sdmmc])
 
 
 def test_firmware_load_spec():

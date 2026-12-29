@@ -1802,7 +1802,12 @@ SDMMC3SRC reset ``hclk2``) are not modelled.  The SoC wires SDMMC1's
 naming an SDMMC whose RCC gate the SVD lacks is `SchemaError`.  So a
 test or script driving SDMMC1 on the DK2 without firmware first sets
 ``SDMMC1EN`` (`tests/pyqemu/test_media.py` `dk2_kclk_on`), as TF-A and
-Linux do.
+Linux do.  RM0436 ``SDMMCxEN`` gates the bus (AHB) and kernel clocks
+together; the model gates the kernel clock only, so register writes to
+a gated host still land.  The input is ``kclk`` like FDCAN's (the UART's
+is ``clk``; naming uniformity is debt ``qemu:U457``).  The UART and
+FDCAN kernel clocks stay fixed source clocks (`UART_CLOCK`,
+`FDCAN_CLOCK`) that do not follow RCC, also ``qemu:U457``.
 
 SDMMC1 IDMA view (``qemu:U453``, 2026-12-29): the host's QOM
 ``dma-memory`` link is a plain IR link, ``links={'dma-memory':

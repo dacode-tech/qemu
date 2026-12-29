@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define SDMMC_BASE       0x58007000
 #define IRQ_LATCH_BASE   0x58008000
@@ -1325,6 +1326,134 @@ static void test_kclk_gated(void)
     qtest_quit(qts);
 }
 
+/* The test machine's kclk-hz: set the source clock, get the input. */
+static uint32_t kclk_hz_get(QTestState *qts)
+{
+    QDict *r = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                         "{ 'path': '/machine', 'property': 'kclk-hz' } }");
+    uint32_t hz = qdict_get_uint(r, "return");
+
+    qobject_unref(r);
+    return hz;
+}
+
+static void kclk_hz_set(QTestState *qts, uint32_t hz)
+{
+    qtest_qmp_assert_success(qts, "{ 'execute': 'qom-set', 'arguments': "
+                             "{ 'path': '/machine', 'property': 'kclk-hz', "
+                             "'value': %u } }", hz);
+}
+
+/*
+ * Starting the kernel clock runs what waited for it: a pending command
+ * without CMDTRANS and a pending DTEN together (the DPSM times out, the
+ * card having no data), then a pending CMDTRANS read by IDMA.
+ */
+static void test_kclk_release(void)
+{
+    g_autofree char *path = make_temp_image("stm32-sdmmc-XXXXXX");
+    QTestState *qts;
+    uint8_t pattern[512], got[512];
+    uint32_t sta;
+
+    qts = qtest_initf("-M stm32mp1-sdmmc-test,kclk-gated=on -m 16M "
+                      "-drive id=drive0,if=none,file=%s,format=raw,"
+                      "auto-read-only=off "
+                      "-device emmc,drive=drive0", path);
+    g_assert_cmpuint(kclk_hz_get(qts), ==, 0);
+
+    clear_status(qts);
+    qtest_writel(qts, REG(SDMMC_ARGR), 0);
+    qtest_writel(qts, REG(SDMMC_CMDR), CMDR_CPSMEN);
+    qtest_writel(qts, REG(SDMMC_DTIMER), 0xffffffff);
+    qtest_writel(qts, REG(SDMMC_DLENR), 512);
+    qtest_writel(qts, REG(SDMMC_DCTRL),
+                 DCTRL_BLKSIZE_512 | DCTRL_DTDIR | DCTRL_DTEN);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CPSMACT | STA_CMDSENT | STA_DTIMEOUT |
+                           STA_DPSMACT), ==, STA_CPSMACT);
+
+    kclk_hz_set(qts, 1000);
+    g_assert_cmpuint(kclk_hz_get(qts), ==, 1000);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CPSMACT | STA_CMDSENT | STA_DTIMEOUT |
+                           STA_DPSMACT), ==, STA_CMDSENT | STA_DTIMEOUT);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_CMDR)) & CMDR_CPSMEN, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCTRL)) & DCTRL_DTEN, ==, 0);
+
+    /* a block on the card, then a gated IDMA read of it */
+    emmc_init(qts);
+    fill_pattern(pattern, sizeof(pattern), 0x77);
+    test_write_ram(qts, RAM_BASE + 0x1000, pattern, sizeof(pattern));
+    idma_single_write(qts, 512, RAM_BASE + 0x1000);
+    kclk_hz_set(qts, 0);
+    clear_status(qts);
+    qtest_writel(qts, REG(SDMMC_IDMACTRLR), IDMACTRL_IDMAEN);
+    qtest_writel(qts, REG(SDMMC_IDMABASER), RAM_BASE + 0x2000);
+    qtest_writel(qts, REG(SDMMC_DLENR), 512);
+    qtest_writel(qts, REG(SDMMC_DCTRL), DCTRL_DTDIR | DCTRL_BLKSIZE_512);
+    qtest_writel(qts, REG(SDMMC_ARGR), 512);
+    qtest_writel(qts, REG(SDMMC_CMDR),
+                 17 | (1u << 8) | CMDR_CMDTRANS | CMDR_CPSMEN);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CPSMACT | STA_CMDREND | STA_DATAEND),
+                    ==, STA_CPSMACT);
+    kclk_hz_set(qts, 2000);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CPSMACT | STA_CMDREND | STA_DATAEND |
+                           STA_DBCKEND | STA_DPSMACT | STA_DATA_ERRORS),
+                    ==, STA_CMDREND | STA_DATAEND | STA_DBCKEND);
+    test_read_ram(qts, RAM_BASE + 0x2000, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), pattern, sizeof(pattern));
+
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/*
+ * The "kclk" subsection: a destination started with a running clock
+ * takes the source's stopped clock and its pending command, which runs
+ * once the destination's clock source changes.
+ */
+static void test_kclk_migration(void)
+{
+    QTestState *src, *dst;
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *sock = NULL;
+    g_autofree char *uri = NULL;
+    GError *err = NULL;
+    uint32_t sta;
+
+    tmpdir = g_dir_make_tmp("stm32-sdmmc-mig-XXXXXX", &err);
+    g_assert_no_error(err);
+    sock = g_build_filename(tmpdir, "mig.sock", NULL);
+    uri = g_strdup_printf("unix:%s", sock);
+
+    src = qtest_init("-M stm32mp1-sdmmc-test,kclk-gated=on -m 16M");
+    clear_status(src);
+    qtest_writel(src, REG(SDMMC_CMDR), CMDR_CPSMEN);
+    dst = qtest_initf("-M stm32mp1-sdmmc-test,kclk-gated=on,kclk-hz=1000 "
+                      "-m 16M -incoming %s", uri);
+    g_assert_cmpuint(kclk_hz_get(dst), ==, 1000);
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(src, "STOP");
+    qtest_qmp_eventwait(dst, "RESUME");
+
+    g_assert_cmpuint(kclk_hz_get(dst), ==, 0);
+    g_assert_cmphex(qtest_readl(dst, REG(SDMMC_CMDR)), ==, CMDR_CPSMEN);
+    sta = qtest_readl(dst, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CPSMACT | STA_CMDSENT), ==, STA_CPSMACT);
+    kclk_hz_set(dst, 2000);
+    sta = qtest_readl(dst, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CPSMACT | STA_CMDSENT), ==, STA_CMDSENT);
+
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(sock);
+    g_rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1348,5 +1477,9 @@ int main(int argc, char **argv)
                    test_quit_with_active_transfer);
     qtest_add_func("/stm32-sdmmc/kclk-gated",
                    test_kclk_gated);
+    qtest_add_func("/stm32-sdmmc/kclk-release",
+                   test_kclk_release);
+    qtest_add_func("/stm32-sdmmc/kclk-migration",
+                   test_kclk_migration);
     return g_test_run();
 }
