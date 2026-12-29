@@ -5,11 +5,12 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 82 dossiers D1-D82 are signed: all 41 earlier
-dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47, D48-D50 on
-2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23, D65-D76 on
-2026-12-24, D77 on 2026-12-28, and D78-D82 on 2026-12-29; the signed
-record follows.
+Open decisions: none. 85 dossiers are signed and 1 is superseded: all 41
+earlier dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47,
+D48-D50 on 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23,
+D65-D76 on 2026-12-24, D77 on 2026-12-28, and D78-D84 and D86 on
+2026-12-29; D85 is superseded by D86 (its qemu-img-based options were
+rejected in favour of the in-house qcow API); the signed record follows.
 
 ---
 
@@ -2079,6 +2080,66 @@ instantiates machines through the existing high-level API. D1/D23 remain:
 `Machine.local` for single-machine tests, `Machine.spawn` + Coordinator
 for multi-machine/real runs; the launcher adds no new process semantics.
 On sign-off: qemu:U445 implements the launcher.
+
+## D83 — STM32MP15 console UART FIFO/interrupt mode for Linux tty
+Store: qemu:D83
+Signed: 2026-12-29, user
+Resolution: Option 1: extend the reuse of `stm32l4x5_usart` with an
+STM32MP15 USART subtype (the CR1..TDR registers at 0x00..0x28 and the
+ISR/ICR bits match) before the W5 Linux userland/interactive-tty gate:
+FIFOEN; TXFTIE/RXFTIE; ISR TXFT/RXFT/TXFE/RXFF and RTOF raised on RX
+(no baud timing); configurable FIFO depth; PRESC; HWCFGR/ID values;
+MP15 reset ISR 0xC0. Polling mode stays the default for TF-A/OP-TEE/
+U-Boot/earlycon. It gates only the Linux tty/userland step, not U446 or
+the initial bring-up.
+On sign-off: qemu:U450 implements and tests the MP15 USART subtype;
+keep the pyqemu-console tests passing.
+
+## D84 — DK2 SD card controller: SDMMC1 (microSD) vs SDMMC2 (Wi-Fi SDIO)
+Store: qemu:D84
+Signed: 2026-12-29, user
+Resolution: Option 1: wire SDMMC1 as the DK2 microSD card controller
+(`mmc@58005000`, GIC SPI 49, `cd-gpios` in the pinned DTB); SDMMC2
+(`mmc@58007000`, non-removable, `wifi@1` `brcm,bcm4329-fmac`) is the
+Wi-Fi SDIO controller and stays an `svd_stub` until Wi-Fi is modelled.
+The W5 task's "SDMMC2" referred to the `st,stm32-sdmmc2` IP compatible
+string, not the controller instance. Follow-ups for real boot on
+SDMMC1: IDMA memory attributes / `dma-memory` link, `sdmmc1_k` RCC
+kernel clock, and the card-detect GPIO (PA7 active low).
+On sign-off: qemu:U444's SDMMC1 wiring stands; the follow-ups are
+tracked as debt/finding nodes.
+
+## D86 — W5 media: in-house qcow image manipulation and media serving API
+Store: qemu:D86
+Signed: 2026-12-29, user
+Resolution: Option 1 (user direction; supersedes D85's qemu-img
+options): build a reusable in-house image/media layer in pyqemu — C
+helpers in the shared core wrapping QEMU's block/qcow2 code (create
+with size/backing, read/write ranges, close, overlay/snapshot),
+exposed through Cython/Python as an image API, with the same block
+layer serving media via Drive/`add_drive`. The W5 SD/eMMC generator
+creates/populates the qcow2 card through this API (unallocated clusters
+for gaps), with no external `qemu-img` subprocess and no PATH/
+`PYQEMU_QEMU_IMG` fallback. Keep the pure-Python layout/manifest/
+regeneration check; generation runs where the extension/block layer is
+live (construction hook before the drive is opened, or a pyqemu helper
+context that initializes the block layer). Keep the D84 SDMMC1 wiring,
+the pinned flashlayout TSV rules and ST `create_sdcard_from_flashlayout.sh`
+cited by in-archive path + sha256 (MIT, rules only), UUIDv5
+deterministic GUIDs, 14338 MiB default card size and the unpinned-member
+error. Present the exact image API names/signatures for user review.
+On sign-off: qemu:U444 is reworked to use the in-house image API and
+drops `qemu-img`; qemu:U446 consumes the media API.
+Note (2026-12-29, user): the image API names/signatures were approved
+after review — Python `Machine.create_image`, `Machine.open_image`,
+`Image` (read/write/flush/allocation/close), `Drive` (plus
+`allocation()`), `check_media`/`generate_media`/`create_overlay`/
+`dk2.generate_sdcard`/`dk2.build(sdcard=)`; C
+`pyqemu_board_image_create`, `blockdev_add`/`blockdev_del`,
+`block_length`/`pread`/`pwrite`/`flush`/`allocated`; Cython
+`_image_create`, `_blockdev_*`, `_block_*`. Creation errors are
+`QEMUError` without poison; `add_drive`/`open_image` in the construction
+hook poison (D26).
 
 Format for a signed decision:
 
