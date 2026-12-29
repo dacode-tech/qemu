@@ -233,7 +233,7 @@ class MachineIR:
 | `sources` | `tuple[SourceRef]` | no | every DTS/SVD input used; resolved through the catalogue |
 | `memory`, `views`, `shared_memory`, `buses`, `clocks`, `controllers`, `devices`, `irq_links` | tuples | no | cross-references validated as below; the id namespaces of `memory`, `views`, `shared_memory` and `devices` are disjoint (`DuplicateNameError`) |
 | `firmware` | `tuple[FirmwareImage]` | no | construction-time file load, never a D27 machine property |
-| `boot` | `BootSpec \| None` | no | boot schema (D69): `mode` is `firmware` or `direct`; `direct` is required iff `mode == "direct"`, `entry_cpu` names an enabled CPU (required for `direct`), and `images` follow the firmware rules. Direct boot is lowered since U416 (`prepare(..., dtbs=...)` builds a `DirectBootPlan`, see below); firmware (non-direct) boot remains schema-only (D68, W5) |
+| `boot` | `BootSpec \| None` | no | boot schema (D69): `mode` is `firmware` or `direct`; `direct` is required iff `mode == "direct"`, `entry_cpu` names an enabled CPU (required for `direct`), and `images` follow the firmware rules. Direct boot is lowered since U416 (`prepare(..., dtbs=...)` builds a `DirectBootPlan`, see below); firmware (non-direct) boot remains schema-only (D68, W5). D78 adds no `DirectBoot` schema fields; the DK2 direct-boot variant is `qemu:U417` |
 | `overrides` | `tuple[Override]` | no | applied in tuple order; see section 4 |
 | `hooks` | `tuple[Hook]` | no | construction-time only at machine level |
 | `ports` | `tuple[PortDecl]` | no | opaque D6/E8 endpoint metadata (section 4.6) |
@@ -274,6 +274,24 @@ until U417. `boot.images` beside a direct boot and `ir.firmware` with
 overlap-checked with the direct-boot ranges, and `cmdline=''` leaves
 the DT's bootargs. Firmware (non-direct) boot and firmware view loading
 remain schema-only (D68).
+
+D78 (2026-12-29, user, option 5 with defaults) adds no `DirectBoot`
+schema fields and no declarative reset-time register list. The
+high-level STM32MP157C-DK2 machine definition selects a direct-boot
+mode/run profile and assembles an IR variant with DDR as plain RAM at
+`0xC0000000` in system memory (no TZC firewall; the normal machine
+keeps the TZC), the ETZPC/peripheral security pre-opened for
+non-secure Linux as a hardcoded direct-boot profile (the ROM/secure-only
+permanence stays), and RCC/clocks plus `RCC_BDCR`
+(LSEON+RTCCKEN+RTCSRC=LSE, `0x00110021`) pre-configured in the machine
+definition construction path. The generic loader picks the largest
+system RAM, keeps `write_rom` loads reloaded on reset, patches the DTB,
+sets reset registers/PC, applies the Arm firmware-reset EL drop and
+sets the PSCI conduit + `/psci`. `qemu:U417` implements the variant,
+profile and tests. QEMU's PSCI emulation covers the standard TF-A
+services only; ST SIP SVC and OP-TEE services are not emulated, so
+attempt a kernel boot first and add a direct-boot-only mock SMC handler
+only for ST SIP calls actually observed.
 
 ### 2.2 Memory map, buses and devices
 
@@ -1380,8 +1398,9 @@ string as `str` before the 4-byte cell (so `"smc"` is a str and
 `dts:str:<prop>` and `dts:bool:<prop>` prefixes disambiguate.  Register maps/blocks, impl without an alias, buses,
 views/secure-world placement and non-GIC controllers remain
 SVD/alias/L3/W5 work; direct-boot lowering landed in U416 (D69, section
-2.1).  The production SVD cross-check
-expectation builder is `pyqemu.svd.expectations_from_dts` (3.2,
+2.1) and the DK2 direct-boot machine variant is D78 (`qemu:U417`).  The
+production SVD cross-check expectation builder is
+`pyqemu.svd.expectations_from_dts` (3.2,
 qemu:U354); it is used by `tests/pyqemu/test_dts.py`, which now has 38
 tests (37 pass plus the system-dtc case skipped when dtc/cpp are
 absent) and uses a synthetic stdlib DTB writer (meson

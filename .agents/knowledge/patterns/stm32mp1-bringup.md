@@ -507,7 +507,26 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   is in front of DDR (DECERR until firmware opens its filters).  See 6.2
   for details, 6.7 for the measured cost and W5 risks.
 - Direct kernel/initrd/dtb boot remains an optional machine-definition
-  mode (D61, D69), not the W5 gate.
+  mode (D61, D69), not the W5 gate.  D78 (2026-12-29, user, option 5
+  with defaults) chooses a direct-boot machine variant: the high-level
+  STM32MP157C-DK2 definition takes a direct-boot mode/run profile and
+  assembles an IR variant with DDR as plain RAM at `0xC0000000` in
+  system memory (no TZC firewall; the normal machine keeps the TZC),
+  the ETZPC/peripheral security pre-opened for non-secure Linux as a
+  hardcoded direct-boot profile (the ROM/secure-only permanence stays),
+  and RCC/clocks plus `RCC_BDCR` (LSEON+RTCCKEN+RTCSRC=LSE,
+  `0x00110021`) pre-configured in the machine definition construction
+  path.  The generic D69 direct-boot lowering stays unchanged (largest
+  system RAM, `write_rom` loads reloaded on reset, DTB patch, reset
+  registers/PC, Arm firmware-reset EL drop, PSCI conduit + `/psci`);
+  no new `DirectBoot` schema fields and no declarative reset-time
+  register list.  The SoC/peripheral IR stays reusable and the
+  high-level run script selects the direct-boot variant (like
+  `build(can=...)`).  QEMU's PSCI emulation covers the standard TF-A
+  services only in direct-boot mode (firmware boot unaffected); ST SIP
+  SVC and OP-TEE services are not emulated — attempt a kernel boot
+  first and add a direct-boot-only mock SMC handler only for ST SIP
+  calls actually observed.  Implementation: `qemu:U417`.
 
 ## 5. DTS importer and cached prebuilt DTB (D63)
 
@@ -728,12 +747,21 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   (`qemu:U405` a2, user decision 2026-12-28: the machine is
   filter-0-only, the CPU path, until a non-CPU DDR master is modelled,
   deferred node `qemu:U420`), and DDR answers DECERR until secure
-  firmware opens the gate keeper, so the optional D69 direct-boot mode
-  must program the TZC (gate keeper, DDR region configuration and
-  `ACTION`) and the RCC (`RCC_BDCR` and the RCC bits it needs) itself
-  before touching DDR: generic D69 direct-boot lowering is `qemu:U416`,
-  DK2 TZC/RCC programming is `qemu:U417` (blocked by U416; `qemu:U405`
-  b2).  ETZPC implements
+  firmware opens the gate keeper.  Earlier direct-boot programming plan
+  (history, `qemu:U405` b2): generic D69 direct-boot lowering is
+  `qemu:U416` and DK2 TZC/RCC programming was `qemu:U417` (blocked by
+  U416).  Signed D78 (2026-12-29, user, option 5 with defaults) instead
+  uses a direct-boot machine variant where DDR is plain RAM at
+  `0xC0000000` in system memory (no TZC firewall; the normal machine
+  keeps the TZC), the ETZPC/peripheral security is pre-opened for
+  non-secure Linux as a hardcoded direct-boot profile (the
+  ROM/secure-only permanence stays), and RCC/clocks and `RCC_BDCR`
+  (LSEON+RTCCKEN+RTCSRC=LSE, `0x00110021`) are pre-configured in the
+  machine definition construction path; generic D69 direct-boot
+  lowering stays unchanged (largest system RAM) and `qemu:U417`
+  implements the variant, profile and tests.  The filter-1 note above
+  (`qemu:U405` a2, deferred `qemu:U420`) remains history for the normal
+  machine.  ETZPC implements
   DECPROT, locks, TZMA0/TZMA1 and the
   three named GPIO deny lists (indices 0..95, three lists: deny-secure,
   deny-nonsecure-read, deny-nonsecure-write).  U380 added the TZMA0/TZMA1
@@ -937,7 +965,9 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   calendar/SSR/wakeup/RSF, INITF stays 0, TR/DR/PRER writes are refused
   and no timer is armed; a fixed `rtcclk_hz` still overrides for pure
   models.  W5 note: `handoff_boot` does not program `RCC_BDCR`, so a
-  boot without TF-A must program the RCC first.  The M4 second instance
+  boot without TF-A must program the RCC first (D78's direct-boot
+  variant pre-configures RCC/clocks and `RCC_BDCR` = `0x00110021` in
+  the machine definition construction path).  The M4 second instance
   runs after A7 boot, not in the W4/W5 first boot.
 - EXTI: per-core outputs over link `irq` ports.
 - I2C v2 on I2C4 and STPMIC1 landed (`5d0db15dd0`, U372; G8;
@@ -1469,7 +1499,9 @@ All twelve are signed 2026-12-24 as qemu:D65-qemu:D76 and recorded in
    (D68, `qemu:D68`).
 5. **DX5 — direct boot via `arm_load_kernel` vs Python.** Python
    `write_rom`, DTB fixups, reset registers and secondary-CPU bring-up
-   (D69, `qemu:D69`).
+   (D69, `qemu:D69`).  D78 (2026-12-29, user) later adds a DK2
+   direct-boot machine variant on the same generic D69 lowering, with
+   no new `DirectBoot` schema fields (`qemu:U417`).
 6. **DX6 — fd vs path handoff and the migration/exec policy for M1.**
    `fd|path` API (memfd now), migration/snapshot refused, execution only
    with an explicit `flush_code` at release (D70, `qemu:D70`).
@@ -1560,7 +1592,7 @@ subsection below.
     milestone (TF-A/OP-TEE services absent, newer kernels hang); step
     by step from FSBL/TF-A -> OP-TEE -> U-Boot -> Linux. D69 direct
     boot remains the optional machine-definition mode, not the W5
-    gate. D61 note.
+    gate; D78's direct-boot machine variant is separate. D61 note.
 14. **G14 provenance wording.** Approved: behaviour from the user's
     private models (D62); TF-A struct layouts as BSD-3 facts; upstream
     Renode MIT models behaviour only, no code; no private names/paths
@@ -1724,7 +1756,8 @@ FlashLayout TSV), the D68 view loader and the W5 risks listed in the
   resolutions in store `qemu:D65`-`qemu:D76`) plus the 2026-12-24
   W4/W5 review notes and the 2026-12-25 W4 final-pass notes on D5,
   D44, D61, D62, D65, D72, D74 and D76, plus the 2026-12-27 W55 note
-  on D65 (`qemu:U383`, `bbfbd607b0`)
+  on D65 (`qemu:U383`, `bbfbd607b0`), and D77/D78 (signed 2026-12-28
+  and 2026-12-29)
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — layering
   (lines 208-263), signed D18-D22, risk register
 - [`machine-definition-schema.md`](machine-definition-schema.md) — IR

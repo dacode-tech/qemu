@@ -5,10 +5,11 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 77 dossiers D1-D77 are signed: all 41 earlier
+Open decisions: none. All 78 dossiers D1-D78 are signed: all 41 earlier
 dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47, D48-D50 on
 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23, D65-D76 on
-2026-12-24, and D77 on 2026-12-28; the signed record follows.
+2026-12-24, D77 on 2026-12-28, and D78 on 2026-12-29; the signed record
+follows.
 
 ---
 
@@ -1986,6 +1987,31 @@ Note (2026-12-29, user; `qemu:U426`, `qemu:U434`-`U436`):
   `net/pyqemu-link.c` session engine), `qemu:U436` (export
   `CanSegment`/`SocketCanBridge`/`CanFrame` from `pyqemu.link`, this
   sign-off).
+
+## D78 — STM32MP1 DK2 direct boot: direct-boot machine variant
+Store: qemu:D78
+Signed: 2026-12-29, user
+Resolution: Option 5 (direct-boot machine variant) with the defaults.
+The high-level STM32MP157C-DK2 machine definition takes a direct-boot
+mode/run profile and assembles an IR variant with the DDR as plain RAM
+at 0xC0000000 in system memory (no TZC firewall in the direct-boot
+variant; the normal machine keeps the TZC), the ETZPC/peripheral
+security pre-opened for non-secure Linux as a hardcoded direct-boot
+profile (the ROM/secure-only permanence stays), and RCC/clocks and
+`RCC_BDCR` (LSEON+RTCCKEN+RTCSRC=LSE, `0x00110021`) pre-configured in
+the machine definition construction path. The generic D69 direct-boot
+lowering stays unchanged (largest system RAM, `write_rom` loads
+reloaded on reset, DTB patch, reset registers/PC, Arm firmware-reset EL
+drop, PSCI conduit + `/psci`); no new `DirectBoot` schema fields and no
+declarative reset-time register list. The SOC/peripheral IR remains
+reusable and the high-level run script selects the direct-boot variant
+(like `build(can=...)`). QEMU's PSCI emulation covers the standard
+TF-A services only in direct-boot mode (firmware boot unaffected); ST
+SIP SVC and OP-TEE services are not emulated — attempt a kernel boot
+first and add a direct-boot-only mock SMC handler only for ST SIP
+calls actually observed.
+On sign-off: qemu:U417 implements the direct-boot variant, profile and
+tests; the D78 design record is `.agents/decisions.md`.
 
 Format for a signed decision:
 
