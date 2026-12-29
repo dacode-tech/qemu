@@ -2040,6 +2040,18 @@ load_address_offset, reset reload) is the underlying primitive.
 On sign-off: qemu:U442 implements the D68 C helper and high-level
 loading primitive; qemu:U446 implements the SoC/board layering and
 unified board/media load APIs.
+Note (2026-12-29, user): the U446 public API names/semantics were
+signed after review — `pyqemu.firmware` (`Loaded`, `FirmwareLoad`,
+`FirmwareTarget`, `MemoryTarget`, `MediaTarget`, `GptPartition`,
+`Board`, `MODES`), `pyqemu.machines.stm32mp157` (`soc_ir`, `SdSlot`,
+`direct_boot_overrides`, `direct_rcc_construct`), `dk2.construct` /
+`Dk2Board` (`secure`, `nonsecure`, `system`, `sdcard`, `console`) and
+`build(firmware=)`. Semantics accepted as implemented: board reachable
+inside the construction hook (hook-only under spawn), `direct=` and
+`firmware=` combinable, `MediaTarget.load` writes immediately and
+persists, `format=` required, `kind='flash'` contract only,
+`Dk2Board.sdcard` is None when no card is configured. Landed as
+`9dcba43b77`.
 
 ## D80 — pyqemu console transport and terminal UI
 Store: qemu:D80
@@ -2094,6 +2106,13 @@ U-Boot/earlycon. It gates only the Linux tty/userland step, not U446 or
 the initial bring-up.
 On sign-off: qemu:U450 implements and tests the MP15 USART subtype;
 keep the pyqemu-console tests passing.
+Note (2026-12-29, user): option A chosen for HWCFGR1 — adopt RM0436
+53.8.15/53.8.16: `HWCFGR1 = 0x4011X11X` (`0x40111111` for USARTx,
+`0x40110110` for UARTx; DK2 UART4 is a UART instance, `usart=False`),
+with the FIFO size fields (`CFG8`/`CFG1`) following `fifo-depth`;
+`HWCFGR2` stays `0x14` (RM0436 confirms). RM0436 values come from an
+unofficial PDF conversion, not checked against the ST PDF or real
+silicon.
 
 ## D84 — DK2 SD card controller: SDMMC1 (microSD) vs SDMMC2 (Wi-Fi SDIO)
 Store: qemu:D84
