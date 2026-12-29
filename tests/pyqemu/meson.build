@@ -244,6 +244,20 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+# Firmware loading into a view (D68, D79; U442): raw and ELF images
+# loaded into a secure-only view with pyqemu_board_load() (Machine.load,
+# View.load), the address offsets, the reload at system reset and the
+# refusals; one machine per fresh child process.  Generic: no CPU.
+foreach target, info : pyqemu_import_tests
+  test('pyqemu-firmware-load-' + target, python,
+       args: [files('test_firmware_load.py'),
+              '--pkgdir', meson.project_build_root() / 'pyqemu',
+              '--module', info['module']],
+       depends: info['ext'],
+       env: pyqemu_test_env,
+       suite: 'pyqemu',
+       timeout: 180)
+endforeach
 # A machine built from a Python machine IR (U24): pyqemu.construct's
 # alias resolution, overrides, validation pass and plan (pure Python),
 # and one machine lowered from the IR in a fresh child process (an ELF

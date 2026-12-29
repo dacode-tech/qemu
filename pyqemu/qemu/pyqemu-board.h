@@ -351,4 +351,77 @@ bool pyqemu_board_add_boot_image(MachineState *ms, uint64_t addr,
                                  const void *data, uint64_t len,
                                  Error **errp);
 
+/* The image formats of pyqemu_board_load() (D68). */
+typedef enum PyqemuBoardLoadFormat {
+    PYQEMU_BOARD_LOAD_RAW,
+    PYQEMU_BOARD_LOAD_ELF,
+} PyqemuBoardLoadFormat;
+
+/*
+ * What pyqemu_board_load() loaded: [@low, @last] is the address range
+ * of the view that the image spans (@last inclusive), @size the number
+ * of bytes it loads (an ELF's segments, zero fill included), and
+ * @entry, for an ELF, the address of its entry point: e_entry, moved
+ * from virtual to physical by the executable segment that holds it as
+ * load_elf() moves it, plus the load address offset (modulo 2^64); 0
+ * for a raw image.
+ */
+typedef struct PyqemuBoardLoadInfo {
+    uint64_t low;
+    uint64_t last;
+    uint64_t size;
+    uint64_t entry;
+} PyqemuBoardLoadInfo;
+
+/*
+ * Firmware loading into a view (D68, D79): load the file @path into the
+ * AddressSpace of @view, the system memory or the root of a view of @ms
+ * (pyqemu_board_add_view()), as QEMU's ROM blobs: the bytes are written
+ * at the machine's first system reset (machine ready) and again at
+ * every system reset (rom_reset(): address_space_write_rom(), RAM and
+ * ROM alike), so a reset undoes a guest's writes over the image.
+ * Except: rom_check_and_register_reset() marks a blob write-once
+ * (isrom) when its address is ROM in the *system memory*, not in its
+ * own AddressSpace, so a blob in a view's RAM at an address where the
+ * system memory has ROM is not written again by a reset.
+ *
+ * PYQEMU_BOARD_LOAD_RAW loads @size bytes of the file from @file_offset
+ * (the rest of the file if @size is 0) at @addr, with
+ * rom_add_blob_fixed_as(); @load_address_offset must be 0.
+ * PYQEMU_BOARD_LOAD_ELF loads the PT_LOAD segments of an ELF file with
+ * load_elf_as(), each at its physical address (p_paddr) plus
+ * @load_address_offset (negative to move down), for an image linked at
+ * other addresses than the ones it is loaded at (e.g. TF-A); @addr,
+ * @file_offset and @size must be 0.  The ELF's machine and byte order
+ * are not checked against the target (either byte order is parsed);
+ * e_phentsize must be the size of a program header of the ELF class.
+ *
+ * The whole loaded range must be RAM or ROM of the view when the call
+ * is made (an access with unspecified attributes, through any IOMMU
+ * region, as rom_reset() writes it), so that no byte is dropped
+ * silently, and must not overlap an image an earlier call loaded into
+ * the same view (QEMU's own ROM overlap check at machine creation done
+ * covers every other ROM blob).  Both overlap checks compare addresses
+ * within one AddressSpace: two views that show the same RAM (an alias,
+ * a view over the system memory) can each load over the same bytes
+ * unchecked.  An ELF segment's zero fill (p_memsz > p_filesz) is
+ * checked for wrap only; it is dropped where load_elf_as() drops it.
+ *
+ * Only inside the construction hook (QEMU refuses ROM blobs after the
+ * machine is created), with the BQL held.  The image data is QEMU's
+ * ROM list's from then on, which lives as long as the process; the
+ * machine keeps a record of the range for the overlap check.  *@info,
+ * if not NULL, is filled on success.  false with @errp set, with
+ * nothing added (a failing ELF load is rolled back), if @view is not
+ * the system memory or a view of @ms, the file cannot be read or is not
+ * a valid image of @format, a range is empty, outside the file, wraps,
+ * falls outside RAM/ROM or overlaps an earlier load, an argument does
+ * not apply to @format, or load_elf_as() fails.
+ */
+bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
+                       const char *path, PyqemuBoardLoadFormat format,
+                       uint64_t addr, uint64_t file_offset, uint64_t size,
+                       int64_t load_address_offset,
+                       PyqemuBoardLoadInfo *info, Error **errp);
+
 #endif /* PYQEMU_BOARD_H */

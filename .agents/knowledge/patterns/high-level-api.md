@@ -261,6 +261,55 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   ROM (no read-only check) and silently skips bytes on a non-direct
   region (MMIO, a register block, unassigned). It always returns
   `MEMTX_OK` today.
+- **Firmware loading (U442, D68, D79):** `m.load(view, path, *,
+  format, address=None, offset=0, size=None, load_address_offset=0)`
+  -> `LoadedImage(format, path, view, low, high, size, entry)`, with
+  the shortcuts `View.load(path, ...)` and `Memory.load(path, ...)`
+  (`view` is `m.memory` or a `View` of the machine; inside the
+  construction hook only, on the machine's thread). It calls the C
+  helper `pyqemu_board_load(ms, view_root, path, format, addr,
+  file_offset, size, load_address_offset, &info, errp)` (seam
+  `_board_load()`), which loads into the view's AddressSpace as QEMU's
+  ROM blobs: `format='raw'` loads `size` bytes (the rest of the file by
+  default) from byte `offset` of the file at `address` with
+  `rom_add_blob_fixed_as()`; `format='elf'` loads the PT_LOAD segments
+  with `load_elf_as()` (in a ROM transaction, so a failure adds none),
+  each at p_paddr plus the signed `load_address_offset` (a
+  `translate_fn`; no translation when 0). The ELF machine and byte
+  order are not checked against the target (the pre-scan reads either
+  byte order and refuses an unknown one). `entry` is e_entry moved virtual-to-physical
+  by its executable segment as `load_elf()` does, plus the offset. The
+  bytes reach memory at machine-ready and are rewritten at every system
+  reset (`rom_reset()`, RAM and ROM alike); D69 direct boot keeps its
+  own `_add_boot_image` path. Checks (Python first: argument
+  `TypeError`/`ValueError`, then the file is opened, `OSError`, then
+  the raw range against the file size, `ValueError`; the C helper
+  repeats them as `QEMUError`): the view
+  is the system memory or a view root, the format's arguments, the file
+  range, no wrap (an ELF is pre-scanned: header, program headers with
+  `e_phentsize` equal to the class's header size, as `load_elf()`
+  steps by `sizeof`, segments inside the file, the zero fill dropped
+  where `load_elf()` drops it (overlapping another PT_LOAD, in the ELF
+  word width), `p_paddr + offset + p_memsz` inside 2^64;
+  `LoadedImage.low/high` come from these ranges, not from
+  `load_elf()`'s low/high, which count empty segments),
+  the file bytes land on RAM/ROM of the view now
+  (`address_space_translate()` with unspecified attributes, through
+  IOMMU regions; an ELF's zero fill is not checked), and no overlap with
+  an earlier `load` into the same view (a per-machine record on
+  `PyqemuBoardState`; QEMU's machine-done ROM overlap check covers the
+  rest and is returned as `QEMUError`, U117). Both overlap checks are
+  per AddressSpace: views that show the same RAM (an alias, a base over
+  the system memory) are not checked against each other by pyqemu or
+  QEMU. Limits: QEMU's
+  `rom_check_and_register_reset()` decides whether a blob is written
+  once (`isrom`) by looking its address up in the *system memory*, not
+  its view, so a view RAM at an address where the system memory has
+  ROM is not restored by a reset; it also passes an empty system
+  memory flatview to `bsearch()` (UBSan "null pointer"), so a machine
+  that loads a blob maps something into the system memory. The ELF is
+  read twice (pre-scan, then `load_elf_as()` by path). Test:
+  `pyqemu-firmware-load-<target>`.
 - **Unmap/remove (U270):** `Region.unmap()` takes a region the machine
   created (`pyqemu_board_add_region()` records each one in a per-machine
   set on `PyqemuBoardState`) out of its container with

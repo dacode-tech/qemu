@@ -139,6 +139,15 @@ CPU's ``memory`` and ``secure-memory``.  The primitives are generic: the
 same serve TrustZone secure/non-secure views, x86 SMM or an M-profile
 memory link.
 
+Firmware loading (D68, D79, U442), inside ``build``: `Machine.load`
+(and its shortcuts `View.load`, `Memory.load`) loads a raw blob (at an
+address, from a byte offset of the file) or an ELF image (each segment
+at its physical address plus ``load_address_offset``) into the system
+memory or a view as QEMU's ROM blobs: written at machine-ready and
+again at every system reset.  It is the primitive of the board and media
+loaders of the high-level runtime script (D79); the machine IR has no
+firmware lowering.
+
 CAN (D77 O12, U425), inside ``build``: `Machine.add_can_bus` makes a
 QEMU ``can-bus`` (`CanBus`, ``/objects/<name>``), which a CAN
 controller's ``canbus`` link property takes; `Machine.add_can_host`
@@ -165,7 +174,8 @@ import tempfile
 import threading
 import time
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import (Any, Callable, Dict, List, NamedTuple, Optional,
+                    Sequence)
 
 from qemu.qmp import ExecuteError
 
@@ -226,7 +236,8 @@ from .sync import SyncPolicy, check_icount, icount_pacing
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'CanBus', 'CanHost', 'Clock',
            'ConstructionError',
-           'Device', 'IRQOut', 'Machine', 'Memory', 'Region',
+           'Device', 'IRQOut', 'LoadedImage', 'Machine', 'Memory',
+           'Region',
            'RTCPolicy', 'SharedMemory', 'SharedWindow', 'SpawnedMachine',
            'SyncPolicy', 'View',
            # Python peripherals (U27, U217, U300), from pyqemu.peripheral
@@ -938,6 +949,13 @@ class Memory(Region):
         """Write data at addr, attrs as for `read`; MemoryAccessError."""
         _as_write(self, addr, data, attrs, False)
 
+    def load(self, path: Any, **kwargs: Any) -> 'LoadedImage':
+        """
+        Load a firmware file into the system memory as QEMU's ROM blobs,
+        reloaded at every system reset: `Machine.load` (D68) with it.
+        """
+        return self._machine.load(self, path, **kwargs)
+
     def write_rom(self, addr: int, data: bytes) -> None:
         """
         Load data at addr as QEMU's loaders do (address_space_write_rom()):
@@ -992,6 +1010,13 @@ class View(Region):
         """Write data at addr, attrs as for `read`; MemoryAccessError."""
         _as_write(self, addr, data, attrs, True)
 
+    def load(self, path: Any, **kwargs: Any) -> 'LoadedImage':
+        """
+        Load a firmware file into this view as QEMU's ROM blobs, reloaded
+        at every system reset: `Machine.load` (D68) with this view.
+        """
+        return self._machine.load(self, path, **kwargs)
+
     def unmap(self) -> None:
         raise ValueError(f'the view {self.path} is never mapped; it lives '
                          f'as long as the machine')
@@ -1020,6 +1045,30 @@ def _flush_range(region: 'Region', offset: Any, size: Any) -> tuple:
                          f'outside the region {region.path} '
                          f'(size {total:#x})')
     return offset, size
+
+
+class LoadedImage(NamedTuple):
+    """
+    What `Machine.load` loaded (D68): the image ``format`` ('raw' or
+    'elf') and file ``path``, the canonical QOM path of the ``view`` it
+    went into, the address range [``low``, ``high``) of the view that
+    it spans (``high`` exclusive, up to 2**64), the ``size`` in bytes it
+    loads (an ELF's segments, zero fill included) and, for an ELF, the
+    ``entry`` point (None for a raw blob): e_entry, moved from virtual
+    to physical by the executable segment that holds it as QEMU's ELF
+    loader moves it, plus ``load_address_offset``, modulo 2**64.
+    """
+    format: str
+    path: str
+    view: str
+    low: int
+    high: int
+    size: int
+    entry: Optional[int]
+
+
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
 def _check_range(base: Any, size: Any) -> None:
@@ -2479,6 +2528,119 @@ class Machine:
         if not data:
             raise ValueError('a boot image is not empty')
         self._ext._board_add_boot_image(self.handle, addr, data)
+
+    def load(self, view: Region, path: Any, *, format: str,
+             address: Optional[int] = None, offset: int = 0,
+             size: Optional[int] = None,
+             load_address_offset: int = 0) -> LoadedImage:
+        # pylint: disable=redefined-builtin,too-many-arguments
+        """
+        Load the firmware file path into view (`Machine.memory` or a
+        `View` of this machine) as QEMU's ROM blobs (D68):
+        ``pyqemu_board_load()``, over ``rom_add_blob_fixed_as()`` or
+        ``load_elf_as()`` on the view's AddressSpace.  The bytes reach
+        memory at machine-ready (the first system reset), not now, and
+        are written again at every system reset, RAM and ROM alike, so a
+        reset undoes a guest's writes over the image.
+
+        format='raw' loads ``size`` bytes of the file (the rest of the
+        file if None) from the byte ``offset`` (default 0) at
+        ``address``.  format='elf' loads the ELF's PT_LOAD segments, each
+        at its physical address (p_paddr) plus ``load_address_offset``
+        (negative to move down), for an image whose ELF addresses are
+        not the physical load addresses (e.g. TF-A); its machine and
+        byte order are not checked against the target (both byte orders
+        are read).
+
+        The loaded bytes must land on RAM or ROM mapped into the view
+        when the call is made (a write with unspecified attributes, as
+        QEMU's ROM reset writes; an ELF's zero fill is not checked), and
+        must not overlap an image loaded into the same view before.  The
+        overlap checks (this one and QEMU's at machine creation) compare
+        addresses of one address space: two views showing the same RAM
+        can each load over it unchecked.  Inside the construction hook
+        only (QEMU takes no ROM blobs once the machine is created).
+        Returns a `LoadedImage`.
+
+        Reset caveat: QEMU marks a blob write-once when its address is
+        ROM in the *system memory* (not in its view); a blob in a view's
+        RAM where the system memory has ROM is not rewritten by a reset.
+
+        The arguments are checked first (TypeError, ValueError), then
+        the file is opened (OSError, e.g. FileNotFoundError) and the
+        raw range checked against its size (ValueError), all before QEMU
+        is called; QEMUError for what QEMU refuses: an invalid ELF, a
+        range outside RAM/ROM or overlapping an earlier load.  A failing
+        ELF load adds nothing.
+        """
+        self._check_thread('load()')
+        self._check_hook('load()')
+        if not isinstance(view, (Memory, View)):
+            raise TypeError('view must be the machine\'s Memory or a View')
+        if view._machine is not self:
+            raise ValueError('view belongs to another machine')
+        vpath = view.path
+        if isinstance(path, bytes):
+            raise TypeError('path must be a str or os.PathLike')
+        path = os.fspath(path)
+        if not isinstance(path, str):
+            raise TypeError('path must be a str or os.PathLike')
+        if not path or '\0' in path:
+            raise ValueError(f'invalid file path {path!r}')
+        if format not in ('raw', 'elf'):
+            raise ValueError(f'format must be "raw" or "elf", not '
+                             f'{format!r}')
+        for what, value in (('offset', offset),
+                            ('load_address_offset', load_address_offset)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f'{what} must be an int')
+        for what, value in (('address', address), ('size', size)):
+            if value is not None and (isinstance(value, bool) or
+                                      not isinstance(value, int)):
+                raise TypeError(f'{what} must be an int or None')
+        # the arguments first, then the file
+        if format == 'raw':
+            if address is None:
+                raise ValueError('a raw image needs an address')
+            if load_address_offset:
+                raise ValueError('a raw image takes no load_address_offset')
+            if offset < 0:
+                raise ValueError(f'offset {offset:#x} is negative')
+            if size is not None and size <= 0:
+                raise ValueError(f'size {size:#x} is empty or negative')
+            _check_range(address, 1 if size is None else size)
+        else:
+            if address is not None or offset or size is not None:
+                raise ValueError('an ELF image takes no address, offset or '
+                                 'size; use load_address_offset')
+            if not _INT64_MIN <= load_address_offset <= _INT64_MAX:
+                raise ValueError(f'load_address_offset '
+                                 f'{load_address_offset:#x} is out of the '
+                                 f'64-bit signed range')
+        with open(path, 'rb') as fh:
+            length = os.fstat(fh.fileno()).st_size
+        if format == 'raw':
+            if offset > length:
+                raise ValueError(f'offset {offset:#x} is outside the file '
+                                 f'{path} ({length:#x} bytes)')
+            if size is None:
+                size = length - offset
+                if not size:
+                    raise ValueError(f'nothing to load from {path} at '
+                                     f'offset {offset:#x}')
+            elif offset + size > length:
+                raise ValueError(f'size {size:#x} at offset {offset:#x} '
+                                 f'runs past the end of {path} '
+                                 f'({length:#x} bytes)')
+            _check_range(address, size)
+            low, last, nbytes, _ = self._ext._board_load(
+                self.handle, vpath, path, 'raw', address, offset, size, 0)
+            entry = None
+        else:
+            low, last, nbytes, entry = self._ext._board_load(
+                self.handle, vpath, path, 'elf', 0, 0, 0,
+                load_address_offset)
+        return LoadedImage(format, path, vpath, low, last + 1, nbytes, entry)
 
     def add_view(self, name: str, base: Optional[str] = 'system') -> View:
         """

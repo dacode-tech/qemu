@@ -177,7 +177,10 @@ a CPU's address spaces were bound.  D70 (U356): _board_add_region()
 also creates shared RAM ('shared_ram', a duplicate of a memfd mapped
 RAM_SHARED, unmigrated, behind a machine migration blocker), and
 _board_flush_code() invalidates the translated code of shared RAM or an
-alias window of it.  All need the BQL and a created machine.
+alias window of it.  D68 (U442): _board_load() loads a raw or ELF
+firmware file into the system memory or a view as QEMU's ROM blobs
+(reloaded at every system reset).  All need the BQL and a created
+machine.
 D77 O12 (U425): _user_creatable_add() parents a user-creatable object
 made by object_new() under /objects and completes it, as -object does
 (pyqemu.board's can-bus and can-host-socketcan); /objects keeps it until
@@ -447,6 +450,19 @@ cdef extern from "pyqemu-board.h":
     c_bool pyqemu_board_add_boot_image(MachineState *ms, uint64_t addr,
                                        const void *data, uint64_t len,
                                        Error **errp)
+    ctypedef enum PyqemuBoardLoadFormat:
+        PYQEMU_BOARD_LOAD_RAW
+        PYQEMU_BOARD_LOAD_ELF
+    ctypedef struct PyqemuBoardLoadInfo:
+        uint64_t low
+        uint64_t last
+        uint64_t size
+        uint64_t entry
+    c_bool pyqemu_board_load(MachineState *ms, memory.MemoryRegion *view,
+                             const char *path, PyqemuBoardLoadFormat format,
+                             uint64_t addr, uint64_t file_offset,
+                             uint64_t size, int64_t load_address_offset,
+                             PyqemuBoardLoadInfo *info, Error **errp)
 
 # The target's boot-firmware emulation (D69 1A), from the extension's
 # own objects (pyqemu-arm-boot.c, or pyqemu-target-nofw.c).
@@ -2126,6 +2142,44 @@ def _board_add_boot_image(ObjectHandle machine not None, uint64_t addr,
     if not pyqemu_board_add_boot_image(_get_board(machine), addr, p,
                                        len(b), &err):
         _raise_error(err)
+
+
+def _board_load(ObjectHandle machine not None, str view, object path,
+                str fmt, uint64_t addr=0, uint64_t file_offset=0,
+                uint64_t size=0, int64_t load_address_offset=0):
+    """
+    D68: load the file path into the address space of the region at the
+    canonical QOM path view (the system memory or a view's root) as
+    QEMU's ROM blobs, written at the machine's first reset and again at
+    every system reset (pyqemu_board_load()).  fmt 'raw' loads size
+    bytes (the rest of the file if 0) from file_offset at addr; 'elf'
+    loads the PT_LOAD segments at p_paddr + load_address_offset.
+    Inside the construction hook only.  (low, last, size, entry): the
+    inclusive address range the image spans, the bytes it loads, and an
+    ELF's entry point (0 for raw).  ValueError for an unknown fmt,
+    KeyError for no region at view, QEMUError for every refusal of the
+    helper (not a view, an unreadable or invalid file, a range outside
+    the file, wrapping, outside RAM/ROM or overlapping an earlier load).
+    """
+    _check_machine('_board_load()')
+    cdef PyqemuBoardLoadFormat f
+    if fmt == 'raw':
+        f = PYQEMU_BOARD_LOAD_RAW
+    elif fmt == 'elf':
+        f = PYQEMU_BOARD_LOAD_ELF
+    else:
+        raise ValueError(f'unknown image format {fmt!r}')
+    cdef bytes p = os.fsencode(path)
+    if b'\0' in p:
+        raise ValueError('the file path contains a NUL byte')
+    cdef MachineState *ms = _get_board(machine)
+    cdef memory.MemoryRegion *mr = _region(view)
+    cdef PyqemuBoardLoadInfo info
+    cdef Error *err = NULL
+    if not pyqemu_board_load(ms, mr, p, f, addr, file_offset, size,
+                             load_address_offset, &info, &err):
+        _raise_error(err)
+    return info.low, info.last, info.size, info.entry
 
 
 def cpu_reset(ObjectHandle obj not None):

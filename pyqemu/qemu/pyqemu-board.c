@@ -36,6 +36,8 @@
 #include "exec/gdbstub.h"
 #include "qemu/target-info.h"
 #include "system/tcg.h"
+#include "hw/core/loader.h"
+#include "elf.h"
 #ifdef CONFIG_TCG
 #include "exec/translation-block.h"
 #endif
@@ -117,6 +119,11 @@ struct PyqemuBoardState {
      * reset handler registered with the first image
      */
     GPtrArray *boot_images;
+    /*
+     * D68: the ranges pyqemu_board_load() loaded, PyqemuBoardLoaded *,
+     * for its overlap check; the data is in QEMU's ROM list
+     */
+    GPtrArray *loads;
 };
 
 /*
@@ -1342,6 +1349,473 @@ bool pyqemu_board_add_boot_image(MachineState *ms, uint64_t addr,
     return true;
 }
 
+/*
+ * One range pyqemu_board_load() loaded (D68), owned by the machine's
+ * loads: [@first, @last] of @as, the bytes from the file (an ELF
+ * segment's zero fill is not recorded).
+ */
+typedef struct PyqemuBoardLoaded {
+    AddressSpace *as;
+    uint64_t first;
+    uint64_t last;
+    char *path;
+} PyqemuBoardLoaded;
+
+static void pyqemu_board_loaded_free(gpointer p)
+{
+    PyqemuBoardLoaded *l = p;
+
+    g_free(l->path);
+    g_free(l);
+}
+
+/*
+ * A range that pyqemu_board_load() is about to load: @len bytes at
+ * @addr (not 0, not wrapping), of which the first @data come from the
+ * file and the rest is zero fill.
+ */
+typedef struct PyqemuBoardLoadRange {
+    uint64_t addr;
+    uint64_t len;
+    uint64_t data;
+} PyqemuBoardLoadRange;
+
+/* @a moved by @off into *@out; false if the result leaves [0, 2^64). */
+static bool pyqemu_board_offset_addr(uint64_t a, int64_t off, uint64_t *out)
+{
+    uint64_t d;
+
+    if (off >= 0) {
+        d = off;
+        if (a > UINT64_MAX - d) {
+            return false;
+        }
+        *out = a + d;
+    } else {
+        d = -(uint64_t)off;
+        if (a < d) {
+            return false;
+        }
+        *out = a - d;
+    }
+    return true;
+}
+
+/* The translate_fn of load_elf_as(): the load address offset. */
+static uint64_t pyqemu_board_elf_translate(void *opaque, uint64_t addr)
+{
+    /* the scan has checked that no segment wraps */
+    return addr + (uint64_t)*(const int64_t *)opaque;
+}
+
+/* An unsigned ELF field of @size bytes at @p, in the ELF's byte order. */
+static uint64_t pyqemu_board_elf_get(const uint8_t *p, size_t size, bool be)
+{
+    switch (size) {
+    case 2:
+        return be ? lduw_be_p(p) : lduw_le_p(p);
+    case 4:
+        return (uint32_t)(be ? ldl_be_p(p) : ldl_le_p(p));
+    case 8:
+        return be ? ldq_be_p(p) : ldq_le_p(p);
+    }
+    g_assert_not_reached();
+}
+
+#define PYQEMU_ELF_GET(p, type, field, be)                         \
+    pyqemu_board_elf_get((p) + offsetof(type, field),              \
+                         sizeof(((type *)NULL)->field), (be))
+
+/* A program header of an ELF image, widened to 64 bits. */
+typedef struct PyqemuBoardElfPhdr {
+    uint64_t type;
+    uint64_t flags;
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t paddr;
+    uint64_t filesz;
+    uint64_t memsz;
+} PyqemuBoardElfPhdr;
+
+/*
+ * Check the ELF image @buf of @len bytes (the file @path) before
+ * load_elf_as() loads it, and predict what it loads: the header and the
+ * program headers lie in the file, e_phentsize is the size of a program
+ * header of the class (load_elf_as() ignores it), and each PT_LOAD
+ * segment lies in the file.  A segment's memory size is reduced to its
+ * file size where load_elf_as() reduces it (its zero fill overlaps
+ * another PT_LOAD segment, compared in the ELF's word width as
+ * load_elf_as() compares them); each segment that is then not empty,
+ * moved by @off, must neither leave the 64-bit space nor wrap.  Appends
+ * a PyqemuBoardLoadRange per such segment to @ranges and sets *@entry
+ * as PyqemuBoardLoadInfo describes it.
+ */
+static bool pyqemu_board_elf_scan(const char *path, const uint8_t *buf,
+                                  size_t len, int64_t off, GArray *ranges,
+                                  uint64_t *entry, Error **errp)
+{
+    bool is64, be;
+    size_t ehsize, phsize;
+    uint64_t phoff, phentsize, phnum, e_entry, mask, i, j;
+    g_autofree PyqemuBoardElfPhdr *ph = NULL;
+
+    if (len < EI_NIDENT || memcmp(buf, ELFMAG, SELFMAG)) {
+        error_setg(errp, "%s is not an ELF file", path);
+        return false;
+    }
+    switch (buf[EI_CLASS]) {
+    case ELFCLASS32:
+        is64 = false;
+        break;
+    case ELFCLASS64:
+        is64 = true;
+        break;
+    default:
+        error_setg(errp, "%s: unknown ELF class %u", path, buf[EI_CLASS]);
+        return false;
+    }
+    switch (buf[EI_DATA]) {
+    case ELFDATA2LSB:
+        be = false;
+        break;
+    case ELFDATA2MSB:
+        be = true;
+        break;
+    default:
+        error_setg(errp, "%s: unknown ELF byte order %u", path,
+                   buf[EI_DATA]);
+        return false;
+    }
+    ehsize = is64 ? sizeof(Elf64_Ehdr) : sizeof(Elf32_Ehdr);
+    phsize = is64 ? sizeof(Elf64_Phdr) : sizeof(Elf32_Phdr);
+    mask = is64 ? UINT64_MAX : UINT32_MAX;
+    if (len < ehsize) {
+        error_setg(errp, "%s: the ELF header is truncated", path);
+        return false;
+    }
+    if (is64) {
+        phoff = PYQEMU_ELF_GET(buf, Elf64_Ehdr, e_phoff, be);
+        phentsize = PYQEMU_ELF_GET(buf, Elf64_Ehdr, e_phentsize, be);
+        phnum = PYQEMU_ELF_GET(buf, Elf64_Ehdr, e_phnum, be);
+        e_entry = PYQEMU_ELF_GET(buf, Elf64_Ehdr, e_entry, be);
+    } else {
+        phoff = PYQEMU_ELF_GET(buf, Elf32_Ehdr, e_phoff, be);
+        phentsize = PYQEMU_ELF_GET(buf, Elf32_Ehdr, e_phentsize, be);
+        phnum = PYQEMU_ELF_GET(buf, Elf32_Ehdr, e_phnum, be);
+        e_entry = PYQEMU_ELF_GET(buf, Elf32_Ehdr, e_entry, be);
+    }
+    if (phentsize != phsize) {
+        error_setg(errp, "%s: ELF program header size %" PRIu64 " is not "
+                   "%zu", path, phentsize, phsize);
+        return false;
+    }
+    if (!phnum || phnum == PN_XNUM ||
+        phoff > len || phnum * phentsize > len - phoff) {
+        error_setg(errp, "%s: no valid ELF program header table", path);
+        return false;
+    }
+
+    ph = g_new0(PyqemuBoardElfPhdr, phnum);
+    for (i = 0; i < phnum; i++) {
+        const uint8_t *p = buf + phoff + i * phentsize;
+
+        if (is64) {
+            ph[i].type = PYQEMU_ELF_GET(p, Elf64_Phdr, p_type, be);
+            ph[i].flags = PYQEMU_ELF_GET(p, Elf64_Phdr, p_flags, be);
+            ph[i].offset = PYQEMU_ELF_GET(p, Elf64_Phdr, p_offset, be);
+            ph[i].vaddr = PYQEMU_ELF_GET(p, Elf64_Phdr, p_vaddr, be);
+            ph[i].paddr = PYQEMU_ELF_GET(p, Elf64_Phdr, p_paddr, be);
+            ph[i].filesz = PYQEMU_ELF_GET(p, Elf64_Phdr, p_filesz, be);
+            ph[i].memsz = PYQEMU_ELF_GET(p, Elf64_Phdr, p_memsz, be);
+        } else {
+            ph[i].type = PYQEMU_ELF_GET(p, Elf32_Phdr, p_type, be);
+            ph[i].flags = PYQEMU_ELF_GET(p, Elf32_Phdr, p_flags, be);
+            ph[i].offset = PYQEMU_ELF_GET(p, Elf32_Phdr, p_offset, be);
+            ph[i].vaddr = PYQEMU_ELF_GET(p, Elf32_Phdr, p_vaddr, be);
+            ph[i].paddr = PYQEMU_ELF_GET(p, Elf32_Phdr, p_paddr, be);
+            ph[i].filesz = PYQEMU_ELF_GET(p, Elf32_Phdr, p_filesz, be);
+            ph[i].memsz = PYQEMU_ELF_GET(p, Elf32_Phdr, p_memsz, be);
+        }
+    }
+
+    *entry = e_entry;
+    for (i = 0; i < phnum; i++) {
+        uint64_t paddr = ph[i].paddr, filesz = ph[i].filesz;
+        uint64_t memsz = ph[i].memsz;
+        PyqemuBoardLoadRange r;
+
+        if (ph[i].type != PT_LOAD) {
+            continue;
+        }
+        if (filesz > memsz) {
+            error_setg(errp, "%s: ELF segment %" PRIu64 " has more file "
+                       "than memory bytes", path, i);
+            return false;
+        }
+        if (filesz && (ph[i].offset > len || filesz > len - ph[i].offset)) {
+            error_setg(errp, "%s: ELF segment %" PRIu64 " lies outside "
+                       "the file", path, i);
+            return false;
+        }
+        /* load_elf_as() drops a zero fill that overlaps another segment */
+        if (memsz > filesz) {
+            uint64_t zero_start = (paddr + filesz) & mask;
+            uint64_t zero_end = (paddr + memsz) & mask;
+
+            for (j = 0; j < phnum; j++) {
+                uint64_t other_start = ph[j].paddr;
+                uint64_t other_end = (ph[j].paddr + ph[j].memsz) & mask;
+
+                if (i != j && ph[j].type == PT_LOAD &&
+                    !(other_start >= zero_end || zero_start >= other_end)) {
+                    memsz = filesz;
+                    break;
+                }
+            }
+        }
+        /* as load_elf() moves the entry point without a translate_fn */
+        if ((ph[i].flags & PF_X) && ph[i].vaddr != paddr &&
+            e_entry >= ph[i].vaddr && e_entry - ph[i].vaddr < filesz) {
+            *entry = e_entry - ph[i].vaddr + paddr;
+        }
+        if (!memsz) {
+            /* load_elf_as() skips it */
+            continue;
+        }
+        if (!pyqemu_board_offset_addr(paddr, off, &r.addr) ||
+            memsz - 1 > UINT64_MAX - r.addr) {
+            error_setg(errp, "%s: ELF segment %" PRIu64 " at 0x%" PRIx64
+                       " (0x%" PRIx64 " bytes) moved by the load address "
+                       "offset %" PRId64 " leaves the address space", path,
+                       i, paddr, memsz, off);
+            return false;
+        }
+        r.len = memsz;
+        r.data = filesz;
+        g_array_append_val(ranges, r);
+    }
+    if (!ranges->len) {
+        error_setg(errp, "%s: the ELF file has no loadable segment", path);
+        return false;
+    }
+    *entry += (uint64_t)off;
+    return true;
+}
+
+/*
+ * Whether [@addr, @addr + @len) of @as is RAM or ROM for a write with
+ * unspecified attributes, as rom_reset() writes (through IOMMU regions,
+ * as they translate now); if not, *@bad is the first address that is
+ * not.  @len is not 0 and the range does not wrap.
+ */
+static bool pyqemu_board_load_backed(AddressSpace *as, uint64_t addr,
+                                     uint64_t len, uint64_t *bad)
+{
+    RCU_READ_LOCK_GUARD();
+
+    while (len) {
+        hwaddr xlat, l = len;
+        MemoryRegion *mr = address_space_translate(as, addr, &xlat, &l, true,
+                                                   MEMTXATTRS_UNSPECIFIED);
+
+        if (!l || !(memory_region_is_ram(mr) || memory_region_is_romd(mr))) {
+            *bad = addr;
+            return false;
+        }
+        l = MIN(l, len);
+        addr += l;
+        len -= l;
+    }
+    return true;
+}
+
+bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
+                       const char *path, PyqemuBoardLoadFormat format,
+                       uint64_t addr, uint64_t file_offset, uint64_t size,
+                       int64_t load_address_offset,
+                       PyqemuBoardLoadInfo *info, Error **errp)
+{
+    PyqemuBoardState *s;
+    AddressSpace *as;
+    g_autoptr(GMappedFile) file = NULL;
+    g_autoptr(GError) gerr = NULL;
+    g_autoptr(GArray) ranges =
+        g_array_new(false, false, sizeof(PyqemuBoardLoadRange));
+    PyqemuBoardLoadInfo li = { 0 };
+    const uint8_t *buf;
+    size_t len;
+    guint i, j;
+
+    assert(bql_locked());
+    /* rom_insert() aborts once the machine is created */
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran ||
+        phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "an image is loaded inside the pyqemu-board "
+                   "construction hook only");
+        return false;
+    }
+    s = PYQEMU_BOARD(ms);
+    as = view ? pyqemu_board_view_as(ms, view) : NULL;
+    if (!as) {
+        error_setg(errp, "the region %s is not the system memory or the "
+                   "root of a view", view ? memory_region_name(view) : "NULL");
+        return false;
+    }
+    if (!path || !*path) {
+        error_setg(errp, "an image needs a file");
+        return false;
+    }
+    switch (format) {
+    case PYQEMU_BOARD_LOAD_RAW:
+        if (load_address_offset) {
+            error_setg(errp, "a raw image takes no load address offset");
+            return false;
+        }
+        break;
+    case PYQEMU_BOARD_LOAD_ELF:
+        if (addr || file_offset || size) {
+            error_setg(errp, "an ELF image takes no address, file offset "
+                       "or size");
+            return false;
+        }
+        break;
+    default:
+        error_setg(errp, "unknown image format %d", format);
+        return false;
+    }
+
+    file = g_mapped_file_new(path, false, &gerr);
+    if (!file) {
+        error_setg(errp, "cannot read %s: %s", path, gerr->message);
+        return false;
+    }
+    buf = (const uint8_t *)g_mapped_file_get_contents(file);
+    len = g_mapped_file_get_length(file);
+
+    if (format == PYQEMU_BOARD_LOAD_RAW) {
+        PyqemuBoardLoadRange r;
+
+        if (file_offset > len) {
+            error_setg(errp, "%s: the file offset 0x%" PRIx64 " is past "
+                       "the end of the file (%zu bytes)", path, file_offset,
+                       len);
+            return false;
+        }
+        if (!size) {
+            size = len - file_offset;
+        } else if (size > len - file_offset) {
+            error_setg(errp, "%s: 0x%" PRIx64 " bytes at the file offset "
+                       "0x%" PRIx64 " run past the end of the file (%zu "
+                       "bytes)", path, size, file_offset, len);
+            return false;
+        }
+        if (!size) {
+            error_setg(errp, "%s: nothing to load at the file offset 0x%"
+                       PRIx64, path, file_offset);
+            return false;
+        }
+        if (addr + size - 1 < addr) {
+            error_setg(errp, "%s: 0x%" PRIx64 " bytes at 0x%" PRIx64
+                       " wrap", path, size, addr);
+            return false;
+        }
+        r.addr = addr;
+        r.len = size;
+        r.data = size;
+        g_array_append_val(ranges, r);
+    } else if (!pyqemu_board_elf_scan(path, buf, len, load_address_offset,
+                                      ranges, &li.entry, errp)) {
+        return false;
+    }
+
+    for (i = 0; i < ranges->len; i++) {
+        PyqemuBoardLoadRange *r =
+            &g_array_index(ranges, PyqemuBoardLoadRange, i);
+        uint64_t last = r->addr + r->data - 1;
+        uint64_t bad;
+
+        if (!r->data) {
+            continue;
+        }
+        if (!pyqemu_board_load_backed(as, r->addr, r->data, &bad)) {
+            error_setg(errp, "%s: [0x%" PRIx64 ", 0x%" PRIx64 "] of the "
+                       "view %s is not RAM or ROM at 0x%" PRIx64, path,
+                       r->addr, last, memory_region_name(view), bad);
+            return false;
+        }
+        for (j = 0; j < s->loads->len; j++) {
+            PyqemuBoardLoaded *l = g_ptr_array_index(s->loads, j);
+
+            if (l->as == as && r->addr <= l->last && l->first <= last) {
+                error_setg(errp, "%s: [0x%" PRIx64 ", 0x%" PRIx64 "] of "
+                           "the view %s overlaps %s at [0x%" PRIx64 ", 0x%"
+                           PRIx64 "]", path, r->addr, last,
+                           memory_region_name(view), l->path, l->first,
+                           l->last);
+                return false;
+            }
+        }
+    }
+
+    if (format == PYQEMU_BOARD_LOAD_RAW) {
+        /* copies the data; a reset writes it again */
+        rom_add_blob_fixed_as(path, buf + file_offset, size, addr, as);
+        li.low = addr;
+        li.last = addr + size - 1;
+        li.size = size;
+    } else {
+        ssize_t ret;
+
+        /* drop the segments added already if a later one fails */
+        rom_transaction_begin();
+        ret = load_elf_as(path, NULL,
+                          load_address_offset ? pyqemu_board_elf_translate
+                                              : NULL,
+                          &load_address_offset, NULL, NULL, NULL, NULL,
+                          ELFDATANONE, EM_NONE, 0, 0, as);
+        rom_transaction_end(ret >= 0);
+        if (ret < 0) {
+            error_setg(errp, "%s: %s", path, load_elf_strerror(ret));
+            return false;
+        }
+        /*
+         * The span from the scan, not load_elf_as()'s low/high: those
+         * include empty segments and drop one that ends at 2^64.
+         */
+        li.low = UINT64_MAX;
+        li.last = 0;
+        for (i = 0; i < ranges->len; i++) {
+            PyqemuBoardLoadRange *r =
+                &g_array_index(ranges, PyqemuBoardLoadRange, i);
+
+            li.low = MIN(li.low, r->addr);
+            li.last = MAX(li.last, r->addr + r->len - 1);
+        }
+        li.size = ret;
+    }
+
+    for (i = 0; i < ranges->len; i++) {
+        PyqemuBoardLoadRange *r =
+            &g_array_index(ranges, PyqemuBoardLoadRange, i);
+        PyqemuBoardLoaded *l;
+
+        if (!r->data) {
+            continue;
+        }
+        l = g_new0(PyqemuBoardLoaded, 1);
+        l->as = as;
+        l->first = r->addr;
+        l->last = r->addr + r->data - 1;
+        l->path = g_strdup(path);
+        g_ptr_array_add(s->loads, l);
+    }
+    if (info) {
+        *info = li;
+    }
+    return true;
+}
+
 static void pyqemu_board_instance_init(Object *obj)
 {
     PyqemuBoardState *s = PYQEMU_BOARD(obj);
@@ -1352,6 +1826,7 @@ static void pyqemu_board_instance_init(Object *obj)
     s->cpu_boot = g_ptr_array_new();
     s->boot_images = g_ptr_array_new_with_free_func(
         pyqemu_board_boot_image_free);
+    s->loads = g_ptr_array_new_with_free_func(pyqemu_board_loaded_free);
 }
 
 static void pyqemu_board_finalize(Object *obj)
@@ -1388,6 +1863,7 @@ static void pyqemu_board_finalize(Object *obj)
         qemu_unregister_reset(pyqemu_board_boot_images_reset, s);
     }
     g_ptr_array_free(s->boot_images, true);
+    g_ptr_array_free(s->loads, true);
     /* frees the reason (D70) */
     migrate_del_blocker(&s->shared_blocker);
     error_free(s->hook_err);

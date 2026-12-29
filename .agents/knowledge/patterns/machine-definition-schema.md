@@ -247,7 +247,11 @@ offset, default 0, ELF requires 0) and `load_address_offset: int` (ELF
 load-address offset, default 0, raw requires 0; D68). The W2 construct
 layer accepts these fields and rejects non-default `view`/`offset`/
 `load_address_offset` at build with `NotImplementedError` (the D68 C
-loader is W5).
+loader is W5). Since D79 that stays: full-boot firmware loading is owned
+by the high-level runtime script and the board/media APIs, and the IR
+gets no `BootSpec(mode='firmware')`/`FirmwareImage` view lowering. The
+D68 C loader landed as a high-level primitive instead (`qemu:U442`,
+`Machine.load`/`View.load`, high-level-api.md "Firmware loading").
 
 `DirectBoot` fields: `kernel: str` (non-empty host path), `initrd:
 str | None`, `dtb: str | SourceRef | None`, `cmdline: str | None`,
