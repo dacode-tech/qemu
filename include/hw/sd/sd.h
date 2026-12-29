@@ -150,6 +150,11 @@ OBJECT_DECLARE_TYPE(SDBus, SDBusClass,
 
 struct SDBus {
     BusState qbus;
+    /*
+     * Card-inserted output of the slot, created on the controller by
+     * sdbus_init_card_inserted_gpio(); NULL when the controller has none.
+     */
+    qemu_irq card_inserted;
 };
 
 struct SDBusClass {
@@ -230,6 +235,33 @@ bool sdbus_get_readonly(SDBus *sd);
  * to them, selected by the guest reprogramming GPIO line routing.
  */
 void sdbus_reparent_card(SDBus *from, SDBus *to);
+
+/**
+ * sdbus_init_card_inserted_gpio: Give a controller a card-inserted output
+ * @sdbus: the controller's SD bus
+ * @host: the controller device that owns @sdbus
+ *
+ * Create the named output GPIO line "card-inserted" on @host, in the
+ * pl181 style: high while a card with media is in the slot of @sdbus,
+ * low while the slot is empty.  The line follows every
+ * sdbus_set_inserted() on @sdbus.  A board wires it to whatever
+ * reports card presence to the guest, for example a card-detect GPIO
+ * input (through an inverter for an active-low switch).
+ *
+ * The controller must call sdbus_update_card_inserted() when it leaves
+ * reset, so that the line reflects a card attached before the reset.
+ */
+void sdbus_init_card_inserted_gpio(SDBus *sdbus, DeviceState *host);
+/**
+ * sdbus_update_card_inserted: Drive the card-inserted output
+ * @sdbus: the controller's SD bus
+ *
+ * Set the card-inserted line of sdbus_init_card_inserted_gpio() to
+ * sdbus_get_inserted(); a no-op when the line is not connected.
+ * Typically called from the controller's reset exit phase, after every
+ * device has cleared its input state in its hold phase.
+ */
+void sdbus_update_card_inserted(SDBus *sdbus);
 
 /* Functions to be used by SD devices to report back to qdevified controllers */
 void sdbus_set_inserted(SDBus *sd, bool inserted);

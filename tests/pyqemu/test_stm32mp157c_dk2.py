@@ -54,8 +54,8 @@ sys.dont_write_bytecode = True
 from pyqemu.catalogue import InputCache  # noqa: E402
 from pyqemu.construct import IRBuilder  # noqa: E402
 from pyqemu.ir import (  # noqa: E402
-    Access, DeviceNode, Field, Hook, MachineIR, ProvenanceError, Register,
-    RegisterBlock, SchemaError,
+    Access, DeviceNode, Field, Hook, IRQRef, MachineIR, ProvenanceError,
+    Register, RegisterBlock, SchemaError,
 )
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines.stm32mp1 import (  # noqa: E402
@@ -534,6 +534,28 @@ def check_plan(s, *, strict_gates=True):
     assert all(devs[i].qom_type == dk2.SDMMC_TYPE
                for i in c_ids if i.startswith('sdmmc'))
     assert 'sdcard' not in devs and not m.buses
+    # U455: the slot's card-detect switch PB7 (active low): GPIOB is the
+    # C stm32mp1-gpio, SDMMC1's card-inserted output drives its pin 7
+    # inverted; the other GPIO ports stay SVD stubs
+    if {'sdmmc1', 'gpiob'} <= svd_ids:
+        c_ids |= {'gpiob'}
+        gpiob = devs['gpiob']
+        assert (gpiob.impl, gpiob.qom_type) == ('qom', dk2.GPIO_TYPE)
+        assert dict(gpiob.props) == {
+            'name': 'GPIOB', 'mode-reset': 0xFFFF_FFFF,
+            'ospeed-reset': 0, 'pupd-reset': 0}, gpiob.props
+        assert [(x.region, x.base, x.size) for x in gpiob.mmio] == \
+            [(0, 0x5000_3000, dk2.GPIO_MMIO_SIZE)], gpiob.mmio
+        assert [(x.name, x.line) for x in gpiob.irq_in] == \
+            [(f'pin{n}', n) for n in range(16)]
+        assert ('card_inserted', 'card-inserted[0]') in \
+            [(x.name, x.line) for x in devs['sdmmc1'].irq_out]
+        (cd,) = [x for x in m.irq_links if x.id == 'sdmmc1_card_detect']
+        assert (cd.source, cd.target, cd.invert) == (
+            IRQRef('sdmmc1', 'card_inserted', 'gpio'),
+            IRQRef('gpiob', 'pin7', 'gpio'), True), cd
+        assert all(devs[i].impl == 'svd_stub' for i in svd_ids
+                   if i.startswith('gpio') and i != 'gpiob')
     assert stubs == (svd_ids - py_ids - c_ids) | {'dbgmcu'}, \
         stubs ^ svd_ids
     assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
@@ -583,9 +605,10 @@ def check_plan(s, *, strict_gates=True):
     # U443: the console UART's GIC link (test_console.py)
     uart_links = [x for x in m.irq_links if x.source.device == 'usart4']
     assert len(uart_links) == len({'usart4'} & c_ids)
-    # U444: and the SD/MMC host's
+    # U444: and the SD/MMC host's, U455: with its card detect on GPIOB
     sdmmc_links = [x for x in m.irq_links if x.source.device == 'sdmmc1']
-    assert len(sdmmc_links) == len({'sdmmc1'} & c_ids)
+    assert len(sdmmc_links) == len({'sdmmc1'} & c_ids) + \
+        len({'gpiob'} & c_ids)
     assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
         len(py_links) + len(can_links) + len(uart_links) + \
         len(sdmmc_links)

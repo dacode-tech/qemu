@@ -443,6 +443,7 @@ cdef extern from "pyqemu-board.h":
                                                Error **errp)
     const char *pyqemu_board_link_holding(qom.Object *src, qom.Object *obj,
                                           qom.Object **holder)
+    qom.Object *pyqemu_board_irq_invert(qom.Object *target)
     memory.AddressSpace *pyqemu_board_view_as(MachineState *ms,
                                               memory.MemoryRegion *mr)
     uint32_t pyqemu_board_as_rw(memory.AddressSpace *as_, uint64_t addr,
@@ -1760,6 +1761,18 @@ cdef ObjectHandle _gpio_in(ObjectHandle dev, str name, int n):
         raise IndexError(f'{object_get_typename(dev)} has no input GPIO '
                          f'{name or "(unnamed)"}[{n}]')
     return _acquire(qdev.qdev_get_gpio_in_named(d, cname, n))
+
+
+def irq_invert(ObjectHandle irq not None):
+    """
+    A new IRQ that drives irq with its own level inverted (an active-low
+    board line); irq is raised now, until the new IRQ is first set.  The
+    handle owns the new IRQ, which holds a strong "target" link on irq
+    until it is finalized (pyqemu_board_irq_invert()).
+    """
+    _check_bql('irq_invert()')
+    cdef qom.Object *i = _get_typed(irq, TYPE_IRQ, 'irq')
+    return _adopt(pyqemu_board_irq_invert(i))
 
 
 def sysbus_connect_irq(ObjectHandle dev not None, int n, ObjectHandle irq):

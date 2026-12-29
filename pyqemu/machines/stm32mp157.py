@@ -79,8 +79,10 @@ Machine
   peripherals (`pyqemu.machines.stm32mp1_peripherals`, G9, U373) whose
   A7 interrupts go to the GIC SPIs of RM0436's interrupt list
   (`pyqemu.machines.stm32mp1_peripherals.PERIPHERALS`), the ETZPC and
-  the TZC, C devices (`SVD_DEVICES`), FDCAN1/FDCAN2 (below), and the
-  blocks above; DBGMCU, absent from the SVD, is a hand-written block
+  the TZC, C devices (`SVD_DEVICES`), FDCAN1/FDCAN2 (below), the
+  console U(S)ARTs, SD/MMC hosts and card-detect GPIO ports a board
+  names (below: ``uarts``, ``sdmmc``, ``card_detect``), and the blocks
+  above; DBGMCU, absent from the SVD, is a hand-written block
   (`DBGMCU_IDC`).
 - FDCAN (``qemu:U425``, D77): FDCAN1 and FDCAN2 are the C
   ``stm32mp1-fdcan`` (Bosch M_CAN 3.2.1, `FDCAN_TYPE`, `fdcan_node`)
@@ -137,8 +139,22 @@ Machine
   ``qemu:U454``, a generic ``clock_in`` `ClockRef`): gated by
   ``RCC_MP_AHB6ENSETR.SDMMC1EN``, 0 Hz at reset, so the host sends no
   command and starts no transfer until the firmware enables it
-  (`pyqemu.machines.stm32mp1`).  The card-detect GPIO is not modelled.
-  On the DK2, SDMMC2 (the Wi-Fi SDIO) and SDMMC3 stay SVD stubs (D84).
+  (`pyqemu.machines.stm32mp1`).  On the DK2, SDMMC2 (the Wi-Fi SDIO)
+  and SDMMC3 stay SVD stubs (D84).
+- Card detect (``qemu:U455``, U451 option b): RM0436 SDMMC has no
+  card-detect input or status; a board reports the slot through a GPIO
+  pin (the DK2: PB7, active low, the pinned DTB's ``cd-gpios``).  For
+  each host the board names in ``card_detect`` (a `GpioPin`), the host
+  declares its generic SDBus ``card-inserted`` output (pl181 style:
+  high while the slot holds a card with media, following insertion and
+  removal; ``hw/sd/core.c`` `sdbus_init_card_inserted_gpio`), the GPIO
+  port of the pin is QEMU's ``stm32mp1-gpio`` (`GPIO_TYPE`, `gpio_node`:
+  the STM32MP15 subtype of the STM32L4x5 GPIO model, MODER..BRR, IDR
+  from the external pin levels, the SVD ID registers) in place of its
+  SVD block, and an IR `IRQLink` wires the output to the pin's input,
+  with ``invert`` for an active-low switch (card present reads 0 in
+  ``GPIOx_IDR``, an empty slot 1).  The other GPIO ports stay SVD
+  stubs.
 - RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
   the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
   qdev clock between the two Python peripherals); the RCC derives it
@@ -418,6 +434,8 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'UART_CLOCK', 'UART_CLOCK_HZ', 'uart_node',
            'SDMMC_TYPE', 'SDMMC_MMIO_SIZE', 'SDCARD_TYPE',
            'SDMMC_DMA_VIEW', 'SDMMC_KERNEL_CLOCKS', 'sdmmc_node',
+           'GpioPin', 'GPIO_TYPE', 'GPIO_MMIO_SIZE', 'GPIO_NUM_PINS',
+           'SDMMC_CARD_DETECT', 'gpio_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'ready_overrides',
            'secure_overrides', 'boot_handoff',
@@ -538,6 +556,18 @@ SDMMC_DMA_VIEW = 'nonsecure'
 #: freely
 SDMMC_KERNEL_CLOCKS = types.MappingProxyType({'SDMMC1': 'sdmmc1_k',
                                               'SDMMC2': 'sdmmc2_k'})
+#: the local name of an SD/MMC host's card-detect output (`sdmmc_node`
+#: ``card_detect``): its SDBus ``card-inserted`` GPIO output line 0,
+#: high while the slot holds a card with media (qemu:U455)
+SDMMC_CARD_DETECT = 'card_inserted'
+#: a GPIO port a board wires a pin of (``card_detect`` of `soc_ir`):
+#: QEMU's ``stm32mp1-gpio`` (the STM32MP15 subtype of the STM32L4x5 GPIO
+#: model, ``hw/gpio/stm32l4x5_gpio.c``) in place of its SVD block
+GPIO_TYPE = 'stm32mp1-gpio'
+#: the port's register window (the SVD address block, MODER..SIDR)
+GPIO_MMIO_SIZE = 0x400
+#: the port's pins: unnamed GPIO inputs 0..15, IR inputs ``pin0``..
+GPIO_NUM_PINS = 16
 #: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
@@ -685,6 +715,32 @@ class SdSlot:
                 raise TypeError(f'SdSlot.{what} must be a str or None')
 
 
+@dataclasses.dataclass(frozen=True)
+class GpioPin:
+    """
+    A board signal on a GPIO pin (``card_detect`` of `soc_ir`): ``port``
+    the GPIO port's SVD name (``GPIOB``), ``pin`` 0..15, ``active_low``
+    whether the pin reads low while the signal is asserted (a card-detect
+    switch to ground with a pull-up: the pinned DK2 DTB's ``cd-gpios``
+    flags 0x11, ``GPIO_ACTIVE_LOW | GPIO_PULL_UP``).
+    """
+
+    port: str
+    pin: int
+    active_low: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.port, str) or not self.port:
+            raise TypeError('GpioPin.port must be a non-empty str')
+        if isinstance(self.pin, bool) or not isinstance(self.pin, int):
+            raise TypeError('GpioPin.pin must be an int')
+        if not 0 <= self.pin < GPIO_NUM_PINS:
+            raise ValueError(f'GpioPin.pin {self.pin} is not in '
+                             f'0..{GPIO_NUM_PINS - 1}')
+        if not isinstance(self.active_low, bool):
+            raise TypeError('GpioPin.active_low must be a bool')
+
+
 def _cpus_and_gic(cntfrq_hz: int) -> tuple:
     links = {'memory': LinkRef(view='nonsecure'),
              'secure-memory': LinkRef(view='secure')}
@@ -760,13 +816,19 @@ def _slot(name: str, v) -> 'SdSlot | None':
     return v
 
 
+def _pin(name: str, v) -> GpioPin:
+    if not isinstance(v, GpioPin):
+        raise TypeError(f'card_detect[{name!r}]: a GpioPin')
+    return v
+
+
 def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
            compatible: tuple = (SOC_COMPATIBLE,),
            description: str = 'STM32MP157, Cortex-A7 instance',
            strict_gates: bool = True, hse_hz: int = HSE_HZ,
            lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ,
            cntfrq_hz: int = CNTFRQ_HZ, uarts=None,
-           sdmmc=None) -> MachineIR:
+           sdmmc=None, card_detect=None) -> MachineIR:
     """
     The SoC constructor (D79): the STM32MP157 machine IR named ``name``
     from the imported SVD, with `ready_overrides` and `secure_overrides`
@@ -790,11 +852,19 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
       (`uart_node`), the others stay SVD stubs;
     - ``sdmmc``: a mapping of SD/MMC host SVD name to its `SdSlot` (a
       card on its ``sd-bus``) or None (an empty slot); each named one is
-      `SDMMC_TYPE` (`sdmmc_node`), the others stay SVD stubs.
+      `SDMMC_TYPE` (`sdmmc_node`), the others stay SVD stubs;
+    - ``card_detect``: a mapping of SD/MMC host SVD name (one of
+      ``sdmmc``) to the `GpioPin` its slot's card-detect switch drives,
+      empty slot or not (module doc, U455): the host's
+      `SDMMC_CARD_DETECT` output is linked to that pin of the port,
+      inverted when ``active_low``; each port named is `GPIO_TYPE`
+      (`gpio_node`), the other ports stay SVD stubs.
 
     TypeError for a value of the wrong type; ValueError for a bad size
-    or frequency; `SchemaError` for a ``uarts``/``sdmmc`` name the SVD
-    lacks (``strict_gates``).  Pure Python.
+    or frequency; `SchemaError` for a ``uarts``/``sdmmc``/
+    ``card_detect`` name the SVD lacks (``strict_gates``; otherwise a
+    card detect whose host or port the SVD lacks is not wired), and for
+    a ``card_detect`` host not in ``sdmmc``.  Pure Python.
     """
     if not isinstance(name, str) or not name:
         raise TypeError('name must be a non-empty str')
@@ -803,6 +873,11 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
         raise TypeError('compatible must be a sequence of str')
     uart_map = _board_map('uarts', uarts, _chardev)
     sd_map = _board_map('sdmmc', sdmmc, _slot)
+    cd_map = _board_map('card_detect', card_detect, _pin)
+    for n in cd_map:
+        if n not in sd_map:
+            raise SchemaError(f'card_detect: {n!r} is not an SD/MMC host '
+                              'of sdmmc', at=f'devices.{n.lower()}')
     if isinstance(ddr_size, bool) or not isinstance(ddr_size, int) or \
             not DDR_MIN_SIZE <= ddr_size <= DDR_WINDOW or \
             ddr_size & (ddr_size - 1):
@@ -812,6 +887,13 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     lse_hz = _hz('lse_hz', lse_hz)
     lsi_hz = _hz('lsi_hz', lsi_hz)
     cntfrq_hz = _hz('cntfrq_hz', cntfrq_hz)
+    names = {p.name for p in svd.peripherals}
+    if not strict_gates:
+        # a subset SVD: a card detect whose host or port it lacks is
+        # not wired
+        cd_map = {n: v for n, v in cd_map.items()
+                  if n in names and v.port in names}
+    gpio_ports = {v.port for v in cd_map.values()}
     devices, wires = _cpus_and_gic(cntfrq_hz)
     devices = list(devices)
     spis = GIC_NUM_IRQ - 32
@@ -831,10 +913,14 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                 bus=None if slot is None else slot.bus,
                 dma_view=SDMMC_DMA_VIEW,
                 kclk=None if p.name not in SDMMC_KERNEL_CLOCKS else
-                ClockRef(device='rcc', output=SDMMC_KERNEL_CLOCKS[p.name]))
+                ClockRef(device='rcc', output=SDMMC_KERNEL_CLOCKS[p.name]),
+                card_detect=p.name in cd_map)
             devices.extend(nodes)
             buses += more
             wires += links
+            continue
+        if p.name in gpio_ports:
+            devices.append(gpio_node(p))
             continue
         if p.name in uart_map:
             node, links = uart_node(p, 'gic', spis, chardev=uart_map[p.name])
@@ -892,12 +978,20 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     # names: a subset SVD fails on its gates as before U446
     overrides = ready_overrides() + secure_overrides(devices,
                                                      strict=strict_gates)
-    names = {p.name for p in svd.peripherals}
-    for what, chosen in (('uarts', uart_map), ('sdmmc', sd_map)):
+    for what, chosen in (('uarts', uart_map), ('sdmmc', sd_map),
+                         ('card_detect', {v.port: v
+                                          for v in cd_map.values()})):
         for n in chosen:
             if strict_gates and n not in names:
                 raise SchemaError(f'{what}: the SVD has no peripheral '
                                   f'{n!r}', at=f'devices.{n.lower()}')
+    # U455: each slot's card-detect switch on its GPIO pin
+    for n, pin in sorted(cd_map.items()):
+        wires += (IRQLink(
+            f'{_dev_id(n)}_card_detect',
+            IRQRef(_dev_id(n), SDMMC_CARD_DETECT, 'gpio'),
+            IRQRef(_dev_id(pin.port), f'pin{pin.pin}', 'gpio'),
+            provenance=_IR, invert=pin.active_low),)
     # U454: an SD/MMC host's kernel clock is an RCC gate the SVD has
     for n in sd_map:
         clk = SDMMC_KERNEL_CLOCKS.get(n)
@@ -1020,7 +1114,8 @@ def sdmmc_node(periph, gic: str, spis: int, *,
                drive: 'str | None' = None, card: 'str | None' = None,
                bus: 'str | None' = None,
                dma_view: 'str | None' = None,
-               kclk: 'ClockRef | None' = None) -> tuple:
+               kclk: 'ClockRef | None' = None,
+               card_detect: bool = False) -> tuple:
     """
     The IR nodes of the SD/MMC SVD peripheral ``periph`` as the C
     `SDMMC_TYPE` (D74, U370; U444), id its SVD name lower-cased, its
@@ -1040,7 +1135,11 @@ def sdmmc_node(periph, gic: str, spis: int, *,
     name), a `SDCARD_TYPE` device ``card`` (default ``<id>-card``) on
     the host's ``sd-bus`` (the bus ``bus``, default ``<id>-sd``: the
     DK2's ``sdmmc1-sd``) with that ``drive``; without it the slot is
-    empty (no card answers).  No card-detect GPIO is modelled.
+    empty (no card answers).  With ``card_detect`` the host declares
+    its generic SDBus ``card-inserted`` GPIO output as the IR output
+    `SDMMC_CARD_DETECT` (high while the slot holds a card with media),
+    for the board's card-detect link (U455); without it the output is
+    not declared (and stays unconnected).
     `SchemaError` for an interrupt the SVD lacks or one outside the GIC.
     """
     did = _dev_id(periph.name)
@@ -1059,7 +1158,10 @@ def sdmmc_node(periph, gic: str, spis: int, *,
         clock_in={} if kclk is None else {'kclk': kclk},
         mmio=(MMIOMapping(0, periph.base, SDMMC_MMIO_SIZE,
                           provenance=periph.provenance),),
-        irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)
+        irq_out=(IRQOutput('irq', 0),) + (
+            (IRQOutput(SDMMC_CARD_DETECT, 'card-inserted[0]'),)
+            if card_detect else ()),
+        provenance=periph.provenance)
     link = IRQLink(f'{did}_irq', IRQRef(did, 'irq'), IRQRef(gic, spi),
                    provenance=periph.provenance)
     if drive is None:
@@ -1072,6 +1174,35 @@ def sdmmc_node(periph, gic: str, spis: int, *,
                       props={'drive': drive}, bus=bus_id,
                       provenance=_IR)
     return (host, node), (sd_bus,), (link,)
+
+
+def gpio_node(periph) -> DeviceNode:
+    """
+    The IR node of the GPIO port SVD peripheral ``periph`` as the C
+    `GPIO_TYPE` (U455), id its SVD name lower-cased: its `GPIO_MMIO_SIZE`
+    window at the SVD base, its ``name`` the SVD name, the reset values
+    of its ``MODER``/``OSPEEDR``/``PUPDR`` registers from the SVD as
+    ``mode-reset``/``ospeed-reset``/``pupd-reset``, and its pins as the
+    IR inputs ``pin0``..``pin15`` (unnamed GPIO inputs 0..15: an external
+    level on a pin not driven as an output reads in ``IDR``).  The pin
+    outputs are not declared, and the bus clock input ``clk`` is not
+    connected (the RCC ``GPIOxEN`` gate is not modelled).  `SchemaError`
+    for a port whose SVD block lacks one of the three registers.
+    """
+    did = _dev_id(periph.name)
+    regs = {r.name.rsplit('_', 1)[-1]: r for r in periph.registers.registers}
+    props = {'name': periph.name}
+    for reg, prop in (('MODER', 'mode-reset'), ('OSPEEDR', 'ospeed-reset'),
+                      ('PUPDR', 'pupd-reset')):
+        if reg not in regs:
+            raise SchemaError(f'{did}: the SVD block has no {reg}', at=did)
+        props[prop] = regs[reg].reset & _U32
+    return DeviceNode(
+        did, impl='qom', qom_type=GPIO_TYPE, props=props,
+        mmio=(MMIOMapping(0, periph.base, GPIO_MMIO_SIZE,
+                          provenance=periph.provenance),),
+        irq_in=tuple(IRQInput(f'pin{n}', n) for n in range(GPIO_NUM_PINS)),
+        provenance=periph.provenance)
 
 
 def _reset(target: str, value: int, why: str) -> Override:

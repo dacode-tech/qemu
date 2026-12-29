@@ -1320,6 +1320,20 @@ class IRQ(_Wrapper):
     def path(self) -> Optional[str]:
         return self._machine._ext.object_get_canonical_path(self.handle)
 
+    def _inverted(self) -> 'IRQ':
+        """
+        A new IRQ that drives this line with its level inverted (an
+        active-low board line, `pyqemu.ir.IRQLink` ``invert``); this line
+        is raised now and stays high until the new one is first set.  The
+        new IRQ holds a strong QOM link on this line; connecting it parents
+        it in the machine (``/machine/unattached``), which owns it until
+        teardown, so `Device.destroy` of this line's device is refused
+        while it lives (the line is held).  Private until a public GPIO
+        output surface is decided (pyqemu.construct, U455).
+        """
+        self._machine._check_thread('IRQ._inverted()')
+        return IRQ(self._machine, self._machine._ext.irq_invert(self.handle))
+
     def __repr__(self) -> str:
         if self.closed:
             return '<IRQ closed>'

@@ -270,6 +270,17 @@ const char *pyqemu_board_link_holding(Object *src, Object *obj,
                                       Object **holder);
 
 /*
+ * A new IRQ (TYPE_IRQ, no parent) whose level drives the IRQ @target
+ * inverted, for an active-low board line; @target is raised now (as
+ * qemu_irq_invert()), and after a reset of @target's device only a new
+ * set of the new IRQ re-drives it (the source re-drives after reset).
+ * The caller owns the one reference to the new IRQ, which holds a strong,
+ * read-only "target" link on @target until it is finalized.  Needs the
+ * BQL.
+ */
+Object *pyqemu_board_irq_invert(Object *target);
+
+/*
  * The AddressSpace of @mr: address_space_memory for the system memory,
  * the AddressSpace of the view of @ms whose root is @mr, else NULL.
  * Borrowed; it lives as long as the machine.  Needs the BQL.

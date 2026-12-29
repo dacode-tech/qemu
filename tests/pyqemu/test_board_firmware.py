@@ -60,7 +60,7 @@ import stm32mp157_synth as synth  # noqa: E402
 import test_media as tm  # noqa: E402
 from pyqemu import firmware as fw  # noqa: E402
 from pyqemu import media  # noqa: E402
-from pyqemu.ir import SchemaError  # noqa: E402
+from pyqemu.ir import IRQRef, SchemaError  # noqa: E402
 from pyqemu.machines import stm32mp157 as soc  # noqa: E402
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 
@@ -169,24 +169,29 @@ def ir_digest(machine):
 #: and after U454 added the RCC kernel clock gates (``Rcc`` init ``gates``
 #: and ``hsi_hz``, its ``sdmmc1_k``/``sdmmc2_k`` outputs, SDMMC1's
 #: ``kclk`` ``clock_in``; the synthetic RCC has no gate register, only
-#: the init keys change; without them the digests are the U453 ones).
+#: the init keys change; without them the digests are the U453 ones),
+#: and after U455 added the `IRQLink` ``invert`` field (every link, the
+#: synthetic SVD's too) and the DK2 card detect (GPIOB as
+#: ``stm32mp1-gpio``, SDMMC1's ``card_inserted`` output, the inverted
+#: ``sdmmc1_card_detect`` link; the synthetic SVD has neither SDMMC1
+#: nor GPIOB); without both the digests are the U454 ones.
 PRE_U446_DIGESTS = {
     'synth/default':
-        '43710f4877d95d900d32e8b4be27686169a8db714cac0415333ae03a166696f7',
+        'aa6acc3e1530e0091a9a311f4c9fc6de4464626769d12ff732e20d05b08ef98c',
     'synth/media':
-        '43710f4877d95d900d32e8b4be27686169a8db714cac0415333ae03a166696f7',
+        'aa6acc3e1530e0091a9a311f4c9fc6de4464626769d12ff732e20d05b08ef98c',
     'synth/direct':
-        '856449d9029bdbbb7d40c85e34238717f298398dcaedb6a75a12a104cf8008f1',
+        '562ad6ececc98d43e5ff5e4a4f1c9f58cb26bd204f8f7b0d86d668a6c1b63e7e',
     'pinned/default':
-        '05df5b68eef9b99d6154bebc126e35da1a961d061f0f94c30355a3d81edc42d1',
+        '49832a375aa71e88a78650b3b93842b79e11afea8b2e9f5c1a0cbf54ba9ed831',
     'pinned/media':
-        '3d3a556caafca216ea68b05af4f9f74488f722413e338a2cc26728f9194cceee',
+        'd7b861ac73e72ece4f07ccdc6b7bcab5a44ca15e6730b06347671d18ac82c201',
     'pinned/direct':
-        '211d875ad94647d26989495c24a996a9954b9a88f66e6d0fb0f5513567c17679',
+        '9e6c3bcfdeaa93c096df7ad733c74e184ffef6458685f05eb4d427ccaa309de9',
     'pinned/can':
-        '98240b45a25400379d2893d4f082d55d40f057e9f614f6c67887f50113b65d16',
+        'f1dd257d7bb11705afde76c7468db54ba3147c90740e8127be057cd6367873b9',
     'pinned/direct_can':
-        '8120470d0edf0e733695e7599fc60bfdc68c93d98061b0b12b4723462dbcfda7',
+        'c7fbff3d1feff52464ffaaa6f0c998c5ae1421fc71d08a8c78077af7dbf1531c',
 }
 
 
@@ -242,7 +247,9 @@ def test_board_is_soc():
                 strict_gates=strict, uarts={'USART4': console},
                 sdmmc={'SDMMC1': None if sdcard is None
                        else soc.SdSlot(sdcard, card='sdcard',
-                                       bus='sdmmc1-sd')})
+                                       bus='sdmmc1-sd')},
+                card_detect={'SDMMC1': soc.GpioPin('GPIOB', 7,
+                                                   active_low=True)})
             assert _strip(board) == _strip(chip)
             assert board.name == 'stm32mp157c-dk2', board.name
             assert board.compatible == ('st,stm32mp157c-dk2',
@@ -254,7 +261,8 @@ def test_board_is_soc():
     # the board module re-exports the SoC layer for its callers
     for name in ('MEMORY', 'GATED', 'PORT_MEMORY', 'secure_overrides',
                  'sdmmc_node', 'uart_node', 'load_svd', 'boot_handoff',
-                 'DIRECT_ETZPC_DECPROT0', 'SDCARD_TYPE', 'UART_TYPE'):
+                 'DIRECT_ETZPC_DECPROT0', 'SDCARD_TYPE', 'UART_TYPE',
+                 'GpioPin', 'GPIO_TYPE', 'gpio_node', 'SDMMC_CARD_DETECT'):
         assert getattr(dk2, name) is getattr(soc, name), name
     assert dk2._direct_rcc_construct is soc.direct_rcc_construct  # noqa
     for name in dk2.__all__:
@@ -350,6 +358,80 @@ def test_soc_parameters():
         check_raises(SchemaError, soc.soc_ir, bare,
                      sdmmc={sdmmc: None}, **kw,
                      text=soc.SDMMC_KERNEL_CLOCKS[sdmmc])
+
+
+def _card_detect(ir):
+    """(link, host card-detect outputs, GPIO port impls) of ``ir``."""
+    links = [(x.source, x.target, x.invert) for x in ir.irq_links
+             if x.id.endswith('_card_detect')]
+    outs = [(d.id, o.line) for d in ir.devices for o in d.irq_out
+            if o.name == soc.SDMMC_CARD_DETECT]
+    ports = {d.id: d.impl for d in ir.devices if d.id.startswith('gpio')}
+    return links, outs, ports
+
+
+def test_soc_card_detect():
+    """U455: soc_ir card_detect wiring and its errors (GpioPin, hosts,
+    ports, strict and subset SVDs)."""
+    pin = soc.GpioPin('GPIOB', 7, active_low=True)
+    # GpioPin checks
+    for bad in ('', 3, None):
+        check_raises(TypeError, soc.GpioPin, bad, 7, text='port')
+    for bad in ('7', True, 7.0):
+        check_raises(TypeError, soc.GpioPin, 'GPIOB', bad, text='pin')
+    for bad in (-1, soc.GPIO_NUM_PINS):
+        check_raises(ValueError, soc.GpioPin, 'GPIOB', bad, text='pin')
+    check_raises(TypeError, soc.GpioPin, 'GPIOB', 7, active_low=1,
+                 text='active_low')
+    # the mapping values are GpioPins; a host must be one of sdmmc (both
+    # checked before the SVD is read)
+    syn = synth.svd()
+    kw = {'name': 'board-x', 'ddr_size': 256 << 20, 'description': 'x'}
+    check_raises(TypeError, soc.soc_ir, syn, strict_gates=False,
+                 sdmmc={'SDMMC1': None},
+                 card_detect={'SDMMC1': ('GPIOB', 7)}, **kw,
+                 text='GpioPin')
+    check_raises(TypeError, soc.soc_ir, syn, strict_gates=False,
+                 card_detect=[pin], **kw)
+    check_raises(SchemaError, soc.soc_ir, syn, strict_gates=False,
+                 card_detect={'SDMMC1': pin}, **kw,
+                 text='not an SD/MMC host')
+    check_raises(SchemaError, soc.soc_ir, syn, strict_gates=False,
+                 sdmmc={'SDMMC2': None}, card_detect={'SDMMC1': pin},
+                 **kw, text='not an SD/MMC host')
+    # a subset SVD without the host: not wired, its port stays a stub
+    links, outs, ports = _card_detect(soc.soc_ir(
+        syn, strict_gates=False, sdmmc={'SDMMC1': None},
+        card_detect={'SDMMC1': soc.GpioPin('GPIOZ', 1)}, **kw))
+    assert (links, outs, ports) == ([], [], {'gpioz': 'svd_stub'}), \
+        (links, outs, ports)
+    source = svd()
+    if source is None:
+        print('note: no pinned SVD, the card-detect port checks skipped')
+        return
+    # wired: the host's output on the port's pin, inverted when active
+    # low; only that port becomes the C GPIO
+    for low in (True, False):
+        links, outs, ports = _card_detect(soc.soc_ir(
+            source, sdmmc={'SDMMC1': None},
+            card_detect={'SDMMC1': soc.GpioPin('GPIOB', 7, low)}, **kw))
+        assert links == [(IRQRef('sdmmc1', soc.SDMMC_CARD_DETECT, 'gpio'),
+                          IRQRef('gpiob', 'pin7', 'gpio'), low)], links
+        assert outs == [('sdmmc1', 'card-inserted[0]')], outs
+        assert ports.pop('gpiob') == 'qom' and \
+            set(ports.values()) == {'svd_stub'}, ports
+    # a port the SVD lacks: SchemaError when strict, not wired otherwise
+    cd = {'SDMMC1': soc.GpioPin('GPIOQ', 1)}
+    check_raises(SchemaError, soc.soc_ir, source, sdmmc={'SDMMC1': None},
+                 card_detect=cd, **kw, text="'GPIOQ'")
+    links, outs, ports = _card_detect(soc.soc_ir(
+        source, strict_gates=False, sdmmc={'SDMMC1': None},
+        card_detect=cd, **kw))
+    assert (links, outs) == ([], []), (links, outs)
+    assert set(ports.values()) == {'svd_stub'}, ports
+    # a host the SVD lacks: SchemaError when strict (its sdmmc name)
+    check_raises(SchemaError, soc.soc_ir, source, sdmmc={'SDMMC9': None},
+                 card_detect={'SDMMC9': pin}, **kw, text="'SDMMC9'")
 
 
 def test_firmware_load_spec():

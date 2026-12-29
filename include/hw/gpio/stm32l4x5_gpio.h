@@ -14,6 +14,11 @@
  * The reference used is the STMicroElectronics RM0351 Reference manual
  * for STM32L4x5 and STM32L4x6 advanced Arm ® -based 32-bit MCUs.
  * https://www.st.com/en/microcontrollers-microprocessors/stm32l4x5/documentation.html
+ *
+ * TYPE_STM32MP1_GPIO is the STM32MP15 GPIO port (RM0436, ST STM32MP157x
+ * SVD GPIOA..GPIOK): the same MODER..BRR registers at 0x00..0x28, no
+ * ASCR, the hardware configuration and identification registers at
+ * 0x3C8..0x3FC, MODER resetting to all-analog, and an optional "clk".
  */
 
 #ifndef HW_STM32L4X5_GPIO_H
@@ -23,7 +28,9 @@
 #include "qom/object.h"
 
 #define TYPE_STM32L4X5_GPIO "stm32l4x5-gpio"
-OBJECT_DECLARE_SIMPLE_TYPE(Stm32l4x5GpioState, STM32L4X5_GPIO)
+OBJECT_DECLARE_TYPE(Stm32l4x5GpioState, Stm32l4x5GpioClass, STM32L4X5_GPIO)
+
+#define TYPE_STM32MP1_GPIO "stm32mp1-gpio"
 
 #define NUM_GPIOS 8
 #define GPIO_NUM_PINS 16
@@ -66,6 +73,13 @@ struct Stm32l4x5GpioState {
     char *name;
     Clock *clk;
     qemu_irq pin[GPIO_NUM_PINS];
+};
+
+struct Stm32l4x5GpioClass {
+    SysBusDeviceClass parent_class;
+
+    /* The STM32MP15 register set and rules (TYPE_STM32MP1_GPIO) */
+    bool mp15;
 };
 
 #endif

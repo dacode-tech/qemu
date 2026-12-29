@@ -596,6 +596,10 @@ def test_irq_rules():
 
     def link(i, **kw):
         return mod(m, 'irq_links', i, **kw)
+    # U455: invert (an active-low line) is a bool
+    validate_machine(link(0, invert=True))
+    raises(SchemaError, validate_machine, link(0, invert=1),
+           contains='invert must be a bool')
     raises(UnknownReferenceError, validate_machine,
            link(0, source=IRQRef('nope', 0)))
     raises(UnknownReferenceError, validate_machine,
@@ -1357,6 +1361,68 @@ def test_python_irq_machine():
 
 
 test_python_irq_machine.machine = True
+
+
+INVERT_IRQ = r'''
+import dataclasses, json, sys
+import construct_build as cb
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.ir import (DeviceNode, IRQInput, IRQLink, IRQOutput, IRQRef,
+                       MMIOMapping, PythonImpl)
+target, tmpdir = sys.argv[1], sys.argv[2]
+GPIO = 0x4000_7000
+m = cb.machine_ir(tmpdir)
+# counter0 (an IrqCounter) drives pin 3 of a GPIO port inverted (U455)
+devs = tuple(dataclasses.replace(
+    d, python=PythonImpl('construct_build:IrqCounter', d.python.init),
+    hooks=d.hooks[:1], irq_out=(IRQOutput('done', 1),))
+    if d.id == 'counter0' else d for d in m.devices) + (
+    DeviceNode('gpio', impl='qom', qom_type='stm32mp1-gpio',
+               mmio=(MMIOMapping(0, GPIO, 0x400),),
+               irq_in=(IRQInput('pin3', 3),)),)
+links = m.irq_links + (
+    IRQLink('cd', IRQRef('counter0', 'done'), IRQRef('gpio', 'pin3', 'gpio'),
+            invert=True),)
+m = dataclasses.replace(m, devices=devs, irq_links=links)
+b = IRBuilder(m, warn=None)
+mach = Machine.local(target, b, **b.local_options())
+c = b.result
+ext = mach._ext
+
+def idr():
+    return int.from_bytes(mach.memory.read(GPIO + 0x10, 4), 'little') >> 3 & 1
+
+out = {'wired': ext.object_property_get_str(c.devices['counter0'].handle,
+                                            'sysbus-irq[1]'),
+       'refs': ext._gpio_in_refs(c.devices['gpio'].handle)}
+levels = [idr()]
+for v in (1, 0, 1):
+    mach.memory.write(cb.COUNTER + 4, bytes([v, 0, 0, 0]))
+    levels.append(idr())
+out['levels'] = levels
+mach.close()
+print(json.dumps(out))
+'''
+
+
+def test_invert_irq_machine():
+    """
+    U455: an IRQLink with invert drives its target with the inverted
+    level, high before the source first drives it.  The inverter holds a
+    reference on the target line (its strong "target" link), which
+    `Device.destroy` counts as a connection (``_gpio_in_refs``).
+    """
+    out, stderr = run_child(script=INVERT_IRQ)
+    # the source's sysbus IRQ 1 is the inverter, parented in the machine
+    assert out['wired'].startswith('/machine/unattached/'), out
+    assert out['refs'] == {'(unnamed)[3]': 1}, out
+    # IDR bit 3: high (inverted low), then 0 / 1 / 0 for 1 / 0 / 1
+    assert out['levels'] == [1, 0, 1, 0], out
+    assert 'Traceback' not in stderr, stderr
+
+
+test_invert_irq_machine.machine = True
 
 
 # --- E5 W2: views, links, CPU-source IRQ, boot, shared memory, D68 -------

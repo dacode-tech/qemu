@@ -577,8 +577,13 @@ def test_dk2_ir():
         assert devs['rcc'].clock_out['sdmmc1_k'] == 'sdmmc1_k'
         links = [x for x in plan.machine.irq_links
                  if x.source.device == 'sdmmc1']
-        assert [(x.source.line, x.target.device, x.target.line)
-                for x in links] == [('irq', 'gic', 49)], links
+        # U455: and its card-inserted output on PB7, inverted (active
+        # low), with or without a card in the slot
+        assert [(x.source.line, x.target.device, x.target.line, x.invert)
+                for x in links] == [('irq', 'gic', 49, False),
+                                    ('card_inserted', 'gpiob', 'pin7',
+                                     True)], links
+        assert devs['gpiob'].qom_type == dk2.GPIO_TYPE
         assert devs['sdmmc2'].impl == 'svd_stub'
         assert devs['sdmmc3'].impl == 'svd_stub'
         if drive is None:
@@ -1445,6 +1450,74 @@ def test_dk2_build_sdcard():
 
 test_dk2_build_sdcard.machine = True
 test_dk2_build_sdcard.skip = _skip_svd
+
+
+#: GPIOB_IDR on the DK2 (U455): bit 7 is the microSD card detect (PB7)
+GPIOB_IDR = 0x5000_3010
+
+
+def _pb7(p):
+    """GPIOB_IDR bit 7 of the spawned DK2 (HMP ``xp``, the CPU's view)."""
+    out = p.qmp('human-monitor-command',
+                **{'command-line': f'xp /1wx {GPIOB_IDR:#x}'})
+    return int(out.split(':', 1)[1].split()[0], 16) >> 7 & 1
+
+
+def _pb7_run(build_args, card):
+    """
+    PB7 of a spawned DK2 with ``build_args``: as built, then with a card
+    (``card`` true) ejected, after a reset, its medium inserted again and
+    after another reset; for an empty slot after a reset.
+    """
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    sd = '/machine/' + dk2.SDCARD_CARD
+
+    def reset(p):
+        p.qmp('system_reset')
+        assert p.events.wait('RESET', timeout=120) is not None
+
+    with board.Machine.spawn(
+            target, 'pyqemu.machines.stm32mp157c_dk2:build', cpus=2,
+            pythonpath=[PKGDIR, SRCROOT, TESTS],
+            build_args=build_args) as p:
+        out = [_pb7(p)]
+        if card:
+            p.qmp('eject', id=sd, force=True)
+            out.append(_pb7(p))
+            reset(p)
+            out.append(_pb7(p))
+            # the card's node outlives the eject: insert it again
+            p.qmp('blockdev-insert-medium', id=sd,
+                  **{'node-name': dk2.SDCARD_DRIVE})
+            out.append(_pb7(p))
+        reset(p)
+        out.append(_pb7(p))
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    return out
+
+
+def test_dk2_card_detect():
+    """
+    U455: the DK2's microSD card detect, PB7 active low (the pinned DTB's
+    cd-gpios): GPIOB_IDR bit 7 reads 0 with a card in SDMMC1's slot and
+    1 without, following the SDBus card-inserted output through an eject,
+    its medium inserted again and system resets; an empty slot reads 1.
+    """
+    with tempfile.TemporaryDirectory(prefix='u455-') as tmp:
+        path = run_scenario('make_card', tmp)['path']
+        card = _pb7_run({'sdcard': {'path': path, 'format': 'qcow2'}},
+                        True)
+    assert card == [0, 1, 1, 0, 0], card
+    empty = _pb7_run({}, False)
+    assert empty == [1, 1], empty
+
+
+test_dk2_card_detect.machine = True
+test_dk2_card_detect.skip = _skip_svd
 
 
 def _skip_ostl_machine():

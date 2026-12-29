@@ -25,6 +25,11 @@ imports it and adds what the DK2 board decides:
   host, with the card of ``sdcard=`` (D81, D84, D86): a given image or
   the OP-TEE card `generate_sdcard` makes or reuses; SDMMC2 (the Wi-Fi
   SDIO) and SDMMC3 stay SVD stubs (D84);
+- the slot's card-detect switch (`SDCARD_DETECT`, U451/U455): PB7,
+  active low, the pinned DTB's ``mmc@58005000`` ``cd-gpios`` (phandle
+  0x2a, ``gpio@50003000``, pin 7, flags 0x11), so GPIOB is the C
+  ``stm32mp1-gpio`` whose ``GPIOB_IDR`` bit 7 reads 0 with a card in the
+  slot and 1 without, following insertion and removal;
 - the board constructors: `machine_ir`/`prepare_machine` (pure Python,
   the IR and its plan) and `construct` (the live board, inside a
   `pyqemu.board.Machine` construction hook), with `build` its
@@ -75,7 +80,7 @@ from ..svd import SvdImport
 from . import stm32mp157 as soc
 # the SoC layer, re-exported for the callers of this module (D79)
 from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
-    SOC_NAME, SOC_COMPATIBLE, SdSlot, soc_ir,
+    SOC_NAME, SOC_COMPATIBLE, SdSlot, GpioPin, soc_ir,
     SVD_ID, SVD_ENDIAN, CPU_TYPE, NUM_CPUS, CNTFRQ_HZ, GIC_BASE,
     GIC_NUM_IRQ, DDR_BASE, DDR_WINDOW, DDR_MIN_SIZE, MEMORY, SECURE_ONLY,
     NOT_MAPPED, ETZPC_BASE, ETZPC_TYPE, GATE_TYPE, PORT_TYPE, TZMA_MEMORY,
@@ -84,6 +89,7 @@ from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
     FDCAN_CLOCK, FDCAN_IRQS, fdcan_node, UART_TYPE, UART_MMIO_SIZE,
     UART_CLOCK, UART_CLOCK_HZ, uart_node, SDMMC_TYPE, SDMMC_MMIO_SIZE,
     SDCARD_TYPE, SDMMC_DMA_VIEW, SDMMC_KERNEL_CLOCKS, sdmmc_node,
+    GPIO_TYPE, GPIO_MMIO_SIZE, GPIO_NUM_PINS, SDMMC_CARD_DETECT, gpio_node,
     DBGMCU_BASE, DBGMCU_IDC,
     RTC_CLOCK, BOOT_PLACEHOLDERS, load_svd, ready_overrides,
     secure_overrides, boot_handoff, DIRECT_ENTRY_CPU, DIRECT_PSCI_CONDUIT,
@@ -97,7 +103,7 @@ __all__ = tuple(x for x in soc.__all__
                 if x != 'direct_boot_overrides') + (
     'NAME', 'COMPATIBLE', 'DDR_SIZE', 'CONSOLE_UART', 'CONSOLE_CHARDEV',
     'SDCARD_SDMMC', 'SDCARD_DRIVE', 'SDCARD_BUS', 'SDCARD_CARD',
-    'SDCARD_TARGET',
+    'SDCARD_TARGET', 'SDCARD_DETECT',
     'VIEW_TARGETS', 'DIRECT_RCC_BDCR', 'machine_ir',
     'direct_boot_overrides', 'prepare_machine', 'Dk2Board', 'construct',
     'build', 'generate_sdcard')
@@ -123,6 +129,11 @@ SDCARD_BUS = 'sdmmc1-sd'
 SDCARD_CARD = 'sdcard'
 #: the `Dk2Board` load target of the card's media
 SDCARD_TARGET = 'sdcard'
+#: the microSD slot's card-detect switch (U451 option b, U455): the
+#: pinned DTB's mmc@58005000 cd-gpios = <0x2a 7 0x11>, phandle 0x2a the
+#: GPIOB port gpio@50003000, pin 7, GPIO_ACTIVE_LOW | GPIO_PULL_UP (PB7;
+#: D84's PA7 note was wrong)
+SDCARD_DETECT = GpioPin('GPIOB', 7, active_low=True)
 #: the `Dk2Board` memory load targets: target name -> view id (None:
 #: the system memory)
 VIEW_TARGETS = (('secure', 'secure'), ('nonsecure', 'nonsecure'),
@@ -159,7 +170,8 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     ``sdcard`` is the block node name of the media in the microSD slot
     (`SDCARD_SDMMC`), opened by the caller inside the hook before the
     lowering (`construct` does, `pyqemu.board.Machine.add_drive`); None
-    leaves the slot empty.
+    leaves the slot empty.  The slot's card-detect switch
+    (`SDCARD_DETECT`) is wired either way.
     """
     if console is not None and not isinstance(console, str):
         raise TypeError('console must be a chardev id str or None')
@@ -172,7 +184,8 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
         lse_hz=LSE_HZ, lsi_hz=LSI_HZ, cntfrq_hz=CNTFRQ_HZ,
         uarts={CONSOLE_UART: console},
         sdmmc={SDCARD_SDMMC: None if sdcard is None else SdSlot(
-            sdcard, card=SDCARD_CARD, bus=SDCARD_BUS)})
+            sdcard, card=SDCARD_CARD, bus=SDCARD_BUS)},
+        card_detect={SDCARD_SDMMC: SDCARD_DETECT})
 
 
 def direct_boot_overrides(ir: MachineIR, direct, *,

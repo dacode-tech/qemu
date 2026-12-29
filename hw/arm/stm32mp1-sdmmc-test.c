@@ -6,6 +6,9 @@
  * With "kclk-gated" the controller's kernel clock input is connected to
  * a machine clock, stopped (an RCC gate left closed) until "kclk-hz"
  * starts it; reading "kclk-hz" returns the controller's input clock.
+ * The controller's "card-inserted" output is latched at IRQ_LATCH_BASE + 4
+ * and drives, inverted (an active-low card-detect switch with pull-up),
+ * pin 7 of an STM32MP15 GPIO port at GPIOB_BASE, as on the DK2 (PB7).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -21,7 +24,9 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev.h"
 #include "hw/core/qdev-clock.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
+#include "hw/gpio/stm32l4x5_gpio.h"
 #include "hw/sd/stm32-sdmmc.h"
 #include "qemu/units.h"
 #include "system/address-spaces.h"
@@ -35,6 +40,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(STM32MP1SDMMCTestMachineState,
 
 #define SDMMC2_BASE    0x58007000
 #define IRQ_LATCH_BASE 0x58008000
+#define GPIOB_BASE     0x50003000
+#define CD_GPIO_PIN    7
 #define RAM_BASE       0x10000000
 /* CPU view of the same RAM, deliberately different from the DMA view. */
 #define RAM_VIEW_BASE  0x11000000
@@ -47,8 +54,10 @@ struct STM32MP1SDMMCTestMachineState {
     MemoryRegion ram_alias;
     Clock *kclk;
     DeviceState *sdmmc;
+    qemu_irq cd_pin;
     uint32_t kclk_hz;
     uint32_t irq_level;
+    uint32_t card_inserted;
     bool use_dma_mem;
     bool kclk_gated;
 };
@@ -60,11 +69,27 @@ static void irq_latch_set(void *opaque, int n, int level)
     s->irq_level = !!level;
 }
 
+/* The card-inserted output: latched, and the GPIO pin driven low */
+static void card_inserted_set(void *opaque, int n, int level)
+{
+    STM32MP1SDMMCTestMachineState *s = opaque;
+
+    s->card_inserted = !!level;
+    qemu_set_irq(s->cd_pin, !level);
+}
+
 static uint64_t irq_latch_read(void *opaque, hwaddr offset, unsigned size)
 {
     STM32MP1SDMMCTestMachineState *s = opaque;
 
-    return offset == 0 ? s->irq_level : 0;
+    switch (offset) {
+    case 0:
+        return s->irq_level;
+    case 4:
+        return s->card_inserted;
+    default:
+        return 0;
+    }
 }
 
 static void irq_latch_write(void *opaque, hwaddr offset,
@@ -87,7 +112,7 @@ static void stm32mp1_sdmmc_test_init(MachineState *machine)
 {
     STM32MP1SDMMCTestMachineState *s =
         STM32MP1_SDMMC_TEST_MACHINE(machine);
-    DeviceState *dev;
+    DeviceState *dev, *gpio;
     SysBusDevice *sbd;
     CPUState *cpu;
     qemu_irq irq;
@@ -108,7 +133,7 @@ static void stm32mp1_sdmmc_test_init(MachineState *machine)
     }
 
     memory_region_init_io(&s->irq_latch, OBJECT(machine), &irq_latch_ops, s,
-                          "irq-latch", 4);
+                          "irq-latch", 8);
     memory_region_add_subregion(get_system_memory(), IRQ_LATCH_BASE,
                                 &s->irq_latch);
 
@@ -143,6 +168,14 @@ static void stm32mp1_sdmmc_test_init(MachineState *machine)
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, SDMMC2_BASE);
     sysbus_connect_irq(sbd, 0, irq);
+
+    gpio = qdev_new(TYPE_STM32MP1_GPIO);
+    qdev_prop_set_string(gpio, "name", "GPIOB");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, GPIOB_BASE);
+    s->cd_pin = qdev_get_gpio_in(gpio, CD_GPIO_PIN);
+    qdev_connect_gpio_out_named(dev, "card-inserted", 0,
+                                qemu_allocate_irq(card_inserted_set, s, 0));
 }
 
 static bool stm32mp1_sdmmc_test_get_dma_memory(Object *obj, Error **errp)

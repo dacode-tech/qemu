@@ -4,6 +4,11 @@
  * Behaviour follows RM0436 (STM32MP157 SDMMC interface) and the register
  * set used by the Linux mmci-stm32 driver.
  *
+ * RM0436 SDMMC has no card-detect input or status bit; boards report
+ * card presence through a GPIO.  The named output GPIO "card-inserted"
+ * (sdbus_init_card_inserted_gpio()) is high while the slot holds a card
+ * with media, for the board to wire to its card-detect GPIO input.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -873,6 +878,22 @@ static void stm32_sdmmc_reset(DeviceState *dev)
     qemu_set_irq(s->irq, 0);
 }
 
+static void stm32_sdmmc_reset_hold(Object *obj, ResetType type)
+{
+    stm32_sdmmc_reset(DEVICE(obj));
+}
+
+static void stm32_sdmmc_reset_exit(Object *obj, ResetType type)
+{
+    STM32MP1SDMMCState *s = STM32MP1_SDMMC(obj);
+
+    /*
+     * The card-detect consumer (a GPIO bank) clears its input state in
+     * its hold phase: re-drive the slot state only now.
+     */
+    sdbus_update_card_inserted(&s->sdbus);
+}
+
 static int stm32_sdmmc_post_load(void *opaque, int version_id)
 {
     STM32MP1SDMMCState *s = opaque;
@@ -1014,6 +1035,7 @@ static void stm32_sdmmc_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, DEVICE(obj),
               "sd-bus");
+    sdbus_init_card_inserted_gpio(&s->sdbus, DEVICE(obj));
     s->kclk = qdev_init_clock_in(DEVICE(obj), "kclk",
                                  stm32_sdmmc_kclk_update, s, ClockUpdate);
 }
@@ -1026,13 +1048,15 @@ static const Property stm32_sdmmc_properties[] = {
 static void stm32_sdmmc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->desc = "STM32 SDMMC controller";
     device_class_set_props(dc, stm32_sdmmc_properties);
     dc->realize = stm32_sdmmc_realize;
     dc->unrealize = stm32_sdmmc_unrealize;
     dc->vmsd = &vmstate_stm32_sdmmc;
-    device_class_set_legacy_reset(dc, stm32_sdmmc_reset);
+    rc->phases.hold = stm32_sdmmc_reset_hold;
+    rc->phases.exit = stm32_sdmmc_reset_exit;
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
     /* Reason: output IRQ should be wired up */
     dc->user_creatable = false;

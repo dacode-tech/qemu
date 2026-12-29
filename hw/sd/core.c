@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev.h"
 #include "hw/sd/sd.h"
 #include "qemu/module.h"
@@ -243,11 +244,22 @@ bool sdbus_get_readonly(SDBus *sdbus)
     return false;
 }
 
+void sdbus_init_card_inserted_gpio(SDBus *sdbus, DeviceState *host)
+{
+    qdev_init_gpio_out_named(host, &sdbus->card_inserted, "card-inserted", 1);
+}
+
+void sdbus_update_card_inserted(SDBus *sdbus)
+{
+    qemu_set_irq(sdbus->card_inserted, sdbus_get_inserted(sdbus));
+}
+
 void sdbus_set_inserted(SDBus *sdbus, bool inserted)
 {
     SDBusClass *sbc = SD_BUS_GET_CLASS(sdbus);
     BusState *qbus = BUS(sdbus);
 
+    qemu_set_irq(sdbus->card_inserted, inserted);
     if (sbc->set_inserted) {
         sbc->set_inserted(qbus->parent, inserted);
     }

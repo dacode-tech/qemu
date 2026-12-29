@@ -486,6 +486,11 @@ class IRQLink:
     source: IRQRef                   # device output line
     target: IRQRef                   # controller or device input line
     provenance: Provenance | None = None
+    invert: bool = False             # kw-only (qemu:U455): the target sees
+                                     # the inverted level (an active-low
+                                     # board line); raised when linked,
+                                     # re-driven only by the source (which
+                                     # must re-drive after a reset)
 
 @dataclass(frozen=True)
 class IRQOutput:
@@ -521,6 +526,21 @@ Since `qemu:U393` a device form may name a `python` device's output
 `add_peripheral(clocks=)` before realize; clock names on a Python node
 are validated against the class's `CLOCK_INPUTS`/`CLOCK_OUTPUTS`, and
 clock values are whole Hz (`pyqemu/peripheral.py` U393 notes).
+
+`IRQLink.invert` (``qemu:U455``, signed U451 option b) is a bool
+(else `SchemaError`); the lowering wires the source to a new IRQ that
+drives the target inverted (`IRQ._inverted`, C
+`pyqemu_board_irq_invert`: QEMU's `qemu_irq_invert` semantics, the
+target raised at creation, plus a strong read-only `target` QOM link
+that keeps the target line referenced while the inverter lives; the
+inverter stays under `/machine/unattached` until machine teardown, so
+`Device.destroy` of the target device is refused while it lives).  A
+target that clears its inputs on reset sees the inverted level again
+only when the source re-drives it, so such a source re-drives after
+reset (`stm32mp1-sdmmc` in its reset exit phase).  The
+board, not the device, owns the polarity: the STM32MP157 card-detect
+switch is `sdmmc1` `card_inserted` (high = card) inverted onto GPIOB
+pin 7 (active low).
 
 Interrupt rules: every `IRQLink` source and target resolves to a device
 id; numbered lines are within the device's declared outputs or the
@@ -3725,7 +3745,11 @@ names and semantics below on 2026-12-29.
   ready/secure/direct-boot overrides, `boot_handoff`). The SoC
   constructor is `soc_ir(svd, *, name, ddr_size, compatible=
   ('st,stm32mp157',), description=..., strict_gates=True, hse_hz,
-  lse_hz, lsi_hz, cntfrq_hz, uarts=None, sdmmc=None) -> MachineIR`:
+  lse_hz, lsi_hz, cntfrq_hz, uarts=None, sdmmc=None) -> MachineIR`
+  (``qemu:U455`` later added ``card_detect=None``: SD/MMC host SVD name
+  -> `GpioPin(port, pin, active_low=False)`, the host's
+  ``card_inserted`` output linked to that pin, inverted when active
+  low, the port then `stm32mp1-gpio`; see `stm32mp1-bringup.md`):
   ``uarts`` maps a U(S)ART SVD name to a chardev id or None (that UART
   is `stm32l4x5-uart`), ``sdmmc`` maps an SD/MMC host SVD name to an
   `SdSlot(drive, card=None, bus=None)` (card id default ``<host

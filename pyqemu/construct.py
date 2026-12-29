@@ -1245,6 +1245,8 @@ class _Validator:
             at = f'irq_links.{link.id}'
             _need(isinstance(link, IRQLink), SchemaError, 'not an IRQLink',
                   at)
+            _need(isinstance(link.invert, bool), SchemaError,
+                  'invert must be a bool', f'{at}.invert')
             src = self._irq_end(link.source, 'source', at)
             self._irq_end(link.target, 'target', at)
             if src in used:
@@ -2809,6 +2811,8 @@ class Construction:
             line = tdev._gpio_in(tn, tname)
         else:
             line = tdev.gpio_in(tn, tname)
+        if link.invert:
+            line = line._inverted()
         src_node = nodes[link.source.device]
         sname, sn = _irq_line(src_node, link.source, 'source', (), at)
         sdev = self.devices[src_node.id]

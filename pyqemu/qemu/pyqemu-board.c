@@ -36,6 +36,7 @@
 #include "qom/object.h"
 #include "hw/core/boards.h"
 #include "hw/core/cpu.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev.h"
 #include "migration/blocker.h"
 #include "migration/vmstate.h"
@@ -816,6 +817,37 @@ const char *pyqemu_board_link_holding(Object *src, Object *obj,
     }
     *holder = scan.holder;
     return scan.prop;
+}
+
+/* The handler of pyqemu_board_irq_invert(): @opaque is the target IRQ */
+static void pyqemu_board_irq_not(void *opaque, int n, int level)
+{
+    qemu_set_irq(opaque, !level);
+}
+
+Object *pyqemu_board_irq_invert(Object *target)
+{
+    qemu_irq irq;
+
+    assert(bql_locked());
+    irq = qemu_allocate_irq(pyqemu_board_irq_not, object_ref(target), 0);
+    /*
+     * The handler's opaque is the storage of a read-only strong link:
+     * the new IRQ holds its reference on @target until it is finalized,
+     * and pyqemu_board_link_holding() sees the link into @target's
+     * device.  Connecting the new IRQ parents it under
+     * /machine/unattached, where it stays for the machine's life: the
+     * machine's teardown finalizes it, dropping @target after the
+     * source's link to it is gone.  While it exists, Device.destroy()
+     * of @target's device is refused (the line is held), which is
+     * intended: the inverter would otherwise call into a freed device.
+     */
+    object_property_add_link(OBJECT(irq), "target", TYPE_IRQ,
+                             (Object **)&irq->opaque, NULL,
+                             OBJ_PROP_LINK_STRONG);
+    /* as qemu_irq_invert(): the target is high until the source drives it */
+    qemu_irq_raise(IRQ(target));
+    return OBJECT(irq);
 }
 
 /*

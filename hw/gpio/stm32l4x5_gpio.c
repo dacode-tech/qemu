@@ -14,6 +14,15 @@
  * The reference used is the STMicroElectronics RM0351 Reference manual
  * for STM32L4x5 and STM32L4x6 advanced Arm ® -based 32-bit MCUs.
  * https://www.st.com/en/microcontrollers-microprocessors/stm32l4x5/documentation.html
+ *
+ * The STM32MP15 GPIO port (TYPE_STM32MP1_GPIO) follows RM0436 and the ST
+ * STM32MP157x SVD (GPIOA..GPIOK): the registers MODER..BRR and their
+ * behaviour are those of this model; 0x2C (ASCR here) is reserved, the
+ * read-only HWCFGR10..HWCFGR0, VERR, IPIDR and SIDR at 0x3C8..0x3FC read
+ * their SVD reset values, MODER resets to 0xFFFFFFFF (all analog, which
+ * this model treats as input) and the bus clock "clk" may stay
+ * unconnected (the RCC GPIOxEN gate is not modelled).  The secure
+ * configuration register of GPIOZ (SECCFGR) is not modelled.
  */
 
 #include "qemu/osdep.h"
@@ -42,10 +51,48 @@
 #define GPIO_BRR 0x28
 #define GPIO_ASCR 0x2C
 
+/* STM32MP15 hardware configuration and identification (SVD values) */
+#define GPIO_MP15_HWCFGR10 0x3C8
+#define GPIO_MP15_SIDR 0x3FC
+static const uint32_t stm32mp1_gpio_id_values[] = {
+    0x00011240, /* HWCFGR10 */
+    0x000000FF, /* HWCFGR9 */
+    0x00000000, /* HWCFGR8 */
+    0xFFFFFFFF, /* HWCFGR7 */
+    0xFFFFFFFF, /* HWCFGR6 */
+    0x00000000, /* HWCFGR5 */
+    0x00000000, /* HWCFGR4 */
+    0x00000000, /* HWCFGR3 */
+    0x00000000, /* HWCFGR2 */
+    0x00000000, /* HWCFGR1 */
+    0x00000000, /* HWCFGR0 */
+    0x00000040, /* VERR */
+    0x000F0002, /* IPIDR */
+    0xA3C5DD01, /* SIDR */
+};
+#define STM32MP1_GPIO_MODER_RESET 0xFFFFFFFF
+
 /* 0b11111111_11111111_00000000_00000000 */
 #define RESERVED_BITS_MASK 0xFFFF0000
 
 static void update_gpio_idr(Stm32l4x5GpioState *s);
+
+static bool is_mp15(Stm32l4x5GpioState *s)
+{
+    return STM32L4X5_GPIO_GET_CLASS(s)->mp15;
+}
+
+/* Whether @addr is an STM32MP15 ID register; its value in @value */
+static bool stm32mp1_gpio_id_reg(Stm32l4x5GpioState *s, hwaddr addr,
+                                 uint32_t *value)
+{
+    if (!is_mp15(s) || addr < GPIO_MP15_HWCFGR10 ||
+        addr > GPIO_MP15_SIDR) {
+        return false;
+    }
+    *value = stm32mp1_gpio_id_values[(addr - GPIO_MP15_HWCFGR10) / 4];
+    return true;
+}
 
 static bool is_pull_up(Stm32l4x5GpioState *s, unsigned pin)
 {
@@ -261,6 +308,7 @@ static void stm32l4x5_gpio_write(void *opaque, hwaddr addr,
     Stm32l4x5GpioState *s = opaque;
 
     uint32_t value = val64;
+    uint32_t id;
     trace_stm32l4x5_gpio_write(s->name, addr, val64);
 
     switch (addr) {
@@ -330,21 +378,32 @@ static void stm32l4x5_gpio_write(void *opaque, hwaddr addr,
         return;
     }
     case GPIO_ASCR:
+        if (is_mp15(s)) {
+            break;
+        }
         qemu_log_mask(LOG_UNIMP,
                       "%s: ADC function isn't supported\n",
                       __func__);
         s->ascr = value & ~RESERVED_BITS_MASK;
         return;
     default:
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: Bad offset 0x%" HWADDR_PRIx "\n", __func__, addr);
+        if (stm32mp1_gpio_id_reg(s, addr, &id)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: Read-only offset 0x%" HWADDR_PRIx "\n",
+                          __func__, addr);
+            return;
+        }
+        break;
     }
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "%s: Bad offset 0x%" HWADDR_PRIx "\n", __func__, addr);
 }
 
 static uint64_t stm32l4x5_gpio_read(void *opaque, hwaddr addr,
                                     unsigned int size)
 {
     Stm32l4x5GpioState *s = opaque;
+    uint32_t value;
 
     trace_stm32l4x5_gpio_read(s->name, addr);
 
@@ -372,12 +431,19 @@ static uint64_t stm32l4x5_gpio_read(void *opaque, hwaddr addr,
     case GPIO_BRR:
         return 0;
     case GPIO_ASCR:
+        if (is_mp15(s)) {
+            break;
+        }
         return s->ascr;
     default:
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: Bad offset 0x%" HWADDR_PRIx "\n", __func__, addr);
-        return 0;
+        if (stm32mp1_gpio_id_reg(s, addr, &value)) {
+            return value;
+        }
+        break;
     }
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "%s: Bad offset 0x%" HWADDR_PRIx "\n", __func__, addr);
+    return 0;
 }
 
 static const MemoryRegionOps stm32l4x5_gpio_ops = {
@@ -420,7 +486,7 @@ static void stm32l4x5_gpio_init(Object *obj)
 static void stm32l4x5_gpio_realize(DeviceState *dev, Error **errp)
 {
     Stm32l4x5GpioState *s = STM32L4X5_GPIO(dev);
-    if (!clock_has_source(s->clk)) {
+    if (!is_mp15(s) && !clock_has_source(s->clk)) {
         error_setg(errp, "GPIO: clk input must be connected");
         return;
     }
@@ -466,13 +532,36 @@ static void stm32l4x5_gpio_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = stm32l4x5_gpio_reset_hold;
 }
 
+static void stm32mp1_gpio_init(Object *obj)
+{
+    Stm32l4x5GpioState *s = STM32L4X5_GPIO(obj);
+
+    /* after the property defaults: "mode-reset" may still override it */
+    s->moder_reset = STM32MP1_GPIO_MODER_RESET;
+}
+
+static void stm32mp1_gpio_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    STM32L4X5_GPIO_CLASS(klass)->mp15 = true;
+    dc->desc = "STM32MP15 GPIO port";
+}
+
 static const TypeInfo stm32l4x5_gpio_types[] = {
     {
         .name = TYPE_STM32L4X5_GPIO,
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(Stm32l4x5GpioState),
         .instance_init = stm32l4x5_gpio_init,
+        .class_size = sizeof(Stm32l4x5GpioClass),
         .class_init = stm32l4x5_gpio_class_init,
+    },
+    {
+        .name = TYPE_STM32MP1_GPIO,
+        .parent = TYPE_STM32L4X5_GPIO,
+        .instance_init = stm32mp1_gpio_init,
+        .class_init = stm32mp1_gpio_class_init,
     },
 };
 

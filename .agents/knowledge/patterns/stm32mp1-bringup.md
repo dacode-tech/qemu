@@ -1779,7 +1779,69 @@ The pinned DTB puts the microSD on SDMMC1 (``mmc@58005000``, SPI 49,
 ``cd-gpios``); SDMMC2 is the Wi-Fi SDIO (``wifi@1``; D84).  So the DK2
 machine maps SDMMC1 as ``stm32mp1-sdmmc`` and ``build(sdcard=...)`` puts
 an ``sd-card`` (SDHC at this size) on its ``sd-bus``; card detect is
-not modelled.  Boot-chain loading from the card is U446/W5.
+the PB7 path below (``qemu:U455``).  Boot-chain loading from the card is
+U446/W5.
+
+SDMMC1 card detect (``qemu:U455``, U451 option b, 2026-12-29): the
+pinned DTB's ``mmc@58005000`` ``cd-gpios = <0x2a 7 0x11>`` is GPIOB
+(phandle 0x2a, ``gpio@50003000``) pin 7, ``GPIO_ACTIVE_LOW |
+GPIO_PULL_UP`` (PB7; D84's PA7 note was wrong), and RM0436 SDMMC has no
+card-detect input or status.  Mechanism, generic first:
+
+- SDBus (``hw/sd/core.c``, ``include/hw/sd/sd.h``): a pl181-style
+  ``card-inserted`` output.  ``sdbus_init_card_inserted_gpio(sdbus,
+  host)`` makes the named qdev GPIO output ``card-inserted`` on the host
+  (``SDBus.card_inserted``); every ``sdbus_set_inserted()`` (the card's
+  media change callback, ``sdbus_reparent_card``) drives it, high while
+  a card with media is in the slot; ``sdbus_update_card_inserted()``
+  re-drives it from ``sdbus_get_inserted()``.  ``stm32mp1-sdmmc`` is a
+  3-phase reset device now (hold = the old reset; exit re-drives the
+  line, because a GPIO port clears its pin inputs in its hold phase).
+  pl181 keeps its own ``card-inserted`` output (unchanged).
+- GPIO port: ``stm32mp1-gpio`` (``hw/gpio/stm32l4x5_gpio.c``), the
+  STM32MP15 subtype of ``stm32l4x5-gpio`` (class flag ``mp15``): the same
+  MODER..BRR (0x00..0x28) and external pin inputs (IDR follows a pin
+  driven from outside unless it is a push-pull output), 0x2C (L4 ASCR)
+  reserved, read-only HWCFGR10..0/VERR/IPIDR/SIDR at 0x3C8..0x3FC with
+  the ST SVD v1.7 values (0x00011240, 0xFF, 0, 0xFFFFFFFF, 0xFFFFFFFF,
+  0.., VERR 0x40, IPIDR 0x000F0002, SIDR 0xA3C5DD01), ``mode-reset``
+  default 0xFFFFFFFF (all analog; the model treats analog as input, real
+  silicon reads 0 in IDR for an analog pin), ``clk`` optional (the RCC
+  GPIOxEN gate is not modelled).  GPIOZ ``SECCFGR`` is not modelled.
+- IR (``pyqemu.ir.IRQLink``): ``invert: bool = False`` (kw-only), the
+  board-level ``qemu_irq_invert`` of QEMU boards (realview wires pl181
+  ``card-inserted`` this way).  The lowering wraps the target line with
+  ``IRQ._inverted()`` (Cython ``irq_invert``, C
+  ``pyqemu_board_irq_invert`` in the shared core): a new TYPE_IRQ whose
+  handler drives the target with the inverted level, with a strong,
+  read-only QOM link ``target`` on the target line (the reference
+  ``Device.destroy`` counts; released when the inverter is finalized),
+  raising the target at creation as ``qemu_irq_invert`` does.
+- SoC (``pyqemu/machines/stm32mp157.py``): ``soc_ir(card_detect=
+  {host: GpioPin(port, pin, active_low)})``; the host declares the IR
+  output ``card_inserted`` (``card-inserted[0]``), the named port becomes
+  ``gpio_node`` (``stm32mp1-gpio``, MODER/OSPEEDR/PUPDR reset values from
+  the SVD, inputs ``pin0``..``pin15``), the link is
+  ``sdmmc1_card_detect`` with ``invert=active_low``.  Other GPIO ports
+  stay SVD stubs.  A ``card_detect`` host not in ``sdmmc`` is
+  ``SchemaError``; a missing host/port is ``SchemaError`` with
+  ``strict_gates``, not wired without.
+- Board (``stm32mp157c_dk2.py``): ``SDCARD_DETECT = GpioPin('GPIOB', 7,
+  active_low=True)``, wired with or without a card.  ``GPIOB_IDR`` bit 7
+  reads 0 with a card, 1 for an empty slot or after ``eject``.
+
+Tests: ``tests/qtest/stm32-sdmmc-test.c`` ``card-detect``,
+``card-detect-empty``, ``mp15-gpio-registers`` (the qtest machine
+latches ``card-inserted`` at 0x58008004 and wires it inverted to PB7 of
+an ``stm32mp1-gpio`` at 0x50003000; eject, ``blockdev-change-medium``
+and ``system_reset``); ``tests/pyqemu/test_construct.py``
+``test_invert_irq_machine`` and ``test_irq_rules`` (generic IR);
+``tests/pyqemu/test_media.py`` ``test_dk2_card_detect`` (spawned DK2,
+``eject``/``blockdev-insert-medium``/``system_reset`` over QMP, PB7 read
+by HMP ``xp``: ``[0, 1, 1, 0, 0]``, empty ``[1, 1]``) and
+``test_dk2_ir``; ``test_stm32mp157c_dk2.py`` ``check_plan``.  The
+``PRE_U446_DIGESTS`` changed for the ``invert`` field and the card
+detect; without both they are the U454 digests (checked).
 
 SDMMC kernel clock (``qemu:U454``, 2026-12-29): ``stm32mp1-sdmmc`` has a
 qdev clock input ``kclk`` (same shape as the UART ``clk``/FDCAN

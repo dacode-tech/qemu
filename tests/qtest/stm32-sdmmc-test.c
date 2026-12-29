@@ -13,6 +13,18 @@
 #define IRQ_LATCH_BASE   0x58008000
 #define RAM_BASE         0x10000000
 #define RAM_VIEW_BASE    0x11000000
+/* the test machine's card-inserted latch and STM32MP15 GPIO port */
+#define CD_LATCH         (IRQ_LATCH_BASE + 4)
+#define GPIOB_BASE       0x50003000
+#define GPIO_MODER       (GPIOB_BASE + 0x00)
+#define GPIO_PUPDR       (GPIOB_BASE + 0x0c)
+#define GPIO_IDR         (GPIOB_BASE + 0x10)
+#define GPIO_ASCR        (GPIOB_BASE + 0x2c)
+#define GPIO_HWCFGR10    (GPIOB_BASE + 0x3c8)
+#define GPIO_VERR        (GPIOB_BASE + 0x3f4)
+#define GPIO_IPIDR       (GPIOB_BASE + 0x3f8)
+#define GPIO_SIDR        (GPIOB_BASE + 0x3fc)
+#define CD_PIN           7
 
 #define IMAGE_SIZE       (4 * 1024 * 1024)
 
@@ -1454,6 +1466,77 @@ static void test_kclk_migration(void)
     g_rmdir(tmpdir);
 }
 
+/* The card-inserted latch and PB7 (active low) agree with @present. */
+static void assert_card_detect(QTestState *qts, bool present)
+{
+    g_assert_cmphex(qtest_readl(qts, CD_LATCH), ==, present);
+    g_assert_cmphex(qtest_readl(qts, GPIO_IDR) & (1u << CD_PIN), ==,
+                    present ? 0 : 1u << CD_PIN);
+}
+
+/*
+ * The SDBus "card-inserted" output follows the card's media: high with a
+ * card, low once it is ejected, high again on a new medium, and re-driven
+ * after a system reset.  The machine wires it inverted to PB7 of an
+ * STM32MP15 GPIO port, so IDR bit 7 reads 0 with a card, 1 without.
+ */
+static void test_card_detect(void)
+{
+    g_autofree char *path = NULL;
+    QTestState *qts;
+
+    path = make_temp_image("stm32-sdmmc-XXXXXX");
+    qts = qtest_initf("-M stm32mp1-sdmmc-test -m 16M "
+                      "-drive id=drive0,if=none,file=%s,format=raw "
+                      "-device sd-card,drive=drive0,id=card0", path);
+    assert_card_detect(qts, true);
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'eject', 'arguments': "
+                             "{ 'id': 'card0', 'force': true } }");
+    assert_card_detect(qts, false);
+    qtest_system_reset(qts);
+    assert_card_detect(qts, false);
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'blockdev-change-medium', "
+                             "'arguments': { 'id': 'card0', "
+                             "'filename': %s, 'format': 'raw' } }", path);
+    assert_card_detect(qts, true);
+    qtest_system_reset(qts);
+    assert_card_detect(qts, true);
+
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* An empty slot: card-inserted low, PB7 high, also after a reset. */
+static void test_card_detect_empty(void)
+{
+    QTestState *qts = qtest_init("-M stm32mp1-sdmmc-test -m 16M");
+
+    assert_card_detect(qts, false);
+    qtest_system_reset(qts);
+    assert_card_detect(qts, false);
+    qtest_quit(qts);
+}
+
+/* The STM32MP15 GPIO port: reset values, no ASCR, ID registers (SVD). */
+static void test_mp15_gpio_registers(void)
+{
+    QTestState *qts = qtest_init("-M stm32mp1-sdmmc-test -m 16M");
+
+    g_assert_cmphex(qtest_readl(qts, GPIO_MODER), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, GPIO_PUPDR), ==, 0);
+    qtest_writel(qts, GPIO_ASCR, 0xffff);
+    g_assert_cmphex(qtest_readl(qts, GPIO_ASCR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, GPIO_HWCFGR10), ==, 0x00011240);
+    g_assert_cmphex(qtest_readl(qts, GPIO_VERR), ==, 0x00000040);
+    g_assert_cmphex(qtest_readl(qts, GPIO_IPIDR), ==, 0x000f0002);
+    g_assert_cmphex(qtest_readl(qts, GPIO_SIDR), ==, 0xa3c5dd01);
+    qtest_writel(qts, GPIO_SIDR, 0);
+    g_assert_cmphex(qtest_readl(qts, GPIO_SIDR), ==, 0xa3c5dd01);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1481,5 +1564,11 @@ int main(int argc, char **argv)
                    test_kclk_release);
     qtest_add_func("/stm32-sdmmc/kclk-migration",
                    test_kclk_migration);
+    qtest_add_func("/stm32-sdmmc/card-detect",
+                   test_card_detect);
+    qtest_add_func("/stm32-sdmmc/card-detect-empty",
+                   test_card_detect_empty);
+    qtest_add_func("/stm32-sdmmc/mp15-gpio-registers",
+                   test_mp15_gpio_registers);
     return g_test_run();
 }

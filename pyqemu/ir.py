@@ -670,12 +670,23 @@ class IRQRef(_Frozen):
 
 @dataclass(frozen=True)
 class IRQLink(_Frozen):
-    """A wire from a device output line to an input line."""
+    """
+    A wire from a device output line to an input line.  With ``invert``
+    the target sees the source's level inverted (QEMU's
+    ``qemu_irq_invert``): a board's active-low line, such as a
+    card-detect switch with a pull-up.  The target is raised when the
+    link is made, but nothing re-drives it on its own: a target that
+    clears its input state in its reset (a GPIO port's hold phase) sees
+    the inverted level again only once the source sets its output, so
+    the source must re-drive it after a reset (``stm32mp1-sdmmc`` does
+    in its reset exit phase).
+    """
 
     id: str | None
     source: IRQRef
     target: IRQRef
     provenance: Provenance | None = None
+    invert: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
