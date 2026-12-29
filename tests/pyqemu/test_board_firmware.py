@@ -638,6 +638,89 @@ def test_firmware_load_spec():
                  sdcard={'generate': 'yes'})
     check_raises(ValueError, dk2.construct, None,
                  sdcard={'generate': {}, 'format': 'raw'})
+    # the mask-ROM target (D87 D6) is a board target without sdcard=:
+    # accepted by the checks (the None machine then fails the build)
+    rom = {'target': 'rom', 'path': 'p', 'format': 'stm32-v1'}
+    _c, _d, _g, loads = dk2._check_args(None, None, [rom])  # noqa
+    assert loads == (fw.FirmwareLoad('rom', 'p', 'stm32-v1'),), loads
+    check_raises(ValueError, dk2.build, None,
+                 firmware=[{**rom, 'target': 'flash'}], text='rom')
+
+
+class FakeRomLoader(fw.MaskRomLoader):
+    """A `MaskRomLoader` recording its handoffs."""
+
+    formats = ('img-a', 'img-b')
+
+    def __init__(self, result=None):
+        self.calls = []
+        self.result = result
+
+    def handoff(self, data, *, format, path):
+        # pylint: disable=redefined-builtin
+        self.calls.append((data, format, path))
+        if self.result is not None:
+            return self.result
+        return fw.MaskRomHandoff(format, ((0, 0x20), (0x1000, 0x1000 +
+                                                      len(data))), 0x1004)
+
+
+def test_mask_rom_target():
+    """MaskRomTarget: argument and format refusals, Loaded, ranges."""
+    loader = FakeRomLoader()
+    t = fw.MaskRomTarget('rom', loader)
+    assert (t.name, t.kind, t.formats, t.loader) == \
+        ('rom', 'mask-rom', ('img-a', 'img-b'), loader)
+    assert 'MaskRomTarget' in fw.__all__ and 'MaskRomLoader' in fw.__all__
+    with tempfile.TemporaryDirectory(prefix='u460-') as tmp:
+        path = str(Path(tmp, 'fsbl.img'))
+        Path(path).write_bytes(b'0123456789abcdef')
+        bad = (
+            (ValueError, {'format': 'raw'}, "not 'raw'"),
+            (TypeError, {'format': 1}, 'format'),
+            (ValueError, {'format': 'img-a', 'address': 0}, 'address'),
+            (TypeError, {'format': 'img-a', 'address': '0'}, 'address'),
+            (ValueError, {'format': 'img-a', 'partition': 'fsbl1'},
+             'partition'),
+            (ValueError, {'format': 'img-a', 'load_address_offset': 4},
+             'load_address_offset'),
+            (ValueError, {'format': 'img-a', 'offset': -1}, 'negative'),
+            (ValueError, {'format': 'img-a', 'offset': 17}, 'outside'),
+            (ValueError, {'format': 'img-a', 'offset': 16}, 'nothing'),
+            (ValueError, {'format': 'img-a', 'size': 0}, 'empty'),
+            (ValueError, {'format': 'img-a', 'offset': 8, 'size': 9},
+             'past the end'),
+            (TypeError, {'format': 'img-a', 'size': True}, 'size'),
+        )
+        for exc, kw, text in bad:
+            check_raises(exc, t.load, path, **kw, text=text)
+        check_raises(TypeError, t.load, path.encode(), format='img-a')
+        check_raises(ValueError, t.load, '', format='img-a')
+        check_raises(FileNotFoundError, t.load, path + '.missing',
+                     format='img-a')
+        assert not loader.calls
+        r = t.load(Path(path), format='img-b', offset=4, size=8)
+        assert loader.calls == [(b'456789ab', 'img-b', path)], loader.calls
+        assert r == fw.Loaded('rom', 'mask-rom', 'img-b', path, 0, 0x1008,
+                              0x28, 0x1004), r
+        # a loader returning no ranges is a programming error
+        t2 = fw.MaskRomTarget('rom', FakeRomLoader(
+            fw.MaskRomHandoff('img-a', (), None)))
+        check_raises(TypeError, t2.load, path, format='img-a',
+                     text='MaskRomHandoff')
+        t3 = fw.MaskRomTarget('rom', FakeRomLoader(
+            fw.MaskRomHandoff('img-a', ((4, 4),), None)))
+        check_raises(TypeError, t3.load, path, format='img-a')
+    # the loader needs formats and handoff
+    for bad_loader in (object(), type('L', (), {'formats': (),
+                                                'handoff': len})(),
+                       type('L', (), {'formats': ['x'],
+                                      'handoff': len})()):
+        check_raises(TypeError, fw.MaskRomTarget, 'rom', bad_loader)
+    b = fw.Board('b', type('C', (), {'plan': type('P', (), {
+        'direct_boot': None})()})(), targets={'rom': t})
+    assert b.load('rom', __file__, format='img-a',
+                  size=4).kind == 'mask-rom'
 
 
 class MemDrive:
@@ -927,8 +1010,9 @@ def test_full_boot():
                           0x104 + ELF_OFFSET], out
     want = {
         'mode': 'full',
-        'targets': [['nonsecure', 'memory'], ['sdcard', 'media'],
-                    ['secure', 'memory'], ['system', 'memory']],
+        'targets': [['nonsecure', 'memory'], ['rom', 'mask-rom'],
+                    ['sdcard', 'media'], ['secure', 'memory'],
+                    ['system', 'memory']],
         'console': True, 'drive': True, 'snapshot': True, 'image': True,
         'parts': ['data', 'empty', 'fsbl1'], 'sdmmc1': dk2.SDMMC_TYPE,
         'secure_view': True,
@@ -1005,7 +1089,7 @@ def test_direct_boot():
     with tempfile.TemporaryDirectory(prefix='u446-') as tmp:
         out = run_scenario('direct', tmp, _svd_arg())
     assert out == {'mode': 'direct', 'sdcard': True,
-                   'targets': ['nonsecure', 'secure', 'system'],
+                   'targets': ['nonsecure', 'rom', 'secure', 'system'],
                    'nonsecure': ['nonsecure', 'memory', len(RETRAM_BLOB)],
                    'kernel': True, 'dtb': True, 'retram': True,
                    'entry': True,
@@ -1070,6 +1154,113 @@ def test_bad_firmware():
 
 test_bad_firmware.machine = True
 test_bad_firmware.skip = _skip_svd
+
+
+#: the synthetic FSBL of the mask-ROM scenario: an STM32 v1 image
+#: whose payload loads at 0x2FFC2500 and starts at 0x2FFC2504
+ROM_PAYLOAD = bytes((i * 5 + 3) & 0xff for i in range(0x40))
+ROM_LOAD = 0x2FFC2500
+#: the second image of the scenario (same size, other bytes)
+ROM_PAYLOAD2 = bytes((i * 11 + 7) & 0xff for i in range(0x40))
+
+
+def stm32_image(payload, load=ROM_LOAD, entry=ROM_LOAD + 4):
+    """An STM32 header v1 image (test_stm32mp1_boot.make_image)."""
+    import test_stm32mp1_boot as tb  # pylint: disable=C0415
+    return tb.make_image(payload, load_address=load, entry=entry)
+
+
+def _stub_path():
+    return os.path.join(PKGDIR or '', 'machines', 'stm32mp1_rom_stub.bin')
+
+
+def _skip_rom():
+    if not os.path.isfile(_stub_path()):
+        return f'the ROM stub {_stub_path()} is not built'
+    return _skip_svd()
+
+
+def scenario_rom(tmp, source):
+    """
+    The DK2 mask-ROM target (D87 D6).  firmware=[{'target': 'rom', ...}]
+    of a synthetic STM32 v1 image hands it over with the DK2's SD
+    BOOT_CONTEXT; its stub, context and image are checked at
+    machine-ready, before anything else is loaded.  Then a manual
+    Dk2Board.rom.load of a second image (another payload and entry) on
+    the ready machine gives the Loaded record and rewrites the stub entry
+    and the image.  That load is not refused; it is the same secure debug
+    write, with no CPU reset.
+    """
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.board import Machine
+    from pyqemu.machines import stm32mp1_boot as boot
+    from pyqemu.peripheral import Attrs
+    img = Path(tmp, 'fsbl.stm32')
+    img.write_bytes(stm32_image(ROM_PAYLOAD))
+    img2 = Path(tmp, 'fsbl2.stm32')
+    img2.write_bytes(stm32_image(ROM_PAYLOAD2, entry=ROM_LOAD + 8))
+    out = {}
+    held = {}
+
+    def build(m):
+        board = dk2.construct(
+            m, svd=dk2.load_svd(local=source or None),
+            firmware=[{'target': 'rom', 'path': str(img),
+                       'format': 'stm32-v1'}])
+        held['board'] = board
+        out['rom_is'] = board.rom is board.target('rom')
+        # refused before any write
+        out['err_fmt'] = tm.err(board.rom.load, img2, format='raw')
+        out['err_addr'] = tm.err(board.load, 'rom', img2,
+                                 format='stm32-v1', address=0)
+
+    S = Attrs(secure=True)
+
+    def state(sec, stub, entry, image):
+        return {
+            'stub': sec.read(0, len(stub), attrs=S) ==
+            boot.patch_rom_stub(stub, entry),
+            'ctx': sec.read(boot.BOOT_API_CONTEXT_ADDR, 160, attrs=S) ==
+            dk2.BOOT_CONTEXT,
+            'image': sec.read(ROM_LOAD - 256, len(image), attrs=S) ==
+            image}
+
+    with Machine.local('arm', build, cpus=2) as m:
+        board = held.pop('board')
+        sec = board.secure.view
+        stub = Path(boot.default_stub_path()).read_bytes()
+        out['stub_len'] = len(stub)
+        # the firmware= load alone
+        out['firmware'] = state(sec, stub, ROM_LOAD + 4,
+                                stm32_image(ROM_PAYLOAD))
+        # a manual reload of another image, separately
+        out['loaded'] = list(board.rom.load(img2, format='stm32-v1'))
+        out['reload'] = state(sec, stub, ROM_LOAD + 8,
+                              stm32_image(ROM_PAYLOAD2,
+                                          entry=ROM_LOAD + 8))
+    return out
+
+
+def test_rom_target():
+    """The DK2 'rom' target through firmware= and Dk2Board.rom.load."""
+    with tempfile.TemporaryDirectory(prefix='u460-') as tmp:
+        out = run_scenario('rom', tmp, _svd_arg())
+    n = out.pop('stub_len')
+    size = 256 + len(ROM_PAYLOAD2)
+    ok = {'stub': True, 'ctx': True, 'image': True}
+    assert out == {
+        'rom_is': True, 'err_fmt': 'ValueError', 'err_addr': 'ValueError',
+        'firmware': ok,
+        # low/high span the stub at 0 to the image end (gaps included);
+        # size is the bytes written: stub + context + image
+        'loaded': ['rom', 'mask-rom', 'stm32-v1',
+                   str(Path(tmp, 'fsbl2.stm32')), 0, ROM_LOAD - 256 + size,
+                   n + 160 + size, ROM_LOAD + 8],
+        'reload': ok}, out
+
+
+test_rom_target.machine = True
+test_rom_target.skip = _skip_rom
 
 
 def scenario_generate(tmp, source):

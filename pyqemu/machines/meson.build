@@ -6,12 +6,12 @@
 # object (no C library or arm-none-eabi toolchain); both are optional,
 # as dtc is for the DTS importer (D73): without them the blob target is
 # absent and the machine tests that need it skip.  The generated blob
-# is a build output and is never checked in.  Build it with
-# "meson compile pyqemu-stm32mp1-rom-stub"; the machine handoff finds
-# <build>/pyqemu/machines/stm32mp1_rom_stub.bin next to the extension.
-# It stays build_by_default: false while the DK2 build() hook does not
-# call boot_handoff yet; W5 flips it to have_stm32mp1_rom_stub when it
-# wires the pinned images and the handoff into build().
+# is a build output and is never checked in.  The default build makes
+# it whenever both tools are found (D87 D7(a), U460: the DK2 build()
+# hook hands an STM32 image over through its 'rom' load target), and
+# "meson compile pyqemu-stm32mp1-rom-stub" builds it alone; the machine
+# handoff finds <build>/pyqemu/machines/stm32mp1_rom_stub.bin next to
+# the extension.
 pyqemu_llvm_mc = find_program('llvm-mc', required: false)
 pyqemu_llvm_objcopy = find_program('llvm-objcopy', required: false)
 have_stm32mp1_rom_stub = (pyqemu_llvm_mc.found() and
@@ -25,12 +25,12 @@ if have_stm32mp1_rom_stub
     command: [pyqemu_llvm_mc, '-triple=armv7a-none-eabi',
               '-mcpu=cortex-a7', '-filetype=obj',
               '-o', '@OUTPUT@', '@INPUT@'],
-    build_by_default: false)
+    build_by_default: have_stm32mp1_rom_stub)
   pyqemu_stm32mp1_rom_stub = custom_target(
     'stm32mp1-rom-stub-bin',
     input: pyqemu_stm32mp1_rom_stub_obj,
     output: 'stm32mp1_rom_stub.bin',
     command: [pyqemu_llvm_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'],
-    build_by_default: false)
+    build_by_default: have_stm32mp1_rom_stub)
   alias_target('pyqemu-stm32mp1-rom-stub', pyqemu_stm32mp1_rom_stub)
 endif

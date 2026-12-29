@@ -22,8 +22,8 @@ The following ``boot_api_context_t`` facts are from the BSD-3-Clause
 current TF-A ``plat/st/stm32mp1/include/boot_api.h`` for STM32MP15:
 
 - ``boot_interface_selected``/``boot_interface_instance`` at 0/2, the
-  eMMC selector value 2, the 24 MHz HSE value and the TAMP BKP4/BKP5
-  indices (4 and 5);
+  eMMC selector value 2, the SD selector value 1, the 24 MHz HSE
+  value and the TAMP BKP4/BKP5 indices (4 and 5);
 - public reserved words (``reserved[3]`` then ``reserved2[2]``) at
   offsets 68..87, ``auth_status`` at 88, ``hse_clock_value_in_hz`` at
   140 and ``boot_partition_used_toboot`` at 144, in a 148-byte packed
@@ -35,16 +35,32 @@ STM32MP1 models (D62): it places ``boot_action``,
 public reserved area and has 12 extra trailing bytes after the public
 148-byte struct (offset 0x2FFC0094..0x2FFC009F).  Those fields and the
 160-byte size are the D74/G2 handoff contract, not current TF-A
-STM32MP15 struct facts, and must be confirmed against the pinned
-TF-A/OP-TEE image in W5.  The cold-boot ``boot_action`` value 0x09 is
+STM32MP15 struct facts.  The cold-boot ``boot_action`` value 0x09 is
 likewise part of that contract, not a current TF-A STM32MP15 constant.
 The handoff timing and values follow the user's private models; no
 private names or paths are reproduced here.
 
+Pinned-image evidence (D87 D4, U459): the disassembly of the pinned
+OpenSTLinux DK2 TF-A BL2 (``tf-a-stm32mp157c-dk2-optee-sdcard.stm32``,
+TF-A v2.14.8-stm32mp1-r1.0) reads the context at four places only:
+the boot interface selector and instance at 0/2, ``boot_action`` at
+0x4C (76; only the standby-exit value 0x0B is acted on, so 0x09 is a
+plain cold boot), ``auth_status`` at 0x58 (88; only logged) and the
+boot partition at 0x90 (144).  Nothing past 0x93 is read, so the
+160-byte layout is kept (the 12 trailing bytes are harmless).  BL2
+panics unless the boot interface is 1 (SD); instance 1 selects SDMMC1
+(0x58005000).  The SoC default here stays eMMC/instance 2 (D87 D2(a));
+a board passes its own context (the DK2's ``BOOT_CONTEXT``: SD,
+SDMMC1).
+
 The ``auth_status`` value is pinned by D74/G2 to ``0x7CFDD351``
-(user decision 2026-12-25, confirm against the pinned image in W5).
-Current TF-A spells ``BOOT_API_CTX_AUTH_NO`` as ``0`` for STM32MP15 and
-uses ``0x7CFDD351`` for STM32MP13; the D74/G2 value is kept as a named
+(user decision 2026-12-25) and kept for unsigned images by D87 D3:
+the pinned FSBL is unsigned (``option_flags`` 1, zero signature) and
+BL2 only logs the value ("Bootrom authentication succeeded" for any
+value other than 0 or 1).  Signed images are assumed valid: the
+handoff does not verify ROM signatures.  Current TF-A spells
+``BOOT_API_CTX_AUTH_NO`` as ``0`` for STM32MP15 and uses
+``0x7CFDD351`` for STM32MP13; the D74/G2 value is kept as a named
 constant.
 
 Handoff
@@ -83,7 +99,8 @@ __all__ = (
     'STUB_ENTRY_SLOT_OFFSET', 'STUB_ENTRY_SENTINEL', 'STUB_BLOB_ENV',
     'BOOT_API_CONTEXT_ADDR', 'BOOT_API_CONTEXT_SIZE',
     'BOOT_API_CTX_BOOT_ACTION_COLD_BOOT_PROCESS',
-    'BOOT_API_CTX_AUTH_NO', 'BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_EMMC',
+    'BOOT_API_CTX_AUTH_NO', 'BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_SD',
+    'BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_EMMC',
     'BOOT_API_CTX_HSE_CLOCK_VALUE_24_MHZ',
     'BOOT_API_CTX_BOOT_PARTITION_FSBL1',
     'Stm32Image', 'stm32_image_v1', 'read_stm32_v1_image',
@@ -110,7 +127,8 @@ STUB_BLOB_ENV = 'PYQEMU_STM32MP1_ROM_STUB'
 # 148-byte struct with reserved[3]/reserved2[2] at 68..87.  The
 # private-model layout adds boot_action/stby_exit_status/
 # cstby_exit_status at 76/80/84 and 12 trailing bytes past the public
-# struct (148..159); confirm against the pinned image in W5.
+# struct (148..159); the pinned BL2 reads 0/2, 0x4C, 0x58 and 0x90 only
+# (module doc, D87 D4).
 BOOT_API_CONTEXT_ADDR = 0x2FFC0000
 BOOT_API_CONTEXT_SIZE = 160
 _BOOT_ACTION_OFFSET = 76
@@ -125,6 +143,7 @@ _BOOT_PARTITION_OFFSET = 144
 # auth_status value are D74/G2 contract values (module doc).
 BOOT_API_CTX_BOOT_ACTION_COLD_BOOT_PROCESS = 0x09
 BOOT_API_CTX_AUTH_NO = 0x7CFDD351       # pinned by D74/G2 (module doc)
+BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_SD = 1
 BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_EMMC = 2
 BOOT_API_CTX_HSE_CLOCK_VALUE_24_MHZ = 24_000_000
 BOOT_API_CTX_BOOT_PARTITION_FSBL1 = 1
@@ -253,7 +272,9 @@ def boot_api_context(*, boot_interface_selected: int =
     The packed 160-byte BootAPIContext for the D74/G2 handoff (module
     doc): public TF-A STM32MP15 fields at their offsets plus the
     private-model ``boot_action``/stby/cstby fields at 76/80/84 and 12
-    trailing zero bytes (confirm the 160-byte layout in W5).  The
+    trailing zero bytes (the pinned BL2 reads nothing past 0x93; module
+    doc, D87 D4).  The interface defaults are the SoC default (eMMC,
+    instance 2); the DK2 passes SD (1) on SDMMC1 (instance 1).  The
     stby/cstby exit statuses, the SD/eMMC error counters and the
     reserved and ROM-service fields are zero.
     """
@@ -352,8 +373,9 @@ def _write_boot_memory(m, construction, view_id, addr: int,
     Fill a RAM or ROM address range of the CPU's view, falling back to
     the system memory only when the machine has no views at all.  A
     view write uses QEMU's debug access path because the boot ROM is
-    read-only to the guest but must be loaded by the handoff (the D68
-    view loader replaces this in W5).  A system memory write uses
+    read-only to the guest but must be loaded by the handoff (one-shot,
+    not reloaded at a reset; D87 D5(a) keeps this over the D68 view
+    loader for now).  A system memory write uses
     write_rom().  ValueError when the machine has views but the named
     view is missing, so a typo cannot write unassigned system memory.
     """

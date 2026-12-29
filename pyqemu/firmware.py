@@ -51,6 +51,25 @@ ValueError before anything is written:
   ``snapshot``; it is not undone by a reset.  ELF images and
   ``load_address_offset`` are refused (a medium holds bytes, not
   segments).  In the hook or while the machine is not running.
+- `MaskRomTarget` (``kind`` ``'mask-rom'``; D87 D6, U460): the SoC's
+  boot ROM handing a first-stage boot image over to the CPU, as the
+  mask ROM does on hardware after it read the image from the boot
+  medium.  The target is SoC-neutral: it checks the standard ``load``
+  arguments, reads the image bytes (``offset``/``size`` of the file)
+  and delegates the handoff itself to a SoC-provided loader object
+  (`MaskRomLoader`: its ``formats`` and ``handoff``), e.g. the
+  STM32MP15 stub, STM32 v1 image and BootAPIContext of
+  `pyqemu.machines.stm32mp157.Stm32Mp15MaskRom`.  ``address``,
+  ``partition`` and ``load_address_offset`` are refused: the image
+  format places the image, not the caller.  The loader decides when it
+  may run.  The STM32MP15 one is meant for the construction hook, so
+  the image is in place before the CPUs first run.  Its writes are
+  one-shot and are not reloaded at a reset (D87 D5(a)).  A later load
+  is not refused: it is the same secure debug write into a machine
+  that may be running, and no CPU is reset.  The `Loaded` ``low`` and
+  ``high`` span every range the loader wrote, gaps included, so they
+  are not one contiguous written block; ``size`` is the sum of the
+  bytes written.
 - an embedded-flash target (``kind`` ``'flash'``): a board with on-chip
   flash subclasses `FirmwareTarget` with the same ``load`` signature
   (programs the flash contents); none is implemented yet.
@@ -70,7 +89,8 @@ from typing import Any, Dict, Iterable, Mapping, NamedTuple, Optional
 from .media import MediaError
 
 __all__ = ('Loaded', 'FirmwareLoad', 'FirmwareTarget', 'MemoryTarget',
-           'MediaTarget', 'GptPartition', 'Board', 'MODES')
+           'MediaTarget', 'MaskRomHandoff', 'MaskRomLoader',
+           'MaskRomTarget', 'GptPartition', 'Board', 'MODES')
 
 #: the boot modes of a `Board`
 MODES = ('full', 'direct')
@@ -85,11 +105,14 @@ _GPT_MAX_ENTRY_BYTES = 1 << 20
 class Loaded(NamedTuple):
     """
     What a `FirmwareTarget.load` loaded: the ``target`` name and its
-    ``kind`` (``'memory'``, ``'media'``, ``'flash'``), the image
-    ``format`` and file ``path``, the range [``low``, ``high``) it spans
-    in the target (guest addresses of the view for memory, byte offsets
-    of the medium for media), the ``size`` in bytes loaded and, for an
-    ELF, its ``entry`` point (`pyqemu.board.LoadedImage.entry`).
+    ``kind`` (``'memory'``, ``'media'``, ``'mask-rom'``, ``'flash'``),
+    the image ``format`` and file ``path``, the range [``low``,
+    ``high``) it spans in the target (guest addresses of the view for
+    memory, byte offsets of the medium for media, the guest addresses
+    from the lowest to the highest byte the handoff wrote for a mask
+    ROM), the ``size`` in bytes loaded (for a mask ROM, every byte the
+    handoff wrote) and, for an ELF or a mask-ROM image, its ``entry``
+    point (`pyqemu.board.LoadedImage.entry`).
     """
     target: str
     kind: str
@@ -428,6 +451,150 @@ class MediaTarget(FirmwareTarget):
                 left -= len(data)
         return Loaded(self._name, self.kind, 'raw', os.path.abspath(path),
                       base + rel, base + rel + size, size, None)
+
+
+class MaskRomHandoff(NamedTuple):
+    """
+    What a `MaskRomLoader.handoff` did: the image ``format`` it handed
+    over, the guest address ``ranges`` it wrote (``(low, high)`` pairs,
+    each non-empty: e.g. the ROM stub, the image and the boot context)
+    and the image ``entry`` point the boot CPU starts at (or None).
+    """
+    format: str
+    ranges: tuple
+    entry: Optional[int]
+
+
+class MaskRomLoader(ABC):
+    """
+    The SoC half of a `MaskRomTarget` (module doc): ``formats`` are the
+    image formats it hands over; `handoff` parses the image bytes,
+    checks them and writes what the SoC's mask ROM would leave behind
+    (a ROM stub, the image, a boot context).  It raises before any
+    write for an image it refuses.  Implementations hold the machine's
+    wrappers only and no module state.
+    """
+
+    formats: tuple = ()
+
+    @abstractmethod
+    def handoff(self, data: bytes, *, format: str,
+                path: str) -> MaskRomHandoff:
+        # pylint: disable=redefined-builtin
+        """Hand the image ``data`` (read from ``path``) over."""
+
+
+class MaskRomTarget(FirmwareTarget):
+    """
+    A SoC's mask ROM as a load target (module doc; D87 D6): ``loader``
+    is the SoC's `MaskRomLoader` (any object with its ``formats`` and
+    ``handoff``).  `load` checks the standard arguments and reads the
+    image, the loader writes it.
+    """
+
+    kind = 'mask-rom'
+
+    def __init__(self, name: str, loader: Any):
+        super().__init__(name)
+        formats = getattr(loader, 'formats', None)
+        if not callable(getattr(loader, 'handoff', None)) or \
+                not isinstance(formats, tuple) or not formats or \
+                not all(isinstance(f, str) and f for f in formats):
+            raise TypeError(f'{name}: the loader needs a non-empty '
+                            'formats tuple of str and a handoff method')
+        self._loader = loader
+
+    @property
+    def loader(self) -> Any:
+        """The SoC's `MaskRomLoader`."""
+        return self._loader
+
+    @property
+    def formats(self) -> tuple:
+        """The image formats the loader hands over."""
+        return tuple(self._loader.formats)
+
+    def load(self, path: Any, *, format: str,
+             address: Optional[int] = None, offset: int = 0,
+             size: Optional[int] = None, load_address_offset: int = 0,
+             partition: Optional[str] = None) -> Loaded:
+        # pylint: disable=redefined-builtin,too-many-arguments
+        """
+        Hand the boot image in the file ``path`` over through the SoC's
+        loader: ``size`` bytes (default: the rest of the file) from its
+        byte ``offset`` are the image (e.g. an image inside a larger
+        file); where it goes is the image format's business.
+
+        Checked before the loader runs: TypeError for an argument of
+        the wrong type; ValueError for a ``format`` the loader does not
+        take, an ``address``, a ``partition``, a ``load_address_offset``,
+        a negative ``offset``, an empty or out-of-file range; OSError
+        for the file.  Then the loader's errors (ValueError for an
+        image it refuses, before it writes anything).
+
+        The `Loaded` ``low`` and ``high`` are [lowest, highest) over all
+        the ranges the loader wrote.  That is the span of the writes,
+        not one contiguous written block (e.g. a ROM stub at 0 and an
+        image near the top of SRAM).  Its ``size`` is the sum of the
+        bytes written, and its ``entry`` is the image's.
+        """
+        if not isinstance(format, str):
+            raise TypeError('format must be a str')
+        if format not in self._loader.formats:
+            raise ValueError(f'{self._name}: a mask ROM takes '
+                             f'{", ".join(self._loader.formats)} images, '
+                             f'not {format!r}')
+        _int('address', address, optional=True)
+        if address is not None:
+            raise ValueError(f'{self._name}: a mask-ROM image is placed by '
+                             'its format; give no address')
+        if partition is not None:
+            raise ValueError(f'{self._name}: a mask ROM has no partition')
+        _int('load_address_offset', load_address_offset)
+        if load_address_offset:
+            raise ValueError(f'{self._name}: a mask ROM takes no '
+                             'load_address_offset')
+        _int('offset', offset)
+        _int('size', size, optional=True)
+        if isinstance(path, bytes):
+            raise TypeError('path must be a str or os.PathLike')
+        path = os.fspath(path)
+        if not isinstance(path, str) or not path or '\0' in path:
+            raise ValueError(f'invalid file path {path!r}')
+        if offset < 0:
+            raise ValueError('offset must not be negative')
+        if size is not None and size <= 0:
+            raise ValueError(f'size {size:#x} is empty or negative')
+        with open(path, 'rb') as fh:
+            length = os.fstat(fh.fileno()).st_size
+            if offset > length:
+                raise ValueError(f'offset {offset:#x} is outside the file '
+                                 f'{path} ({length:#x} bytes)')
+            if size is None:
+                size = length - offset
+                if not size:
+                    raise ValueError(f'nothing to load from {path} at '
+                                     f'offset {offset:#x}')
+            elif offset + size > length:
+                raise ValueError(f'size {size:#x} at offset {offset:#x} '
+                                 f'runs past the end of {path} '
+                                 f'({length:#x} bytes)')
+            fh.seek(offset)
+            data = fh.read(size)
+        if len(data) != size:
+            raise OSError(f'{path} shrank while loading it')
+        path = os.path.abspath(path)
+        done = self._loader.handoff(data, format=format, path=path)
+        if not isinstance(done, MaskRomHandoff) or not done.ranges or \
+                any(not isinstance(r, tuple) or len(r) != 2 or
+                    not r[0] < r[1] for r in done.ranges):
+            raise TypeError(f'{self._name}: the loader returned '
+                            f'{done!r}, not a MaskRomHandoff with '
+                            'non-empty ranges')
+        return Loaded(self._name, self.kind, done.format, path,
+                      min(lo for lo, _hi in done.ranges),
+                      max(hi for _lo, hi in done.ranges),
+                      sum(hi - lo for lo, hi in done.ranges), done.entry)
 
 
 class Board:

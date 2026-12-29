@@ -136,7 +136,7 @@ def test_boot_api_context():
     """
     ctx = boot.boot_api_context()
     # D74/G2 contract size: 12 bytes past the public 148-byte TF-A
-    # STM32MP15 struct, to be confirmed against the pinned image in W5.
+    # STM32MP15 struct; the pinned BL2 reads nothing past 0x93 (D87 D4).
     assert len(ctx) == boot.BOOT_API_CONTEXT_SIZE == 160, len(ctx)
     # Public TF-A STM32MP15 fields.
     assert struct.unpack_from('<HH', ctx, 0) == (2, 2), ctx
@@ -326,6 +326,110 @@ def test_handoff_boot_fallback():
                 for addr, blob in machine.memory.writes] == [
             (0, 0xD4), (0x2FFC2400, len(data)),
             (0x2FFC0000, 160)]
+
+
+def test_soc_boot_handoff_context():
+    """
+    stm32mp157.boot_handoff passes context= through (D87 D2(a)); None
+    is the SoC default (eMMC, instance 2).
+    """
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.machines import stm32mp157 as soc
+    from pyqemu.machines import stm32mp157c_dk2 as dk2
+    data = make_image(b'CTX!')
+    for context, want in ((None, boot.boot_api_context()),
+                          (dk2.BOOT_CONTEXT, dk2.BOOT_CONTEXT)):
+        view = _FakeView()
+        soc.boot_handoff(_FakeMachine(), _FakeConstruction(
+            {'secure': view}), data, stub_blob=_zero_stub(),
+            context=context)
+        assert view.writes[2][0] == boot.BOOT_API_CONTEXT_ADDR
+        assert view.writes[2][1] == want, view.writes[2][1].hex()
+    view = _FakeView()
+    try:
+        soc.boot_handoff(_FakeMachine(), _FakeConstruction(
+            {'secure': view}), data, stub_blob=_zero_stub(),
+            context=bytes(148))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('a 148-byte context accepted')
+    assert not view.writes
+
+
+def test_dk2_boot_context():
+    """
+    The DK2 BootAPIContext (D87 D2(a)): SD (1) on SDMMC1 (instance 1),
+    the SoC defaults otherwise; the offsets the pinned BL2 reads (D4).
+    """
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.machines import stm32mp157c_dk2 as dk2
+    ctx = dk2.BOOT_CONTEXT
+    assert 'BOOT_CONTEXT' in dk2.__all__ and 'ROM_TARGET' in dk2.__all__
+    assert len(ctx) == 160
+    assert struct.unpack_from('<HH', ctx, 0) == (1, 1), ctx.hex()
+    assert boot.BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_SD == 1
+    assert struct.unpack_from('<I', ctx, 0x4C)[0] == 0x09
+    assert struct.unpack_from('<I', ctx, 0x58)[0] == 0x7CFDD351
+    assert struct.unpack_from('<I', ctx, 0x90)[0] == 1
+    assert ctx[4:] == boot.boot_api_context()[4:]
+
+
+def test_stm32mp15_mask_rom():
+    """
+    Stm32Mp15MaskRom behind a MaskRomTarget (D87 D6): the board context
+    and the ranges/entry of the handoff, its refusals before any write.
+    """
+    # pylint: disable=import-outside-toplevel
+    from pyqemu import firmware as fw
+    from pyqemu.machines import stm32mp157 as soc
+    from pyqemu.machines import stm32mp157c_dk2 as dk2
+    payload = bytes(range(32))
+    data = make_image(payload, entry=PAYLOAD_LOAD + 4)
+    view = _FakeView()
+    loader = soc.Stm32Mp15MaskRom(_FakeMachine(), _FakeConstruction(
+        {'secure': view}), context=dk2.BOOT_CONTEXT,
+        stub_blob=_zero_stub())
+    assert loader.formats == ('stm32-v1',) == (soc.MASK_ROM_FORMAT,)
+    assert loader.context == dk2.BOOT_CONTEXT
+    t = fw.MaskRomTarget('rom', loader)
+    with tempfile.TemporaryDirectory(prefix='u460-') as tmp:
+        path = os.path.join(tmp, 'fsbl.stm32')
+        with open(path, 'wb') as fh:
+            fh.write(b'JUNK' + data + b'TAIL')
+        r = t.load(path, format='stm32-v1', offset=4, size=len(data))
+        assert r == fw.Loaded('rom', 'mask-rom', 'stm32-v1', path, 0,
+                              0x2FFC2400 + len(data),
+                              0xD4 + 160 + len(data),
+                              PAYLOAD_LOAD + 4), r
+        assert [(a, len(b)) for a, b, _ in view.writes] == [
+            (0, 0xD4), (0x2FFC2400, len(data)), (0x2FFC0000, 160)]
+        assert view.writes[2][1] == dk2.BOOT_CONTEXT
+        assert struct.unpack_from('<I', view.writes[0][1], 0x20)[0] == \
+            PAYLOAD_LOAD + 4
+        # the whole file is not an STM32 image (leading junk): the
+        # parser refuses it before any write
+        view.writes.clear()
+        try:
+            t.load(path, format='stm32-v1')
+        except ValueError as e:
+            assert 'magic' in str(e), e
+        else:
+            raise AssertionError('a bad image accepted')
+        assert not view.writes
+    try:
+        loader.handoff(data, format='raw', path='x')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('a raw handoff accepted')
+    try:
+        soc.Stm32Mp15MaskRom(None, None, context='x')
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('a str context accepted')
+    assert not view.writes
 
 
 def test_handoff_boot_errors():

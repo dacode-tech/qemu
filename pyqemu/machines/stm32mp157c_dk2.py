@@ -60,7 +60,21 @@ without reaching into private structures:
 - ``'sdcard'`` (with ``sdcard=``): `pyqemu.firmware.MediaTarget` over
   the card's `pyqemu.board.Drive` (`Dk2Board.sdcard`): raw images
   written at a byte offset or into a GPT partition by name, persisting
-  in the image unless it is a fresh-run ``snapshot``.
+  in the image unless it is a fresh-run ``snapshot``;
+- ``'rom'`` (`ROM_TARGET`, D87 D6, U460): `pyqemu.firmware.MaskRomTarget`
+  over the SoC's `pyqemu.machines.stm32mp157.Stm32Mp15MaskRom` with the
+  board's `BOOT_CONTEXT` (`Dk2Board.rom`): an STM32 v1 image (format
+  ``'stm32-v1'``, e.g. the pinned TF-A BL2 FSBL) handed over as the
+  mask ROM would after reading it from the card: the ROM stub at 0,
+  the image at its load address, the BootAPIContext at 0x2FFC0000
+  (one-shot secure-view writes, not reloaded at a reset; D87 D5(a)).
+  The stub blob is the build's ``pyqemu/machines/stm32mp1_rom_stub.bin``
+  (or ``PYQEMU_STM32MP1_ROM_STUB``), read at the load.
+
+`BOOT_CONTEXT` (D87 D2(a)) is the DK2's BootAPIContext: boot interface
+SD (1), instance 1 (SDMMC1, the microSD slot), the SoC defaults
+otherwise (``auth_status`` the D74/G2 ``0x7CFDD351``, kept for unsigned
+images by D87 D3).  The pinned BL2 panics on any boot interface but SD.
 
 The two boot modes differ only in how firmware arrives: ``direct=`` (a
 `pyqemu.ir.DirectBoot`) is the D69/D78 direct boot through the IR, and
@@ -72,15 +86,18 @@ Linux with a blob in RETRAM); `Dk2Board.mode` is ``'direct'`` whenever
 not refused (the direct boot's images are not `Machine.load` ROM
 blobs): the load's bytes are what memory holds at machine-ready and
 after every reset (``tests/pyqemu/test_board_firmware.py``).  The
-mask-ROM handoff of an STM32 image (`boot_handoff`, W4) stays a separate
-helper until the W5 boot chain wires it.
+full boot of the pinned OpenSTLinux chain is ``firmware=[{'target':
+'rom', 'path': <fsbl>, 'format': 'stm32-v1'}]`` with ``sdcard=
+{'generate': {}}`` (``tests/pyqemu/test_stm32mp1_ostl_boot.py``).
 """
 
 import types
 
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
-from ..firmware import Board, FirmwareLoad, MediaTarget, MemoryTarget
+from ..firmware import (
+    Board, FirmwareLoad, MaskRomTarget, MediaTarget, MemoryTarget,
+)
 from ..ir import MachineIR, Provenance
 from ..media import generate_media
 from ..overrides import can_overrides
@@ -101,11 +118,15 @@ from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
     I2C_TYPE, I2C_MMIO_SIZE, I2C_BUS, I2C_IRQ, I2C_ADDRESSES, i2c_node,
     DBGMCU_BASE, DBGMCU_IDC,
     RTC_CLOCK, BOOT_PLACEHOLDERS, load_svd, ready_overrides,
-    secure_overrides, boot_handoff, DIRECT_ENTRY_CPU, DIRECT_PSCI_CONDUIT,
+    secure_overrides, boot_handoff, Stm32Mp15MaskRom, MASK_ROM_FORMAT,
+    DIRECT_ENTRY_CPU, DIRECT_PSCI_CONDUIT,
     DIRECT_RCC_HOOK, DIRECT_ETZPC_DECPROT0, direct_rcc_construct, _gate_id,
     _decprot0_open,
 )
 from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ
+from .stm32mp1_boot import (
+    BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_SD, boot_api_context,
+)
 from .stm32mp1_media import sdcard_layout
 
 __all__ = tuple(x for x in soc.__all__
@@ -113,7 +134,7 @@ __all__ = tuple(x for x in soc.__all__
     'NAME', 'COMPATIBLE', 'DDR_SIZE', 'CONSOLE_UART', 'CONSOLE_CHARDEV',
     'SDCARD_SDMMC', 'SDCARD_DRIVE', 'SDCARD_BUS', 'SDCARD_CARD',
     'SDCARD_TARGET', 'SDCARD_DETECT', 'PMIC_I2C', 'PMIC', 'PMIC_ID',
-    'PMIC_BUS', 'BOARD_I2C',
+    'PMIC_BUS', 'BOARD_I2C', 'BOOT_CONTEXT', 'ROM_TARGET',
     'VIEW_TARGETS', 'DIRECT_RCC_BDCR', 'machine_ir',
     'direct_boot_overrides', 'prepare_machine', 'Dk2Board', 'construct',
     'build', 'generate_sdcard')
@@ -154,6 +175,13 @@ PMIC_BUS = 'i2c4-i2c'
 #: the board's ``i2c`` map (`soc_ir`), immutable: the default of
 #: `machine_ir` and `prepare_machine`
 BOARD_I2C = types.MappingProxyType({PMIC_I2C: (PMIC,)})
+#: the DK2's BootAPIContext (D87 D2(a); module doc): boot from SD on
+#: SDMMC1 (instance 1), the SoC defaults otherwise
+BOOT_CONTEXT = boot_api_context(
+    boot_interface_selected=BOOT_API_CTX_BOOT_INTERFACE_SEL_FLASH_SD,
+    boot_interface_instance=1)
+#: the `Dk2Board` mask-ROM load target (D87 D6)
+ROM_TARGET = 'rom'
 #: the `Dk2Board` memory load targets: target name -> view id (None:
 #: the system memory)
 VIEW_TARGETS = (('secure', 'secure'), ('nonsecure', 'nonsecure'),
@@ -261,10 +289,16 @@ def prepare_machine(svd: SvdImport | None = None, *,
 class Dk2Board(Board):
     """
     The live STM32MP157C-DK2 (`construct`; `pyqemu.firmware.Board`):
-    its memory load targets `secure`, `nonsecure`, `system`, its microSD
-    media target `sdcard` (None without a card) and its `console`
-    chardev (None without ``console=``).
+    its memory load targets `secure`, `nonsecure`, `system`, its
+    mask-ROM target `rom`, its microSD media target `sdcard` (None
+    without a card) and its `console` chardev (None without
+    ``console=``).
     """
+
+    @property
+    def rom(self) -> MaskRomTarget:
+        """The mask ROM (`BOOT_CONTEXT`, the SoC's handoff)."""
+        return self.target(ROM_TARGET)
 
     @property
     def secure(self) -> MemoryTarget:
@@ -328,11 +362,11 @@ def _check_args(console, sdcard, firmware) -> tuple:
         if x.target == SDCARD_TARGET and sdcard is None:
             raise ValueError('firmware: a load into the sdcard needs '
                              'sdcard=')
-        if x.target != SDCARD_TARGET and \
+        if x.target not in (SDCARD_TARGET, ROM_TARGET) and \
                 x.target not in dict(VIEW_TARGETS):
             raise ValueError(f'firmware: no load target {x.target!r} (has '
                              f'{", ".join(t for t, _v in VIEW_TARGETS)}, '
-                             f'{SDCARD_TARGET})')
+                             f'{ROM_TARGET}, {SDCARD_TARGET})')
     return chardev, drive, generate, loads
 
 
@@ -372,6 +406,8 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     `pyqemu.firmware.FirmwareLoad` (or mappings of its fields), loaded
     in order through `Dk2Board.load` once the machine is lowered; a
     target script may also call `Dk2Board.load` itself, in the hook.
+    ``{'target': 'rom', 'path': <fsbl>, 'format': 'stm32-v1'}`` is the
+    mask-ROM handoff of an STM32 v1 image (module doc).
 
     The arguments are checked before ``m`` is used: TypeError for a
     ``console``/``sdcard``/``firmware`` of the wrong shape, ValueError
@@ -406,6 +442,9 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     for name, view in VIEW_TARGETS:
         region = m.memory if view is None else construction.views[view]
         targets[name] = MemoryTarget(m, name, region)
+    targets[ROM_TARGET] = MaskRomTarget(
+        ROM_TARGET, soc.Stm32Mp15MaskRom(m, construction,
+                                         context=BOOT_CONTEXT))
     if drive is not None:
         targets[SDCARD_TARGET] = MediaTarget(SDCARD_TARGET, drive, image)
     board = Dk2Board(NAME, construction, targets=targets,
@@ -428,7 +467,8 @@ def build(m, can=None, direct=None, console=None, sdcard=None,
     ``{'sdcard': {'generate': {}}}``; pass an absolute path when the
     build runs elsewhere: ``build_args`` are opaque JSON to
     ``Machine.spawn``) and ``firmware`` (a list of mappings of
-    `pyqemu.firmware.FirmwareLoad` fields) as `construct` takes them,
+    `pyqemu.firmware.FirmwareLoad` fields, e.g. ``[{'target': 'rom',
+    'path': fsbl, 'format': 'stm32-v1'}]``) as `construct` takes them,
     the SVD from the default user cache (`load_svd`).  A caller that
     needs the board instance uses `construct` in its own hook.
     """

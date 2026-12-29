@@ -804,7 +804,10 @@ endforeach
 # SDMMC1, the console chardev, load errors), the direct boot through the
 # board API with a full-mode load over its initrd, a failing firmware=
 # load, the sdcard generate branch over a synthetic generator, and
-# build(firmware=..., sdcard=...) of a spawned child; plus the prepared
+# build(firmware=..., sdcard=...) of a spawned child, the mask-ROM
+# target (U460: MaskRomTarget refusals and Loaded in pure Python, a
+# synthetic STM32 image handed over through the DK2's 'rom' target with
+# its SD BOOT_CONTEXT; skipped without the ROM stub); plus the prepared
 # DK2 IR against digests of the pre-U446 single-file module.
 test('pyqemu-board-firmware', python,
      args: [files('test_board_firmware.py')],
@@ -817,7 +820,8 @@ foreach target, info : pyqemu_import_tests
          args: [files('test_board_firmware.py'),
                 '--pkgdir', meson.project_build_root() / 'pyqemu',
                 '--module', info['module']],
-         depends: info['ext'],
+         depends: have_stm32mp1_rom_stub ?
+                  [info['ext'], pyqemu_stm32mp1_rom_stub] : [info['ext']],
          env: pyqemu_test_env,
          suite: 'pyqemu',
          timeout: 300)
@@ -904,6 +908,28 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+
+# The STM32MP157C-DK2 full boot of the pinned OpenSTLinux SD chain, stage
+# S1 (U375/U460; D87): a spawned DK2 with the generated SD card and the
+# pinned TF-A BL2 handed over through the board's mask-ROM target, its
+# console showing BL2's Model line.  Opt-in: it skips (77) unless
+# PYQEMU_OSTL_TEST=1, the pinned SVD and OpenSTLinux members are in the
+# user cache and the ROM stub is built.
+if have_stm32mp1_rom_stub
+  foreach target, info : pyqemu_import_tests
+    if target == 'arm-softmmu' and \
+       config_target_mak[target].has_key('CONFIG_STM32_SDMMC')
+      test('pyqemu-stm32mp1-ostl-boot-' + target, python,
+           args: [files('test_stm32mp1_ostl_boot.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--module', info['module']],
+           depends: [info['ext'], pyqemu_stm32mp1_rom_stub],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 1200)
+    endif
+  endforeach
+endif
 
 # The STM32MP15x BSEC, HSEM, IPCC, RNG, RTC and TAMP Python peripherals
 # (E11 W4, U373): the models' registers, reset, IRQs and events in pure

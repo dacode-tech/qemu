@@ -339,19 +339,30 @@ The ready and secure overrides are `pyqemu.ir.Override`s in the IR, so
 Boot (W4/W5)
 ------------
 
-`BOOT_PLACEHOLDERS` names the images W5 pins (G1: prebuilt ST images,
-BL32 is OP-TEE); the machine a firmware boots (`soc_ir`) has no
-`pyqemu.ir.BootSpec` and loads no firmware (only the direct-boot
-variant below adds one, a direct boot): full-boot firmware is loaded by
-the runtime script through the board's load targets (D79,
-`pyqemu.firmware`), not by the IR.  `boot_handoff` is the W4
-handoff helper (D74 2(a'), G2, U374): it parses an STM32 v1 image,
-loads the rewritten mask-ROM stub at address 0 with its CPU0 entry
-pointed at the image entry, loads the
-image at ``load_address - sizeof(header)`` (the 256-byte header
-directly before the payload, so the payload starts at ``load_address``)
-and writes BootAPIContext at 0x2FFC0000.  W5 calls it once the prebuilt
-ST images are pinned.
+`BOOT_PLACEHOLDERS` names the images of the pinned OpenSTLinux SD boot
+chain (G1: prebuilt ST images, BL32 is OP-TEE; U459): the FSBL (TF-A
+BL2) in the GPT partitions ``fsbl1``/``fsbl2`` and the FIP in ``fip-a``,
+which BL2 finds by the bank UUID in the FWU metadata.  The machine a
+firmware boots (`soc_ir`) has no `pyqemu.ir.BootSpec` and loads no
+firmware (only the direct-boot variant below adds one, a direct boot):
+full-boot firmware is loaded by the runtime script through the board's
+load targets (D79, `pyqemu.firmware`), not by the IR.
+
+`boot_handoff` is the mask-ROM handoff (D74 2(a'), G2, U374): it
+parses an STM32 v1 image, loads the rewritten mask-ROM stub at address
+0 with its CPU0 entry pointed at the image entry, loads the image at
+``load_address - sizeof(header)`` (the 256-byte header directly before
+the payload, so the payload starts at ``load_address``) and writes the
+BootAPIContext at 0x2FFC0000 (``context=``: the board's, e.g. the DK2's
+SD/SDMMC1 one; default the SoC default of
+`pyqemu.machines.stm32mp1_boot.boot_api_context`).  `Stm32Mp15MaskRom`
+is the same handoff as the SoC loader of a board's
+`pyqemu.firmware.MaskRomTarget` (D87 D6, U460): the board passes its
+boot context, and ``firmware=[{'target': 'rom', 'format': 'stm32-v1',
+...}]`` reaches it.  On hardware the mask ROM reads the FSBL from the
+boot medium; here the handoff stands in for that, and the image is not
+read from the card.  The writes are one-shot secure-view debug writes,
+not reloaded at a reset (D87 D5(a)).
 
 Direct boot (D69, D78; ``qemu:U417``)
 -------------------------------------
@@ -428,6 +439,7 @@ import types
 from collections.abc import Mapping
 
 from ..catalogue import InputCache
+from ..firmware import MaskRomHandoff, MaskRomLoader
 from ..ir import (
     Access, AddressBlock, BootSpec, ClockNode, ClockRef, DeviceNode,
     DirectBoot, Field, Hook, InterruptController,
@@ -440,7 +452,10 @@ from ..overrides import apply_overrides
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, rcc_init
-from .stm32mp1_boot import handoff_boot
+from .stm32mp1_boot import (
+    BOOT_API_CONTEXT_ADDR, BOOT_API_CONTEXT_SIZE, ROM_STUB_ADDRESS,
+    handoff_boot, load_stub_blob,
+)
 from .stm32mp1_peripherals import PERIPHERALS, python_node
 
 __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
@@ -463,7 +478,8 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'I2C_ADDRESSES', 'i2c_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'ready_overrides',
-           'secure_overrides', 'boot_handoff',
+           'secure_overrides', 'boot_handoff', 'Stm32Mp15MaskRom',
+           'MASK_ROM_FORMAT',
            'DIRECT_ENTRY_CPU', 'DIRECT_PSCI_CONDUIT', 'DIRECT_RCC_BDCR',
            'DIRECT_RCC_HOOK', 'DIRECT_ETZPC_DECPROT0',
            'direct_boot_overrides', 'direct_rcc_construct')
@@ -648,11 +664,15 @@ GATE_MEMORY = types.MappingProxyType({'tt_fdcan': ('fdcan_mram',)})
 PORT_MEMORY = tuple(i for _n, i in GATED if i in _MEMORY_IDS)
 _PAGE = 0x1000
 
-#: image slots W5 pins (G1, D74); none is wired yet
+#: the boot image slots of the pinned SD boot chain (G1, D74, U459):
+#: the stub and the FSBL are handed over by `Stm32Mp15MaskRom` (a
+#: board's mask-ROM target, U460); BL2 reads the FIP from the card
 BOOT_PLACEHOLDERS = (
     ('rom_stub', 'rewritten A32 mask-ROM stub blob at address 0 (D74 2(a\'))'),
-    ('fsbl', 'TF-A BL2 STM32 image (eMMC boot partition or file)'),
-    ('fip', 'FIP with OP-TEE BL32 and U-Boot BL33 (eMMC user area)'),
+    ('fsbl', 'TF-A BL2 STM32 image (SD GPT fsbl1/fsbl2; handed over by '
+             'the mask-ROM target)'),
+    ('fip', 'FIP with OP-TEE BL32 and U-Boot BL33 (SD GPT fip-a, found '
+            'through the FWU metadata)'),
 )
 
 #: the direct-boot variant (module doc, D78): its entry CPU, the PSCI
@@ -1707,15 +1727,88 @@ def direct_rcc_construct(ctx) -> dict:
 
 
 def boot_handoff(m, construction, image, *, stub_blob=None,
-                 stub_path=None):
+                 stub_path=None, context=None):
     """
-    Apply the W4 mask-ROM handoff to a built STM32MP157 machine (D74 2(a'),
-    G2): parse the STM32 v1 ``image`` (bytes or path), load the
-    rewritten ROM stub at 0 with CPU0's entry patched, load the image at
-    ``load_address - sizeof(header)`` and write BootAPIContext at
-    0x2FFC0000 through the ``secure`` view.  `stub_blob` or `stub_path`
-    supplies the generated stub; by default it is found next to the
-    extension.  Returns the parsed `Stm32Image`.
+    Apply the mask-ROM handoff to a built STM32MP157 machine (D74 2(a'),
+    G2; module doc): parse the STM32 v1 ``image`` (bytes or path), load
+    the rewritten ROM stub at 0 with CPU0's entry patched, load the
+    image at ``load_address - sizeof(header)`` and write the
+    BootAPIContext at 0x2FFC0000, all through the ``secure`` view.
+    `stub_blob` or `stub_path` supplies the generated stub; by default
+    it is found next to the extension.  ``context`` is the packed
+    160-byte BootAPIContext (`pyqemu.machines.stm32mp1_boot.
+    boot_api_context`; a board passes its own, e.g. the DK2's SD/SDMMC1
+    ``BOOT_CONTEXT``); None is the SoC default (eMMC, instance 2).
+    Returns the parsed `Stm32Image`; the errors of `handoff_boot`.
     """
     return handoff_boot(m, construction, image, stub_blob=stub_blob,
-                        stub_path=stub_path, view_id='secure')
+                        stub_path=stub_path, view_id='secure',
+                        context=context)
+
+
+#: the image format of `Stm32Mp15MaskRom` (an STM32 image header v1)
+MASK_ROM_FORMAT = 'stm32-v1'
+
+
+class Stm32Mp15MaskRom(MaskRomLoader):
+    """
+    The STM32MP15 SoC loader of a board's `pyqemu.firmware.MaskRomTarget`
+    (D87 D6, U460; module doc): `handoff` is `boot_handoff` of the
+    image bytes into ``construction`` of ``m`` with the board's
+    ``context`` (None: the SoC default) and the stub of ``stub_blob``,
+    ``stub_path`` or `pyqemu.machines.stm32mp1_boot.default_stub_path`
+    (read at the handoff, so a board without the built stub can still
+    be constructed).  Its ranges are the stub at `ROM_STUB_ADDRESS`, the
+    BootAPIContext and the image (header and payload); its entry is the
+    image entry point.  Holds the machine's wrappers only.
+
+    Use it in the construction hook (D87 D5(a)): the writes are one-shot
+    secure debug writes and are not reloaded at a reset.  A load on a
+    ready or running machine is not refused.  It writes the same bytes,
+    but no CPU is reset, so CPU0 only reaches the stub after a reset,
+    which no longer reloads it.
+
+    The adapter lives here, in the SoC file, with `boot_handoff`.  The
+    SoC-independent pieces stay in the pure-Python
+    `pyqemu.machines.stm32mp1_boot`: the STM32 v1 parser, the stub
+    patch, the BootAPIContext packing and the stub lookup.  That module
+    does not import `pyqemu.firmware`, and the SoC file owns the
+    ``secure`` view choice.
+    """
+
+    formats = (MASK_ROM_FORMAT,)
+
+    def __init__(self, m, construction, *, context=None, stub_blob=None,
+                 stub_path=None):
+        if context is not None and \
+                not isinstance(context, (bytes, bytearray, memoryview)):
+            raise TypeError('context must be bytes-like or None')
+        self._m = m
+        self._construction = construction
+        self._context = None if context is None else bytes(context)
+        self._stub_blob = None if stub_blob is None else bytes(stub_blob)
+        self._stub_path = stub_path
+
+    @property
+    def context(self):
+        """The BootAPIContext bytes the board passes (None: default)."""
+        return self._context
+
+    def handoff(self, data, *, format, path):
+        # pylint: disable=redefined-builtin,unused-argument
+        """`boot_handoff` of the STM32 v1 image ``data``; ValueError
+        (before any write) for an image or stub it refuses."""
+        if format not in self.formats:
+            raise ValueError(f'the STM32MP15 mask ROM takes '
+                             f'{MASK_ROM_FORMAT} images, not {format!r}')
+        stub = self._stub_blob
+        if stub is None:
+            stub = load_stub_blob(self._stub_path)
+        img = boot_handoff(self._m, self._construction, data,
+                           stub_blob=stub, context=self._context)
+        ranges = ((ROM_STUB_ADDRESS, ROM_STUB_ADDRESS + len(stub)),
+                  (BOOT_API_CONTEXT_ADDR,
+                   BOOT_API_CONTEXT_ADDR + BOOT_API_CONTEXT_SIZE),
+                  (img.load_base, img.load_base + len(img.image)))
+        return MaskRomHandoff(MASK_ROM_FORMAT, ranges,
+                              img.image_entry_point)
