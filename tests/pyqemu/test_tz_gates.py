@@ -31,6 +31,10 @@
 #   re-drives them in its exit phase, so non-secure accesses stay
 #   blocked; a reset also restores the DECPROT reset value and releases
 #   the locks, and re-drives a line that the reset changes.
+# - U417, test_etzpc_profile: the "decprot0-reset" property (a board's
+#   DECPROT0 reset profile): DECPROT0 reads it, the gate it drives is
+#   open, a secure write still closes it, and a system reset re-applies
+#   the profile and re-drives the line;
 # - the unrealize of a mapped TZC and ETZPC (Device.destroy during the
 #   construction), under the sanitizers of an ASan/UBSan build;
 # - U376, test_gate_directions: the per-direction deny inputs of
@@ -556,6 +560,92 @@ def test_tz_gates():
 
 
 test_tz_gates.machine = True
+
+
+# --- U417: the ETZPC "decprot0-reset" reset profile ----------------------
+
+PROFILE_CHILD = r'''
+import json, sys
+from pyqemu.board import *
+target = sys.argv[1]
+out = {}
+
+ETZPC, GATE = 0x5c00_7000, 0x4000_0000
+I2C4 = 5                   # DECPROT0[11:10]
+OPEN = 3 << 2 * I2C4       # only I2C4 non-secure read/write at reset
+S, NS = Attrs(secure=True), Attrs(secure=False)
+keep = {}
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu', has_el3=True,
+              **{'start-powered-off': True})
+    m.add_ram('sram', 0, 0x1_0000)
+    etzpc = Device('stm32mp1-etzpc', **{'decprot0-reset': OPEN})
+    m.attach(etzpc, name='etzpc')
+    etzpc.mmio[0].map(ETZPC)
+    bus = m.add_view('bus', base=None)
+    m.add_ram('ram', 0, 0x1000, container=bus)
+    gate = Device('pyqemu-attrs-gate', downstream=bus, size=0x100)
+    m.attach(gate, name='gate')
+    gate.mmio[0].map(GATE)
+    etzpc._connect_gpio_out(I2C4, 'deny-secure', gate.gpio_in(0))
+    for name in ('deny-nonsecure-read', 'deny-nonsecure-write'):
+        etzpc._connect_gpio_out(I2C4, name, gate.gpio_in(0, name))
+    keep.update(etzpc=etzpc)
+
+
+m = Machine.local(target, build)
+ext = m._ext
+
+
+def rd(addr, attrs=S):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def wr(addr, value, attrs=S):
+    try:
+        m.memory.write(addr, value.to_bytes(4, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+p = {}
+wr(GATE, 0x1234_5678)
+p['prop'] = keep['etzpc'].props['decprot0-reset']
+# the profile: DECPROT0 reads it in both worlds, the gate is open
+p['reset'] = [rd(ETZPC + 0x10), rd(ETZPC + 0x10, NS), rd(ETZPC + 0x14),
+              rd(ETZPC + 0x30), rd(ETZPC), rd(GATE, NS),
+              wr(GATE + 4, 1, NS)]
+# still write-secure; a secure write closes the index
+p['closed'] = [wr(ETZPC + 0x10, 0xffffffff, NS), wr(ETZPC + 0x10, 0),
+               rd(ETZPC + 0x10), rd(GATE, NS), rd(GATE)]
+# a system reset re-applies the profile and re-drives the lines
+m.reset()
+p['after_reset'] = [rd(ETZPC + 0x10), rd(GATE, NS), wr(GATE + 4, 2, NS)]
+out['p'] = p
+keep.clear()
+m.close()
+print(json.dumps(out))
+'''
+
+
+def test_etzpc_profile():
+    """U417: the decprot0-reset profile of stm32mp1-etzpc, over a reset."""
+    p = run_child(script=PROFILE_CHILD)['p']
+    err = ['err', 1]
+    assert p['prop'] == 3 << 10, p
+    assert p['reset'] == [3 << 10, 3 << 10, 0xffffffff, 0, 0x3ff,
+                          0x1234_5678, 'ok'], p
+    assert p['closed'] == [err, 'ok', 0, err, 0x1234_5678], p
+    assert p['after_reset'] == [3 << 10, 0x1234_5678, 'ok'], p
+
+
+test_etzpc_profile.machine = True
 
 
 # --- U376: per-direction deny inputs, driven by a Python peripheral ------

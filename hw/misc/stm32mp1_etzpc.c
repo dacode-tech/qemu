@@ -334,8 +334,11 @@ static void etzpc_reset_enter(Object *obj, ResetType type)
 
     s->tzma[0] = ETZPC_TZMA_RESET;
     s->tzma[1] = ETZPC_TZMA_RESET;
-    /* DECPROT0: securable peripherals, secure; the others non-secure */
-    s->decprot[0] = 0;
+    /*
+     * DECPROT0: securable peripherals, secure (or the "decprot0-reset"
+     * profile of the board); the others non-secure
+     */
+    s->decprot[0] = s->decprot0_reset;
     for (x = 1; x < STM32MP1_ETZPC_NUM_DECPROT; x++) {
         s->decprot[x] = 0xffffffff;
     }
@@ -494,6 +497,9 @@ static const Property etzpc_properties[] = {
                        0x20000),
     DEFINE_PROP_UINT64("tzma1-size", STM32MP1EtzpcState, port[1].size,
                        0x40000),
+    /* the RM0436 reset value; a board profile may open indices 0..15 */
+    DEFINE_PROP_UINT32("decprot0-reset", STM32MP1EtzpcState,
+                       decprot0_reset, 0),
 };
 
 static void etzpc_class_init(ObjectClass *oc, const void *data)

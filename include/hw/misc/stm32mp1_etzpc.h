@@ -26,12 +26,23 @@
  * non-secure writes through to a write-secure (0b01) peripheral, the
  * write list also refuses its non-secure reads.
  *
- * Reset: the enter phase restores the reset values (DECPROT0 0, the
- * others all 0b11; TZMA sizes 0x3FF; no locks) and the exit phase
+ * Reset: the enter phase restores the reset values (DECPROT0 the
+ * "decprot0-reset" property, default 0, see below; the others all
+ * 0b11; TZMA sizes 0x3FF; no locks) and the exit phase
  * drives every output line to the level of that configuration.  A gate
  * that clears its deny inputs in its own reset (the tz-ppc precedent)
  * is therefore re-driven after a system reset, whose exit phases all
  * run after every hold phase.
+ *
+ * The "decprot0-reset" property (uint32, default 0, the RM0436 reset
+ * value) replaces the DECPROT0 reset value, indices 0..15.  A board
+ * without secure firmware (a direct boot of a non-secure kernel) sets
+ * the fields of the peripherals it opens to 0b11, so that the
+ * registers and the firewalls agree: DECPROT0 reads that value and
+ * the lines are driven from it at every reset, as if a firmware had
+ * programmed it.  The registers stay write-secure (a secure write can
+ * still close an index until the next reset), nothing is locked, and
+ * the TZMA sizes keep their reset values.
  *
  * The registers are write-secure: a non-secure write (and a write with
  * MEMTXATTRS_UNSPECIFIED, which counts as non-secure) is ignored with a
@@ -142,6 +153,9 @@ struct STM32MP1EtzpcState {
     uint32_t tzma[STM32MP1_ETZPC_NUM_TZMA];
     uint32_t decprot[STM32MP1_ETZPC_NUM_DECPROT];
     uint32_t decprot_lock[STM32MP1_ETZPC_NUM_LOCK];
+
+    /* property: the value DECPROT0 takes at every reset */
+    uint32_t decprot0_reset;
 
     qemu_irq deny_secure[STM32MP1_ETZPC_NUM_PER];
     qemu_irq deny_nonsecure_read[STM32MP1_ETZPC_NUM_PER];
