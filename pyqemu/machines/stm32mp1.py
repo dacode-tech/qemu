@@ -85,7 +85,10 @@ reset (`Rcc.reset`) keeps it, so a running RTC keeps its clock over a
 reset as the RTC keeps its calendar; `Rcc.backup_reset` (and the guest
 setting ``VSWRST``, which holds the register at its reset value until
 cleared) restores its reset value 0x20 (``RTCSRC=0``, ``RTCCKEN=0``:
-the RTC clock is off until the firmware programs ``RCC_BDCR``).  The
+the RTC clock is off until the firmware programs ``RCC_BDCR``).  A
+board without that firmware passes the value as `Rcc` ``preset`` (the
+DK2 direct boot's construction hook): it is the register's value at
+construction, kept by system resets like a firmware write.  The
 other registers, ``RCC_RTCDIVR``, ``RCC_RDLSICR`` and ``RCC_OCENSETR``
 included, take their SVD reset values at a system reset.  Not
 modelled: the PWR ``DBP`` write protection of ``RCC_BDCR``, the RCC
@@ -185,7 +188,8 @@ def mirror_ready(ctx) -> int:
 # (digits only: no sign, prefix or separator; at most 8 digits) ("regs":
 # OFF:RESET:WMASK, "setclr": SET:CLR, "w1c": OFF, "ready":
 # SRC:SBIT:DST:DBIT, "once": OFF:MASK, "backup": OFF, "rtc":
-# BDCR:RTCDIVR:OCENSETR:RDLSICR, the RCC_RTC registers' offsets).
+# BDCR:RTCDIVR:OCENSETR:RDLSICR, the RCC_RTC registers' offsets;
+# "preset": OFF:VALUE).
 
 _HEX = re.compile(r'[0-9a-f]{1,8}\Z')
 
@@ -211,7 +215,12 @@ class Rcc(Peripheral):
     ``setclr``, ``w1c``, ``ready``, ``once``, ``backup`` and ``rtc`` are
     the `rcc_init` strings; ``hse_hz``, ``lse_hz`` and ``lsi_hz`` the
     oscillators of the board.  Without ``rtc`` the ``rtc_ck`` output
-    stays stopped.
+    stays stopped.  ``preset`` (``"off:value[,...]"``, hex, `RCC_BACKUP`
+    registers of ``backup`` only, writable and write-once bits only, not
+    bit 31 ``VSWRST``; else ValueError) gives a VSW-domain register the value
+    a firmware would have written before this machine starts: a system
+    reset keeps it, a VSW domain reset (`backup_reset`, ``VSWRST``)
+    restores the SVD reset value (module doc; the DK2 direct boot).
     """
 
     REGIONS = (MMIORegion('rcc', RCC_SIZE, valid=AccessSize(1, 4),
@@ -221,7 +230,7 @@ class Rcc(Peripheral):
     def __init__(self, regs: str, setclr: str = '', w1c: str = '',
                  ready: str = '', once: str = '', backup: str = '',
                  rtc: str = '', hse_hz: int = HSE_HZ, lse_hz: int = LSE_HZ,
-                 lsi_hz: int = LSI_HZ):
+                 lsi_hz: int = LSI_HZ, preset: str = ''):
         reset, wmask = {}, {}
         for off, value, mask in _records(regs, 3, 'regs'):
             if off % 4 or off >= RCC_SIZE or off in reset or \
@@ -282,6 +291,23 @@ class Rcc(Peripheral):
         self._rtc = rtc_regs[0] if rtc_regs else None
         self._osc = (hse_hz, lse_hz, lsi_hz)
         self._values = dict(reset)
+        seen = set()
+        for off, value in _records(preset, 2, 'preset'):
+            if off not in backup_s or off in seen:
+                raise ValueError(f'Rcc preset: bad register {off:#x}: a '
+                                 'VSW-domain (backup) register, once')
+            # what a firmware can write: the writable and write-once
+            # bits, never bit 31 (VSWRST, a domain reset, not a value)
+            mask = wmask[off]
+            for m in once_m.get(off, ()):
+                mask |= m
+            mask &= ~(1 << 31)
+            if value & ~mask:
+                raise ValueError(f'Rcc preset: {off:#x}: bits '
+                                 f'{value & ~mask:#x} are not writable '
+                                 '(read-only, or VSWRST)')
+            seen.add(off)
+            self._values[off] = value
 
     def reset(self, kind) -> None:
         """A system reset: every register but the VSW domain's

@@ -268,7 +268,11 @@ In this order, inside ``build(m)``:
    hw/arm/boot.c places an AArch32 Linux (``_DIRECT_TARGETS``).  A CPU
    with a ``memory`` or ``secure-memory`` link does not see the system
    memory as its address space, so such a machine is refused
-   (NotImplementedError; a direct boot into a view is U417).  A
+   (NotImplementedError): this layer does not load into a view.  A
+   machine whose RAM sits behind a view supplies a direct-boot variant
+   of its own instead, with the RAM in the system memory and no CPU
+   view links (D78, ``qemu:U417``; e.g. the STM32MP157C-DK2's
+   ``prepare_machine(direct=...)``).  A
    ``firmware`` image that sets a CPU's PC, or a raw one overlapping
    the kernel, initrd or DTB, is `SchemaError`.  The
    DTB (a file, or a ``SourceRef`` whose compiled DTB is passed as
@@ -1883,7 +1887,10 @@ def _boot_cpu_links(machine: MachineIR, at: str) -> None:
     ``secure-memory`` link: its address space is then not the system
     memory the images are written to and the RAM is chosen from, so the
     kernel could land where the CPU does not see it (STM32MP1: DDR only
-    behind a view).  Lowering a direct boot into a view is U417.
+    behind a view).  This layer does not load into a view: such a
+    machine provides a direct-boot variant with its RAM in the system
+    memory and no CPU view links (D78, U417; the STM32MP157C-DK2's
+    ``prepare_machine(direct=...)``).
     """
     for n in machine.devices:
         if not n.enabled or n.role != 'cpu':
@@ -1894,7 +1901,9 @@ def _boot_cpu_links(machine: MachineIR, at: str) -> None:
             _unsupported(at, f'CPU {n.id!r} links {", ".join(linked)}: '
                          'the Python direct boot writes the system memory, '
                          'which is not that CPU\'s address space; a direct '
-                         'boot into a view is not lowered yet (U417)')
+                         'boot into a view is not lowered: use the '
+                         'machine\'s direct-boot variant, its RAM in the '
+                         'system memory and no CPU view links (D78, U417)')
 
 
 def _boot_firmware(machine: MachineIR, ranges: tuple, at: str) -> None:
@@ -1930,7 +1939,7 @@ def _direct_boot_plan(machine: MachineIR, dtbs: Mapping,
     (`pyqemu.dts.fixup_boot_fdt`, ``/psci`` for an ``smc``/``hvc``
     conduit) and checks that every image lands in one RAM leaf of the
     system memory; `SchemaError`, `DtsCompileError` for a bad DTB,
-    NotImplementedError for a CPU that links a view (U417).
+    NotImplementedError for a CPU that links a view (`_boot_cpu_links`).
     """
     b = machine.boot
     if b is None or b.mode != 'direct' or \
@@ -2229,8 +2238,10 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
     Pure Python; raises the `pyqemu.ir` errors (module docstring):
     for a direct boot, `SchemaError` (files, layout, RAM, firmware
     beside it, conduit properties), `DtsCompileError` for a bad DTB,
-    and NotImplementedError for one this layer does not lower yet (a
-    CPU that links a view, U417).  A direct boot on a target without a
+    and NotImplementedError for one this layer does not lower (a CPU
+    that links a view; a machine with its RAM behind a view provides a
+    direct-boot variant without view links, D78).  A direct boot on a
+    target without a
     layout is planned as None and refused by the build.
     """
     if not isinstance(machine, MachineIR):

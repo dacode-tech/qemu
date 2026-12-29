@@ -1132,6 +1132,7 @@ F: include/hw/misc/tzc400.h
 F: hw/net/can/stm32mp1_fdcan.c
 F: include/hw/net/stm32mp1_fdcan.h
 F: tests/pyqemu/test_stm32mp157c_dk2.py
+F: tests/pyqemu/test_stm32mp157c_direct.py
 F: tests/pyqemu/test_can.py
 
 STM32VLDISCOVERY

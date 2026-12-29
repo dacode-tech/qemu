@@ -51,13 +51,11 @@ Machine
   stays unmapped: the machine is filter-0-only (the CPU path) until a
   non-CPU DDR master is modelled (deferred ``qemu:U420``, user decision
   2026-12-28; ``qemu:U405`` a2).  Because the gate keeper is closed at
-  reset, the optional D69 direct-boot mode must program the TZC (gate
-  keeper, DDR region configuration and ``ACTION``) before touching DDR,
-  as it must program the RCC (``RCC_BDCR`` and the RCC bits it needs):
-  generic D69 direct-boot lowering is ``qemu:U416`` and the DK2
-  TZC/RCC programming is ``qemu:U417`` (``qemu:U405`` b2).  The
-  TZC-400 illegal-access interrupt (``ACTION`` INT, ``tzcint`` on GIC
-  SPI `TZC_IRQ`) is wired and exercised by the DK2 runtime test.
+  reset, a D69 direct boot does not go through the TZC: it uses the
+  direct-boot variant of the machine (`Direct boot` below; D78), which
+  has no TZC.  The TZC-400 illegal-access interrupt (``ACTION`` INT,
+  ``tzcint`` on GIC SPI `TZC_IRQ`) is wired and exercised by the DK2
+  runtime test.
 - Devices: every SVD peripheral is an ``svd_stub`` register block that
   answers its SVD reset values (Renode ApplySVD-style, G7), except RCC,
   a Python peripheral (`pyqemu.machines.stm32mp1.Rcc`; user decision
@@ -247,14 +245,82 @@ Boot (W4/W5)
 ------------
 
 `BOOT_PLACEHOLDERS` names the images W5 pins (G1: prebuilt ST images,
-BL32 is OP-TEE); the IR has no `pyqemu.ir.BootSpec` yet and loads no
-firmware.  `boot_handoff` is the W4 handoff helper (D74 2(a'), G2,
-U374): it parses an STM32 v1 image, loads the rewritten mask-ROM stub
-at address 0 with its CPU0 entry pointed at the image entry, loads the
+BL32 is OP-TEE); the machine a firmware boots (`machine_ir`) has no
+`pyqemu.ir.BootSpec` and loads no firmware (only the direct-boot
+variant below adds one, a direct boot).  `boot_handoff` is the W4
+handoff helper (D74 2(a'), G2, U374): it parses an STM32 v1 image,
+loads the rewritten mask-ROM stub at address 0 with its CPU0 entry
+pointed at the image entry, loads the
 image at ``load_address - sizeof(header)`` (the 256-byte header
 directly before the payload, so the payload starts at ``load_address``)
 and writes BootAPIContext at 0x2FFC0000.  W5 calls it once the prebuilt
 ST images are pinned.
+
+Direct boot (D69, D78; ``qemu:U417``)
+-------------------------------------
+
+``direct=`` of `prepare_machine` and `build` (a `pyqemu.ir.DirectBoot`,
+or for `build` a mapping of its fields, a JSON value for a spawn) selects
+the direct-boot variant: a Linux kernel, initrd and DTB loaded by the
+generic D69 lowering of `pyqemu.construct`, which is unchanged (no
+schema field and no reset-time register list of its own).  The SoC IR
+of `machine_ir` is the same; `direct_boot_overrides` changes only the
+assembly, as L3 overrides after the machine's own and any earlier
+extra overrides (the CAN wiring; each named in the merge report with
+its reason), which stand in for what the secure firmware (TF-A, OP-TEE)
+would have set up.  Everything is in the plan: the RCC step is a D43
+construction hook of the plan (below), so `build` and any caller that
+lowers the plan itself (`IRBuilder`, `construct_from_ir` over
+`prepare_machine(direct=...)`) get the same machine.
+
+- DDR: the ``ddr-window`` container (the DDR and its aliases) is mapped
+  in the system memory at `DDR_BASE`, without the TZC-400 (the ``tzc``
+  device, its ``tzcint`` link and the ``ddr-bus`` view are deleted): the
+  DDR is the largest system RAM, which the lowering picks as the boot
+  RAM (D69), and plain RAM to every bus master.  Nothing answers at
+  `TZC_BASE`.
+- CPUs: no ``memory``/``secure-memory`` view links (the lowering loads
+  the system memory, which is then their address space); the CPUs keep
+  EL3, and a ``secure_boot=False`` boot drops them to non-secure Hyp
+  through the Arm firmware reset (D69 1A).  `DirectBoot.psci_conduit`
+  None becomes `DIRECT_PSCI_CONDUIT` (``smc``, QEMU's PSCI, which the
+  lowering also writes to ``/psci``) for a non-secure boot.  A secure
+  boot (``secure_boot=True``, EL3) keeps an explicit conduit
+  (``disabled``; ``smc``/``hvc`` are refused by the lowering at EL3)
+  and must name one: with None, CPU1 would start at its reset vector,
+  where nothing is mapped any more (the ROM is not on its path), so
+  that combination is `SchemaError`.
+- Security profile: the boot ROM stays permanently secure-only in the
+  ``secure`` view, which no CPU links any more, so no CPU reaches it
+  (nothing at address 0 of the system memory).  SYSRAM is in the
+  system memory (no TZMA1 port).  The ETZPC resets DECPROT0 to
+  `DIRECT_ETZPC_DECPROT0` (its ``decprot0-reset`` property): the
+  indices of `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE` (DECPROT0
+  0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4, GPIOZ, RNG1,
+  HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6) are ``0b11`` (non-secure
+  read/write), the reserved 13..15 keep ``0b00``.  The ETZPC still
+  drives every gate and RAM port, so the registers and the firewalls
+  agree: those targets pass both worlds, DECPROT0 reads the open value
+  to a Linux that consults the ETZPC (the ``st,stm32-etzpc``
+  access-controller of the pinned DTB, e.g. ``hash@54002000`` (index
+  8) and ``cryp@54001000`` (index 9)), and every system reset restores
+  that value and re-drives the lines.  The registers stay write-secure
+  and unlocked (a secure world may still close an index until the next
+  reset).  TZMA1_SIZE keeps its reset value 0x3FF although SYSRAM has
+  no port; the other indices are open at reset (``0b11``) as on the
+  normal machine, and TAMP/BSEC keep their own rules.
+- RCC: a construction hook on ``rcc`` (`DIRECT_RCC_HOOK`, D43; it
+  returns the `pyqemu.machines.stm32mp1.Rcc` init key ``preset``)
+  gives ``RCC_BDCR`` the value `DIRECT_RCC_BDCR` (``LSEON``, ``RTCSRC``
+  LSE, ``RTCCKEN``; ``LSEDRV`` at its reset value) as a firmware would
+  have written it, so ``rtc_ck`` runs at the LSE's 32768 Hz from the
+  first reset.  ``RCC_BDCR`` is in the VSW domain: a system reset keeps
+  it (``RTCSRC`` is write-once), a VSW domain reset (``VSWRST``)
+  restores its SVD reset value; the direct-boot images and reset
+  registers are re-applied by the lowering at every reset (D69 2B).
+
+Not emulated: the ST SiP and OP-TEE (SCMI) services a firmware would
+answer by SMC; QEMU's PSCI answers the standard PSCI calls only.
 """
 
 import dataclasses
@@ -264,13 +330,13 @@ import types
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..ir import (
-    Access, AddressBlock, ClockNode, ClockRef, DeviceNode, Field, Hook,
-    InterruptController,
+    Access, AddressBlock, BootSpec, ClockNode, ClockRef, DeviceNode,
+    DirectBoot, Field, Hook, InterruptController,
     IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode,
     MMIOMapping, Override, Provenance, PythonImpl, Register, RegisterBlock,
     SchemaError, SourceRef, ViewNode,
 )
-from ..overrides import can_overrides
+from ..overrides import apply_overrides, can_overrides
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, rcc_init
@@ -288,7 +354,10 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
-           'secure_overrides', 'prepare_machine', 'boot_handoff', 'build')
+           'secure_overrides', 'prepare_machine', 'boot_handoff', 'build',
+           'DIRECT_ENTRY_CPU', 'DIRECT_PSCI_CONDUIT', 'DIRECT_RCC_BDCR',
+           'DIRECT_RCC_HOOK', 'DIRECT_ETZPC_DECPROT0',
+           'direct_boot_overrides')
 
 NAME = 'stm32mp157c-dk2'
 SVD_ID = 'stm32mp157-svd'
@@ -405,6 +474,34 @@ BOOT_PLACEHOLDERS = (
     ('fsbl', 'TF-A BL2 STM32 image (eMMC boot partition or file)'),
     ('fip', 'FIP with OP-TEE BL32 and U-Boot BL33 (eMMC user area)'),
 )
+
+#: the direct-boot variant (module doc, D78): its entry CPU, the PSCI
+#: conduit of a non-secure boot that names none, and its RCC_BDCR
+#: (LSEON, LSEDRV medium-high as at reset, RTCSRC LSE, RTCCKEN)
+DIRECT_ENTRY_CPU = 'cpu0'
+DIRECT_PSCI_CONDUIT = 'smc'
+DIRECT_RCC_BDCR = 0x0011_0021
+#: the id of the variant's construction hook on ``rcc`` (D43)
+DIRECT_RCC_HOOK = 'direct-rcc-bdcr'
+
+
+def _decprot0_open(indices) -> int:
+    """DECPROT0 with ``indices`` 0b11; ValueError for one not 0..15."""
+    value = 0
+    for n in indices:
+        if not 0 <= n < 16:
+            raise ValueError(f'DECPROT index {n} is not in DECPROT0 '
+                             '(0..15)')
+        value |= 3 << 2 * n
+    return value & 0xffff_ffff
+
+
+#: the variant's ETZPC DECPROT0 reset value: the reset-secure indices
+#: (`pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`, all in DECPROT0)
+#: non-secure read/write (0b11), the reserved 13..15 kept at 0b00
+#: (0x03FFFFFF; `_decprot0_open` refuses an index outside DECPROT0)
+DIRECT_ETZPC_DECPROT0 = _decprot0_open(n for n, _ in etzpc.RESET_SECURE)
+
 
 _HERE = 'pyqemu/machines/stm32mp157c_dk2.py'
 _IR = Provenance('ir', NAME, _HERE)
@@ -827,34 +924,164 @@ def secure_overrides(devices: tuple = (), *, strict: bool = True) -> tuple:
     return tuple(out)
 
 
+def _direct(direct) -> DirectBoot:
+    """``direct`` as a `DirectBoot`: one, or a mapping of its fields."""
+    if isinstance(direct, DirectBoot):
+        return direct
+    if isinstance(direct, dict) or hasattr(direct, 'keys'):
+        try:
+            return DirectBoot(**dict(direct))
+        except TypeError as e:
+            raise SchemaError(f'direct: {e}', at='boot.direct') from e
+    raise TypeError(f'direct must be a DirectBoot or a mapping of its '
+                    f'fields, not {type(direct).__name__}')
+
+
+def direct_boot_overrides(ir: MachineIR, direct, *,
+                          before: tuple = ()) -> tuple:
+    """
+    The direct-boot variant of the machine ``ir`` (`machine_ir`) as L3
+    overrides to apply after its own and after the extra overrides
+    ``before`` (module doc, D78): the DDR window in the system memory at
+    `DDR_BASE` without the TZC, CPUs without view links, SYSRAM in the
+    system memory, the ETZPC's DECPROT0 reset value
+    `DIRECT_ETZPC_DECPROT0` (the
+    `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE` indices open), the
+    `DIRECT_RCC_HOOK` construction hook on ``rcc`` (``RCC_BDCR`` =
+    `DIRECT_RCC_BDCR`), and the direct boot ``direct`` (a `DirectBoot`
+    or a mapping of its fields) on `DIRECT_ENTRY_CPU`, its
+    ``psci_conduit`` None made `DIRECT_PSCI_CONDUIT` for a non-secure
+    boot.
+
+    The ETZPC loses its TZMA1 port and gains its ``decprot0-reset``
+    property by a ``replace`` of its node as ``ir.overrides + before``
+    leave it, so ``before`` must hold every extra override applied
+    before these (`prepare_machine` passes its CAN wiring): an earlier
+    extra left out of ``before`` that changes the ``etzpc`` node would
+    be undone.  Extras applied after these are not affected.
+
+    Pure Python.  TypeError for a ``direct`` that is neither a
+    `DirectBoot` nor a mapping; `SchemaError` for a mapping that is not
+    one of its fields, and for a secure boot (``secure_boot=True``)
+    without a ``psci_conduit`` (module doc: CPU1 would start at a reset
+    vector with nothing mapped; name ``'disabled'``).  The lowering
+    (`prepare`) checks the rest.
+    """
+    d = _direct(direct)
+    if d.psci_conduit is None:
+        if d.secure_boot:
+            raise SchemaError(
+                'the DK2 direct-boot variant needs boot.direct.psci_conduit '
+                'for a secure boot (secure_boot=True): with None, CPU1 '
+                'starts at its reset vector, where no ROM is mapped in '
+                'this variant; set psci_conduit="disabled" (CPU1 stays '
+                'powered off) or boot non-secure', at='boot.direct')
+        d = dataclasses.replace(d, psci_conduit=DIRECT_PSCI_CONDUIT)
+    prov = _l3('direct_boot_overrides')
+    final = apply_overrides(ir, extra=tuple(before)).machine
+    etz = next(x for x in final.devices if x.id == 'etzpc')
+    why_ddr = ('D78: direct boot, the DDR is plain RAM at DDR_BASE '
+               '(no TZC-400 firewall, no firmware to open it)')
+    why_cpu = ('D78: direct boot, the CPUs see the system memory the '
+               'D69 lowering loads (no view links)')
+    why_open = ('D78: direct boot, open to non-secure Linux at every reset '
+                '(no secure firmware to program the ETZPC)')
+    out = [Override('irq_links.tzc_tzcint', 'delete', None, why_ddr, prov),
+           Override('tzc', 'delete', None, why_ddr, prov),
+           Override('memory.ddr-window', 'merge',
+                    {'container': None, 'base': DDR_BASE}, why_ddr, prov),
+           Override('views.ddr-bus', 'delete', None, why_ddr, prov)]
+    out += [Override(f'cpu{i}', 'merge',
+                     {'links': {'memory': None, 'secure-memory': None}},
+                     why_cpu, prov) for i in range(NUM_CPUS)]
+    # SYSRAM: back in the system memory, its TZMA1 port and view gone
+    base = next(b for i, _k, b, _s in MEMORY if i == 'sysram')
+    tzma = f'tzma{etzpc.TZMA_SYSRAM}-downstream'
+    out += [Override('memory.sysram', 'merge',
+                     {'container': None, 'base': base}, why_open, prov),
+            Override(f'views.{_bus("sysram")}', 'delete', None, why_open,
+                     prov)]
+    # the reset-secure DECPROT indices open in the ETZPC itself, which
+    # keeps driving their firewalls (registers and gates agree)
+    out.append(Override('etzpc', 'replace', dataclasses.replace(
+        etz, props={**etz.props, 'decprot0-reset': DIRECT_ETZPC_DECPROT0},
+        links={k: v for k, v in etz.links.items() if k != tzma},
+        mmio=tuple(x for x in etz.mmio
+                   if x.region != 1 + etzpc.TZMA_SYSRAM)),
+        why_open, prov))
+    out.append(Override('rcc', 'add', Hook(
+        DIRECT_RCC_HOOK, 'construct', 'rcc',
+        f'{__name__}:_direct_rcc_construct', 'construct',
+        {'bdcr': DIRECT_RCC_BDCR}),
+        'D78: direct boot, RCC_BDCR as the firmware would leave it (LSE, '
+        'RTC clock on)', prov))
+    out.append(Override('boot', 'add', BootSpec(
+        'direct', entry_cpu=DIRECT_ENTRY_CPU, direct=d, provenance=prov),
+        'D78/D69: the direct boot of the direct-boot variant', prov))
+    return tuple(out)
+
+
 def prepare_machine(svd: SvdImport | None = None, *,
                     cache: InputCache | None = None, can=None,
-                    **kw) -> ConstructionPlan:
+                    direct=None, dtbs=None, **kw) -> ConstructionPlan:
     """
     `pyqemu.construct.prepare` of `machine_ir` (pure Python).  ``can``
     wires the FDCAN controllers (D77 O12): a mapping of controller id
     (``fdcan1``, ``fdcan2``) to a host interface name, a bus mapping or
     None, as `pyqemu.overrides.can_overrides` takes it, applied after
     the machine's own overrides; None leaves them unconnected (O10).
+    ``direct`` (a `pyqemu.ir.DirectBoot` or a mapping of its fields)
+    selects the direct-boot variant (module doc, `direct_boot_overrides`,
+    D78), its overrides applied after the CAN ones; the plan is
+    complete (its RCC step is a construction hook), so a caller may
+    lower it with `construct_from_ir` itself.  ``dtbs`` is passed to
+    `prepare`: a mapping of catalogue id to compiled DTB (a
+    `pyqemu.catalogue.DtbArtifact` or bytes), needed when ``direct``'s
+    ``dtb`` is a `pyqemu.ir.SourceRef`.  None (the default) is the
+    machine a firmware boots.
     """
     if svd is None:
         svd = load_svd(cache)
     ir = machine_ir(svd, **kw)
-    return prepare(ir, extra=can_overrides(
-        ir, can, provenance=_l3('can')))
+    extra = can_overrides(ir, can, provenance=_l3('can'))
+    if direct is not None:
+        extra += direct_boot_overrides(ir, direct, before=extra)
+    return prepare(ir, extra=extra, dtbs=dtbs)
 
 
-def build(m, can=None) -> None:
+def _direct_rcc_construct(ctx) -> dict:
+    """
+    The `DIRECT_RCC_HOOK` construction hook (D43, module doc): the
+    `pyqemu.machines.stm32mp1.Rcc` init key ``preset`` that gives
+    ``RCC_BDCR`` of the ``rcc`` node ``ctx.node`` the value
+    ``ctx.config["bdcr"]`` (`DIRECT_RCC_BDCR`).  `SchemaError` for a
+    block without ``RCC_BDCR`` (the `Rcc` refuses a register outside
+    its VSW domain with ValueError at construction).
+    """
+    regs = ctx.node.registers
+    bdcr = None if regs is None else next(
+        (r for r in regs.registers if r.name == 'RCC_BDCR'), None)
+    if bdcr is None:
+        raise SchemaError('RCC: no RCC_BDCR in the SVD block',
+                          at=f'{ctx.node.id}.RCC_BDCR')
+    return {'preset': f'{bdcr.offset:x}:{ctx.config["bdcr"]:x}'}
+
+
+def build(m, can=None, direct=None) -> None:
     """
     The M1 construction hook (an importable ``module:function`` for a
     spawned child): lower the DK2 IR, from the SVD of the default cache
     (`load_svd`), into ``m``, which must be configured with ``cpus=2``.
     ``can`` is the CAN wiring of `prepare_machine` (a JSON value, so a
     spawn passes it as ``build_args={'can': {'fdcan1': 'vcan0'}}``).
+    ``direct`` selects the direct-boot variant (`prepare_machine`; for a
+    spawn a mapping of `pyqemu.ir.DirectBoot` fields, e.g.
+    ``build_args={'direct': {'kernel': 'zImage', 'dtb': 'board.dtb'}}``).
     A caller that needs the `Construction` uses
-    `pyqemu.construct.IRBuilder` over `machine_ir` instead.
+    `pyqemu.construct.IRBuilder` over `machine_ir` (or `prepare_machine`)
+    instead; the direct-boot plan needs no further step.
     """
-    construct_from_ir(m, prepare_machine(can=can))
+    construct_from_ir(m, prepare_machine(can=can, direct=direct))
 
 
 def boot_handoff(m, construction, image, *, stub_blob=None,

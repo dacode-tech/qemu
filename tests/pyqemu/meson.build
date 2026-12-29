@@ -278,6 +278,23 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+# The STM32MP157C-DK2 direct-boot variant (D69, D78; U417), built in a
+# child process: DDR as plain RAM at 0xC0000000, no TZC, the reset-secure
+# targets open, RCC_BDCR preconfigured, a guest kernel loaded by the
+# generic direct boot that wakes CPU1 by PSCI and powers off, and a
+# system reset that restores the images and registers.
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu'
+    test('pyqemu-stm32mp157c-direct-' + target, python,
+         args: [files('test_stm32mp157c_direct.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
 # The multi-CPU pyqemu-board (D67): two Cortex-A7 CPUs, a15mpcore_priv
 # (num-cpu=2) and an A32 ELF; CPU1 writes MPIDR and acknowledges CPU0's
 # SGI, RAM is checked after shutdown, under MTTCG and under icount RR.
@@ -655,6 +672,14 @@ test('pyqemu-construct', python,
 # over a synthetic SVD, and over the pinned ST SVD when available.
 test('pyqemu-stm32mp157c-dk2', python,
      args: [files('test_stm32mp157c_dk2.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+
+# The pure-Python half of the DK2 direct-boot variant test (U417): its
+# IR and direct-boot plan, over the synthetic SVD and the pinned ST SVD
+# when available.
+test('pyqemu-stm32mp157c-direct', python,
+     args: [files('test_stm32mp157c_direct.py')],
      suite: 'pyqemu',
      timeout: 60)
 
