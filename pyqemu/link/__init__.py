@@ -80,13 +80,14 @@ vclock; D47 open item 2 for P1 in clock-synchronized mode remains
 open).  `SwitchPeer` is exported from `pyqemu.link` (D58, U333).
 
 CAN segments (U426, D77 O2 stage B): `Coordinator.add_can_segment`
-makes a ``pyqemu.link.coordinator.CanSegment``, a broadcast CAN medium
+makes a `CanSegment`, a broadcast CAN medium
 that several peers' ``can`` ports attach to (``.attach``) and that may
 bridge a Linux SocketCAN interface (``.attach_socketcan``, stdlib
 ``AF_CAN``).  The PORT_CAN frame payload (D77 O3: 72 bytes in the
-``qemu_can_frame`` layout) and the bridge live in ``pyqemu.link.can``;
-the QEMU end is the ``can-host-pyqemu-link`` object.  The class names
-are not re-exported here.
+``qemu_can_frame`` layout: `CanFrame`) and the bridge
+(`SocketCanBridge`) live in ``pyqemu.link.can``; the QEMU end is the
+``can-host-pyqemu-link`` object.  `CanSegment`, `CanFrame` and
+`SocketCanBridge` are exported from `pyqemu.link`, like `EthSegment`.
 
 A foreign simulator (U39) attaches through ``pyqemu.link.bridge``:
 `SimBridge` maps a ``Simulator``'s ports onto the link over a
@@ -102,7 +103,8 @@ Not here: the pipe/stdio transport; a wire conformance suite that a
 foreign peer runs against a reference peer.
 """
 
-from .coordinator import Coordinator, EthSegment, Session
+from .can import CanFrame, SocketCanBridge
+from .coordinator import CanSegment, Coordinator, EthSegment, Session
 from .errors import (AuthError, BusError, BusyError, ClosedError,
                      FrameError, InternalError, LinkDown, LinkError,
                      LinkTimeout, LockstepError, MalformedError,
@@ -119,13 +121,15 @@ from .transport import (Listener, LoopbackTransport, SocketTransport,
 from .wire import MAJOR, MAX_FRAME, MAX_MEM_CHUNK, MAX_STREAM_CHUNK, MINOR
 
 __all__ = (
-    'AuthError', 'BusError', 'BusyError', 'ClosedError', 'Coordinator',
+    'AuthError', 'BusError', 'BusyError', 'CanFrame', 'CanSegment',
+    'ClosedError', 'Coordinator',
     'EthSegment', 'FrameError', 'InternalError', 'LinkDown', 'LinkError',
     'LinkTimeout', 'Listener', 'LockstepError', 'LoopbackTransport',
     'MAJOR', 'MAX_FRAME', 'MAX_MEM_CHUNK', 'MAX_STREAM_CHUNK', 'MINOR',
     'MalformedError', 'OversizeFrame',
     'PeerLink', 'Port', 'Refused', 'RemoteError',
-    'SchemaUnavailable', 'Session', 'SocketTransport', 'SwitchPeer',
+    'SchemaUnavailable', 'Session', 'SocketCanBridge', 'SocketTransport',
+    'SwitchPeer',
     'TlsError', 'TlsListener', 'TlsTransport', 'Transport',
     'UnixListener', 'UnknownPortError', 'UnsupportedError',
     'VersionError', 'load_schema',

@@ -259,6 +259,39 @@ class CodecTest(unittest.TestCase):
             self.assertFalse(can.valid_ifname(bad), bad)
 
 
+# --- the pyqemu.link export (U436) -------------------------------------------
+
+class ExportTest(unittest.TestCase):
+    """The CAN classes exported from pyqemu.link, like EthSegment."""
+
+    def test_exports(self):
+        # pylint: disable=import-outside-toplevel
+        import pyqemu.link as link_mod
+        from pyqemu.link import CanFrame, CanSegment, SocketCanBridge
+        for name in ('CanFrame', 'CanSegment', 'SocketCanBridge'):
+            self.assertIn(name, link_mod.__all__)
+        self.assertIs(link_mod.CanSegment, CanSegment)
+        self.assertIs(link_mod.CanFrame, CanFrame)
+        self.assertIs(link_mod.SocketCanBridge, SocketCanBridge)
+        self.assertIs(CanSegment,
+                      sys.modules['pyqemu.link.coordinator'].CanSegment)
+        self.assertIs(CanFrame, can.CanFrame)
+        self.assertIs(SocketCanBridge, can.SocketCanBridge)
+        for name in ('CanFrameError', 'check', 'encode', 'decode',
+                     'socketcan_available', '_rule', '_FRAME'):
+            self.assertNotIn(name, link_mod.__all__)
+
+    def test_docstring(self):
+        # pylint: disable=import-outside-toplevel
+        import pyqemu.link as link_mod
+        doc = link_mod.__doc__ or ''
+        start = doc.index('CAN segments')
+        end = doc.index('A foreign simulator', start)
+        can_doc = doc[start:end].lower()
+        self.assertIn('exported', can_doc)
+        self.assertNotIn('not re-exported', can_doc)
+
+
 # --- the fake SocketCAN socket -----------------------------------------------
 
 # Numeric Linux constants (linux/socket.h, linux/can.h, linux/can/raw.h),
