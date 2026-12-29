@@ -5,11 +5,11 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. All 78 dossiers D1-D78 are signed: all 41 earlier
+Open decisions: none. All 82 dossiers D1-D82 are signed: all 41 earlier
 dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47, D48-D50 on
 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23, D65-D76 on
-2026-12-24, D77 on 2026-12-28, and D78 on 2026-12-29; the signed record
-follows.
+2026-12-24, D77 on 2026-12-28, and D78-D82 on 2026-12-29; the signed
+record follows.
 
 ---
 
@@ -1476,6 +1476,11 @@ format/offset fields as required.
 On sign-off: the pyqemu-board C loader helper (view AS, raw blob
 addr/offset, ELF address offset) lands with the W1/W5 loader work; tests
 load into a secure-only view and check reset reload.
+Note (2026-12-29, user; `qemu:D79`): full-boot firmware loading is owned
+by the high-level runtime script and the layered SoC/board definitions,
+not by IR `BootSpec(mode='firmware')`/`FirmwareImage` lowering; the
+FirmwareImage view/format/offset clause is narrowed to the high-level
+loader/media APIs the helper backs (see D79).
 
 ## D69 — Direct boot (kernel/initrd/dtb): Python write_rom and DTB fixups instead of arm_load_kernel (DX5)
 Store: qemu:D69
@@ -2012,6 +2017,68 @@ first and add a direct-boot-only mock SMC handler only for ST SIP
 calls actually observed.
 On sign-off: qemu:U417 implements the direct-boot variant, profile and
 tests; the D78 design record is `.agents/decisions.md`.
+
+## D79 — W5 full-boot firmware loading: layered SoC/board/script definitions and unified loader API
+Store: qemu:D79
+Signed: 2026-12-29, user
+Resolution: The high-level runtime script owns firmware loading and
+interconnect; there is no `BootSpec(mode='firmware')`/`FirmwareImage`
+IR lowering (D68's view/format/offset clause is narrowed to the
+high-level loader and media/target APIs, and direct boot stays the
+IR/D69 path). Machine definitions are layered: a SoC file holds a
+constructor for a specific SoC or SoC family; a board file imports SoCs
+and provides a board-level constructor (e.g. STM32MP157C-DK2); the
+high-level runtime script assembles boards, interconnects and loads
+firmware. The board exposes its device instances (SD/eMMC, embedded
+flash) and unified firmware-loading APIs whose only difference is
+direct vs full mode (direct only where supported). For SD/eMMC, firmware
+is loaded by calling the API of the eMMC/SD instance exposed by the
+board; for targets with embedded flash, by that target's API. The
+`pyqemu_board_load` C helper (view AS, raw address/offset, ELF
+load_address_offset, reset reload) is the underlying primitive.
+On sign-off: qemu:U442 implements the D68 C helper and high-level
+loading primitive; qemu:U446 implements the SoC/board layering and
+unified board/media load APIs.
+
+## D80 — pyqemu console transport and terminal UI
+Store: qemu:D80
+Signed: 2026-12-29, user
+Resolution: Console option A: a STM32MP15 UART attached to a separately
+running chardev/pty/socket/file. The chardev/pty primitive is enough for
+initial bring-up and debug and lands now; a richer terminal UI is later:
+options kept open are tmux protocol (so a remote terminal such as
+iTerm2 can auto-create tabs/windows), an embedded own TUI (possibly in
+parallel), or a simple Python GUI with tabs. The pty/socket primitive
+must let those be added without rework.
+On sign-off: qemu:U443 implements the UART model and chardev/pty/socket
+plumbing; any terminal UI is a follow-up.
+
+## D81 — W5 SD/eMMC boot media backing: qcow2, regeneration trigger and write persistence
+Store: qemu:D81
+Signed: 2026-12-29, user
+Resolution: Use qcow2 for the generated SD/eMMC boot media backing,
+reusing QEMU's existing qcow2 format and block layer: unallocated clusters
+handle gaps. The backing is generated from a layout in the target script
+(pinned stm32mp1-openstlinux catalogue members + partition offsets), with
+a content-keyed manifest (member sha256s + layout version + generator
+version) that triggers regeneration on mismatch and an explicit regenerate
+flag; generated media is cache-local and never committed. Guest writes
+persist in the working qcow2 image unless an overlay/fresh run is
+requested; SD/eMMC firmware loading goes through the media instance API
+(D79).
+On sign-off: qemu:U444 implements the generator, regeneration trigger and
+qcow2/block plumbing; qemu:U446 consumes it in the board media API.
+
+## D82 — pyqemu launcher CLI and target script process model
+Store: qemu:D82
+Signed: 2026-12-29, user
+Resolution: Option 1: a thin Python launcher `pyqemu <target.py> [args]`
+sets the environment (build pyvenv/extension path, state/cache dirs,
+logging/terminal setup) and executes the target Python script; the script
+instantiates machines through the existing high-level API. D1/D23 remain:
+`Machine.local` for single-machine tests, `Machine.spawn` + Coordinator
+for multi-machine/real runs; the launcher adds no new process semantics.
+On sign-off: qemu:U445 implements the launcher.
 
 Format for a signed decision:
 
