@@ -189,7 +189,16 @@ machine too.  D80 (U443): _chardev_add() creates a chardev under
 /chardevs through QMP chardev-add's own path (qmp_chardev_add()), from
 its QAPI backend in JSON, and _chardev_filename() reports it as
 query-chardev does; /chardevs keeps it until qemu_cleanup()
-(qemu_chr_cleanup()).
+(qemu_chr_cleanup()).  D81 (U444): _blockdev_add() opens a block node
+through QMP blockdev-add's own path (qmp_blockdev_add()), from its QAPI
+BlockdevOptions in JSON; the monitor owns it until qemu_cleanup()
+(bdrv_close_all()) or _blockdev_del() (QMP blockdev-del's path).
+_block_length(), _block_read(), _block_write(), _block_flush() and
+_block_allocated() reach a node by its node name through a BlockBackend
+of their own (or the node, for the allocation), and _image_create()
+creates a qcow2/raw image, optionally over a backing file, with
+bdrv_img_create(): the in-house image API of D86.  No pointer to a
+block node crosses into Python: a node is its name.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -472,6 +481,23 @@ cdef extern from "pyqemu-board.h":
                                          const char *backend_json,
                                          Error **errp)
     char *pyqemu_board_chardev_filename(qom.Object *obj)
+    # D81: boot media, QEMU's blockdev-add path and block backends
+    c_bool pyqemu_board_blockdev_add(const char *options_json, Error **errp)
+    int64_t pyqemu_board_block_length(const char *node_name, Error **errp)
+    c_bool pyqemu_board_block_pread(const char *node_name, uint64_t offset,
+                                    uint64_t size, void *buf, Error **errp)
+    c_bool pyqemu_board_block_pwrite(const char *node_name, uint64_t offset,
+                                     uint64_t size, const void *buf,
+                                     Error **errp)
+    c_bool pyqemu_board_block_flush(const char *node_name, Error **errp)
+    int pyqemu_board_block_allocated(const char *node_name, uint64_t offset,
+                                     uint64_t size, uint64_t *pnum,
+                                     Error **errp)
+    c_bool pyqemu_board_blockdev_del(const char *node_name, Error **errp)
+    c_bool pyqemu_board_image_create(const char *filename, const char *fmt,
+                                     uint64_t size, const char *backing,
+                                     const char *backing_fmt,
+                                     uint64_t cluster_size, Error **errp)
 
 # The target's boot-firmware emulation (D69 1A), from the extension's
 # own objects (pyqemu-arm-boot.c, or pyqemu-target-nofw.c).
@@ -1397,6 +1423,162 @@ def _chardev_filename(ObjectHandle chr not None):
         return name.decode(errors='replace')
     finally:
         g_free(name)
+
+
+def _blockdev_add(str options_json):
+    """
+    Open a block node from options_json, the QAPI BlockdevOptions in
+    JSON that QMP blockdev-add takes (pyqemu_board_blockdev_add(), D81);
+    needs the BQL and a created machine.  The monitor owns the node
+    until qemu_cleanup() closes it (bdrv_close_all()); Python names it
+    by its node name only.  QEMUError for malformed JSON, options QAPI
+    refuses, a node name that is malformed or taken, or an image that
+    cannot be opened.
+    """
+    cdef Error *err = NULL
+    cdef bytes opts = options_json.encode()
+    _check_machine('_blockdev_add()')
+    if not pyqemu_board_blockdev_add(opts, &err):
+        _raise_error(err)
+
+
+def _block_length(str node_name):
+    """The length in bytes of the block node node_name; QEMUError if
+    there is none.  Needs the BQL and a created machine."""
+    cdef Error *err = NULL
+    cdef bytes name = node_name.encode()
+    cdef int64_t n
+    _check_machine('_block_length()')
+    n = pyqemu_board_block_length(name, &err)
+    if n < 0:
+        _raise_error(err)
+    return n
+
+
+def _block_read(str node_name, uint64_t offset, Py_ssize_t size):
+    """
+    size bytes at offset of the block node node_name (D81), through a
+    BlockBackend of the call's own (pyqemu_board_block_pread()); a
+    device attached to the node keeps it.  QEMUError for an unknown
+    node, a range past its end or an I/O error.  Needs the BQL and a
+    created machine.  The GIL stays held: the request polls the node's
+    AioContext to completion, which may dispatch that context's pending
+    bottom halves on this thread (as any synchronous block request of
+    the main loop does); a Python callback they reach takes the GIL
+    this thread already holds.
+    """
+    cdef Error *err = NULL
+    cdef bytes name = node_name.encode()
+    cdef char *buf
+    _check_machine('_block_read()')
+    if size < 0:
+        raise ValueError('size must not be negative')
+    if size == 0:
+        return b''
+    buf = <char *>PyMem_Malloc(size)
+    if buf == NULL:
+        raise MemoryError()
+    try:
+        if not pyqemu_board_block_pread(name, offset, size, buf, &err):
+            _raise_error(err)
+        return buf[:size]
+    finally:
+        PyMem_Free(buf)
+
+
+def _block_write(str node_name, uint64_t offset, data):
+    """
+    Write the bytes-like data at offset of the block node node_name
+    (pyqemu_board_block_pwrite(), D81/D86); not flushed (_block_flush()).
+    QEMUError for an unknown or read-only node, a range past its end or
+    an I/O error.  Needs the BQL and a created machine.
+    """
+    cdef Error *err = NULL
+    cdef bytes name = node_name.encode()
+    if isinstance(data, (int, str)):
+        raise TypeError('data must be bytes-like')
+    cdef bytes b = bytes(data)
+    cdef const char *p = b
+    _check_machine('_block_write()')
+    if not len(b):
+        return
+    if not pyqemu_board_block_pwrite(name, offset, len(b), p, &err):
+        _raise_error(err)
+
+
+def _block_flush(str node_name):
+    """Flush the block node node_name (pyqemu_board_block_flush());
+    QEMUError if there is none or the flush fails.  Needs the BQL and a
+    created machine."""
+    cdef Error *err = NULL
+    cdef bytes name = node_name.encode()
+    _check_machine('_block_flush()')
+    if not pyqemu_board_block_flush(name, &err):
+        _raise_error(err)
+
+
+def _block_allocated(str node_name, uint64_t offset, uint64_t size):
+    """
+    (allocated, count): whether the first count bytes of the size at
+    offset of the block node node_name are allocated in its own image
+    (pyqemu_board_block_allocated(), bdrv_is_allocated()); count is 0
+    at or past the end.  QEMUError for an unknown node or a status
+    error.  Needs the BQL and a created machine.
+    """
+    cdef Error *err = NULL
+    cdef bytes name = node_name.encode()
+    cdef uint64_t num = 0
+    cdef int ret
+    _check_machine('_block_allocated()')
+    ret = pyqemu_board_block_allocated(name, offset, size, &num, &err)
+    if ret < 0:
+        _raise_error(err)
+    return bool(ret), num
+
+
+def _blockdev_del(str node_name):
+    """
+    Close the block node node_name as QMP blockdev-del does
+    (pyqemu_board_blockdev_del()): flushed and closed.  QEMUError if
+    there is none, it is not the monitor's or it is in use (a device,
+    an overlay).  Needs the BQL and a created machine.
+    """
+    cdef Error *err = NULL
+    cdef bytes name = node_name.encode()
+    _check_machine('_blockdev_del()')
+    if not pyqemu_board_blockdev_del(name, &err):
+        _raise_error(err)
+
+
+def _image_create(str filename, str fmt, size, backing, backing_fmt,
+                  uint64_t cluster_size=0):
+    """
+    Create the image filename in format fmt of size bytes (None: the
+    backing image's size), over the backing image backing in format
+    backing_fmt if not None, with the qcow2 cluster_size (0: the
+    default), with bdrv_img_create() (pyqemu_board_image_create(),
+    D86).  QEMUError for an unknown format, a refused size or cluster
+    size, a backing image that cannot be opened or a file that cannot
+    be written.  Needs the BQL and a created machine.
+    """
+    cdef Error *err = NULL
+    cdef bytes f = filename.encode()
+    cdef bytes fm = fmt.encode()
+    cdef bytes bk = b''
+    cdef bytes bf = b''
+    cdef const char *pbk = NULL
+    cdef const char *pbf = NULL
+    cdef uint64_t n = <uint64_t>-1 if size is None else <uint64_t>size
+    _check_machine('_image_create()')
+    if backing is not None:
+        bk = backing.encode()
+        pbk = bk
+    if backing_fmt is not None:
+        bf = backing_fmt.encode()
+        pbf = bf
+    if not pyqemu_board_image_create(f, fm, n, pbk, pbf, cluster_size,
+                                     &err):
+        _raise_error(err)
 
 
 # --- qdev and sysbus construction (the L3 surface) ------------------------

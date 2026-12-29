@@ -1748,6 +1748,41 @@ open for W5: the boot media wiring (SDMMC2/eMMC image layout from the
 FlashLayout TSV), the D68 view loader and the W5 risks listed in the
 2026-12-25 subsection, item 15, to be checked against this image.
 
+W5 boot media (``qemu:U444``, D81, D84, D86, 2026-12-29): the SD card
+is a qcow2 generated through the in-house image API (D86: QEMU's block
+layer in the machine process, no external tool;
+`pyqemu.media.generate_media`) of
+`pyqemu.machines.stm32mp1_media.sdcard_layout`, derived from the pinned
+``FlashLayout_sdcard_stm32mp157c-dk2-optee.tsv`` member by the rules of
+ST's ``create_sdcard_from_flashlayout.sh`` in the same pinned archive
+(sha256 ``ac4e95fe...8279``, MIT; rules and GUID constants read, no
+code copied): 12 GPT partitions (``fsbl1`` 0x4400, ``fsbl2`` 0x44400,
+``metadata1``/``2`` 0x84400/0xC4400, ``fip-a`` 0x104400, ``fip-b``
+0x504400 and ``u-boot-env`` 0x904400 empty, ``bootfs`` 0x984400
+(legacy-BIOS-bootable), ``vendorfs`` 0x4984400, ``rootfs`` 0x14384400,
+``userfs`` 0x214384400, ``shrink`` 0x314384400 empty to the end) on a
+14338 MiB card (the script's ``SDCARD_SIZE`` default; its size rule
+asks 14336).  The FIP partitions' type and unique GUIDs match the
+pinned FWU metadata v2 (``metadata.bin``: FIP type
+``19d5df83-...``, bank 0 ``4fd84c93-...``, bank 1 ``09c54952-...``),
+checked at derivation.  The GUIDs ``sgdisk`` would draw at random (disk,
+``fsbl1``/``fsbl2``/``u-boot-env``/``shrink``) are name-derived UUIDv5,
+so the image is reproducible.  Generated image: 549 MiB of 14 GiB
+virtual (about 3 s on tmpfs under ASan, in a machine's hook).  The GPT
+of the generated real qcow2, read back through `Image`, passes host
+``sfdisk -V`` ("No errors detected") and ``sgdisk -v`` ("No problems
+found"), as does the synthetic test card's (reviewer check,
+2026-12-29).
+``build(sdcard={'generate': {...}})`` (`generate_sdcard`) makes or
+reuses it in the hook.
+The pinned DTB puts the microSD on SDMMC1 (``mmc@58005000``, SPI 49,
+``cd-gpios``); SDMMC2 is the Wi-Fi SDIO (``wifi@1``; D84).  So the DK2
+machine maps SDMMC1 as ``stm32mp1-sdmmc`` and ``build(sdcard=...)`` puts
+an ``sd-card`` (SDHC at this size) on its ``sd-bus``; the IDMA has no
+``dma-memory`` link (system memory, unspecified attributes), and
+neither the RCC kernel clock nor card detect is modelled.  Boot-chain
+loading from the card is U446/W5.
+
 ## References
 
 - `.agents/decisions.md` — D18-D22 (`pyqemu-adoption-plan.md:328-348`),

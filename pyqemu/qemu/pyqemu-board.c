@@ -21,8 +21,12 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/qapi-commands-block-core.h"
 #include "qapi/qapi-commands-char.h"
+#include "qapi/qapi-visit-block-core.h"
 #include "qapi/qapi-visit-char.h"
+#include "block/block.h"
+#include "system/block-backend.h"
 #include "qapi/qobject-input-visitor.h"
 #include "qobject/qjson.h"
 #include "qobject/qobject.h"
@@ -1864,6 +1868,207 @@ char *pyqemu_board_chardev_filename(Object *obj)
 
     assert(bql_locked());
     return chr ? qemu_chr_get_filename(chr) : NULL;
+}
+
+bool pyqemu_board_blockdev_add(const char *options_json, Error **errp)
+{
+    ERRP_GUARD();
+    QObject *obj;
+    BlockdevOptions *options = NULL;
+    Visitor *v;
+    bool ok;
+
+    assert(bql_locked());
+    obj = qobject_from_json(options_json, errp);
+    if (!obj) {
+        return false;
+    }
+    v = qobject_input_visitor_new(obj);
+    ok = visit_type_BlockdevOptions(v, NULL, &options, errp);
+    visit_free(v);
+    qobject_unref(obj);
+    if (!ok) {
+        return false;
+    }
+    /* blockdev-add's own path: opens the node, the monitor owns it */
+    qmp_blockdev_add(options, errp);
+    qapi_free_BlockdevOptions(options);
+    return !*errp;
+}
+
+/*
+ * A BlockBackend of its own on the node @node_name, taking @perm and
+ * sharing everything (a device's backend on the node keeps its own
+ * permissions); NULL with @errp set if there is no such node or the
+ * node refuses @perm (a read-only node refuses BLK_PERM_WRITE).
+ */
+static BlockBackend *pyqemu_board_block_open(const char *node_name,
+                                             uint64_t perm, Error **errp)
+{
+    BlockDriverState *bs = bdrv_find_node(node_name);
+    BlockBackend *blk;
+
+    if (!bs) {
+        error_setg(errp, "no block node '%s'", node_name);
+        return NULL;
+    }
+    blk = blk_new(bdrv_get_aio_context(bs), perm, BLK_PERM_ALL);
+    if (blk_insert_bs(blk, bs, errp) < 0) {
+        blk_unref(blk);
+        return NULL;
+    }
+    return blk;
+}
+
+int64_t pyqemu_board_block_length(const char *node_name, Error **errp)
+{
+    BlockBackend *blk;
+    int64_t len;
+
+    assert(bql_locked());
+    blk = pyqemu_board_block_open(node_name, 0, errp);
+    if (!blk) {
+        return -1;
+    }
+    len = blk_getlength(blk);
+    blk_unref(blk);
+    if (len < 0) {
+        error_setg_errno(errp, -len, "cannot get the length of block "
+                         "node '%s'", node_name);
+        return -1;
+    }
+    return len;
+}
+
+bool pyqemu_board_block_pread(const char *node_name, uint64_t offset,
+                              uint64_t size, void *buf, Error **errp)
+{
+    BlockBackend *blk;
+    int ret;
+
+    assert(bql_locked());
+    if (offset > INT64_MAX || size > INT64_MAX - offset) {
+        error_setg(errp, "block read out of range");
+        return false;
+    }
+    blk = pyqemu_board_block_open(node_name, BLK_PERM_CONSISTENT_READ, errp);
+    if (!blk) {
+        return false;
+    }
+    ret = blk_pread(blk, offset, size, buf, 0);
+    blk_unref(blk);
+    if (ret < 0) {
+        error_setg_errno(errp, -ret, "cannot read %" PRIu64 " bytes at 0x%"
+                         PRIx64 " of block node '%s'", size, offset,
+                         node_name);
+        return false;
+    }
+    return true;
+}
+
+bool pyqemu_board_block_pwrite(const char *node_name, uint64_t offset,
+                               uint64_t size, const void *buf, Error **errp)
+{
+    BlockBackend *blk;
+    int ret;
+
+    assert(bql_locked());
+    if (offset > INT64_MAX || size > INT64_MAX - offset) {
+        error_setg(errp, "block write out of range");
+        return false;
+    }
+    blk = pyqemu_board_block_open(node_name, BLK_PERM_WRITE, errp);
+    if (!blk) {
+        return false;
+    }
+    ret = blk_pwrite(blk, offset, size, buf, 0);
+    blk_unref(blk);
+    if (ret < 0) {
+        error_setg_errno(errp, -ret, "cannot write %" PRIu64 " bytes at 0x%"
+                         PRIx64 " of block node '%s'", size, offset,
+                         node_name);
+        return false;
+    }
+    return true;
+}
+
+bool pyqemu_board_block_flush(const char *node_name, Error **errp)
+{
+    BlockBackend *blk;
+    int ret;
+
+    assert(bql_locked());
+    blk = pyqemu_board_block_open(node_name, 0, errp);
+    if (!blk) {
+        return false;
+    }
+    ret = blk_flush(blk);
+    blk_unref(blk);
+    if (ret < 0) {
+        error_setg_errno(errp, -ret, "cannot flush block node '%s'",
+                         node_name);
+        return false;
+    }
+    return true;
+}
+
+int pyqemu_board_block_allocated(const char *node_name, uint64_t offset,
+                                 uint64_t size, uint64_t *pnum, Error **errp)
+{
+    BlockDriverState *bs;
+    int64_t num = 0;
+    int ret;
+
+    assert(bql_locked());
+    if (offset > INT64_MAX || size > INT64_MAX - offset) {
+        error_setg(errp, "block status out of range");
+        return -1;
+    }
+    bs = bdrv_find_node(node_name);
+    if (!bs) {
+        error_setg(errp, "no block node '%s'", node_name);
+        return -1;
+    }
+    ret = bdrv_is_allocated(bs, offset, size, &num);
+    if (ret < 0) {
+        error_setg_errno(errp, -ret, "cannot get the allocation at 0x%"
+                         PRIx64 " of block node '%s'", offset, node_name);
+        return -1;
+    }
+    *pnum = num;
+    return ret;
+}
+
+bool pyqemu_board_blockdev_del(const char *node_name, Error **errp)
+{
+    ERRP_GUARD();
+
+    assert(bql_locked());
+    /* blockdev-del's own path: refuses a node a device or a child uses */
+    qmp_blockdev_del(node_name, errp);
+    return !*errp;
+}
+
+bool pyqemu_board_image_create(const char *filename, const char *fmt,
+                               uint64_t size, const char *backing,
+                               const char *backing_fmt,
+                               uint64_t cluster_size, Error **errp)
+{
+    ERRP_GUARD();
+    g_autofree char *options = NULL;
+
+    assert(bql_locked());
+    if (cluster_size) {
+        if (strcmp(fmt, "qcow2")) {
+            error_setg(errp, "a cluster size is for a qcow2 image");
+            return false;
+        }
+        options = g_strdup_printf("cluster_size=%" PRIu64, cluster_size);
+    }
+    /* UINT64_MAX: the backing image's size */
+    bdrv_img_create(filename, fmt, backing, backing_fmt, options, size, 0,
+                    true, errp);
+    return !*errp;
 }
 
 static void pyqemu_board_instance_init(Object *obj)

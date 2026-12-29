@@ -448,4 +448,95 @@ Object *pyqemu_board_chardev_add(const char *id, const char *backend_json,
  */
 char *pyqemu_board_chardev_filename(Object *obj);
 
+/*
+ * Boot media and the in-house image API (D81, D86): open the block
+ * node described by @options_json, a QAPI BlockdevOptions in JSON (the
+ * arguments of the QMP command blockdev-add, e.g. {"driver": "qcow2",
+ * "node-name": "sd0", "file": {"driver": "file", "filename":
+ * "/path/sd.qcow2"}}), as blockdev-add does: QEMU's block layer, no
+ * state of its own.  The monitor owns the node until
+ * pyqemu_board_blockdev_del() or qemu_cleanup(), which closes every
+ * block node (bdrv_close_all()); a device's "drive" property names it
+ * by its node name, and the device's own BlockBackend on it goes with
+ * the device.  False with @errp set for malformed JSON, options QAPI
+ * refuses, a node name that is not well formed or taken, or an image
+ * the driver cannot open.
+ * Needs the BQL.
+ */
+bool pyqemu_board_blockdev_add(const char *options_json, Error **errp);
+
+/*
+ * The length in bytes of the block node @node_name, or -1 with @errp
+ * set if there is no such node or the driver cannot tell.  Needs the
+ * BQL.
+ */
+int64_t pyqemu_board_block_length(const char *node_name, Error **errp);
+
+/*
+ * Read @size bytes at @offset of the block node @node_name into @buf
+ * (unallocated qcow2 clusters read as zeroes), through a BlockBackend
+ * of the call's own that shares every permission with the node's other
+ * users (a device attached to it keeps running).  False with @errp set
+ * if there is no such node or the read fails (a range past the end
+ * fails).  Needs the BQL; runs the request to completion in the node's
+ * AioContext.
+ */
+bool pyqemu_board_block_pread(const char *node_name, uint64_t offset,
+                              uint64_t size, void *buf, Error **errp);
+
+/*
+ * Write @size bytes of @buf at @offset of the block node @node_name,
+ * like pyqemu_board_block_pread(); the call takes the WRITE permission,
+ * so a read-only node refuses it (false, @errp set).  Only the clusters
+ * the range touches are allocated.  Not flushed: see
+ * pyqemu_board_block_flush().  The guest sees the new bytes on its next
+ * read; a device that caches media contents does not.  Needs the BQL.
+ */
+bool pyqemu_board_block_pwrite(const char *node_name, uint64_t offset,
+                               uint64_t size, const void *buf, Error **errp);
+
+/*
+ * Flush the block node @node_name to its image file.  False with @errp
+ * set if there is no such node or the flush fails.  Needs the BQL.
+ */
+bool pyqemu_board_block_flush(const char *node_name, Error **errp);
+
+/*
+ * Whether the @size bytes at @offset of the block node @node_name are
+ * allocated in its own image (not a backing file, not an unallocated
+ * qcow2 cluster): 1 or 0 for the first *@pnum bytes, which share that
+ * state (*@pnum is at most @size and, before the end, positive), as
+ * bdrv_is_allocated() reports it.  -1 with @errp set if there is no
+ * such node or the status cannot be read.  Needs the BQL.
+ */
+int pyqemu_board_block_allocated(const char *node_name, uint64_t offset,
+                                 uint64_t size, uint64_t *pnum, Error **errp);
+
+/*
+ * Close the block node @node_name opened by pyqemu_board_blockdev_add(),
+ * as blockdev-del does: the monitor drops it, which flushes and closes
+ * the image.  False with @errp set if there is no such node, it is not
+ * the monitor's or something (a device, an overlay) still uses it.
+ * Needs the BQL.
+ */
+bool pyqemu_board_blockdev_del(const char *node_name, Error **errp);
+
+/*
+ * Create the image @filename (replacing a file there) in the format
+ * @fmt ("qcow2" or "raw") of @size bytes, with QEMU's own image creation
+ * (bdrv_img_create()): the in-house image API of D86.  @backing, if not
+ * NULL, is its backing file in format @backing_fmt (a qcow2 overlay); a
+ * @size of UINT64_MAX takes the backing image's size.  @cluster_size,
+ * if not 0, is the qcow2 cluster size (the "cluster_size" creation
+ * option), else the format's default.  A new qcow2 has no allocated
+ * cluster.  False with @errp set for an unknown format, a size or
+ * cluster size the format refuses (a cluster size for a raw image), a
+ * backing image that cannot be opened or a file that cannot be
+ * written.  Needs the BQL.
+ */
+bool pyqemu_board_image_create(const char *filename, const char *fmt,
+                               uint64_t size, const char *backing,
+                               const char *backing_fmt,
+                               uint64_t cluster_size, Error **errp);
+
 #endif /* PYQEMU_BOARD_H */

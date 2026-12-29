@@ -169,6 +169,21 @@ script where; a spawned machine's are `SpawnedMachine.chardevs`, from
 ``query-chardev``.  ``/chardevs`` keeps them until `Machine.close`.
 These are primitives: a terminal UI (tmux, an own TUI, a GUI) is a
 later layer over them (D80).
+
+Boot media (D81, D86; U444), inside ``build``: `Machine.add_drive`
+opens a qcow2 or raw image as a block node (`Drive`) through QMP
+``blockdev-add``'s own path; a device's ``drive`` property takes it
+(an ``sd-card`` on an SD host's ``sd-bus``), and `Drive.read`/
+`Drive.write` reach the same node from Python while the machine is not
+running.  Guest writes persist in the image unless ``snapshot=True``
+(a fresh run over a temporary, already unlinked qcow2 overlay).  The
+monitor keeps the node until `Machine.close` (``qemu_cleanup()``
+closes every block node).  The in-house image API (D86) creates and
+writes images with QEMU's own block layer, no external tool:
+`Machine.create_image` (qcow2/raw of a size, or a qcow2 overlay of a
+backing image) and `Machine.open_image` (an `Image`: read, write,
+flush, allocation, close), in the hook or on a ready machine that is
+not running; `pyqemu.media` generates boot media with them.
 """
 
 import datetime
@@ -248,7 +263,8 @@ from .sync import SyncPolicy, check_icount, icount_pacing
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'CanBus', 'CanHost', 'Chardev',
            'ChardevInfo', 'Clock', 'ConstructionError',
-           'Device', 'IRQOut', 'LoadedImage', 'Machine', 'Memory', 'Region',
+           'Device', 'Drive', 'Image', 'IRQOut', 'LoadedImage', 'Machine',
+           'Memory', 'Region',
            'RTCPolicy', 'SharedMemory', 'SharedWindow', 'SpawnedMachine',
            'SyncPolicy', 'View',
            # Python peripherals (U27, U217, U300), from pyqemu.peripheral
@@ -271,6 +287,17 @@ _SOCKETCAN_TYPE = 'can-host-socketcan'
 # SpawnedMachine.chardevs leaves out
 _CHARDEV_KINDS = ('file', 'pty', 'socket')
 _QMP_CHARDEV = 'pyqemu-qmp'
+# D81: the image formats Machine.add_drive opens, the longest block node
+# name QEMU takes (block.c bdrv_assign_node_name(): 31 characters) and
+# the most bytes one Drive.read/write moves
+_DRIVE_FORMATS = ('qcow2', 'raw')
+_NODE_NAME_MAX = 31
+_DRIVE_IO_LIMIT = 64 << 20
+_UINT64_MAX = (1 << 64) - 1
+# D86: the node names of Machine.open_image (a per-machine counter); the
+# prefix is reserved, add_drive refuses it
+_IMAGE_PREFIX = 'pyqemu-image.'
+_IMAGE_NODE = _IMAGE_PREFIX + '{}'
 _CAN_BUS_TYPE = 'can-bus'
 _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
 _LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount', 'cpus',
@@ -491,18 +518,21 @@ def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> bool:
     `Device` (D65) or a `CanBus` (D77 O12), set with
     object_property_set_link() through its canonical path, or a QOM
     path str.  A `Chardev` (D80) sets a string property (a device's
-    ``chardev``) to its id.  Whether the property is a link:
+    ``chardev``) to its id, a `Drive` (D81) one (a device's ``drive``)
+    to its block node name.  Whether the property is a link:
     the caller records a source outside the QOM tree for
     `Device.destroy`, which finds the links in QEMU itself.
     """
     ptype = ext.object_property_get_type(handle, name)
-    if isinstance(value, Chardev):
-        # D80: a chardev property (qdev "str") names the chardev by id
+    if isinstance(value, (Chardev, Drive)):
+        # D80: a chardev property (qdev "str") names the chardev by id;
+        # D81: a drive property (qdev "str") names the block node
+        what = type(value).__name__
         if value.closed:
-            raise ValueError(f'{name}: the chardev is closed')
+            raise ValueError(f'{name}: the {what.lower()} is closed')
         if ptype not in _STR_TYPES:
             raise TypeError(f'property {name} ({ptype}) does not take a '
-                            f'Chardev (a chardev property is a str)')
+                            f'{what} (a {what.lower()} property is a str)')
         ext.object_property_set_str(handle, name, value.name)
         return False
     if isinstance(value, (Region, Device, CanBus)):
@@ -1133,7 +1163,8 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
     O12; QEMU checks the link type) or a QOM path
     string, and a wrapper value on a property that is not a link is a
     TypeError; a string property also takes a `Chardev` (D80, a
-    device's ``chardev``); properties of other types (enumerations,
+    device's ``chardev``) or a `Drive` (D81, a device's ``drive``);
+    properties of other types (enumerations,
     ...) take a string; QEMU checks its value.  Array ("list")
     properties are not
     supported in v0: a str is passed and QEMU refuses it.
@@ -1157,13 +1188,15 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
             raise TypeError(f'property {name} ({ptype}) is not a link; a '
                             f'{type(value).__name__} is a link value')
         _link_path(ext, name, value)
-    elif isinstance(value, Chardev):
-        # D80: a device's chardev property (qdev "str") takes its id
+    elif isinstance(value, (Chardev, Drive)):
+        # D80: a device's chardev property (qdev "str") takes its id;
+        # D81: a drive property (qdev "str") its block node name
+        what = type(value).__name__
         if ptype not in _STR_TYPES:
             raise TypeError(f'property {name} ({ptype}) does not take a '
-                            f'Chardev (a chardev property is a str)')
+                            f'{what} (a {what.lower()} property is a str)')
         if value.closed:
-            raise ValueError(f'{name}: the chardev is closed')
+            raise ValueError(f'{name}: the {what.lower()} is closed')
     elif not isinstance(value, str):
         raise TypeError(f'property {name} ({ptype}): value must be a str')
 
@@ -2119,6 +2152,257 @@ class Chardev(_Wrapper):
         return f'<Chardev {self._name} {self._kind}>'
 
 
+class _BlockNode:
+    """
+    A block node of this machine, named by its node name only (no
+    pointer to it crosses into Python): `Drive` and `Image` (D81, D86).
+    `read`, `write` and `size` run on the thread that built the machine
+    with the BQL held: inside the hook or while the machine is not
+    running (`Machine.run` hands the BQL to the main loop).  Each request
+    runs to completion through a BlockBackend of the call's own that
+    shares every permission, so a device attached to the node keeps it.
+    """
+
+    _kind = 'block node'
+
+    def __init__(self, machine: 'Machine', name: str, path: str,
+                 fmt: str, read_only: bool):
+        self._machine: Optional['Machine'] = machine
+        self._name = name
+        self._path = path
+        self._format = fmt
+        self._read_only = read_only
+
+    @property
+    def closed(self) -> bool:
+        return self._machine is None or self._machine._phase == 'closed'
+
+    def _live(self, what: str) -> 'Machine':
+        m = self._machine
+        if m is None or m._phase == 'closed':
+            raise ValueError(f'{type(self).__name__} is closed')
+        m._check_thread(what)
+        return m
+
+    @property
+    def name(self) -> str:
+        """The block node name."""
+        return self._name
+
+    @property
+    def path(self) -> str:
+        """The (absolute) image file."""
+        return self._path
+
+    @property
+    def format(self) -> str:
+        """The image format, ``'qcow2'`` or ``'raw'``."""
+        return self._format
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @property
+    def size(self) -> int:
+        """The media size in bytes (the image's virtual size)."""
+        m = self._live(f'{type(self).__name__}.size')
+        return m._ext._block_length(self._name)
+
+    @staticmethod
+    def _range(offset: int, size: int) -> None:
+        for what, v in (('offset', offset), ('size', size)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise TypeError(f'{what} must be an int')
+            if v < 0:
+                raise ValueError(f'{what} must not be negative')
+        if offset + size > _UINT64_MAX:
+            raise ValueError(f'offset {offset:#x} + size {size:#x} is past '
+                             f'the 64-bit range')
+        if size > _DRIVE_IO_LIMIT:
+            raise ValueError(f'one access moves at most '
+                             f'{_DRIVE_IO_LIMIT:#x} bytes')
+
+    def read(self, offset: int, size: int) -> bytes:
+        """
+        ``size`` bytes at ``offset`` (unallocated qcow2 clusters, the gaps
+        of generated media, read as zeroes; a qcow2 overlay reads through
+        to its backing image).  TypeError/ValueError for a bad argument
+        (at most 64 MiB a call, within 64 bits); the extension's
+        QEMUError for a range past the end or an I/O error (the
+        construction is not poisoned).
+        """
+        self._range(offset, size)
+        m = self._live(f'{type(self).__name__}.read()')
+        return m._ext._block_read(self._name, offset, size)
+
+    def _write(self, offset: int, data: Any) -> Any:
+        if isinstance(data, (int, str)):
+            raise TypeError('data must be bytes-like')
+        data = bytes(data)
+        self._range(offset, len(data))
+        m = self._live(f'{type(self).__name__}.write()')
+        m._ext._block_write(self._name, offset, data)
+        return m
+
+    def allocation(self, offset: int = 0,
+                   size: Optional[int] = None) -> List[tuple]:
+        """
+        The allocation map of ``size`` bytes at ``offset`` (default: to
+        the end) in the node's own image, as ``(start, length,
+        allocated)`` runs (``bdrv_is_allocated()``): an unallocated
+        qcow2 cluster (a gap, or what an overlay leaves to its backing)
+        is False.  Errors as `read`, without the 64 MiB limit.
+        """
+        m = self._live(f'{type(self).__name__}.allocation()')
+        end = m._ext._block_length(self._name)
+        if size is None:
+            if isinstance(offset, bool) or not isinstance(offset, int):
+                raise TypeError('offset must be an int')
+            size = max(end - offset, 0)
+        for what, v in (('offset', offset), ('size', size)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise TypeError(f'{what} must be an int')
+            if v < 0:
+                raise ValueError(f'{what} must not be negative')
+        if offset + size > _UINT64_MAX:
+            raise ValueError(f'offset {offset:#x} + size {size:#x} is past '
+                             f'the 64-bit range')
+        stop = min(offset + size, end)
+        runs: List[tuple] = []
+        pos = offset
+        while pos < stop:
+            alloc, n = m._ext._block_allocated(self._name, pos, stop - pos)
+            if n == 0:
+                break
+            if runs and runs[-1][2] == alloc and \
+                    runs[-1][0] + runs[-1][1] == pos:
+                runs[-1] = (runs[-1][0], runs[-1][1] + n, alloc)
+            else:
+                runs.append((pos, n, alloc))
+            pos += n
+        return runs
+
+
+class Drive(_BlockNode):
+    """
+    A block node of this machine that serves media to a device (D81
+    boot media), opened by `Machine.add_drive` through QMP
+    ``blockdev-add``'s own path: a ``qcow2`` or ``raw`` image file.  A
+    device's ``drive`` property takes it (``Device('sd-card',
+    drive=d)``, or its name), which gives the device its own BlockBackend
+    on the node; `read`, `write`, `size` and `allocation` reach the same
+    node from Python (the media instance API the board's firmware
+    loading builds on, D79).
+
+    Lifetime: the QEMU monitor owns the node until the machine closes
+    (``qemu_cleanup()`` closes every block node, ``bdrv_close_all()``,
+    which flushes the image); there is no removal before.  A device on
+    it releases its BlockBackend when it goes.  `close` (or
+    `Machine.close`) only marks the wrapper closed.  Guest writes reach
+    the image file (`path`) unless the drive is a ``snapshot`` (fresh
+    run): then they go to a temporary qcow2 overlay (`overlay`, made by
+    the in-house image API) that was unlinked as soon as QEMU opened it,
+    and are gone when the machine closes, the image unchanged.
+    """
+
+    def __init__(self, machine: 'Machine', name: str, path: str,
+                 fmt: str, read_only: bool, overlay: Optional[str]):
+        super().__init__(machine, name, path, fmt, read_only)
+        self._overlay = overlay
+
+    def close(self) -> None:
+        """Mark the wrapper closed; the node stays (`Drive`).  Idempotent."""
+        self._machine = None
+
+    @property
+    def snapshot(self) -> bool:
+        """Whether guest writes go to a temporary overlay (fresh run)."""
+        return self._overlay is not None
+
+    @property
+    def overlay(self) -> Optional[str]:
+        """
+        The (already unlinked) path of the fresh-run overlay, or None;
+        for diagnostics only, the file is no longer there.
+        """
+        return self._overlay
+
+    def write(self, offset: int, data: Any) -> None:
+        """
+        Write the bytes-like ``data`` at ``offset`` and flush it: to the
+        image, or to the fresh-run overlay of a ``snapshot`` drive.
+        QEMUError for a read-only drive, a range past the end or an I/O
+        error; TypeError/ValueError as `read`.
+        """
+        m = self._write(offset, data)
+        m._ext._block_flush(self._name)
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<Drive closed>'
+        return f'<Drive {self._name} {self._format}>'
+
+
+class Image(_BlockNode):
+    """
+    An image file open through the in-house image API (D86):
+    `Machine.open_image` opens it as a block node of QEMU's block layer
+    (``blockdev-add``'s path, the qcow2/raw drivers), `Machine.
+    create_image` creates one (``bdrv_img_create()``).  `write` allocates
+    only the clusters it touches (a range never written stays an
+    unallocated cluster, `allocation`) and is not flushed until `flush`
+    or `close`; `read`/`size` as `Drive`.  This is how `pyqemu.media`
+    generates boot media; no external tool is involved.
+
+    Lifetime: the node is the monitor's until `close` (QMP
+    ``blockdev-del``'s path: flushed and closed, the file released for
+    a rename or another open) or the machine's close
+    (``qemu_cleanup()``).  A device must not use it: serve media to a
+    device with `Machine.add_drive`.  A context manager closes it.
+    """
+
+    def write(self, offset: int, data: Any) -> None:
+        """
+        Write the bytes-like ``data`` at ``offset``, unflushed; errors as
+        `Drive.write`.
+        """
+        self._write(offset, data)
+
+    def flush(self) -> None:
+        """Flush the image file; QEMUError if it fails."""
+        m = self._live('Image.flush()')
+        m._ext._block_flush(self._name)
+
+    def close(self) -> None:
+        """
+        Flush and close the node (``blockdev-del``); idempotent, and a
+        no-op once the machine is closed.  QEMUError (the wrapper stays
+        open) if QEMU refuses, e.g. an overlay still uses it.
+        """
+        m = self._machine
+        if m is None:
+            return
+        if m._phase == 'closed':
+            self._machine = None
+            return
+        m._check_thread('Image.close()')
+        m._ext._blockdev_del(self._name)
+        self._machine = None
+        m._images.pop(self._name, None)
+
+    def __enter__(self) -> 'Image':
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<Image closed>'
+        return f'<Image {self._path} {self._format}>'
+
+
 # The process's one live in-process Machine (D1: QEMU allows one machine
 # per process, and Machine.local refuses a second), so that Device() can
 # find it.  A weak reference, set by Machine._hook once the one-machine
@@ -2203,6 +2487,13 @@ class Machine:
         # D80: the chardevs this machine made (add_chardev), by their
         # /chardevs id; per instance
         self._chardevs: Dict[str, 'Chardev'] = {}
+        # D81: the block nodes this machine opened (add_drive), by node
+        # name; per instance
+        self._drives: Dict[str, 'Drive'] = {}
+        # D86: the images open_image opened and not closed, by node name,
+        # and the counter that names them; per instance
+        self._images: Dict[str, 'Image'] = {}
+        self._image_seq = 0
 
     @property
     def _ext(self) -> Any:
@@ -3166,6 +3457,224 @@ class Machine:
         """The chardevs `add_chardev` made, by name (a copy)."""
         return dict(self._chardevs)
 
+    def add_drive(self, name: str, path: Any, *, format: str = 'qcow2',
+                  read_only: bool = False, snapshot: bool = False,
+                  tmpdir: Any = None) -> 'Drive':
+        # pylint: disable=redefined-builtin
+        """
+        Open the image file ``path`` as the block node ``name`` of this
+        machine (D81 boot media), inside the hook only, through QMP
+        ``blockdev-add``'s own path (``{"driver": format, "node-name":
+        name, "file": {"driver": "file", "filename": path}}``): a
+        `Drive`, for a device's ``drive`` property (``Device('sd-card',
+        drive=d)``) and for `Drive.read`/`Drive.write`.  ``format`` is
+        ``'qcow2'`` (the generated boot media, `pyqemu.media`) or
+        ``'raw'``; a qcow2 image's backing file, if any, is opened with
+        it.  ``read_only`` opens it read-only (a device that needs to
+        write, like ``sd-card``, then refuses it).
+
+        Writes persist in the image by default (D81).  ``snapshot=True``
+        is a fresh run: the in-house image API (`create_image`,
+        ``bdrv_img_create()``) creates a qcow2 overlay of ``path`` in
+        ``tmpdir`` (default: Python's
+        `tempfile.gettempdir`), the node is the overlay over the image,
+        and the overlay file is unlinked as soon as QEMU has it open, so
+        the guest's writes are gone when the machine closes and the
+        image file is never written (QEMU opens it read-only).
+
+        ``name`` is a QEMU node name (a letter, then letters, digits,
+        ``-``, ``.``, ``_``; at most 31 characters), unique in the
+        process.  Checked before QEMU is called: TypeError for an
+        argument of the wrong type; ValueError for a malformed name, a
+        name this machine's `add_drive` already used, an unknown format,
+        an empty or NUL-containing path, ``snapshot`` with
+        ``read_only``, or ``tmpdir`` without ``snapshot``.  QEMU's
+        failure is the extension's QEMUError and fails the construction
+        (D26): a file that is missing or not of ``format``, a name QEMU
+        already has, an image another process holds locked.  There is no
+        removal: the monitor keeps the node until `close`
+        (``qemu_cleanup()``).
+        """
+        self._check_thread('add_drive()')
+        self._check_hook('add_drive()')
+        if not isinstance(name, str):
+            raise TypeError('name must be a str')
+        if not _OBJECT_ID.match(name) or len(name) > _NODE_NAME_MAX:
+            raise ValueError(f'invalid block node name {name!r} (a letter, '
+                             f'then letters, digits, "-", "." or "_"; at '
+                             f'most {_NODE_NAME_MAX} characters)')
+        if name in self._drives:
+            raise ValueError(f'the machine has a drive {name!r} already')
+        if name.startswith(_IMAGE_PREFIX):
+            raise ValueError(f'block node names starting {_IMAGE_PREFIX!r} '
+                             f'are open_image\'s')
+        if not isinstance(path, (str, os.PathLike)):
+            raise TypeError('path must be a str or path-like')
+        path = os.fspath(path)
+        if not isinstance(path, str):
+            raise TypeError('path must be a str or path-like')
+        if not path or '\0' in path:
+            raise ValueError('path must be a non-empty str without NUL')
+        if not isinstance(format, str):
+            raise TypeError('format must be a str')
+        if format not in _DRIVE_FORMATS:
+            raise ValueError(f'unknown image format {format!r} (one of '
+                             f'{", ".join(_DRIVE_FORMATS)})')
+        for what, v in (('read_only', read_only), ('snapshot', snapshot)):
+            if not isinstance(v, bool):
+                raise TypeError(f'{what} must be a bool')
+        if snapshot and read_only:
+            raise ValueError('a snapshot drive takes the writes; it is not '
+                             'read_only')
+        if tmpdir is not None:
+            if not snapshot:
+                raise ValueError('tmpdir is for a snapshot drive')
+            if not isinstance(tmpdir, (str, os.PathLike)):
+                raise TypeError('tmpdir must be a str or path-like')
+        path = os.path.abspath(path)
+        ext = self._ext
+        overlay = None
+        if snapshot:
+            fd, overlay = tempfile.mkstemp(
+                prefix=f'pyqemu-{name}-', suffix='.qcow2',
+                dir=None if tmpdir is None else os.fspath(tmpdir))
+            os.close(fd)
+            opts = {'driver': 'qcow2', 'node-name': name,
+                    'file': {'driver': 'file', 'filename': overlay}}
+        else:
+            opts = {'driver': format, 'node-name': name,
+                    'read-only': read_only,
+                    'file': {'driver': 'file', 'filename': path}}
+        try:
+            if overlay is not None:
+                ext._image_create(overlay, 'qcow2', None, path, format)
+            ext._blockdev_add(json.dumps(opts))
+        except ext.QEMUError as exc:
+            self._construction._poison(exc)
+            raise
+        finally:
+            if overlay is not None:
+                # QEMU holds it open; nothing else ever sees it
+                try:
+                    os.unlink(overlay)
+                except FileNotFoundError:
+                    pass
+        drive = Drive(self, name, path, format, read_only, overlay)
+        self._drives[name] = drive
+        return drive
+
+    @property
+    def drives(self) -> Dict[str, 'Drive']:
+        """The drives `add_drive` opened, by name (a copy)."""
+        return dict(self._drives)
+
+    def _image_args(self, what: str, path: Any, fmt: Any) -> str:
+        self._check_thread(what)
+        if self._phase not in ('hook', 'ready'):
+            raise RuntimeError(f'{what} needs the construction hook or a '
+                               f'ready machine; the machine is {self._phase}')
+        if not isinstance(path, (str, os.PathLike)):
+            raise TypeError('path must be a str or path-like')
+        path = os.fspath(path)
+        if not isinstance(path, str):
+            raise TypeError('path must be a str or path-like')
+        if not path or '\0' in path:
+            raise ValueError('path must be a non-empty str without NUL')
+        if not isinstance(fmt, str):
+            raise TypeError('format must be a str')
+        if fmt not in _DRIVE_FORMATS:
+            raise ValueError(f'unknown image format {fmt!r} (one of '
+                             f'{", ".join(_DRIVE_FORMATS)})')
+        return os.path.abspath(path)
+
+    def create_image(self, path: Any, *, format: str = 'qcow2',
+                     size: Optional[int] = None, backing: Any = None,
+                     backing_format: str = 'qcow2',
+                     cluster_size: Optional[int] = None) -> str:
+        # pylint: disable=redefined-builtin
+        """
+        Create the image file ``path`` (replacing a file there) with
+        QEMU's own image creation (``bdrv_img_create()``, the in-house
+        image API of D86; no external tool): ``format`` ``'qcow2'`` or
+        ``'raw'`` of ``size`` bytes.  A new qcow2 has no allocated
+        cluster: what is never written reads as zeroes and takes no
+        space.  ``backing`` (a qcow2 only) makes it an overlay of that
+        image in ``backing_format``, its size the backing's when ``size``
+        is None (``size`` is required otherwise).  ``cluster_size`` sets
+        a qcow2's cluster size (QEMU's ``cluster_size`` creation option,
+        a power of 2 from 512 to 2 MiB); None keeps QEMU's default
+        (64 KiB).  Inside the hook or while the machine is not running;
+        returns the absolute path.
+
+        TypeError/ValueError for a bad argument; the extension's
+        QEMUError for a size or cluster size the format refuses, a
+        backing image that cannot be opened or a file that cannot be
+        written (the construction is not poisoned: no node, device or
+        other QEMU state is left behind).
+        """
+        path = self._image_args('create_image()', path, format)
+        if size is not None and (isinstance(size, bool) or
+                                 not isinstance(size, int)):
+            raise TypeError('size must be an int or None')
+        if size is not None and not 0 <= size < _UINT64_MAX:
+            raise ValueError(f'size {size!r} is out of range')
+        if backing is None:
+            if size is None:
+                raise ValueError('an image without backing needs a size')
+        else:
+            if format != 'qcow2':
+                raise ValueError('only a qcow2 image takes a backing file')
+            backing = self._image_args('create_image()', backing,
+                                       backing_format)
+        if cluster_size is not None:
+            if isinstance(cluster_size, bool) or \
+                    not isinstance(cluster_size, int):
+                raise TypeError('cluster_size must be an int or None')
+            if format != 'qcow2':
+                raise ValueError('cluster_size is for a qcow2 image')
+            if cluster_size <= 0:
+                raise ValueError(f'cluster_size {cluster_size!r} is not '
+                                 f'positive')
+        self._ext._image_create(path, format, size, backing,
+                                None if backing is None else backing_format,
+                                cluster_size or 0)
+        return path
+
+    def open_image(self, path: Any, *, format: str = 'qcow2',
+                   read_only: bool = False) -> 'Image':
+        # pylint: disable=redefined-builtin
+        """
+        Open the image file ``path`` through QEMU's block layer (QMP
+        ``blockdev-add``'s path, D86) as an `Image` of this machine:
+        ``format`` ``'qcow2'`` or ``'raw'`` (a qcow2's backing file is
+        opened with it), ``read_only`` to refuse writes.  Inside the hook
+        or while the machine is not running; `Image.close` releases it.
+        The node name is ``pyqemu-image.<n>``, counted per machine (a
+        prefix `add_drive` refuses).  TypeError/ValueError for a bad
+        argument; QEMUError for a file that is missing, not of
+        ``format`` or locked by a writer, which inside the hook fails
+        the construction like `add_drive` (D26: a block node QEMU could
+        not open is a component failure).
+        """
+        path = self._image_args('open_image()', path, format)
+        if not isinstance(read_only, bool):
+            raise TypeError('read_only must be a bool')
+        self._image_seq += 1
+        name = _IMAGE_NODE.format(self._image_seq)
+        ext = self._ext
+        try:
+            ext._blockdev_add(json.dumps(
+                {'driver': format, 'node-name': name,
+                 'read-only': read_only,
+                 'file': {'driver': 'file', 'filename': path}}))
+        except ext.QEMUError as exc:
+            if self._phase == 'hook':
+                self._construction._poison(exc)
+            raise
+        image = Image(self, name, path, format, read_only)
+        self._images[name] = image
+        return image
+
     def _derived_clock(self, name: str, source: Clock, period_mul: int,
                        period_div: int) -> Clock:
         """
@@ -3807,6 +4316,13 @@ class Machine:
         self._link_sources = []
         self._can = {}
         self._chardevs = {}
+        for drive in self._drives.values():
+            drive.close()
+        self._drives = {}
+        # qemu_cleanup() below closes their nodes
+        for image in self._images.values():
+            image._machine = None
+        self._images = {}
         handle, self._handle = self._handle, None
         if handle is not None and not handle.released:
             self._ext.object_unref(handle)

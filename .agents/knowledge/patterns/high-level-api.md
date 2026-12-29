@@ -470,6 +470,91 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `svd_stub`. A unix path that itself ends in `,server=on`-style
   suffixes is ambiguous in `ChardevInfo.unix`.
 
+### Drive and Image — boot media and the in-house image API (owner U444, D81, D86)
+
+- **Wraps** a block node opened by `pyqemu_board_blockdev_add()`
+  (`pyqemu/qemu/pyqemu-board.c`): a QAPI `BlockdevOptions` JSON goes
+  through QMP `blockdev-add`'s own path (`qmp_blockdev_add()`); the
+  monitor owns the node (existing process-wide `monitor_bdrv_states`,
+  one machine per process, D1). Not a QOM object and not a `_Wrapper`:
+  Python names the node by its node name only, no BDS pointer crosses.
+- **Surface:** `m.add_drive(name, path, *, format='qcow2',
+  read_only=False, snapshot=False, tmpdir=None) -> Drive`, hook only;
+  `m.drives` is name -> `Drive`. `Drive` has `.name`, `.path`,
+  `.format`, `.read_only`, `.snapshot`, `.overlay`, `.size`,
+  `.read(offset, size) -> bytes`, `.write(offset, data)` (flushed),
+  `.allocation(offset=0, size=None) -> [(start, length, allocated)]`,
+  at most 64 MiB per read/write call, offset + size within 64 bits, on
+  the building thread with the BQL (in the hook
+  or while not running). A device's `drive` property takes a `Drive`
+  (its node name is set) or the name; qdev gives the device its own
+  anonymous BlockBackend on the node. `read`/`write` use a temporary
+  BlockBackend (`pyqemu_board_block_pread/pwrite`) that shares every
+  permission (`sd-card` shares `BLK_PERM_ALL`), so they work beside an
+  attached card.
+- **Persistence (D81):** writes go to the image by default. `snapshot=
+  True` is a fresh run: `pyqemu_board_image_create()`
+  (`bdrv_img_create()`) makes a qcow2 overlay in `tmpdir`, the node is
+  the overlay over the image (opened read-only), and the overlay file is
+  unlinked right after `blockdev-add`; a persistent overlay of one's own
+  is `pyqemu.media.create_overlay(m, base, overlay)` (the image API,
+  hard-linked into place so nothing is clobbered). QEMU's image locking
+  refuses a second node on an image a writer holds (in or out of the
+  process).
+- **In-house image API (D86):** C helpers in `pyqemu-board.c`
+  (`pyqemu_board_image_create`, `blockdev_add`, `blockdev_del`,
+  `block_length`, `block_pread`, `block_pwrite`, `block_flush`,
+  `block_allocated`), Cython `_image_create`, `_blockdev_add`,
+  `_blockdev_del`, `_block_length`, `_block_read`, `_block_write`,
+  `_block_flush`, `_block_allocated`. Python: `m.create_image(path, *,
+  format='qcow2', size=None, backing=None, backing_format='qcow2',
+  cluster_size=None) -> str` (`cluster_size`: the qcow2 creation
+  option, None for QEMU's default 64 KiB; `pyqemu.media` passes
+  `CLUSTER_SIZE` explicitly) and `m.open_image(path, *,
+  format='qcow2', read_only=False) -> Image` (node `pyqemu-image.<n>`,
+  a per-machine counter; `add_drive` refuses that prefix), in the hook
+  or on a ready machine that is not running. `Image` has `.name`,
+  `.path`, `.format`, `.read_only`, `.size`, `.read`, `.write`
+  (unflushed; only touched clusters allocated), `.flush()`,
+  `.allocation(offset=0, size=None) -> [(start, length, allocated)]`
+  (`bdrv_is_allocated()`), `.close()` (`blockdev-del`: flush and close;
+  QEMUError, still open, if in use, e.g. an overlay's backing) and is a
+  context manager; open images are marked closed at `Machine.close`
+  (`qemu_cleanup()` closes the nodes). `create_image` errors are
+  `QEMUError` without poison (no node, device or QEMU state left);
+  an `open_image` `QEMUError` inside the hook poisons the construction
+  like `add_drive` (D26), outside it does not. No external tool.
+- **Teardown:** `qemu_cleanup()` closes every node (`bdrv_close_all()`,
+  which flushes qcow2 metadata); a device's BlockBackend goes with the
+  device. There is no early removal; `Drive.close` only marks the
+  wrapper.
+- **Errors:** bad type `TypeError`; malformed or >31-character name,
+  a name this machine already used, unknown format, empty/NUL path,
+  `snapshot` with `read_only`, `tmpdir` without `snapshot`, a
+  `pyqemu-image.` name give `ValueError` before QEMU, with no poison. A
+  missing/unreadable image, wrong format, a taken node name or a lock
+  conflict give `QEMUError` and poison the construction (D26; the same
+  for `open_image` in the hook, not for `create_image`). `read`/`write`
+  past the end, a
+  write to a read-only node or an I/O error give `QEMUError` (no
+  poison); a closed drive gives `ValueError`.
+- **Media generation** (`pyqemu.media`, D81, D86): the layout,
+  GPT bytes, manifest and reuse check (`check_media`) are pure Python;
+  `generate_media(m, layout, cache, *, directory=None,
+  regenerate=False, local=None)` writes through the image API of a
+  machine `m` in its hook (before `add_drive`) or ready: an empty qcow2
+  of the layout's size, the GPT and each source written cluster by
+  cluster (64 KiB, all-zero clusters skipped, so gaps and zero runs stay
+  unallocated), flushed, closed and renamed into place. The manifest
+  `key` is the sha256 of the layout, the member pins, the layout version
+  and `GENERATOR_VERSION`; a matching key reuses the image (guest
+  writes kept), a mismatch or `regenerate=True` writes it again.
+  Default location `<user state>/media/<name>/`, never in the tree. The
+  DK2 layout is `pyqemu.machines.stm32mp1_media.sdcard_layout`; the DK2
+  wiring is `build(sdcard={'path': ...})` or `build(sdcard={'generate':
+  {...}})` (`generate_sdcard` in the hook, `Machine.local` or a
+  `Machine.spawn` child alike), on SDMMC1 (D84).
+
 ## 3. Ownership and lifetime rules
 
 1. One wrapper holds exactly one `ObjectHandle`; creating calls adopt,

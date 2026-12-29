@@ -100,6 +100,20 @@ Machine
   pty or socket) and connects the UART to it; without it the UART has
   no chardev and its output is dropped.  The other U(S)ARTs stay SVD
   stubs.
+- microSD slot (``qemu:U444``, D74, D81): SDMMC1 (SVD ``SDMMC1`` at
+  ``0x58005000``, GIC SPI 49; the pinned DTB's ``mmc@58005000``, the
+  DK2's card slot) is the C ``stm32mp1-sdmmc`` (`SDMMC_TYPE`,
+  `sdmmc_node`) in place of its SVD block (not DECPROT-gated: SDMMC1
+  has no ETZPC index; D84).  ``sdcard=`` of `build` opens a media image
+  (`pyqemu.board.Machine.add_drive`): a given one, or the qcow2 of
+  `pyqemu.machines.stm32mp1_media.sdcard_layout` that `generate_sdcard`
+  makes or reuses in the hook through the in-house image API (D86),
+  and puts an
+  ``sd-card`` with it on the host's ``sd-bus``; without it the slot is
+  empty.  The IDMA masters the system memory with unspecified
+  attributes (no ``dma-memory`` link), the RCC kernel clock and the
+  card-detect GPIO are not modelled.  SDMMC2 (the Wi-Fi SDIO) and
+  SDMMC3 stay SVD stubs.
 - RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
   the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
   qdev clock between the two Python peripherals); the RCC derives it
@@ -349,15 +363,18 @@ from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..ir import (
     Access, AddressBlock, BootSpec, ClockNode, ClockRef, DeviceNode,
     DirectBoot, Field, Hook, InterruptController,
-    IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR, MemoryNode,
+    BusNode, IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR,
+    MemoryNode,
     MMIOMapping, Override, Provenance, PythonImpl, Register, RegisterBlock,
     SchemaError, SourceRef, ViewNode,
 )
+from ..media import generate_media
 from ..overrides import apply_overrides, can_overrides
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, rcc_init
 from .stm32mp1_boot import handoff_boot
+from .stm32mp1_media import sdcard_layout
 from .stm32mp1_peripherals import PERIPHERALS, python_node
 
 __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
@@ -371,12 +388,14 @@ __all__ = ('SVD_ID', 'NAME', 'CPU_TYPE', 'CNTFRQ_HZ', 'GIC_BASE',
            'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
            'UART_TYPE', 'CONSOLE_UART', 'CONSOLE_CHARDEV', 'UART_MMIO_SIZE',
            'UART_CLOCK', 'UART_CLOCK_HZ', 'uart_node',
+           'SDMMC_TYPE', 'SDMMC_MMIO_SIZE', 'SDCARD_SDMMC', 'SDCARD_TYPE',
+           'SDCARD_DRIVE', 'SDCARD_BUS', 'sdmmc_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'machine_ir', 'ready_overrides',
            'secure_overrides', 'prepare_machine', 'boot_handoff', 'build',
            'DIRECT_ENTRY_CPU', 'DIRECT_PSCI_CONDUIT', 'DIRECT_RCC_BDCR',
            'DIRECT_RCC_HOOK', 'DIRECT_ETZPC_DECPROT0',
-           'direct_boot_overrides')
+           'direct_boot_overrides', 'generate_sdcard')
 
 NAME = 'stm32mp157c-dk2'
 SVD_ID = 'stm32mp157-svd'
@@ -465,6 +484,24 @@ UART_MMIO_SIZE = 0x400
 #: baud rate it reports to the chardev, and it does not follow RCC
 UART_CLOCK = 'uart_k'
 UART_CLOCK_HZ = 64_000_000
+#: the SD/MMC host (D74, D81, U444): the C ``stm32mp1-sdmmc`` (SDMMC v2
+#: IP, ``hw/sd/stm32-sdmmc.c``, U370) in place of the SVD block of the
+#: DK2's microSD slot, SDMMC1 (SVD ``SDMMC1``, 0x58005000, SPI 49; the
+#: pinned DTB's ``mmc@58005000`` with ``cd-gpios``; SDMMC2 is the
+#: on-board Wi-Fi's SDIO, ``wifi@1``, and SDMMC3 is disabled, both stay
+#: SVD stubs)
+SDMMC_TYPE = 'stm32mp1-sdmmc'
+#: the host's register window: the C model's MMIO region (its registers
+#: end at the ID registers 0x3F4..0x3FC).  The pinned DTB's reg is
+#: 0x1000; 0x58005400..0x58005FFF (reserved) stays unmapped, as for
+#: UART4, because the lowering maps a device region at its own size
+SDMMC_MMIO_SIZE = 0x400
+SDCARD_SDMMC = 'SDMMC1'
+#: the card in the slot (``build(sdcard=...)``): QEMU's ``sd-card`` on
+#: the host's ``sd-bus``, its ``drive`` the block node `SDCARD_DRIVE`
+SDCARD_TYPE = 'sd-card'
+SDCARD_DRIVE = 'sdcard'
+SDCARD_BUS = 'sdmmc1-sd'
 #: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
@@ -630,7 +667,8 @@ def _memory(ddr_size: int) -> tuple:
 
 def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
                strict_gates: bool = True,
-               console: 'str | None' = None) -> MachineIR:
+               console: 'str | None' = None,
+               sdcard: 'str | None' = None) -> MachineIR:
     """
     The DK2 machine IR from the imported SVD, with `ready_overrides`
     and `secure_overrides` as its ``overrides`` (applied by `prepare`).
@@ -642,10 +680,15 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     chardev the console UART (`CONSOLE_UART`, `uart_node`) is connected
     to, made by the caller inside the hook before the lowering
     (`build` does); None leaves the UART without one (its output is
-    dropped).
+    dropped).  ``sdcard`` is the block node name of the media in the
+    microSD slot (`SDCARD_SDMMC`, `sdmmc_node`), opened by the caller
+    inside the hook before the lowering (`build` does,
+    `pyqemu.board.Machine.add_drive`); None leaves the slot empty.
     """
     if console is not None and not isinstance(console, str):
         raise TypeError('console must be a chardev id str or None')
+    if sdcard is not None and not isinstance(sdcard, str):
+        raise TypeError('sdcard must be a block node name str or None')
     if isinstance(ddr_size, bool) or not isinstance(ddr_size, int) or \
             not DDR_MIN_SIZE <= ddr_size <= DDR_WINDOW or \
             ddr_size & (ddr_size - 1):
@@ -657,8 +700,14 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     fdcan = dict(FDCAN)
     fdcan_clocks = ()
     uart_clocks = ()
+    buses = ()
     for p in svd.peripherals:
         if p.name in NOT_MAPPED or p.name in SVD_DEVICES:
+            continue
+        if p.name == SDCARD_SDMMC:
+            nodes, buses, links = sdmmc_node(p, 'gic', spis, drive=sdcard)
+            devices.extend(nodes)
+            wires += links
             continue
         if p.name == CONSOLE_UART:
             node, links = uart_node(p, 'gic', spis, chardev=console)
@@ -718,6 +767,7 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
         views=(ViewNode('secure', 'system', provenance=_IR),
                ViewNode('nonsecure', 'system', provenance=_IR),
                ViewNode('ddr-bus', None, provenance=_IR)),
+        buses=buses,
         clocks=fdcan_clocks + uart_clocks,
         controllers=(InterruptController('gic-spi', 'gic', spis,
                                           provenance=_IR),),
@@ -814,6 +864,48 @@ def uart_node(periph, gic: str, spis: int, *,
     link = IRQLink(f'{did}_irq', IRQRef(did, 'irq'), IRQRef(gic, spi),
                    provenance=periph.provenance)
     return node, (link,)
+
+
+def sdmmc_node(periph, gic: str, spis: int, *,
+               drive: 'str | None' = None) -> tuple:
+    """
+    The IR nodes of the SD/MMC SVD peripheral ``periph`` as the C
+    `SDMMC_TYPE` (D74, U370; U444), id its SVD name lower-cased, its
+    card and its IRQ link to the GIC device ``gic``: ``(devices, buses,
+    links)``.  Its `SDMMC_MMIO_SIZE` window at the SVD base, sysbus IRQ
+    0 (``irq``) on the GIC SPI of the SVD interrupt of the same name
+    (SDMMC1: 49); no ``dma-memory`` link, so its IDMA masters the system
+    memory with unspecified attributes.  With ``drive`` (a block node
+    name), a `SDCARD_TYPE` ``sdcard`` on the host's ``sd-bus`` (the bus
+    `SDCARD_BUS`) with that ``drive``; without it the slot is empty (no
+    card answers).  The model has no kernel clock input (RCC gating of
+    ``sdmmc1_k`` is not modelled) and no card-detect GPIO.
+    `SchemaError` for an interrupt the SVD lacks or one outside the GIC.
+    """
+    did = _dev_id(periph.name)
+    irqs = {i.name: i.value for i in periph.interrupts}
+    if periph.name not in irqs:
+        raise SchemaError(f'{did}: the SVD has no interrupt {periph.name}',
+                          at=did)
+    spi = irqs[periph.name]
+    if not 0 <= spi < spis:
+        raise SchemaError(f'{did}: interrupt {periph.name} {spi} is not a '
+                          f'GIC SPI below {spis}', at=did)
+    host = DeviceNode(
+        did, impl='qom', qom_type=SDMMC_TYPE,
+        mmio=(MMIOMapping(0, periph.base, SDMMC_MMIO_SIZE,
+                          provenance=periph.provenance),),
+        irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)
+    link = IRQLink(f'{did}_irq', IRQRef(did, 'irq'), IRQRef(gic, spi),
+                   provenance=periph.provenance)
+    if drive is None:
+        return (host,), (), (link,)
+    bus = BusNode(SDCARD_BUS, 'sd-bus', provider=did, local_name='sd-bus',
+                  provenance=_IR)
+    card = DeviceNode('sdcard', impl='qom', qom_type=SDCARD_TYPE,
+                      props={'drive': drive}, bus=SDCARD_BUS,
+                      provenance=_IR)
+    return (host, card), (bus,), (link,)
 
 
 def _reset(target: str, value: int, why: str) -> Override:
@@ -1119,7 +1211,7 @@ def direct_boot_overrides(ir: MachineIR, direct, *,
 def prepare_machine(svd: SvdImport | None = None, *,
                     cache: InputCache | None = None, can=None,
                     direct=None, dtbs=None, console=None,
-                    **kw) -> ConstructionPlan:
+                    sdcard=None, **kw) -> ConstructionPlan:
     """
     `pyqemu.construct.prepare` of `machine_ir` (pure Python).  ``can``
     wires the FDCAN controllers (D77 O12): a mapping of controller id
@@ -1136,11 +1228,13 @@ def prepare_machine(svd: SvdImport | None = None, *,
     ``dtb`` is a `pyqemu.ir.SourceRef`.  None (the default) is the
     machine a firmware boots.  ``console`` is the id of the chardev the
     console UART is connected to (`machine_ir`), which the caller makes
-    inside the hook before lowering the plan.
+    inside the hook before lowering the plan; ``sdcard`` the block node
+    name of the microSD card's media (`machine_ir`), which the caller
+    opens there too.
     """
     if svd is None:
         svd = load_svd(cache)
-    ir = machine_ir(svd, console=console, **kw)
+    ir = machine_ir(svd, console=console, sdcard=sdcard, **kw)
     extra = can_overrides(ir, can, provenance=_l3('can'))
     if direct is not None:
         extra += direct_boot_overrides(ir, direct, before=extra)
@@ -1165,7 +1259,7 @@ def _direct_rcc_construct(ctx) -> dict:
     return {'preset': f'{bdcr.offset:x}:{ctx.config["bdcr"]:x}'}
 
 
-def build(m, can=None, direct=None, console=None) -> None:
+def build(m, can=None, direct=None, console=None, sdcard=None) -> None:
     """
     The M1 construction hook (an importable ``module:function`` for a
     spawned child): lower the DK2 IR, from the SVD of the default cache
@@ -1184,6 +1278,26 @@ def build(m, can=None, direct=None, console=None) -> None:
     ``m.chardevs['console']`` (`pyqemu.board.Chardev.info`) and, for a
     spawn, ``SpawnedMachine.chardevs()['console']``.  None leaves the
     UART without a chardev.
+    ``sdcard`` (D81, D84, D86, U444) puts a card in the microSD slot
+    (SDMMC1, `sdmmc_node`): a mapping of
+    `pyqemu.board.Machine.add_drive` keyword arguments (``format``,
+    ``read_only``, ``snapshot``, ``tmpdir``) with either the image
+    ``path`` (JSON for a spawn: ``build_args={'sdcard': {'path':
+    image.path, 'format': 'qcow2'}}``) or ``generate``, a mapping of
+    `generate_sdcard` keyword arguments, without ``format`` (always a
+    qcow2; ValueError otherwise) (``{'generate': {}}``: the DK2
+    OP-TEE card generated or reused in the user state, here in the hook
+    through the in-house image API; ``'snapshot': True`` for a fresh
+    run), opened first as the drive `SDCARD_DRIVE` (``m.drives
+    ['sdcard']``).  ``add_drive`` makes ``path`` absolute in the process
+    that runs ``build``: a spawned child inherits the spawning
+    process's working directory (``Machine.spawn`` does not change it),
+    so a relative path names the same file there, but pass an absolute
+    one when the build runs elsewhere (``build_args`` are opaque JSON
+    to ``Machine.spawn``); the image is typically
+    `pyqemu.media.generate_media` of
+    `pyqemu.machines.stm32mp1_media.sdcard_layout`.  None leaves the slot
+    empty.
     A caller that needs the `Construction` uses
     `pyqemu.construct.IRBuilder` over `machine_ir` (or `prepare_machine`)
     instead; the direct-boot plan needs no further step.
@@ -1196,8 +1310,44 @@ def build(m, can=None, direct=None, console=None) -> None:
         args = dict(console)
         chardev = m.add_chardev(CONSOLE_CHARDEV, args.pop('kind'),
                                 **args).name
+    drive = None
+    if sdcard is not None:
+        if not isinstance(sdcard, dict) or \
+                ('path' in sdcard) == ('generate' in sdcard):
+            raise TypeError('sdcard must be a mapping of add_drive '
+                            'arguments with its path or generate')
+        args = dict(sdcard)
+        if 'generate' in args:
+            if 'format' in args:
+                raise ValueError('sdcard: a generated card is a qcow2; '
+                                 'generate takes no format')
+            path = generate_sdcard(m, **(args.pop('generate') or {})).path
+            args['format'] = 'qcow2'
+        else:
+            path = args.pop('path')
+        drive = m.add_drive(SDCARD_DRIVE, path, **args).name
     construct_from_ir(m, prepare_machine(can=can, direct=direct,
-                                         console=chardev))
+                                         console=chardev, sdcard=drive))
+
+
+def generate_sdcard(m, *, directory=None, regenerate: bool = False,
+                    size=None, local=None):
+    """
+    The DK2 OP-TEE SD-card image (`pyqemu.machines.stm32mp1_media.
+    sdcard_layout` of the pinned ``stm32mp1-openstlinux`` members, from
+    the user input cache without fetching; ``local`` a local copy of the
+    archive), reused when its manifest matches or generated through the
+    in-house image API of ``m`` (`pyqemu.media.generate_media`; ``m`` in
+    its hook or ready and not running), in ``directory`` (default the
+    user state's ``media/<name>``); ``regenerate`` forces it, ``size``
+    overrides the card size.  Returns the `pyqemu.media.MediaImage`.
+    """
+    cache = InputCache.user(allow_fetch=False)
+    layout = sdcard_layout(cache, size=size, local=local)
+    return generate_media(m, layout, cache, directory=directory,
+                          regenerate=regenerate,
+                          local=None if local is None
+                          else {layout.inputs[0].entry: local})
 
 
 def boot_handoff(m, construction, image, *, stub_blob=None,

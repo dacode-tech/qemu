@@ -466,6 +466,12 @@ def check_plan(s, *, strict_gates=True):
     c_ids |= {dk2.CONSOLE_UART.lower()} & svd_ids
     assert all(devs[i].qom_type == dk2.UART_TYPE
                for i in c_ids if i.startswith('usart'))
+    # U444: the microSD host SDMMC1 is the C stm32mp1-sdmmc, its slot
+    # empty without sdcard= (test_media.py)
+    c_ids |= {dk2.SDCARD_SDMMC.lower()} & svd_ids
+    assert all(devs[i].qom_type == dk2.SDMMC_TYPE
+               for i in c_ids if i.startswith('sdmmc'))
+    assert 'sdcard' not in devs and not m.buses
     assert stubs == (svd_ids - py_ids - c_ids) | {'dbgmcu'}, \
         stubs ^ svd_ids
     assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
@@ -515,8 +521,12 @@ def check_plan(s, *, strict_gates=True):
     # U443: the console UART's GIC link (test_console.py)
     uart_links = [x for x in m.irq_links if x.source.device == 'usart4']
     assert len(uart_links) == len({'usart4'} & c_ids)
+    # U444: and the SD/MMC host's
+    sdmmc_links = [x for x in m.irq_links if x.source.device == 'sdmmc1']
+    assert len(sdmmc_links) == len({'sdmmc1'} & c_ids)
     assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
-        len(py_links) + len(can_links) + len(uart_links)
+        len(py_links) + len(can_links) + len(uart_links) + \
+        len(sdmmc_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in
