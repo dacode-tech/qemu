@@ -60,7 +60,8 @@ import stm32mp157_synth as synth  # noqa: E402
 import test_media as tm  # noqa: E402
 from pyqemu import firmware as fw  # noqa: E402
 from pyqemu import media  # noqa: E402
-from pyqemu.ir import IRQRef, SchemaError  # noqa: E402
+from pyqemu.construct import prepare  # noqa: E402
+from pyqemu.ir import DuplicateNameError, IRQRef, SchemaError  # noqa: E402
 from pyqemu.machines import stm32mp157 as soc  # noqa: E402
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 
@@ -174,8 +175,34 @@ def ir_digest(machine):
 #: synthetic SVD's too) and the DK2 card detect (GPIOB as
 #: ``stm32mp1-gpio``, SDMMC1's ``card_inserted`` output, the inverted
 #: ``sdmmc1_card_detect`` link; the synthetic SVD has neither SDMMC1
-#: nor GPIOB); without both the digests are the U454 ones.
-PRE_U446_DIGESTS = {
+#: nor GPIOB); without both the digests are the U454 ones.  U461 added
+#: the DK2's I2C4 (``stm32-i2c-v2`` in place of its SVD stub, its
+#: ``i2c4_irq`` link to GIC SPI 95, the ``i2c4-i2c`` bus and the
+#: ``i2c4-stpmic1`` device at 0x33; the synthetic SVD has I2C4, so its
+#: digests change too): `U461_DIGESTS` are the current DK2 machines,
+#: with I2C4 wired, and the same plans with ``i2c={}`` (no I2C wiring)
+#: still give the U455 digests (`U455_DIGESTS`, the pre-U446 machines
+#: as amended up to U455), so U461 changed nothing else.
+U461_DIGESTS = {
+    'synth/default':
+        '0c62e75cdae2aeca8aeeeaa5dc76cf57f31921331b7e643fc3d2aae1774b51e6',
+    'synth/media':
+        '0c62e75cdae2aeca8aeeeaa5dc76cf57f31921331b7e643fc3d2aae1774b51e6',
+    'synth/direct':
+        'd53afd0720bde3d8d9f6ef1771d61827a5f6f25ee94f78b8bd1b8af6d6fa6af4',
+    'pinned/default':
+        'c27c9acfdd7a6a81297f51abb76351470bf3f4875027d07f58b458e39d78605f',
+    'pinned/media':
+        'bebf778bb264643a3613d1e10a6e3256263ce5515d59f10a3a7312de1d302865',
+    'pinned/direct':
+        '8fef6ed9e92ac2dddb8229e43d43016d7e52a5851e3daca081362dc68bf9c62a',
+    'pinned/can':
+        'b65be05a71f591c601bb4272af597fec4189ec17e023ab0eef12d6c73677360e',
+    'pinned/direct_can':
+        '5bce7290cb320e37434e2a7c3b374c29e20ed5dd0b4ae065a9070c41aaedf603',
+}
+#: the same plans with ``i2c={}``: the digests before U461
+U455_DIGESTS = {
     'synth/default':
         'aa6acc3e1530e0091a9a311f4c9fc6de4464626769d12ff732e20d05b08ef98c',
     'synth/media':
@@ -218,7 +245,10 @@ def test_pre_u446_equivalence():
             for v, a in vs.items():
                 plan = dk2.prepare_machine(src, **a, **kw)
                 got = ir_digest(plan.machine)
-                assert got == PRE_U446_DIGESTS[f'{name}/{v}'], (name, v)
+                assert got == U461_DIGESTS[f'{name}/{v}'], (name, v)
+                bare = dk2.prepare_machine(src, i2c={}, **a, **kw)
+                assert ir_digest(bare.machine) == \
+                    U455_DIGESTS[f'{name}/{v}'], (name, v, 'i2c={}')
                 rcc = next((x for x in plan.machine.devices
                             if x.id == 'rcc'), None)
                 hooks = [h.callable for h in rcc.hooks] if rcc else []
@@ -249,7 +279,8 @@ def test_board_is_soc():
                        else soc.SdSlot(sdcard, card='sdcard',
                                        bus='sdmmc1-sd')},
                 card_detect={'SDMMC1': soc.GpioPin('GPIOB', 7,
-                                                   active_low=True)})
+                                                   active_low=True)},
+                i2c={'I2C4': (soc.I2cDevice('stpmic1', 0x33),)})
             assert _strip(board) == _strip(chip)
             assert board.name == 'stm32mp157c-dk2', board.name
             assert board.compatible == ('st,stm32mp157c-dk2',
@@ -262,7 +293,8 @@ def test_board_is_soc():
     for name in ('MEMORY', 'GATED', 'PORT_MEMORY', 'secure_overrides',
                  'sdmmc_node', 'uart_node', 'load_svd', 'boot_handoff',
                  'DIRECT_ETZPC_DECPROT0', 'SDCARD_TYPE', 'UART_TYPE',
-                 'GpioPin', 'GPIO_TYPE', 'gpio_node', 'SDMMC_CARD_DETECT'):
+                 'GpioPin', 'GPIO_TYPE', 'gpio_node', 'SDMMC_CARD_DETECT',
+                 'I2cDevice', 'I2C_TYPE', 'i2c_node', 'I2C_BUS'):
         assert getattr(dk2, name) is getattr(soc, name), name
     assert dk2._direct_rcc_construct is soc.direct_rcc_construct  # noqa
     for name in dk2.__all__:
@@ -432,6 +464,152 @@ def test_soc_card_detect():
     # a host the SVD lacks: SchemaError when strict (its sdmmc name)
     check_raises(SchemaError, soc.soc_ir, source, sdmmc={'SDMMC9': None},
                  card_detect={'SDMMC9': pin}, **kw, text="'SDMMC9'")
+
+
+def _i2c(ir):
+    """(controllers, buses, bus devices, I2C GIC links) of ``ir``."""
+    ctrl = sorted(d.id for d in ir.devices if d.qom_type == soc.I2C_TYPE)
+    buses = [(b.id, b.kind, b.provider, b.local_name) for b in ir.buses
+             if b.kind == 'i2c-bus']
+    on_bus = sorted((d.id, d.qom_type, d.bus, d.bus_address)
+                    for d in ir.devices if d.bus is not None)
+    links = sorted((x.id, x.target.line) for x in ir.irq_links
+                   if x.source.device in ctrl)
+    return ctrl, buses, on_bus, links
+
+
+def _with_irqs(source, name, irqs):
+    """``source`` with peripheral ``name``'s interrupts ``irqs``."""
+    return dataclasses.replace(source, peripherals=tuple(
+        dataclasses.replace(p, interrupts=irqs) if p.name == name else p
+        for p in source.peripherals))
+
+
+def test_soc_i2c():
+    """U461 (D87 D8(a)): soc_ir's i2c map, I2cDevice and their errors
+    (types, addresses, ids, SVD names and interrupts, subset SVDs)."""
+    pmic = soc.I2cDevice('stpmic1', 0x33)
+    assert (pmic.qom_type, pmic.address, pmic.id) == ('stpmic1', 0x33, None)
+    # I2cDevice checks
+    for bad in ('', 3, None):
+        check_raises(TypeError, soc.I2cDevice, bad, 0x33, text='qom_type')
+    for bad in ('0x33', True, 51.0, None):
+        check_raises(TypeError, soc.I2cDevice, 'stpmic1', bad,
+                     text='address')
+    for bad in (-1, 0, 0x07, 0x78, 0x7F, 0x80, 0x133):
+        check_raises(ValueError, soc.I2cDevice, 'stpmic1', bad,
+                     text='7-bit')
+    for good in (0x08, 0x77):
+        soc.I2cDevice('stpmic1', good)
+    for bad in ('', 3):
+        check_raises(TypeError, soc.I2cDevice, 'stpmic1', 0x33, id=bad,
+                     text='id')
+    syn = synth.svd()
+    kw = {'name': 'board-x', 'ddr_size': 256 << 20, 'description': 'x'}
+    # the map's shape, checked before the SVD is read
+    for bad in (['I2C4'], {'I2C4': pmic}, {'I2C4': 'stpmic1'},
+                {'I2C4': ('stpmic1', 0x33)}, {'I2C4': {pmic}},
+                {4: (pmic,)}):
+        check_raises(TypeError, soc.soc_ir, syn, strict_gates=False,
+                     i2c=bad, **kw)
+    check_raises(ValueError, soc.soc_ir, syn, strict_gates=False,
+                 i2c={'I2C4': (pmic, soc.I2cDevice('x', 0x33, id='y'))},
+                 **kw, text='address 0x33')
+    check_raises(SchemaError, soc.soc_ir, syn, strict_gates=False,
+                 i2c={'I2C4': (pmic, soc.I2cDevice('stpmic1', 0x34))},
+                 **kw, text="'i2c4-stpmic1'")
+    check_raises(SchemaError, soc.soc_ir, syn, strict_gates=False,
+                 i2c={'I2C4': (soc.I2cDevice('stpmic1', 0x34, id='i2c4'),)},
+                 **kw, text="'i2c4'")
+    # a peripheral named by two board maps
+    check_raises(SchemaError, soc.soc_ir, syn, strict_gates=False,
+                 uarts={'I2C4': None}, i2c={'I2C4': ()}, **kw,
+                 text='also named by uarts')
+    # ... and a card-detect port named as a UART too
+    check_raises(SchemaError, soc.soc_ir, syn, strict_gates=False,
+                 uarts={'GPIOB': None}, sdmmc={'SDMMC1': None},
+                 card_detect={'SDMMC1': soc.GpioPin('GPIOB', 7)}, **kw,
+                 text="card_detect: 'GPIOB' is also named by uarts")
+    # an I2cDevice id clashing with a SoC device id or another
+    # controller's device: soc_ir builds the IR, prepare's duplicate id
+    # check refuses it
+    for clash in ({'I2C4': (soc.I2cDevice('stpmic1', 0x33, id='gic'),)},
+                  {'I2C4': (soc.I2cDevice('stpmic1', 0x33, id='rcc'),)}):
+        ir = soc.soc_ir(syn, strict_gates=False, i2c=clash, **kw)
+        check_raises(DuplicateNameError, prepare, ir,
+                     text='duplicate id')
+    # none: every I2C an SVD stub, no bus
+    assert _i2c(soc.soc_ir(syn, strict_gates=False, **kw)) == \
+        ([], [], [], [])
+    # a controller alone (None or empty): no bus node; its one IRQ on
+    # I2C4_EVT (SPI 95), I2C4_ERR (SPI 96) unwired (debt qemu:U465)
+    for devs in (None, (), []):
+        ir = soc.soc_ir(syn, strict_gates=False, i2c={'I2C4': devs}, **kw)
+        assert _i2c(ir) == (['i2c4'], [], [], [('i2c4_irq', 95)]), \
+            _i2c(ir)
+    # with the STPMIC1, and a second device with its own id
+    ir = soc.soc_ir(syn, strict_gates=False, i2c={'I2C4': [
+        pmic, soc.I2cDevice('at24c-eeprom', 0x50, id='eeprom')]}, **kw)
+    assert _i2c(ir) == (
+        ['i2c4'], [('i2c4-i2c', 'i2c-bus', 'i2c4', soc.I2C_BUS)],
+        [('eeprom', 'at24c-eeprom', 'i2c4-i2c', 0x50),
+         ('i2c4-stpmic1', 'stpmic1', 'i2c4-i2c', 0x33)],
+        [('i2c4_irq', 95)]), _i2c(ir)
+    ctrl = next(d for d in ir.devices if d.id == 'i2c4')
+    assert [(x.base, x.size) for x in ctrl.mmio] == \
+        [(0x5C00_2000, soc.I2C_MMIO_SIZE)], ctrl.mmio
+    # i2c_node's own bus id
+    nodes, buses, _links = soc.i2c_node(
+        next(p for p in syn.peripherals if p.name == 'I2C4'), 'gic', 224,
+        devices=(pmic,), bus='pmic-bus')
+    assert [b.id for b in buses] == ['pmic-bus'] and \
+        nodes[1].bus == 'pmic-bus', (nodes, buses)
+    # the SVD interrupt: I2C4_EVT required (SchemaError without it), and
+    # a GIC SPI
+    no_evt = _with_irqs(syn, 'I2C4', tuple(
+        i for i in next(p for p in syn.peripherals
+                        if p.name == 'I2C4').interrupts
+        if i.name != 'I2C4_EVT'))
+    check_raises(SchemaError, soc.soc_ir, no_evt, strict_gates=False,
+                 i2c={'I2C4': (pmic,)}, **kw, text='I2C4_EVT')
+    i2c4 = next(p for p in syn.peripherals if p.name == 'I2C4')
+    big = _with_irqs(syn, 'I2C4', tuple(
+        dataclasses.replace(i, value=300) if i.name == 'I2C4_EVT' else i
+        for i in i2c4.interrupts))
+    check_raises(SchemaError, soc.soc_ir, big, strict_gates=False,
+                 i2c={'I2C4': (pmic,)}, **kw, text='not a GIC SPI')
+    # a subset SVD: a controller it lacks is not modelled
+    ir = soc.soc_ir(syn, strict_gates=False,
+                    i2c={'I2C1': (soc.I2cDevice('stpmic1', 0x33,
+                                                id='pmic1'),)}, **kw)
+    assert _i2c(ir) == ([], [], [], []), _i2c(ir)
+    source = svd()
+    if source is None:
+        print('note: no pinned SVD, the strict I2C checks skipped')
+        return
+    # strict: a name the SVD lacks is SchemaError
+    check_raises(SchemaError, soc.soc_ir, source, i2c={'I2C9': ()}, **kw,
+                 text="'I2C9'")
+    # another controller: I2C1 on SPI 31 (I2C1_EVT), the others stubs
+    ir = soc.soc_ir(source, i2c={'I2C1': (soc.I2cDevice(
+        'stpmic1', 0x33, id='pmic1'),)}, **kw)
+    assert _i2c(ir) == (
+        ['i2c1'], [('i2c1-i2c', 'i2c-bus', 'i2c1', 'i2c')],
+        [('pmic1', 'stpmic1', 'i2c1-i2c', 0x33)], [('i2c1_irq', 31)]), \
+        _i2c(ir)
+    stubs = {d.id: d.impl for d in ir.devices
+             if d.id in ('i2c2', 'i2c3', 'i2c4', 'i2c5', 'i2c6')}
+    assert set(stubs.values()) == {'svd_stub'} and len(stubs) == 5, stubs
+    # the DK2: I2C4 with the STPMIC1 by default, none with i2c={}
+    assert _i2c(dk2.machine_ir(source)) == (
+        ['i2c4'], [(dk2.PMIC_BUS, 'i2c-bus', 'i2c4', 'i2c')],
+        [(dk2.PMIC_ID, 'stpmic1', dk2.PMIC_BUS, 0x33)],
+        [('i2c4_irq', 95)])
+    assert _i2c(dk2.machine_ir(source, i2c={})) == ([], [], [], [])
+    assert _i2c(dk2.machine_ir(source, i2c=None)) == ([], [], [], [])
+    assert _i2c(dk2.prepare_machine(source, i2c=None).machine) == \
+        ([], [], [], [])
+    assert dict(dk2.BOARD_I2C) == {'I2C4': (dk2.PMIC,)}
 
 
 def test_firmware_load_spec():

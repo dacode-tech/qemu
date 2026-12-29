@@ -19,12 +19,14 @@ takes what a board decides as parameters: the DDR size, the oscillators
 (``hse_hz``, ``lse_hz``, ``lsi_hz``, ``cntfrq_hz``), which U(S)ARTs are
 modelled as the C UART and their chardevs (``uarts``), which SD/MMC
 hosts are the C host and the card in each slot (``sdmmc``, `SdSlot`),
-and the machine name and ``compatible``.  A board file imports it and
-provides the board constructor (`pyqemu.machines.stm32mp157c_dk2`, the
-STM32MP157C-DK2); the high-level runtime script assembles boards,
-interconnects them and loads firmware through the board's instances
-(`pyqemu.firmware`).  The constants and functions below are re-exported
-by the DK2 board module for its existing callers.
+which I2C controllers are the C controller and the devices on each bus
+(``i2c``, `I2cDevice`), and the machine name and ``compatible``.  A
+board file imports it and provides the board constructor
+(`pyqemu.machines.stm32mp157c_dk2`, the STM32MP157C-DK2); the
+high-level runtime script assembles boards, interconnects them and
+loads firmware through the board's instances (`pyqemu.firmware`).  The
+constants and functions below are re-exported by the DK2 board module
+for its existing callers.
 
 Inputs
 ------
@@ -80,8 +82,9 @@ Machine
   A7 interrupts go to the GIC SPIs of RM0436's interrupt list
   (`pyqemu.machines.stm32mp1_peripherals.PERIPHERALS`), the ETZPC and
   the TZC, C devices (`SVD_DEVICES`), FDCAN1/FDCAN2 (below), the
-  console U(S)ARTs, SD/MMC hosts and card-detect GPIO ports a board
-  names (below: ``uarts``, ``sdmmc``, ``card_detect``), and the blocks
+  console U(S)ARTs, SD/MMC hosts, card-detect GPIO ports and I2C
+  controllers a board names (below: ``uarts``, ``sdmmc``,
+  ``card_detect``, ``i2c``), and the blocks
   above; DBGMCU, absent from the SVD, is a hand-written block
   (`DBGMCU_IDC`).
 - FDCAN (``qemu:U425``, D77): FDCAN1 and FDCAN2 are the C
@@ -155,6 +158,26 @@ Machine
   with ``invert`` for an active-low switch (card present reads 0 in
   ``GPIOx_IDR``, an empty slot 1).  The other GPIO ports stay SVD
   stubs.
+- I2C controllers (``qemu:U461``, D87 D8(a); ``stm32mp1-bringup``
+  S2): each I2C controller the board names in ``i2c`` (the DK2: I2C4,
+  SVD ``I2C4`` at ``0x5C002000``, the pinned DTB's ``i2c@5c002000``
+  with ``pmic@33``) is the C ``stm32-i2c-v2`` (`I2C_TYPE`, `i2c_node`)
+  in place of its SVD block, its `I2C_MMIO_SIZE` window behind its
+  DECPROT gate like the stub before it (I2C4: DECPROT 5, secure at
+  reset).  The model has one interrupt line (event and error ORed),
+  wired to the GIC SPI of the SVD's ``<NAME>_EVT`` (I2C4: 95); the
+  ``<NAME>_ERR`` SPI (I2C4: 96) is left unwired, debt ``qemu:U465``
+  (D87; the boot firmware polls).  The pinned DTB routes the I2C4
+  event through EXTI line 24, which is not modelled (the event goes
+  straight to the GIC SPI): a Linux (W5 S6) item, and the runtime GIC
+  delivery is not exercised without a guest (``qemu:U407``).  Its
+  ``i2c`` child bus is an IR ``i2c-bus`` `pyqemu.ir.BusNode` and each
+  `I2cDevice` a QOM device on it at its 7-bit ``bus_address`` (the
+  DK2: ``stpmic1`` at 0x33, ``hw/misc/stpmic1.c``: a register file
+  whose ``VERSION_SR`` (0x06) reads 0x21).  The other I2C controllers
+  stay SVD stubs.  A peripheral named by two of the board maps is a
+  `SchemaError`; an `I2cDevice` id that clashes with another device id
+  is refused by the IR duplicate-id check of `pyqemu.construct.prepare`.
 - RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
   the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
   qdev clock between the two Python peripherals); the RCC derives it
@@ -436,6 +459,8 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'SDMMC_DMA_VIEW', 'SDMMC_KERNEL_CLOCKS', 'sdmmc_node',
            'GpioPin', 'GPIO_TYPE', 'GPIO_MMIO_SIZE', 'GPIO_NUM_PINS',
            'SDMMC_CARD_DETECT', 'gpio_node',
+           'I2cDevice', 'I2C_TYPE', 'I2C_MMIO_SIZE', 'I2C_BUS', 'I2C_IRQ',
+           'I2C_ADDRESSES', 'i2c_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'ready_overrides',
            'secure_overrides', 'boot_handoff',
@@ -568,6 +593,24 @@ GPIO_TYPE = 'stm32mp1-gpio'
 GPIO_MMIO_SIZE = 0x400
 #: the port's pins: unnamed GPIO inputs 0..15, IR inputs ``pin0``..
 GPIO_NUM_PINS = 16
+#: an I2C controller a board names (``i2c`` of `soc_ir`; qemu:U461, D87
+#: D8(a)): the C ``stm32-i2c-v2`` (``hw/i2c/stm32-i2c-v2.c``, the
+#: STM32 I2C v2 IP of RM0436) in place of its SVD block (the DK2: I2C4,
+#: SVD ``I2C4``, 0x5C002000, the STPMIC1 at 0x33)
+I2C_TYPE = 'stm32-i2c-v2'
+#: the controller's register window (STM32_I2C_V2_MEM_SIZE; the SVD
+#: address block and the pinned DTB's ``reg`` size are 0x400 too)
+I2C_MMIO_SIZE = 0x400
+#: the controller's child bus (``i2c_init_bus(dev, "i2c")``): an IR
+#: ``i2c-bus`` `BusNode` with this ``local_name``
+I2C_BUS = 'i2c'
+#: the SVD interrupt suffix of the one IRQ the C model has (sysbus IRQ 0,
+#: event and error ORed): ``<NAME>_EVT`` (I2C4: SPI 95).  The error line
+#: ``<NAME>_ERR`` (I2C4: SPI 96) is not wired: debt qemu:U465 (D87)
+I2C_IRQ = 'EVT'
+#: the 7-bit addresses an `I2cDevice` may take: 0x08..0x77 (0x00..0x07
+#: and 0x78..0x7F are the I2C reserved addresses)
+I2C_ADDRESSES = range(0x08, 0x78)
 #: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
@@ -741,6 +784,36 @@ class GpioPin:
             raise TypeError('GpioPin.active_low must be a bool')
 
 
+@dataclasses.dataclass(frozen=True)
+class I2cDevice:
+    """
+    A device on an I2C controller's bus (``i2c`` of `soc_ir`):
+    ``qom_type`` the QOM type of an I2C slave (``stpmic1``), ``address``
+    its 7-bit address in `I2C_ADDRESSES` (0x08..0x77), ``id`` its device
+    id (default ``<controller id>-<qom_type>``, ``i2c4-stpmic1``).
+    Whether ``qom_type`` is an I2C slave is checked by the lowering (its
+    ``address`` property, `pyqemu.construct`), not here.
+    """
+
+    qom_type: str
+    address: int
+    id: 'str | None' = None
+
+    def __post_init__(self):
+        if not isinstance(self.qom_type, str) or not self.qom_type:
+            raise TypeError('I2cDevice.qom_type must be a non-empty str')
+        if isinstance(self.address, bool) or \
+                not isinstance(self.address, int):
+            raise TypeError('I2cDevice.address must be an int')
+        if self.address not in I2C_ADDRESSES:
+            raise ValueError(f'I2cDevice.address {self.address:#x} is not '
+                             f'a 7-bit address in {I2C_ADDRESSES[0]:#x}..'
+                             f'{I2C_ADDRESSES[-1]:#x}')
+        if self.id is not None and (not isinstance(self.id, str) or
+                                    not self.id):
+            raise TypeError('I2cDevice.id must be a non-empty str or None')
+
+
 def _cpus_and_gic(cntfrq_hz: int) -> tuple:
     links = {'memory': LinkRef(view='nonsecure'),
              'secure-memory': LinkRef(view='secure')}
@@ -822,13 +895,30 @@ def _pin(name: str, v) -> GpioPin:
     return v
 
 
+def _i2c_devices(name: str, v) -> tuple:
+    if v is None:
+        return ()
+    if isinstance(v, (str, bytes, Mapping, I2cDevice)) or \
+            not isinstance(v, (tuple, list)) or \
+            not all(isinstance(x, I2cDevice) for x in v):
+        raise TypeError(f'i2c[{name!r}]: a sequence of I2cDevice or None')
+    seen = {}
+    for x in v:
+        if x.address in seen:
+            raise ValueError(f'i2c[{name!r}]: address {x.address:#x} of '
+                             f'{x.qom_type} is taken by '
+                             f'{seen[x.address].qom_type}')
+        seen[x.address] = x
+    return tuple(v)
+
+
 def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
            compatible: tuple = (SOC_COMPATIBLE,),
            description: str = 'STM32MP157, Cortex-A7 instance',
            strict_gates: bool = True, hse_hz: int = HSE_HZ,
            lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ,
            cntfrq_hz: int = CNTFRQ_HZ, uarts=None,
-           sdmmc=None, card_detect=None) -> MachineIR:
+           sdmmc=None, card_detect=None, i2c=None) -> MachineIR:
     """
     The SoC constructor (D79): the STM32MP157 machine IR named ``name``
     from the imported SVD, with `ready_overrides` and `secure_overrides`
@@ -840,9 +930,10 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     - ``compatible``/``description``: the IR's, the board's first;
     - ``strict_gates`` (default true, regardless of the SVD's source-id
       label) requires every `GATED` target and `GATE_MEMBERS` block in
-      the machine, else `SchemaError`, and every ``uarts``/``sdmmc``
-      name in the SVD; pass false only for a known subset SVD (the
-      synthetic test fixture), where a name it lacks is not modelled;
+      the machine, else `SchemaError`, and every ``uarts``/``sdmmc``/
+      ``i2c`` name in the SVD; pass false only for a known subset SVD
+      (the synthetic test fixture), where a name it lacks is not
+      modelled;
     - ``hse_hz``, ``lse_hz``, ``lsi_hz``: the oscillators the RCC model
       derives ``rtc_ck`` from (the HSE also clocks FDCAN), ``cntfrq_hz``
       the generic timer frequency (STGEN);
@@ -853,6 +944,10 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     - ``sdmmc``: a mapping of SD/MMC host SVD name to its `SdSlot` (a
       card on its ``sd-bus``) or None (an empty slot); each named one is
       `SDMMC_TYPE` (`sdmmc_node`), the others stay SVD stubs;
+    - ``i2c``: a mapping of I2C controller SVD name to the sequence of
+      `I2cDevice` on its bus (empty or None: no device); each named one
+      is `I2C_TYPE` (`i2c_node`, U461) with its devices on its
+      ``i2c-bus``, the others stay SVD stubs;
     - ``card_detect``: a mapping of SD/MMC host SVD name (one of
       ``sdmmc``) to the `GpioPin` its slot's card-detect switch drives,
       empty slot or not (module doc, U455): the host's
@@ -861,10 +956,16 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
       (`gpio_node`), the other ports stay SVD stubs.
 
     TypeError for a value of the wrong type; ValueError for a bad size
-    or frequency; `SchemaError` for a ``uarts``/``sdmmc``/
-    ``card_detect`` name the SVD lacks (``strict_gates``; otherwise a
-    card detect whose host or port the SVD lacks is not wired), and for
-    a ``card_detect`` host not in ``sdmmc``.  Pure Python.
+    or frequency, or two `I2cDevice` at one address of a bus;
+    `SchemaError` for a ``uarts``/``sdmmc``/``i2c``/``card_detect`` name
+    the SVD lacks (``strict_gates``; otherwise a card detect whose host
+    or port the SVD lacks is not wired), for a ``card_detect`` host not
+    in ``sdmmc``, for a peripheral named by two of ``uarts``,
+    ``sdmmc``, ``i2c`` and the ``card_detect`` ports, and the errors of
+    `i2c_node` (two devices of one bus with one id).  An `I2cDevice` id
+    that clashes with another controller's device or a SoC device id
+    is not refused here: `pyqemu.construct.prepare`'s duplicate check
+    refuses it (``DuplicateNameError``).  Pure Python.
     """
     if not isinstance(name, str) or not name:
         raise TypeError('name must be a non-empty str')
@@ -874,6 +975,16 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     uart_map = _board_map('uarts', uarts, _chardev)
     sd_map = _board_map('sdmmc', sdmmc, _slot)
     cd_map = _board_map('card_detect', card_detect, _pin)
+    i2c_map = _board_map('i2c', i2c, _i2c_devices)
+    claimed = {}
+    for what, chosen in (('uarts', uart_map), ('sdmmc', sd_map),
+                         ('i2c', i2c_map),
+                         ('card_detect', {v.port for v in cd_map.values()})):
+        for n in chosen:
+            if n in claimed:
+                raise SchemaError(f'{what}: {n!r} is also named by '
+                                  f'{claimed[n]}', at=f'devices.{n.lower()}')
+            claimed[n] = what
     for n in cd_map:
         if n not in sd_map:
             raise SchemaError(f'card_detect: {n!r} is not an SD/MMC host '
@@ -921,6 +1032,13 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             continue
         if p.name in gpio_ports:
             devices.append(gpio_node(p))
+            continue
+        if p.name in i2c_map:
+            nodes, more, links = i2c_node(p, 'gic', spis,
+                                          devices=i2c_map[p.name])
+            devices.extend(nodes)
+            buses += more
+            wires += links
             continue
         if p.name in uart_map:
             node, links = uart_node(p, 'gic', spis, chardev=uart_map[p.name])
@@ -979,6 +1097,7 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     overrides = ready_overrides() + secure_overrides(devices,
                                                      strict=strict_gates)
     for what, chosen in (('uarts', uart_map), ('sdmmc', sd_map),
+                         ('i2c', i2c_map),
                          ('card_detect', {v.port: v
                                           for v in cd_map.values()})):
         for n in chosen:
@@ -1174,6 +1293,64 @@ def sdmmc_node(periph, gic: str, spis: int, *,
                       props={'drive': drive}, bus=bus_id,
                       provenance=_IR)
     return (host, node), (sd_bus,), (link,)
+
+
+def i2c_node(periph, gic: str, spis: int, *, devices: tuple = (),
+             bus: 'str | None' = None) -> tuple:
+    """
+    The IR nodes of the I2C SVD peripheral ``periph`` as the C
+    `I2C_TYPE` (U461, D87 D8(a)), id its SVD name lower-cased, the
+    devices on its bus and its IRQ link to the GIC device ``gic``:
+    ``(devices, buses, links)``.  Its `I2C_MMIO_SIZE` window at the SVD
+    base; sysbus IRQ 0 (``irq``, the model's one line, event and error
+    ORed) on the GIC SPI of the SVD interrupt ``<NAME>_EVT``
+    (`I2C_IRQ`; I2C4: 95); ``<NAME>_ERR`` (I2C4: 96) stays unwired,
+    debt ``qemu:U465`` (D87): TF-A, OP-TEE and U-Boot poll the
+    controller.  The pinned DK2 DTB routes the I2C4 event through EXTI
+    line 24 (and the error to SPI 96); EXTI is not modelled, the event
+    goes straight to the GIC SPI, a Linux (W5 S6) item.  With
+    ``devices`` (`I2cDevice`), an ``i2c-bus`` `BusNode` ``bus``
+    (default ``<id>-i2c``; provider the controller, ``local_name``
+    `I2C_BUS`) and, per device, a QOM `DeviceNode` on it at its
+    ``bus_address`` (lowered as the I2C slave ``address`` property);
+    without devices no bus node.  `SchemaError` for an interrupt the
+    SVD lacks or one outside the GIC, and for two devices of this bus
+    with one id (a clash with any other device id is refused later by
+    `pyqemu.construct.prepare`'s duplicate-id check).
+    """
+    did = _dev_id(periph.name)
+    irqs = {i.name: i.value for i in periph.interrupts}
+    name = f'{periph.name}_{I2C_IRQ}'
+    if name not in irqs:
+        raise SchemaError(f'{did}: the SVD has no interrupt {name}', at=did)
+    spi = irqs[name]
+    if not 0 <= spi < spis:
+        raise SchemaError(f'{did}: interrupt {name} {spi} is not a GIC SPI '
+                          f'below {spis}', at=did)
+    ctrl = DeviceNode(
+        did, impl='qom', qom_type=I2C_TYPE,
+        mmio=(MMIOMapping(0, periph.base, I2C_MMIO_SIZE,
+                          provenance=periph.provenance),),
+        irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)
+    link = IRQLink(f'{did}_irq', IRQRef(did, 'irq'), IRQRef(gic, spi),
+                   provenance=periph.provenance)
+    if not devices:
+        return (ctrl,), (), (link,)
+    bus_id = f'{did}-i2c' if bus is None else bus
+    i2c_bus = BusNode(bus_id, 'i2c-bus', provider=did, local_name=I2C_BUS,
+                      provenance=_IR)
+    nodes = [ctrl]
+    ids = set()
+    for x in devices:
+        xid = f'{did}-{x.qom_type}' if x.id is None else x.id
+        if xid in ids or xid == did:
+            raise SchemaError(f'{did}: two devices on its bus are {xid!r}; '
+                              'give I2cDevice.id', at=f'devices.{xid}')
+        ids.add(xid)
+        nodes.append(DeviceNode(xid, impl='qom', qom_type=x.qom_type,
+                                bus=bus_id, bus_address=x.address,
+                                provenance=_IR))
+    return tuple(nodes), (i2c_bus,), (link,)
 
 
 def gpio_node(periph) -> DeviceNode:

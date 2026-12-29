@@ -586,13 +586,17 @@ def test_dk2_ir():
         assert devs['gpiob'].qom_type == dk2.GPIO_TYPE
         assert devs['sdmmc2'].impl == 'svd_stub'
         assert devs['sdmmc3'].impl == 'svd_stub'
+        # U461: the I2C4 bus of the STPMIC1 is always there
+        sd_buses = [b for b in plan.machine.buses if b.kind == 'sd-bus']
+        assert [b.id for b in plan.machine.buses
+                if b.kind != 'sd-bus'] == [dk2.PMIC_BUS]
         if drive is None:
-            assert 'sdcard' not in devs and not plan.machine.buses
+            assert 'sdcard' not in devs and not sd_buses
         else:
             card = devs['sdcard']
             assert (card.qom_type, dict(card.props), card.bus) == \
                 (dk2.SDCARD_TYPE, {'drive': 'sdcard'}, dk2.SDCARD_BUS)
-            (bus,) = plan.machine.buses
+            (bus,) = sd_buses
             assert (bus.id, bus.kind, bus.provider, bus.local_name) == \
                 (dk2.SDCARD_BUS, 'sd-bus', 'sdmmc1', 'sd-bus')
     check_raises(TypeError, dk2.machine_ir, svd(), sdcard=3)

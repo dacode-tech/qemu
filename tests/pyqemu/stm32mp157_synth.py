@@ -7,6 +7,9 @@ machine file names (RCC ready rules, D74 ready values, ready hooks)
 plus a few plain blocks, at their RM0436 addresses, with the reset
 values the tests check.  Written for these tests from the register
 names and addresses alone; it is not derived from the ST SVD file.
+`INTERRUPTS` gives I2C4 its two interrupts at their RM0436 positions
+(I2C4 event 95, error 96), so the DK2's I2C4 controller (U461) is
+wired over this SVD too.
 `svd()` returns it parsed with `pyqemu.svd.parse_svd`, pinned by its
 own sha256.
 """
@@ -97,6 +100,9 @@ PERIPHERALS = (
           ('RNG1', 0x5400_3000, 0x400), ('GPIOZ', 0x5400_4000, 0x400))),
 )
 
+#: peripheral name -> ((interrupt name, GIC SPI), ...)
+INTERRUPTS = {'I2C4': (('I2C4_EVT', 95), ('I2C4_ERR', 96))}
+
 
 def text() -> str:
     """The SVD document."""
@@ -121,7 +127,11 @@ def text() -> str:
                            f'<bitWidth>{width}</bitWidth>'
                            f'<access>{faccess}</access></field>')
             out.append('</fields></register>')
-        out.append('</registers></peripheral>')
+        out.append('</registers>')
+        for iname, value in INTERRUPTS.get(name, ()):
+            out.append(f'<interrupt><name>{iname}</name>'
+                       f'<value>{value}</value></interrupt>')
+        out.append('</peripheral>')
     out.append('</peripherals></device>\n')
     return ''.join(out)
 

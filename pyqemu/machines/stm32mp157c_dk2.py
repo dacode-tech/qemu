@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 pyqemu.machines.stm32mp157c_dk2: the STM32MP157C-DK2 board definition
-(E11 W4/W5, U368, U446; D59, D61, D65, D74, D76, D79, D80, D81, D84,
-D86, G1, G7, G11).
+(E11 W4/W5, U368, U446, U461; D59, D61, D65, D74, D76, D79, D80, D81,
+D84, D86, D87, G1, G7, G11).
 
 Layering (D79)
 --------------
@@ -30,6 +30,12 @@ imports it and adds what the DK2 board decides:
   0x2a, ``gpio@50003000``, pin 7, flags 0x11), so GPIOB is the C
   ``stm32mp1-gpio`` whose ``GPIOB_IDR`` bit 7 reads 0 with a card in the
   slot and 1 without, following insertion and removal;
+- the PMIC (`PMIC_I2C`, `PMIC`; U461, D87 D8(a)): the STPMIC1 at
+  0x33 on I2C4 (the pinned DTB's ``i2c@5c002000`` ``pmic@33``,
+  ``st,stpmic1``), so I2C4 is the C ``stm32-i2c-v2`` with an ``stpmic1``
+  (device id `PMIC_ID`) on its ``i2c-bus`` `PMIC_BUS`, its one IRQ on
+  GIC SPI 95 (``I2C4_EVT``; ``I2C4_ERR`` SPI 96 unwired, debt), behind
+  the DECPROT 5 gate; the other I2C controllers stay SVD stubs;
 - the board constructors: `machine_ir`/`prepare_machine` (pure Python,
   the IR and its plan) and `construct` (the live board, inside a
   `pyqemu.board.Machine` construction hook), with `build` its
@@ -70,6 +76,8 @@ mask-ROM handoff of an STM32 image (`boot_handoff`, W4) stays a separate
 helper until the W5 boot chain wires it.
 """
 
+import types
+
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..firmware import Board, FirmwareLoad, MediaTarget, MemoryTarget
@@ -80,7 +88,7 @@ from ..svd import SvdImport
 from . import stm32mp157 as soc
 # the SoC layer, re-exported for the callers of this module (D79)
 from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
-    SOC_NAME, SOC_COMPATIBLE, SdSlot, GpioPin, soc_ir,
+    SOC_NAME, SOC_COMPATIBLE, SdSlot, GpioPin, I2cDevice, soc_ir,
     SVD_ID, SVD_ENDIAN, CPU_TYPE, NUM_CPUS, CNTFRQ_HZ, GIC_BASE,
     GIC_NUM_IRQ, DDR_BASE, DDR_WINDOW, DDR_MIN_SIZE, MEMORY, SECURE_ONLY,
     NOT_MAPPED, ETZPC_BASE, ETZPC_TYPE, GATE_TYPE, PORT_TYPE, TZMA_MEMORY,
@@ -90,6 +98,7 @@ from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
     UART_CLOCK, UART_CLOCK_HZ, uart_node, SDMMC_TYPE, SDMMC_MMIO_SIZE,
     SDCARD_TYPE, SDMMC_DMA_VIEW, SDMMC_KERNEL_CLOCKS, sdmmc_node,
     GPIO_TYPE, GPIO_MMIO_SIZE, GPIO_NUM_PINS, SDMMC_CARD_DETECT, gpio_node,
+    I2C_TYPE, I2C_MMIO_SIZE, I2C_BUS, I2C_IRQ, I2C_ADDRESSES, i2c_node,
     DBGMCU_BASE, DBGMCU_IDC,
     RTC_CLOCK, BOOT_PLACEHOLDERS, load_svd, ready_overrides,
     secure_overrides, boot_handoff, DIRECT_ENTRY_CPU, DIRECT_PSCI_CONDUIT,
@@ -103,7 +112,8 @@ __all__ = tuple(x for x in soc.__all__
                 if x != 'direct_boot_overrides') + (
     'NAME', 'COMPATIBLE', 'DDR_SIZE', 'CONSOLE_UART', 'CONSOLE_CHARDEV',
     'SDCARD_SDMMC', 'SDCARD_DRIVE', 'SDCARD_BUS', 'SDCARD_CARD',
-    'SDCARD_TARGET', 'SDCARD_DETECT',
+    'SDCARD_TARGET', 'SDCARD_DETECT', 'PMIC_I2C', 'PMIC', 'PMIC_ID',
+    'PMIC_BUS', 'BOARD_I2C',
     'VIEW_TARGETS', 'DIRECT_RCC_BDCR', 'machine_ir',
     'direct_boot_overrides', 'prepare_machine', 'Dk2Board', 'construct',
     'build', 'generate_sdcard')
@@ -134,6 +144,16 @@ SDCARD_TARGET = 'sdcard'
 #: GPIOB port gpio@50003000, pin 7, GPIO_ACTIVE_LOW | GPIO_PULL_UP (PB7;
 #: D84's PA7 note was wrong)
 SDCARD_DETECT = GpioPin('GPIOB', 7, active_low=True)
+#: the DK2's PMIC (U461, D87 D8(a)): an STPMIC1 at 0x33 on I2C4, the
+#: pinned DTB's i2c@5c002000 pmic@33 (compatible st,stpmic1, reg 0x33);
+#: its device id (``/machine/i2c4-stpmic1``) and the I2C4 ``i2c-bus`` id
+PMIC_I2C = 'I2C4'
+PMIC = I2cDevice('stpmic1', 0x33)
+PMIC_ID = 'i2c4-stpmic1'
+PMIC_BUS = 'i2c4-i2c'
+#: the board's ``i2c`` map (`soc_ir`), immutable: the default of
+#: `machine_ir` and `prepare_machine`
+BOARD_I2C = types.MappingProxyType({PMIC_I2C: (PMIC,)})
 #: the `Dk2Board` memory load targets: target name -> view id (None:
 #: the system memory)
 VIEW_TARGETS = (('secure', 'secure'), ('nonsecure', 'nonsecure'),
@@ -157,7 +177,8 @@ _direct_rcc_construct = soc.direct_rcc_construct
 def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
                strict_gates: bool = True,
                console: 'str | None' = None,
-               sdcard: 'str | None' = None) -> MachineIR:
+               sdcard: 'str | None' = None,
+               i2c=BOARD_I2C) -> MachineIR:
     """
     The board constructor's IR (D79): `pyqemu.machines.stm32mp157.soc_ir`
     of the imported SVD with the DK2's choices (module doc).
@@ -171,7 +192,9 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     (`SDCARD_SDMMC`), opened by the caller inside the hook before the
     lowering (`construct` does, `pyqemu.board.Machine.add_drive`); None
     leaves the slot empty.  The slot's card-detect switch
-    (`SDCARD_DETECT`) is wired either way.
+    (`SDCARD_DETECT`) is wired either way.  ``i2c`` is `soc_ir`'s
+    I2C map, by default the DK2's `BOARD_I2C` (the STPMIC1 on I2C4);
+    None or ``{}`` leaves every I2C controller an SVD stub.
     """
     if console is not None and not isinstance(console, str):
         raise TypeError('console must be a chardev id str or None')
@@ -185,7 +208,8 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
         uarts={CONSOLE_UART: console},
         sdmmc={SDCARD_SDMMC: None if sdcard is None else SdSlot(
             sdcard, card=SDCARD_CARD, bus=SDCARD_BUS)},
-        card_detect={SDCARD_SDMMC: SDCARD_DETECT})
+        card_detect={SDCARD_SDMMC: SDCARD_DETECT},
+        i2c=i2c)
 
 
 def direct_boot_overrides(ir: MachineIR, direct, *,
@@ -202,7 +226,8 @@ def direct_boot_overrides(ir: MachineIR, direct, *,
 def prepare_machine(svd: SvdImport | None = None, *,
                     cache: InputCache | None = None, can=None,
                     direct=None, dtbs=None, console=None,
-                    sdcard=None, **kw) -> ConstructionPlan:
+                    sdcard=None, i2c=BOARD_I2C,
+                    **kw) -> ConstructionPlan:
     """
     `pyqemu.construct.prepare` of `machine_ir` (pure Python).  ``can``
     wires the FDCAN controllers (D77 O12): a mapping of controller id
@@ -219,11 +244,14 @@ def prepare_machine(svd: SvdImport | None = None, *,
     ``dtb`` is a `pyqemu.ir.SourceRef`.  None (the default) is the
     machine a firmware boots.  ``console`` and ``sdcard`` as
     `machine_ir`: the chardev id and block node name the caller makes
-    inside the hook before lowering the plan.
+    inside the hook before lowering the plan; ``i2c`` as `machine_ir`
+    (default `BOARD_I2C`; None or ``{}``: no I2C controller); ``kw``
+    the other keywords of `machine_ir` (``ddr_size``,
+    ``strict_gates``).
     """
     if svd is None:
         svd = load_svd(cache)
-    ir = machine_ir(svd, console=console, sdcard=sdcard, **kw)
+    ir = machine_ir(svd, console=console, sdcard=sdcard, i2c=i2c, **kw)
     extra = can_overrides(ir, can, provenance=_l3('can'))
     if direct is not None:
         extra += direct_boot_overrides(ir, direct, before=extra)
@@ -316,8 +344,8 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     The board constructor (D79): build the DK2 into ``m`` inside its
     construction hook (``m`` configured with ``cpus=2``) and return the
     `Dk2Board`.  ``svd`` (default `load_svd` of ``cache``, the user
-    cache) and ``kw`` (``ddr_size``, ``strict_gates``) are those of
-    `machine_ir`; ``can``, ``direct`` and ``dtbs`` those of
+    cache) and ``kw`` (``ddr_size``, ``strict_gates``, ``i2c``) are
+    those of `machine_ir`; ``can``, ``direct`` and ``dtbs`` those of
     `prepare_machine`.
 
     ``console`` (D80, U443) attaches the console UART (`CONSOLE_UART`)

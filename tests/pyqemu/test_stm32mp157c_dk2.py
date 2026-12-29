@@ -533,7 +533,42 @@ def check_plan(s, *, strict_gates=True):
     c_ids |= {dk2.SDCARD_SDMMC.lower()} & svd_ids
     assert all(devs[i].qom_type == dk2.SDMMC_TYPE
                for i in c_ids if i.startswith('sdmmc'))
-    assert 'sdcard' not in devs and not m.buses
+    assert 'sdcard' not in devs
+    # U461 (D87 D8(a)): I2C4 (in both SVDs) is the C stm32-i2c-v2, its
+    # 0x400 window at the SVD base moved behind its DECPROT 5 gate, its
+    # one IRQ on GIC SPI 95 (I2C4_EVT; I2C4_ERR SPI 96 unwired, debt),
+    # the STPMIC1 at 0x33 on its i2c-bus; the other I2Cs stay stubs
+    assert 'i2c4' in svd_ids
+    c_ids |= {'i2c4'}
+    i2c4 = devs['i2c4']
+    assert (i2c4.impl, i2c4.qom_type, i2c4.registers, dict(i2c4.props)) \
+        == ('qom', dk2.I2C_TYPE, None, {}), i2c4
+    assert [(x.region, x.base, x.size, x.container) for x in i2c4.mmio] \
+        == [(0, 0, 0x400, 'i2c4-bus')], i2c4.mmio
+    assert [(x.name, x.line) for x in i2c4.irq_out] == [('irq', 0)]
+    assert (5, 'i2c4') in dk2.GATED and dk2.GATE_MEMBERS['i2c4'] == \
+        ('i2c4',)
+    i2c4_gate = devs['i2c4-gate']
+    assert (i2c4_gate.qom_type, i2c4_gate.mmio[0].base,
+            i2c4_gate.mmio[0].size, i2c4_gate.links['downstream'].view) == \
+        (dk2.GATE_TYPE, 0x5C00_2000, 0x1000, 'i2c4-bus'), i2c4_gate
+    i2c_svd = next(p for p in s.peripherals if p.name == 'I2C4')
+    assert i2c_svd.base == 0x5C00_2000
+    assert {i.name: i.value for i in i2c_svd.interrupts} == \
+        {'I2C4_EVT': 95, 'I2C4_ERR': 96}
+    (i2c_bus,) = m.buses
+    assert (i2c_bus.id, i2c_bus.kind, i2c_bus.provider,
+            i2c_bus.local_name) == \
+        (dk2.PMIC_BUS, 'i2c-bus', 'i2c4', dk2.I2C_BUS) == \
+        ('i2c4-i2c', 'i2c-bus', 'i2c4', 'i2c'), i2c_bus
+    pmic = devs[dk2.PMIC_ID]
+    assert (pmic.impl, pmic.qom_type, pmic.bus, pmic.bus_address,
+            pmic.mmio, dict(pmic.props)) == \
+        ('qom', 'stpmic1', 'i2c4-i2c', 0x33, (), {}), pmic
+    assert [d.id for d in m.devices if d.bus is not None] == \
+        [dk2.PMIC_ID]
+    assert all(devs[i].impl == 'svd_stub' for i in svd_ids
+               if i.startswith('i2c') and i != 'i2c4')
     # U455: the slot's card-detect switch PB7 (active low): GPIOB is the
     # C stm32mp1-gpio, SDMMC1's card-inserted output drives its pin 7
     # inverted; the other GPIO ports stay SVD stubs
@@ -609,9 +644,18 @@ def check_plan(s, *, strict_gates=True):
     sdmmc_links = [x for x in m.irq_links if x.source.device == 'sdmmc1']
     assert len(sdmmc_links) == len({'sdmmc1'} & c_ids) + \
         len({'gpiob'} & c_ids)
+    # U461: and I2C4's one, on I2C4_EVT (SPI 95) only
+    i2c_links = [x for x in m.irq_links if x.source.device == 'i2c4']
+    assert [(x.id, x.source, x.target, x.invert) for x in i2c_links] == \
+        [('i2c4_irq', IRQRef('i2c4', 'irq'), IRQRef('gic', 95), False)], \
+        i2c_links
+    assert not [x for x in m.irq_links if x.target == IRQRef('gic', 96)]
+    assert sorted(x.id for x in m.irq_links if x.target.device ==
+                  'i2c4-gate') == ['etzpc_i2c4_ns_r', 'etzpc_i2c4_ns_w',
+                                   'etzpc_i2c4_s']
     assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
         len(py_links) + len(can_links) + len(uart_links) + \
-        len(sdmmc_links)
+        len(sdmmc_links) + len(i2c_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in
@@ -661,7 +705,7 @@ def check_plan(s, *, strict_gates=True):
     assert ('merge', 'ddrctrl.registers.DDRCTRL_STAT') in entries
     assert ('merge', 'memory.rom') in entries
     for path in ('memory.sysram', 'memory.bkpsram', 'memory.sram1',
-                 'memory.fdcan_mram', 'usart2'):
+                 'memory.fdcan_mram', 'usart2', 'i2c4'):
         assert ('merge', path) in entries, path
     for path in ('tamp', 'bsec'):
         assert ('merge', path) not in entries, path
@@ -826,6 +870,47 @@ with Machine.local('arm', b, **b.local_options()) as m:
         out['rtc_ck'] += [clk.hz, rtc.peripheral.rtcclk_hz]
         wr(ns, 0x50000140, 0x21 | 1 << 16)  # RTCCKEN off
         out['rtc_ck'] += [clk.hz, rtc.peripheral.rtcclk_hz]
+    # U461: the realized I2C4 controller, its 'i2c' bus and the STPMIC1
+    # on it at 0x33
+    i2c4, pmic = c.devices['i2c4'], c.devices[dk2.PMIC_ID]
+    bus = i2c4.bus(dk2.I2C_BUS)
+    out['i2c'] = [i2c4.type, i2c4.path, pmic.type, pmic.path,
+                  pmic.props['address'], pmic.realized, bus.type,
+                  [d.path for d in bus.devices]]
+    # DECPROT 5 (I2C4) is secure at reset: a non-secure access is refused
+    # by the I2C4 gate; then, in the secure world, the STPMIC1's
+    # VERSION_SR (0x06) through the controller: a 1-byte write of the
+    # register pointer, a repeated-start 1-byte read, STOP
+    # (tests/qtest/stm32-i2c-test.c pmic_read_reg_repeated)
+    I2C = 0x5C002000
+    out['i2c_ns'] = rd(ns, I2C + 0x18, NS)
+
+    def isr_wait(mask):
+        for _ in range(1000):
+            isr = rd(s, I2C + 0x18, S)
+            if isr & mask:
+                return isr & mask
+        return isr
+
+    wr(s, I2C + 0x0, 1, S)                     # CR1.PE
+    wr(s, I2C + 0x1C, 0x338, S)                # ICR: clear the flags
+    cr2 = 0x33 << 1 | 1 << 16                  # SADD 0x33, NBYTES 1
+    wr(s, I2C + 0x4, cr2, S)
+    wr(s, I2C + 0x4, cr2 | 1 << 13, S)         # START
+    steps = [isr_wait(1 << 1)]                 # TXIS
+    # TXDR: VERSION_SR, a byte write (the model takes TXDR/RXDR byte
+    # accesses only, as TF-A and Linux make)
+    s.write(I2C + 0x28, b'\x06', attrs=S)
+    steps.append(isr_wait(1 << 6))             # TC
+    wr(s, I2C + 0x4, cr2 | 1 << 10 | 1 << 13, S)  # RD_WRN, START
+    steps.append(isr_wait(1 << 2))             # RXNE
+    version = s.read(I2C + 0x24, 1, attrs=S)[0]  # RXDR, a byte read
+    steps.append(isr_wait(1 << 6))             # TC
+    wr(s, I2C + 0x4, rd(s, I2C + 0x4, S) | 1 << 14, S)  # STOP
+    steps.append(isr_wait(1 << 5))             # STOPF
+    wr(s, I2C + 0x1C, 1 << 5, S)
+    nack = rd(s, I2C + 0x18, S) & 1 << 4
+    out['pmic_version'] = [version, steps, nack]
 print(json.dumps(out))
 """
 
@@ -875,6 +960,16 @@ def run_build(source):
     if source != 'synthetic':
         assert out['rtc_ck'] == [0, 0, 32768, 32768, 32768, 32768,
                                  0, 0], out
+    # U461: the DK2 has the STPMIC1 on I2C4 at 0x33, and its VERSION_SR
+    # reads 0x21 through the controller (secure; DECPROT 5 refuses the
+    # non-secure world at reset)
+    assert out['i2c'] == [
+        'stm32-i2c-v2', '/machine/i2c4', 'stpmic1', '/machine/i2c4-stpmic1',
+        0x33, True, 'i2c-bus', ['/machine/i2c4-stpmic1']], out['i2c']
+    assert out['i2c_ns'] == 'MemoryAccessError', out['i2c_ns']
+    assert out['pmic_version'] == [
+        0x21, [1 << 1, 1 << 6, 1 << 2, 1 << 6, 1 << 5], 0], \
+        out['pmic_version']
 
 
 def test_machine_build_synthetic():
