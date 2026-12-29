@@ -10,8 +10,10 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "hw/core/clock.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/sd/sd.h"
@@ -136,6 +138,11 @@ struct STM32MP1SDMMCState {
     MemoryRegion iomem;
     SDBus sdbus;
     qemu_irq irq;
+    /*
+     * Kernel clock "kclk" (sdmmc_ker_ck): while it is connected and
+     * stopped, the CPSM and DPSM do not start (see stm32_sdmmc_clocked)
+     */
+    Clock *kclk;
 
     /* Optional DMA address-space override (link "dma-memory") */
     MemoryRegion *dma_mr;
@@ -173,9 +180,24 @@ static AddressSpace *stm32_sdmmc_dma_as(STM32MP1SDMMCState *s)
     return s->dma_mr ? &s->dma_as : &address_space_memory;
 }
 
+/*
+ * Whether the command and data path state machines run: the kernel
+ * clock is running, or not connected at all (a board without RCC gating
+ * keeps the controller free-running).
+ */
+static bool stm32_sdmmc_clocked(STM32MP1SDMMCState *s)
+{
+    return !clock_has_source(s->kclk) || clock_is_enabled(s->kclk);
+}
+
 static uint32_t stm32_sdmmc_status(STM32MP1SDMMCState *s)
 {
     uint32_t sta = s->sta;
+
+    if (s->cmd & CMDR_CPSMEN) {
+        /* a command waiting for the kernel clock */
+        sta |= STA_CPSMACT;
+    }
 
     if (s->data_active) {
         sta |= STA_DPSMACT;
@@ -470,7 +492,8 @@ static void stm32_sdmmc_fifo_write(STM32MP1SDMMCState *s, uint32_t value)
 
 static void stm32_sdmmc_start_data(STM32MP1SDMMCState *s)
 {
-    if (s->data_active) {
+    if (s->data_active || !stm32_sdmmc_clocked(s)) {
+        /* without the kernel clock DTEN stays set until it runs */
         return;
     }
     if (s->dlen == 0) {
@@ -597,7 +620,26 @@ static void stm32_sdmmc_write_cmd(STM32MP1SDMMCState *s, uint32_t value)
     }
 
     s->cmd = value;
+    if (!stm32_sdmmc_clocked(s)) {
+        /* CPSMEN stays set: the command is sent when the clock runs */
+        return;
+    }
     stm32_sdmmc_do_command(s);
+}
+
+static void stm32_sdmmc_kclk_update(void *opaque, ClockEvent event)
+{
+    STM32MP1SDMMCState *s = opaque;
+
+    if (!stm32_sdmmc_clocked(s)) {
+        return;
+    }
+    if (s->cmd & CMDR_CPSMEN) {
+        stm32_sdmmc_do_command(s);
+    } else if ((s->dctrl & DCTRL_DTEN) && !s->data_active) {
+        stm32_sdmmc_start_data(s);
+    }
+    stm32_sdmmc_update_irq(s);
 }
 
 static uint64_t stm32_sdmmc_read(void *opaque, hwaddr offset, unsigned size)
@@ -871,6 +913,24 @@ static int stm32_sdmmc_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool stm32_sdmmc_kclk_needed(void *opaque)
+{
+    STM32MP1SDMMCState *s = opaque;
+
+    return clock_has_source(s->kclk);
+}
+
+static const VMStateDescription vmstate_stm32_sdmmc_kclk = {
+    .name = TYPE_STM32MP1_SDMMC "/kclk",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = stm32_sdmmc_kclk_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_CLOCK(kclk, STM32MP1SDMMCState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_stm32_sdmmc = {
     .name = TYPE_STM32MP1_SDMMC,
     .version_id = 1,
@@ -903,6 +963,10 @@ static const VMStateDescription vmstate_stm32_sdmmc = {
         VMSTATE_UINT32(data_host_done, STM32MP1SDMMCState),
         VMSTATE_UINT32(data_card_done, STM32MP1SDMMCState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_stm32_sdmmc_kclk,
+        NULL
     },
 };
 
@@ -937,6 +1001,8 @@ static void stm32_sdmmc_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, DEVICE(obj),
               "sd-bus");
+    s->kclk = qdev_init_clock_in(DEVICE(obj), "kclk",
+                                 stm32_sdmmc_kclk_update, s, ClockUpdate);
 }
 
 static const Property stm32_sdmmc_properties[] = {

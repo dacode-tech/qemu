@@ -132,9 +132,13 @@ Machine
   SYSRAM through its TZMA1 port, without the secure-only boot ROM) by
   its ``dma-memory`` link (``qemu:U453``, a generic IR `LinkRef`), with
   unspecified transaction attributes (the TZC sees non-secure NSAID 0,
-  the TZMA1 port a secure access).  The RCC kernel clock and the
-  card-detect GPIO are not modelled.  On the DK2, SDMMC2 (the Wi-Fi
-  SDIO) and SDMMC3 stay SVD stubs (D84).
+  the TZMA1 port a secure access).  Its ``kclk`` input is the RCC's
+  kernel clock output of `SDMMC_KERNEL_CLOCKS` (``sdmmc1_k``,
+  ``qemu:U454``, a generic ``clock_in`` `ClockRef`): gated by
+  ``RCC_MP_AHB6ENSETR.SDMMC1EN``, 0 Hz at reset, so the host sends no
+  command and starts no transfer until the firmware enables it
+  (`pyqemu.machines.stm32mp1`).  The card-detect GPIO is not modelled.
+  On the DK2, SDMMC2 (the Wi-Fi SDIO) and SDMMC3 stay SVD stubs (D84).
 - RTC clock (``qemu:U393``): the RCC's ``rtc_ck`` clock output drives
   the RTC's ``rtc_ck`` clock input (an IR ``clock_in`` `ClockRef`, a
   qdev clock between the two Python peripherals); the RCC derives it
@@ -396,7 +400,7 @@ from ..ir import (
 from ..overrides import apply_overrides
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
-from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, rcc_init
+from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, rcc_init
 from .stm32mp1_boot import handoff_boot
 from .stm32mp1_peripherals import PERIPHERALS, python_node
 
@@ -413,7 +417,7 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'UART_TYPE', 'UART_MMIO_SIZE',
            'UART_CLOCK', 'UART_CLOCK_HZ', 'uart_node',
            'SDMMC_TYPE', 'SDMMC_MMIO_SIZE', 'SDCARD_TYPE',
-           'SDMMC_DMA_VIEW', 'sdmmc_node',
+           'SDMMC_DMA_VIEW', 'SDMMC_KERNEL_CLOCKS', 'sdmmc_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
            'BOOT_PLACEHOLDERS', 'load_svd', 'ready_overrides',
            'secure_overrides', 'boot_handoff',
@@ -526,6 +530,12 @@ SDCARD_TYPE = 'sd-card'
 #: shares (DDR behind the TZC-400, SYSRAM behind TZMA1, the DECPROT
 #: gates), without the boot ROM only the secure view maps (G11)
 SDMMC_DMA_VIEW = 'nonsecure'
+#: SD/MMC host SVD name -> the RCC kernel clock output driving its
+#: ``kclk`` (qemu:U454, `pyqemu.machines.stm32mp1.RCC_KERNEL_GATES`); a
+#: host without an entry (SDMMC3) has no clock input connected and runs
+#: freely
+SDMMC_KERNEL_CLOCKS = types.MappingProxyType({'SDMMC1': 'sdmmc1_k',
+                                              'SDMMC2': 'sdmmc2_k'})
 #: the firewall in front of a DECPROT-gated peripheral
 GATE_TYPE = 'pyqemu-attrs-gate'
 #: the firewall in front of a DECPROT-gated memory (`PORT_MEMORY`): an
@@ -807,6 +817,7 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     fdcan_clocks = ()
     uart_clocks = ()
     buses = ()
+    rcc_gates = set()
     for p in svd.peripherals:
         if p.name in NOT_MAPPED or p.name in SVD_DEVICES:
             continue
@@ -816,7 +827,9 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                 p, 'gic', spis, drive=None if slot is None else slot.drive,
                 card=None if slot is None else slot.card,
                 bus=None if slot is None else slot.bus,
-                dma_view=SDMMC_DMA_VIEW)
+                dma_view=SDMMC_DMA_VIEW,
+                kclk=None if p.name not in SDMMC_KERNEL_CLOCKS else
+                ClockRef(device='rcc', output=SDMMC_KERNEL_CLOCKS[p.name]))
             devices.extend(nodes)
             buses += more
             wires += links
@@ -840,12 +853,15 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                                     peripheral=did)
         mmio = (MMIOMapping(0, p.base, provenance=p.provenance),)
         if p.name == 'RCC':
+            init = rcc_init(block, hse_hz=hse_hz, lse_hz=lse_hz,
+                            lsi_hz=lsi_hz)
+            rcc_gates = {RCC_KERNEL_GATES[int(g.split(':')[0], 16)][0]
+                         for g in init['gates'].split(',') if g}
             devices.append(DeviceNode(
                 did, impl='python', registers=block, mmio=mmio,
-                clock_out={RTC_CLOCK: RTC_CLOCK},
-                python=PythonImpl('pyqemu.machines.stm32mp1:Rcc',
-                                  rcc_init(block, hse_hz=hse_hz,
-                                           lse_hz=lse_hz, lsi_hz=lsi_hz)),
+                clock_out={RTC_CLOCK: RTC_CLOCK,
+                           **{g: g for g in sorted(rcc_gates)}},
+                python=PythonImpl('pyqemu.machines.stm32mp1:Rcc', init),
                 provenance=p.provenance))
         elif p.name in PERIPHERALS:
             clocks = {RTC_CLOCK: ClockRef(device='rcc', output=RTC_CLOCK)} \
@@ -880,6 +896,13 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             if strict_gates and n not in names:
                 raise SchemaError(f'{what}: the SVD has no peripheral '
                                   f'{n!r}', at=f'devices.{n.lower()}')
+    # U454: an SD/MMC host's kernel clock is an RCC gate the SVD has
+    for n in sd_map:
+        clk = SDMMC_KERNEL_CLOCKS.get(n)
+        if n in names and clk is not None and clk not in rcc_gates:
+            raise SchemaError(f'sdmmc: the SVD RCC has no {clk} gate '
+                              '(RCC_KERNEL_GATES) for its kclk',
+                              at=f'devices.{n.lower()}')
     return MachineIR(
         name=name, target='arm',
         compatible=tuple(compatible),
@@ -994,7 +1017,8 @@ def uart_node(periph, gic: str, spis: int, *,
 def sdmmc_node(periph, gic: str, spis: int, *,
                drive: 'str | None' = None, card: 'str | None' = None,
                bus: 'str | None' = None,
-               dma_view: 'str | None' = None) -> tuple:
+               dma_view: 'str | None' = None,
+               kclk: 'ClockRef | None' = None) -> tuple:
     """
     The IR nodes of the SD/MMC SVD peripheral ``periph`` as the C
     `SDMMC_TYPE` (D74, U370; U444), id its SVD name lower-cased, its
@@ -1005,12 +1029,16 @@ def sdmmc_node(periph, gic: str, spis: int, *,
     `SDMMC_DMA_VIEW`) its ``dma-memory`` link is ``LinkRef(view=
     dma_view)`` and its IDMA masters that view (U453); without it the
     model masters the system memory.  Either way the IDMA's transaction
-    attributes are unspecified.  With ``drive`` (a block node
+    attributes are unspecified.  With ``kclk`` (a `ClockRef`; `soc_ir`
+    passes the RCC output of `SDMMC_KERNEL_CLOCKS`, U454) it is the
+    ``clock_in`` of the host's ``kclk`` kernel clock input: stopped, the
+    host sends no command and starts no transfer (CPSMEN/DTEN wait for
+    it); without it the input is unconnected and the host runs freely.
+    With ``drive`` (a block node
     name), a `SDCARD_TYPE` device ``card`` (default ``<id>-card``) on
     the host's ``sd-bus`` (the bus ``bus``, default ``<id>-sd``: the
     DK2's ``sdmmc1-sd``) with that ``drive``; without it the slot is
-    empty (no card answers).  The model has no kernel clock input (RCC
-    gating of ``sdmmc1_k`` is not modelled) and no card-detect GPIO.
+    empty (no card answers).  No card-detect GPIO is modelled.
     `SchemaError` for an interrupt the SVD lacks or one outside the GIC.
     """
     did = _dev_id(periph.name)
@@ -1026,6 +1054,7 @@ def sdmmc_node(periph, gic: str, spis: int, *,
         {'dma-memory': LinkRef(view=dma_view)}
     host = DeviceNode(
         did, impl='qom', qom_type=SDMMC_TYPE, links=links,
+        clock_in={} if kclk is None else {'kclk': kclk},
         mmio=(MMIOMapping(0, periph.base, SDMMC_MMIO_SIZE,
                           provenance=periph.provenance),),
         irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)

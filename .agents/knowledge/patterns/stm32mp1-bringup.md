@@ -1778,9 +1778,31 @@ reuses it in the hook.
 The pinned DTB puts the microSD on SDMMC1 (``mmc@58005000``, SPI 49,
 ``cd-gpios``); SDMMC2 is the Wi-Fi SDIO (``wifi@1``; D84).  So the DK2
 machine maps SDMMC1 as ``stm32mp1-sdmmc`` and ``build(sdcard=...)`` puts
-an ``sd-card`` (SDHC at this size) on its ``sd-bus``; neither the RCC
-kernel clock nor card detect is modelled.  Boot-chain loading from the
-card is U446/W5.
+an ``sd-card`` (SDHC at this size) on its ``sd-bus``; card detect is
+not modelled.  Boot-chain loading from the card is U446/W5.
+
+SDMMC kernel clock (``qemu:U454``, 2026-12-29): ``stm32mp1-sdmmc`` has a
+qdev clock input ``kclk`` (same shape as the UART ``clk``/FDCAN
+``kclk``).  Connected and stopped, the CPSM and DPSM do not start: a
+CMDR write with CPSMEN keeps CPSMEN set and reads ``STA.CPSMACT``, a
+DCTRL with DTEN waits, and both run when the clock starts; a system
+reset drops them.  Unconnected, the host runs freely (the qtest machine
+and bare test devices).  A transfer already running is not stopped by a
+later gate.  ``kclk`` migrates in the ``stm32mp1-sdmmc/kclk`` subsection
+(only when connected).  The RCC Python peripheral drives
+``sdmmc1_k``/``sdmmc2_k`` (`RCC_KERNEL_GATES`, `Rcc.kernel_hz`): pure
+gates on ``RCC_MP_AHB6ENSETR``/``CLRR`` (0x218/0x21C) ``SDMMC1EN`` bit
+16 / ``SDMMC2EN`` bit 17 (ST SVD v1.7 RCC block, RM0436), at the HSI
+64 MHz, the reset ``RCC_SDMMC12CKSELR.SDMMC12SRC`` = 3 (``hsi_ker_ck``,
+SVD reset 0x3); later SDMMC12SRC/HSIDIV/PLL writes, the MCU
+``RCC_MC_AHB6ENSETR`` enables and SDMMC3 (``RCC_MP_AHB2ENSETR`` bit 16,
+SDMMC3SRC reset ``hclk2``) are not modelled.  The SoC wires SDMMC1's
+``clock_in={'kclk': ClockRef(device='rcc', output='sdmmc1_k')}``
+(`SDMMC_KERNEL_CLOCKS`) through the generic IR ``clock_in``; a board
+naming an SDMMC whose RCC gate the SVD lacks is `SchemaError`.  So a
+test or script driving SDMMC1 on the DK2 without firmware first sets
+``SDMMC1EN`` (`tests/pyqemu/test_media.py` `dk2_kclk_on`), as TF-A and
+Linux do.
 
 SDMMC1 IDMA view (``qemu:U453``, 2026-12-29): the host's QOM
 ``dma-memory`` link is a plain IR link, ``links={'dma-memory':

@@ -1137,10 +1137,16 @@ import dataclasses, json, sys
 import construct_build as cb
 from pyqemu.board import Machine
 from pyqemu.construct import IRBuilder
-target, tmpdir = sys.argv[1], sys.argv[2]
+target, tmpdir, case = sys.argv[1], sys.argv[2], sys.argv[3]
 m = cb.machine_ir(tmpdir)
-devs = tuple(dataclasses.replace(d, clock_out={'sys': 'NOPE'})
-             if d.id == 'ssys' else d for d in m.devices)
+if case == 'out':
+    devs = tuple(dataclasses.replace(d, clock_out={'sys': 'NOPE'})
+                 if d.id == 'ssys' else d for d in m.devices)
+else:
+    # U454: a qom device's clock_in name it has no input clock of
+    devs = tuple(dataclasses.replace(
+        d, clock_in={'NOPE_IN': d.clock_in['pclk']})
+        if d.id == 'timer0' else d for d in m.devices)
 b = IRBuilder(dataclasses.replace(m, devices=devs), warn=None)
 try:
     Machine.local(target, b, **b.local_options())
@@ -1152,10 +1158,14 @@ print(json.dumps(out))
 
 
 def test_bad_clock_out():
-    """A clock_out value that is no QOM output clock fails the build."""
-    out, _ = run_child(script=BAD_CLOCK_OUT)
+    """A clock_out value that is no QOM output clock, or a clock_in
+    name that is no QOM input clock (U454), fails the build."""
+    out, _ = run_child(script=BAD_CLOCK_OUT, args=('out',))
     assert out[:2] == ['ConstructionError', 'SchemaError'], out
     assert "'NOPE'" in out[2], out
+    out, _ = run_child(script=BAD_CLOCK_OUT, args=('in',))
+    assert out[:2] == ['ConstructionError', 'SchemaError'], out
+    assert "no input clock 'NOPE_IN'" in out[2], out
 
 
 test_bad_clock_out.machine = True

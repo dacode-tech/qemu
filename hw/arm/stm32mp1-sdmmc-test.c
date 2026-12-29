@@ -3,6 +3,8 @@
  *
  * Maps one STM32MP1 SDMMC controller, guest RAM for IDMA and a small
  * register that latches the controller interrupt line for the qtest.
+ * With "kclk-gated" the controller's kernel clock input is connected to
+ * a stopped machine clock (an RCC gate left closed).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -11,9 +13,11 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
+#include "hw/core/clock.h"
 #include "hw/core/cpu.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/sysbus.h"
 #include "hw/sd/stm32-sdmmc.h"
 #include "qemu/units.h"
@@ -38,8 +42,10 @@ struct STM32MP1SDMMCTestMachineState {
     MemoryRegion irq_latch;
     MemoryRegion dma_mem;
     MemoryRegion ram_alias;
+    Clock *kclk;
     uint32_t irq_level;
     bool use_dma_mem;
+    bool kclk_gated;
 };
 
 static void irq_latch_set(void *opaque, int n, int level)
@@ -121,6 +127,11 @@ static void stm32mp1_sdmmc_test_init(MachineState *machine)
         object_property_set_link(OBJECT(dev), "dma-memory",
                                  OBJECT(&s->dma_mem), &error_fatal);
     }
+    if (s->kclk_gated) {
+        /* a source clock that never runs: the controller stays gated */
+        s->kclk = clock_new(OBJECT(machine), "sdmmc-kclk");
+        qdev_connect_clock_in(dev, "kclk", s->kclk);
+    }
     irq = qemu_allocate_irq(irq_latch_set, s, 0);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, SDMMC2_BASE);
@@ -142,6 +153,17 @@ static void stm32mp1_sdmmc_test_set_dma_memory(Object *obj, bool value,
         STM32MP1_SDMMC_TEST_MACHINE(obj);
 
     s->use_dma_mem = value;
+}
+
+static bool stm32mp1_sdmmc_test_get_kclk_gated(Object *obj, Error **errp)
+{
+    return STM32MP1_SDMMC_TEST_MACHINE(obj)->kclk_gated;
+}
+
+static void stm32mp1_sdmmc_test_set_kclk_gated(Object *obj, bool value,
+                                               Error **errp)
+{
+    STM32MP1_SDMMC_TEST_MACHINE(obj)->kclk_gated = value;
 }
 
 static void stm32mp1_sdmmc_test_machine_init(MachineClass *mc)
@@ -183,6 +205,11 @@ static void stm32mp1_sdmmc_test_class_init(ObjectClass *oc, const void *data)
                                    stm32mp1_sdmmc_test_set_dma_memory);
     object_class_property_set_description(oc, "dma-memory",
         "Connect the controller dma-memory link to the test DMA space");
+    object_class_property_add_bool(oc, "kclk-gated",
+                                   stm32mp1_sdmmc_test_get_kclk_gated,
+                                   stm32mp1_sdmmc_test_set_kclk_gated);
+    object_class_property_set_description(oc, "kclk-gated",
+        "Connect the controller kernel clock to a stopped clock");
 }
 
 static const TypeInfo stm32mp1_sdmmc_test_machine_info = {

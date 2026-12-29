@@ -165,24 +165,28 @@ def ir_digest(machine):
 #: recomputed after U450 added the DK2 UART props ``usart=False`` (the
 #: synthetic SVD has no UART4, so its digests are unchanged), and again
 #: after U453 added SDMMC1's ``dma-memory`` link (``LinkRef(view=
-#: 'nonsecure')``; the digests with that link removed are the U450 ones).
+#: 'nonsecure')``; the digests with that link removed are the U450 ones),
+#: and after U454 added the RCC kernel clock gates (``Rcc`` init ``gates``
+#: and ``hsi_hz``, its ``sdmmc1_k``/``sdmmc2_k`` outputs, SDMMC1's
+#: ``kclk`` ``clock_in``; the synthetic RCC has no gate register, only
+#: the init keys change; without them the digests are the U453 ones).
 PRE_U446_DIGESTS = {
     'synth/default':
-        '5245bbb4d0d37b4b9c9f16484f20c443c16d998c4b439c9e5a03edb7de0f7dac',
+        '43710f4877d95d900d32e8b4be27686169a8db714cac0415333ae03a166696f7',
     'synth/media':
-        '5245bbb4d0d37b4b9c9f16484f20c443c16d998c4b439c9e5a03edb7de0f7dac',
+        '43710f4877d95d900d32e8b4be27686169a8db714cac0415333ae03a166696f7',
     'synth/direct':
-        '02a5929432aff32c39c95a03c5f9db52fd42da744f470603ab7705b1902b968d',
+        '856449d9029bdbbb7d40c85e34238717f298398dcaedb6a75a12a104cf8008f1',
     'pinned/default':
-        'c20c058377f952d1b57b5e5e50913bc436b8e42c15b69e1b8f4e33722a286183',
+        '05df5b68eef9b99d6154bebc126e35da1a961d061f0f94c30355a3d81edc42d1',
     'pinned/media':
-        '1e8994c28801861a3e8031777d135d3785563de2e4446b031cfa6e329b09f9d6',
+        '3d3a556caafca216ea68b05af4f9f74488f722413e338a2cc26728f9194cceee',
     'pinned/direct':
-        'c19389987719acaac1203ff2ecf30c648756e099ddd82445badbad7e4b93b55c',
+        '211d875ad94647d26989495c24a996a9954b9a88f66e6d0fb0f5513567c17679',
     'pinned/can':
-        '56410c69122304ce6376a890ed2d07bf3d2d4662474cb21d9613945133c7d9d7',
+        '98240b45a25400379d2893d4f082d55d40f057e9f614f6c67887f50113b65d16',
     'pinned/direct_can':
-        '6c3bdc31429708339edfeb3bd578cc960894464ab59a25a35b4a5d14f957e401',
+        '8120470d0edf0e733695e7599fc60bfdc68c93d98061b0b12b4723462dbcfda7',
 }
 
 
@@ -613,6 +617,7 @@ def scenario_full(tmp, source):
         # the card through the SDMMC1 host (D84) and the media target
         parts = board.sdcard.partitions()
         lba = (parts['empty'].offset + 0x400) // 512
+        tm.dk2_kclk_on(m.memory)
         host = tm.SdHost(m.memory, tm.SDMMC1)
         out['sd_read'] = host.read(lba) == CARD_BLOB[:512]
         out['sd_media'] = board.sdcard.read(lba * 512, len(CARD_BLOB)) == \
@@ -832,6 +837,7 @@ def scenario_generate(tmp, source):
 
     with Machine.local('arm', build, cpus=2) as m:
         board = held.pop('board')
+        tm.dk2_kclk_on(m.memory)
         host = tm.SdHost(m.memory, tm.SDMMC1)
         out['sd_read'] = host.read(out['low'] // 512) == CARD_BLOB[:512]
         out['calls'] = calls

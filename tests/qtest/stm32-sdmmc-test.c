@@ -69,6 +69,7 @@
 #define STA_DBCKEND      (1u << 10)
 #define STA_DABORT       (1u << 11)
 #define STA_DPSMACT      (1u << 12)
+#define STA_CPSMACT      (1u << 13)
 #define STA_TXFIFOHE     (1u << 14)
 #define STA_RXFIFOHF     (1u << 15)
 #define STA_RXFIFOF      (1u << 17)
@@ -1292,6 +1293,38 @@ static void test_machine_hidden_from_help(void)
     g_assert_null(strstr(out, "stm32mp1-sdmmc-test"));
 }
 
+/*
+ * A connected, stopped kernel clock (RCC gate closed): a command is not
+ * sent (CPSMEN stays set, CPSMACT reads 1) and DTEN does not start the
+ * DPSM; a system reset drops them.  An unconnected clock runs freely,
+ * which every other test relies on.
+ */
+static void test_kclk_gated(void)
+{
+    QTestState *qts = qtest_init("-M stm32mp1-sdmmc-test,kclk-gated=on "
+                                 "-m 16M");
+    uint32_t sta;
+
+    qtest_writel(qts, REG(SDMMC_CMDR), CMDR_CPSMEN);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_CMDSENT | STA_CMDREND | STA_CTIMEOUT), ==, 0);
+    g_assert_cmphex(sta & STA_CPSMACT, ==, STA_CPSMACT);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_CMDR)), ==, CMDR_CPSMEN);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_STAR)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_CMDR)), ==, 0);
+
+    qtest_writel(qts, REG(SDMMC_DLENR), 512);
+    qtest_writel(qts, REG(SDMMC_DCTRL),
+                 DCTRL_BLKSIZE_512 | DCTRL_DTDIR | DCTRL_DTEN);
+    sta = qtest_readl(qts, REG(SDMMC_STAR));
+    g_assert_cmphex(sta & (STA_DPSMACT | STA_DTIMEOUT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, REG(SDMMC_DCTRL)) & DCTRL_DTEN,
+                    ==, DCTRL_DTEN);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1313,5 +1346,7 @@ int main(int argc, char **argv)
                    test_dma_memory_fallback);
     qtest_add_func("/stm32-sdmmc/quit-active",
                    test_quit_with_active_transfer);
+    qtest_add_func("/stm32-sdmmc/kclk-gated",
+                   test_kclk_gated);
     return g_test_run();
 }

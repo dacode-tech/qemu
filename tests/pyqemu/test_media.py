@@ -72,7 +72,9 @@ sys.dont_write_bytecode = True
 # pylint: disable=wrong-import-position
 from pyqemu import media  # noqa: E402
 from pyqemu import catalogue as cat  # noqa: E402
-from pyqemu.ir import LinkRef, ProvenanceError, SchemaError  # noqa: E402
+from pyqemu.ir import (  # noqa: E402
+    ClockRef, LinkRef, ProvenanceError, SchemaError,
+)
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines import stm32mp1_media as stm  # noqa: E402
 from pyqemu.media import MediaLayout, MemberSource, Partition  # noqa: E402
@@ -569,6 +571,10 @@ def test_dk2_ir():
         # U453: the IDMA masters the SoC's DMA view (a generic link)
         assert dict(h.links) == {'dma-memory': LinkRef(view='nonsecure')}
         assert dk2.SDMMC_DMA_VIEW == 'nonsecure'
+        # U454: its kernel clock is the RCC's sdmmc1_k gate
+        assert dict(h.clock_in) == {'kclk': ClockRef(device='rcc',
+                                                     output='sdmmc1_k')}
+        assert devs['rcc'].clock_out['sdmmc1_k'] == 'sdmmc1_k'
         links = [x for x in plan.machine.irq_links
                  if x.source.device == 'sdmmc1']
         assert [(x.source.line, x.target.device, x.target.line)
@@ -988,6 +994,8 @@ class SdHost:
                 (self.CMDTRANS if data else 0))
         sta = self.rd(self.STAR)
         assert not sta & self.ERRORS, (idx, hex(sta))
+        # sent: a gated kernel clock (U454) leaves it pending, CPSMACT
+        assert sta & (1 << 6 | 1 << 7), (idx, hex(sta))
         return sta
 
     def _data(self, dtdir):
@@ -1272,12 +1280,55 @@ def scenario_dk2(tmp, source, mode):
 
     built = []
     with Machine.local('arm', build, cpus=2) as m:
+        gate = _dk2_kclk(m, built[0])
+        if mode == 'synthetic':
+            out['kclk'] = gate
         host = SdHost(m.memory, SDMMC1)
         out['sdhc'] = host.block
         out['lba1'] = host.read(1)[:8].decode()
         out['size'] = m.drives['sdcard'].size
         if mode == 'synthetic':
             out.update(_dk2_idma(built[0], host))
+    return out
+
+
+RCC_MP_AHB6ENSETR, RCC_MP_AHB6ENCLRR = 0x5000_0218, 0x5000_021C
+SDMMC1EN = 1 << 16
+
+
+def dk2_kclk_on(mem):
+    """Open the DK2 RCC's SDMMC1 kernel clock gate (U454), as the
+    firmware does before using the host; ``mem`` a memory or view."""
+    mem.write(RCC_MP_AHB6ENSETR, SDMMC1EN.to_bytes(4, 'little'))
+
+
+def _dk2_kclk(m, c):
+    """
+    U454: SDMMC1's kclk is the RCC's sdmmc1_k (a Python peripheral's
+    clock output on a QOM device's input), gated by
+    RCC_MP_AHB6ENSETR.SDMMC1EN: closed at reset, a CMD0 waits (CPSMEN,
+    CPSMACT) and is sent when the firmware opens the gate; left open.
+    """
+    mem = m.memory
+
+    def rd(a):
+        return int.from_bytes(mem.read(a, 4), 'little')
+
+    def wr(a, v):
+        mem.write(a, v.to_bytes(4, 'little'))
+
+    kclk = c.devices['sdmmc1'].clock_in('kclk')
+    out = [kclk.hz]
+    wr(SDMMC1 + SdHost.ICR, 0x1fe00fff)
+    wr(SDMMC1 + SdHost.ARGR, 0)
+    wr(SDMMC1 + SdHost.CMDR, SdHost.CPSMEN)          # CMD0, no response
+    out += [rd(SDMMC1 + SdHost.STAR), rd(SDMMC1 + SdHost.CMDR)]
+    wr(RCC_MP_AHB6ENSETR, SDMMC1EN)
+    out += [kclk.hz, rd(SDMMC1 + SdHost.STAR), rd(SDMMC1 + SdHost.CMDR)]
+    wr(RCC_MP_AHB6ENCLRR, SDMMC1EN)
+    out.append(kclk.hz)
+    wr(RCC_MP_AHB6ENSETR, SDMMC1EN)
+    out.append(kclk.hz)
     return out
 
 
@@ -1329,6 +1380,11 @@ def test_dk2_sdcard():
                            'synthetic', local=False)
     link, view = out.pop('dma_link')
     assert link == view and link is not None, (link, view)
+    # U454: gated (0 Hz, the CMD0 pending: STAR.CPSMACT, CMDR.CPSMEN),
+    # then the HSI 64 MHz and the CMD0 sent (CMDSENT), off and on again
+    cpsmact, cmdsent = 1 << 13, 1 << 7
+    assert out.pop('kclk') == [0, cpsmact, SdHost.CPSMEN, 64_000_000,
+                               cmdsent, 0, 0, 64_000_000], out
     assert out == {'regenerated': True, 'sdhc': False, 'lba1': 'EFI PART',
                    'size': 16 * MIB, 'sysram': [0, 'EFI PART'],
                    'ddr_closed': STA_IDMATE | STA_RXOVERR,

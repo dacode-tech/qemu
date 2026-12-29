@@ -2715,7 +2715,12 @@ class Construction:
                 for name, value in links.items():
                     dev.props[name] = value
             for name, ref in node.clock_in.items():
-                dev.clock_in(name).connect(self._clock(at, ref))
+                try:
+                    clk = dev.clock_in(name)
+                except KeyError as e:
+                    raise SchemaError(f'{at}: {node.qom_type} has no input '
+                                      f'clock {name!r}', at=at) from e
+                clk.connect(self._clock(at, ref))
             bus = None
             b = self._bus_of(node)
             if b is not None:

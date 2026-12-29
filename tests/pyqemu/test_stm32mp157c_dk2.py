@@ -59,7 +59,8 @@ from pyqemu.ir import (  # noqa: E402
 )
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines.stm32mp1 import (  # noqa: E402
-    HSE_HZ, LSE_HZ, LSI_HZ, RCC_READY, Rcc, mirror_ready, rcc_init,
+    HSE_HZ, HSI_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, RCC_READY, Rcc,
+    mirror_ready, rcc_init,
 )
 from pyqemu.machines.stm32mp1_peripherals import PERIPHERALS  # noqa: E402
 from pyqemu.overrides import RegisterDispatcher  # noqa: E402
@@ -257,7 +258,7 @@ def test_rcc_rtc_clock():
     p.reset(None)
     # reset 0x20: RTCSRC=0, RTCCKEN=0: no RTC clock
     assert rd(p, 0x140) == 0x20 and p.rtc_hz == 0
-    assert h.clocks == {'rtc_ck': 0}
+    assert h.clocks == {'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0}
     # RTCCKEN without a source: still none; LSE selected but LSE off:
     # none; LSEON: 32768 Hz
     wr(p, 0x140, 0x20 | 1 << 20)
@@ -321,7 +322,64 @@ def test_rcc_rtc_clock():
     q = Rcc(**{**init, 'rtc': ''})
     q.handle = FakeHandle()
     wr(q, 0x140, 0x21 | 1 << 16 | 1 << 20)
-    assert q.rtc_hz == 0 and q.handle.clocks == {'rtc_ck': 0}
+    assert q.rtc_hz == 0 and q.handle.clocks == {
+        'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0}
+
+
+def test_rcc_kernel_gates():
+    """U454: RCC_MP_AHB6ENSETR/CLRR SDMMC1EN/SDMMC2EN gate sdmmc1_k and
+    sdmmc2_k at the HSI (RM0436, SVD RCC block offsets 0x218/0x21C)."""
+    assert [g[0] for g in RCC_KERNEL_GATES] == ['sdmmc1_k', 'sdmmc2_k']
+    assert Rcc.CLOCK_OUTPUTS == ('rtc_ck', 'sdmmc1_k', 'sdmmc2_k')
+    en = (fld('SDMMC1EN', 16), fld('SDMMC2EN', 17))
+    blk = rcc_block()
+    blk = RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=(
+        *blk.registers,
+        reg('RCC_MP_AHB6ENSETR', 0x218, 0, fields=en),
+        reg('RCC_MP_AHB6ENCLRR', 0x21C, 0, fields=en)))
+    init = rcc_init(blk)
+    assert init['gates'] == '0:218:10,1:218:11', init['gates']
+    assert init['hsi_hz'] == HSI_HZ == 64_000_000
+    # the synthetic block without the AHB6 registers has no gate
+    assert rcc_init(rcc_block())['gates'] == ''
+    p = Rcc(**init)
+    h = p.handle = FakeHandle()
+    p.reset(None)
+    assert h.clocks == {'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0}
+    wr(p, 0x218, 1 << 16)
+    assert (h.clocks['sdmmc1_k'], h.clocks['sdmmc2_k']) == (64_000_000, 0)
+    wr(p, 0x218, 1 << 17)
+    assert p.kernel_hz('sdmmc2_k') == 64_000_000
+    wr(p, 0x21C, 1 << 16)
+    assert (h.clocks['sdmmc1_k'], h.clocks['sdmmc2_k']) == (0, 64_000_000)
+    # a byte write of the third lane sets SDMMC1EN again
+    wr(p, 0x21A, 0x01, 1)
+    assert h.clocks['sdmmc1_k'] == 64_000_000
+    # a system reset closes the gates (not VSW domain)
+    p.reset(None)
+    assert (h.clocks['sdmmc1_k'], h.clocks['sdmmc2_k']) == (0, 0)
+    q = Rcc(**{**init, 'hsi_hz': 1000})
+    wr(q, 0x218, 1 << 16)
+    assert q.kernel_hz('sdmmc1_k') == 1000
+    try:
+        q.kernel_hz('rtc_ck')
+    except KeyError:
+        pass
+    else:
+        raise AssertionError('rtc_ck is no kernel clock gate')
+    # a gate field elsewhere than RM0436 places it is refused
+    moved = RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=tuple(
+        Register(r.name, r.offset, 32, r.access, r.reset, r.reset_mask,
+                 fields=tuple(Field(f.name, 18, 1, f.access)
+                              if f.name == 'SDMMC1EN' else f
+                              for f in r.fields))
+        for r in blk.registers))
+    try:
+        rcc_init(moved)
+    except SchemaError as e:
+        assert 'SDMMC1EN' in str(e), e
+    else:
+        raise AssertionError('a moved SDMMC1EN accepted')
 
 
 def test_rcc_init_errors():
@@ -343,7 +401,11 @@ def test_rcc_init_errors():
                      ('rtc', '140:44:c'), ('rtc', '140:44:c:999'),
                      ('rtc', '140:44:c:144,140:44:c:144'),
                      ('hse_hz', -1), ('lse_hz', 1 << 32),
-                     ('lsi_hz', True)):
+                     ('lsi_hz', True),
+                     # U454: gates (index, register, bit), hsi_hz
+                     ('gates', '2:c:0'), ('gates', '0:999:0'),
+                     ('gates', '0:c:20'), ('gates', '0:c:0,0:c:1'),
+                     ('gates', '0:c'), ('hsi_hz', -1)):
         try:
             Rcc(**{**good, key: bad})
         except ValueError:
@@ -611,7 +673,24 @@ def check_plan(s, *, strict_gates=True):
     assert rcc.read(0, r('rcc', 'RCC_MPCKSELR').offset, 4, None) >> 31
     # U393: the RCC rtc_ck output drives the RTC's rtc_ck input; the
     # RTC follows it (no fixed rtcclk_hz)
-    assert dict(devs['rcc'].clock_out) == {'rtc_ck': 'rtc_ck'}
+    # U454: and the SDMMC kernel clock gates the SVD has (none in the
+    # synthetic SVD), sdmmc1_k driving SDMMC1's kclk
+    gates = {'sdmmc1_k', 'sdmmc2_k'} if strict_gates else set()
+    assert dict(devs['rcc'].clock_out) == {
+        'rtc_ck': 'rtc_ck', **{g: g for g in gates}}, devs['rcc'].clock_out
+    if 'sdmmc1' in devs:
+        ref = devs['sdmmc1'].clock_in['kclk']
+        assert (ref.device, ref.output) == ('rcc', 'sdmmc1_k'), ref
+    if strict_gates:
+        ahb6 = r('rcc', 'RCC_MP_AHB6ENSETR').offset
+        assert ahb6 == 0x218, hex(ahb6)
+        assert (rcc.kernel_hz('sdmmc1_k'), rcc.kernel_hz('sdmmc2_k')) == \
+            (0, 0)
+        rcc.write(0, ahb6, 1 << 16, 4, None)
+        assert (rcc.kernel_hz('sdmmc1_k'), rcc.kernel_hz('sdmmc2_k')) == \
+            (64_000_000, 0)
+        rcc.write(0, r('rcc', 'RCC_MP_AHB6ENCLRR').offset, 1 << 16, 4, None)
+        assert rcc.kernel_hz('sdmmc1_k') == 0
     if 'rtc' in devs:
         ref = devs['rtc'].clock_in['rtc_ck']
         assert (ref.device, ref.output, ref.clock) == \

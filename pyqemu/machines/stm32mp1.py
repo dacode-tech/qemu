@@ -94,6 +94,24 @@ included, take their SVD reset values at a system reset.  Not
 modelled: the PWR ``DBP`` write protection of ``RCC_BDCR``, the RCC
 TrustZone (``RCC_TZCR``) and the VSW domain reset of the RTC and TAMP
 themselves by ``VSWRST`` (their `backup_reset` is separate).
+
+Kernel clock gates (``qemu:U454``, 2026-12-29)
+----------------------------------------------
+
+`Rcc` drives the kernel clocks of `RCC_KERNEL_GATES` on clock outputs of
+the same names (``CLOCK_OUTPUTS``): ``sdmmc1_k`` and ``sdmmc2_k``, which
+the SoC connects to the C SDMMC hosts' ``kclk`` input.  Each is a pure
+enable gate (RM0436 "RCC", ST SVD v1.7 RCC block): ``RCC_MP_AHB6ENSETR``
+(0x218, set/clear pair with ``RCC_MP_AHB6ENCLRR`` 0x21C) ``SDMMC1EN``
+bit 16 / ``SDMMC2EN`` bit 17 set gives ``hsi_hz`` (the HSI, 64 MHz),
+clear gives 0 Hz.  The rate is the reset source selection
+(``RCC_SDMMC12CKSELR.SDMMC12SRC`` = 3, ``hsi_ker_ck``, SVD reset value
+0x3; ``HSIDIV`` at its reset /1): the host model needs a running/stopped
+clock, not its rate, so a later ``SDMMC12SRC``, ``HSIDIV`` or PLL write is
+not followed.  The MCU's enables (``RCC_MC_AHB6ENSETR``) are not part of
+the gate (the machine models the Cortex-A7 side), nor are the
+low-power (``LPEN``) enables.  SDMMC3 (``RCC_MP_AHB2ENSETR`` bit 16,
+``SDMMC3SRC`` reset 0, ``hclk2``) has no gate here.
 """
 
 import re
@@ -104,7 +122,8 @@ from ..peripheral import AccessSize, MMIORegion, Peripheral
 
 __all__ = ('mirror_ready', 'Rcc', 'RCC_SIZE', 'RCC_READY',
            'RCC_ALWAYS_READY', 'RCC_WRITE_ONCE', 'RCC_BACKUP', 'RCC_RTC',
-           'HSE_HZ', 'LSE_HZ', 'LSI_HZ', 'rcc_init')
+           'RCC_KERNEL_GATES', 'HSE_HZ', 'HSI_HZ', 'LSE_HZ', 'LSI_HZ',
+           'rcc_init')
 
 RCC_SIZE = 0x1000
 _U32 = 0xffff_ffff
@@ -149,9 +168,20 @@ RCC_RTC = (
     ('lsion', 'RCC_RDLSICR', 'LSION', 0, 1),
 )
 
+#: the kernel clock gates (module doc, U454): (clock output name,
+#: enable register, enable field, lsb) as RM0436 places them; each
+#: output runs at ``hsi_hz`` while its bit is set; `rcc_init` checks them
+#: against the SVD block and leaves out those it lacks
+RCC_KERNEL_GATES = (
+    ('sdmmc1_k', 'RCC_MP_AHB6ENSETR', 'SDMMC1EN', 16),
+    ('sdmmc2_k', 'RCC_MP_AHB6ENSETR', 'SDMMC2EN', 17),
+)
+
 #: the STM32MP157C-DK2 oscillators: HSE 24 MHz crystal, LSE 32.768 kHz
 #: crystal; LSI 32 kHz typical (RM0436/datasheet)
 HSE_HZ = 24_000_000
+#: the internal HSI oscillator, 64 MHz (RM0436)
+HSI_HZ = 64_000_000
 LSE_HZ = 32_768
 LSI_HZ = 32_000
 
@@ -189,7 +219,8 @@ def mirror_ready(ctx) -> int:
 # OFF:RESET:WMASK, "setclr": SET:CLR, "w1c": OFF, "ready":
 # SRC:SBIT:DST:DBIT, "once": OFF:MASK, "backup": OFF, "rtc":
 # BDCR:RTCDIVR:OCENSETR:RDLSICR, the RCC_RTC registers' offsets;
-# "preset": OFF:VALUE).
+# "preset": OFF:VALUE; "gates": I:OFF:BIT, I the RCC_KERNEL_GATES
+# index).
 
 _HEX = re.compile(r'[0-9a-f]{1,8}\Z')
 
@@ -212,25 +243,28 @@ def _records(text: object, arity: int, what: str) -> list:
 class Rcc(Peripheral):
     """
     The STM32MP15x RCC as a Python peripheral (module doc).  ``regs``,
-    ``setclr``, ``w1c``, ``ready``, ``once``, ``backup`` and ``rtc`` are
-    the `rcc_init` strings; ``hse_hz``, ``lse_hz`` and ``lsi_hz`` the
-    oscillators of the board.  Without ``rtc`` the ``rtc_ck`` output
-    stays stopped.  ``preset`` (``"off:value[,...]"``, hex, `RCC_BACKUP`
-    registers of ``backup`` only, writable and write-once bits only, not
-    bit 31 ``VSWRST``; else ValueError) gives a VSW-domain register the value
-    a firmware would have written before this machine starts: a system
-    reset keeps it, a VSW domain reset (`backup_reset`, ``VSWRST``)
+    ``setclr``, ``w1c``, ``ready``, ``once``, ``backup``, ``rtc`` and
+    ``gates`` are the `rcc_init` strings; ``hse_hz``, ``lse_hz``,
+    ``lsi_hz`` and ``hsi_hz`` the oscillators of the board.  Without
+    ``rtc`` the ``rtc_ck`` output stays stopped, and a kernel clock
+    output without its ``gates`` record too.  ``preset``
+    (``"off:value[,...]"``, hex, `RCC_BACKUP` registers of ``backup``
+    only, writable and write-once bits only, not bit 31 ``VSWRST``; else
+    ValueError) gives a VSW-domain register the value a firmware would
+    have written before this machine starts: a system reset keeps it, a
+    VSW domain reset (`backup_reset`, ``VSWRST``)
     restores the SVD reset value (module doc; the DK2 direct boot).
     """
 
     REGIONS = (MMIORegion('rcc', RCC_SIZE, valid=AccessSize(1, 4),
                           impl=AccessSize(1, 4)),)
-    CLOCK_OUTPUTS = ('rtc_ck',)
+    CLOCK_OUTPUTS = ('rtc_ck',) + tuple(g[0] for g in RCC_KERNEL_GATES)
 
     def __init__(self, regs: str, setclr: str = '', w1c: str = '',
                  ready: str = '', once: str = '', backup: str = '',
                  rtc: str = '', hse_hz: int = HSE_HZ, lse_hz: int = LSE_HZ,
-                 lsi_hz: int = LSI_HZ, preset: str = ''):
+                 lsi_hz: int = LSI_HZ, preset: str = '', gates: str = '',
+                 hsi_hz: int = HSI_HZ):
         reset, wmask = {}, {}
         for off, value, mask in _records(regs, 3, 'regs'):
             if off % 4 or off >= RCC_SIZE or off in reset or \
@@ -280,7 +314,7 @@ class Rcc(Peripheral):
                                     for o in (rtc_regs or [()])[0]):
             raise ValueError(f'Rcc rtc: bad record {rtc!r}')
         for what, hz in (('hse_hz', hse_hz), ('lse_hz', lse_hz),
-                         ('lsi_hz', lsi_hz)):
+                         ('lsi_hz', lsi_hz), ('hsi_hz', hsi_hz)):
             if isinstance(hz, bool) or not isinstance(hz, int) or \
                     not 0 <= hz <= _U32:
                 raise ValueError(f'Rcc {what}: expected an int in '
@@ -290,6 +324,16 @@ class Rcc(Peripheral):
         self._backup = frozenset(backup_s)
         self._rtc = rtc_regs[0] if rtc_regs else None
         self._osc = (hse_hz, lse_hz, lsi_hz)
+        self._hsi_hz = hsi_hz
+        gate_m = {}
+        for idx, off, bit in _records(gates, 3, 'gates'):
+            if idx >= len(RCC_KERNEL_GATES) or off not in reset or \
+                    bit > 31 or idx in gate_m:
+                raise ValueError(f'Rcc gates: bad gate {idx}:{off:#x}:'
+                                 f'{bit}')
+            gate_m[idx] = (store.get(off, off), bit)
+        self._gates = tuple((RCC_KERNEL_GATES[i][0], off, bit)
+                            for i, (off, bit) in sorted(gate_m.items()))
         self._values = dict(reset)
         seen = set()
         for off, value in _records(preset, 2, 'preset'):
@@ -346,11 +390,25 @@ class Rcc(Peripheral):
             return hse // ((self._values[div_off] & 0x3F) + 1)
         return 0
 
+    def kernel_hz(self, name: str) -> int:
+        """The frequency in Hz of the kernel clock output ``name``
+        (`RCC_KERNEL_GATES`, module doc); 0: gated, or no gate record.
+        KeyError for a name that is not a kernel clock output."""
+        if name not in (g[0] for g in RCC_KERNEL_GATES):
+            raise KeyError(name)
+        for gname, off, bit in self._gates:
+            if gname == name:
+                return self._hsi_hz if self._values[off] >> bit & 1 else 0
+        return 0
+
     def _publish(self) -> None:
-        """Request ``rtc_ck`` at `rtc_hz` (committed by the extension
-        after the callback; nothing without a handle)."""
+        """Request ``rtc_ck`` at `rtc_hz` and each kernel clock at its
+        `kernel_hz` (committed by the extension after the callback;
+        nothing without a handle)."""
         if self.handle is not None:
             self.handle.set_clock('rtc_ck', self.rtc_hz)
+            for name, _r, _f, _b in RCC_KERNEL_GATES:
+                self.handle.set_clock(name, self.kernel_hz(name))
 
     def _word(self, off: int) -> int:
         value = self._values[self._store.get(off, off)]
@@ -442,16 +500,20 @@ def _field(regs: Mapping, reg: str, fld: str, lsb: int,
 
 
 def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
-             lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ) -> dict:
+             lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ,
+             hsi_hz: int = HSI_HZ) -> dict:
     """
     The `Rcc` init strings from the SVD RCC ``block``: every 32-bit
     register with its reset value (plus `RCC_ALWAYS_READY`) and write
     mask, the ``xxxSETR``/``xxxCLRR`` pairs, the ``*_RSTSCLRR``
     write-1-to-clear registers, the `RCC_READY` rules, the
     `RCC_WRITE_ONCE` fields, the `RCC_BACKUP` registers and the
-    `RCC_RTC` registers, plus the oscillator frequencies.  A rule naming
-    a register or field the block lacks (or places elsewhere than
-    RM0436) is `SchemaError`.
+    `RCC_RTC` registers, the `RCC_KERNEL_GATES` the block has (a gate
+    whose register the block lacks is left out: its output stays
+    stopped; one whose field is elsewhere than RM0436 places it is
+    `SchemaError`), plus the oscillator frequencies.  A rule naming a
+    register or field the block lacks (or places elsewhere than RM0436)
+    is `SchemaError`.
     """
     regs = {}
     for r in block.registers:
@@ -500,10 +562,16 @@ def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
         _field(regs, reg, fld, lsb, width)
     rtc = ':'.join(f'{regs[r].offset:x}' for r in (
         'RCC_BDCR', 'RCC_RTCDIVR', 'RCC_OCENSETR', 'RCC_RDLSICR'))
+    gates = []
+    for i, (_name, reg, fld, lsb) in enumerate(RCC_KERNEL_GATES):
+        if reg in regs:
+            off, _m = _field(regs, reg, fld, lsb, 1)
+            gates.append(f'{i:x}:{off:x}:{lsb:x}')
     init = {'regs': table, 'setclr': ','.join(pairs), 'w1c': ','.join(w1c),
             'ready': ','.join(ready), 'once': ','.join(once),
-            'backup': ','.join(backup), 'rtc': rtc, 'hse_hz': hse_hz,
-            'lse_hz': lse_hz, 'lsi_hz': lsi_hz}
+            'backup': ','.join(backup), 'rtc': rtc, 'gates': ','.join(gates),
+            'hse_hz': hse_hz, 'lse_hz': lse_hz, 'lsi_hz': lsi_hz,
+            'hsi_hz': hsi_hz}
     try:
         Rcc(**init)
     except ValueError as e:
