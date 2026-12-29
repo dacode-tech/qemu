@@ -1827,6 +1827,19 @@ Note (2026-12-28, user; `qemu:U405`, `qemu:U406`):
 - `qemu:U406` (a): the TZMA1 `R0SIZE` pages-1 mismatch against TF-A
   sp_min is carried into the W5 firmware run (`qemu:U375`); verify
   against the pinned ST OpenSTLinux TF-A sp_min; no model change now.
+Note (2026-12-30, `qemu:U469`): the D74 3(a) ready list is extended,
+not changed: `ready_overrides` now also sets DDRPHYC `ZQ0SR0` to
+`0x8000014A` (ZDONE set, ZERR clear), because the pinned TF-A BL2
+`stm32mp1_ddrphy_init` reads it at `0x5A004188` and fails without it
+(with the SVD reset value BL2 panicked at `0x2ffecb21`, `qemu:U468`;
+`qemu:U469` fixes it).  Pinned SVD v1.7 facts: `DDRPHYC_ZQ0SR0`
+at offset `0x188`, reset `0x14A`, `ZCTRL` bits 20:0, `ZERR` bit 30,
+`ZDONE` bit 31; the ready value keeps the reset bits and asserts
+`ZDONE` without `ZERR`.  No signed D74 value was modified; `qemu:U469`
+also added the register to the synthetic SVD fixture and the IR reset
+and runtime read checks.  With it the opt-in BL2 boot reaches
+`Memory size = 0x20000000 (512 MB)` and `BL2: Booting BL32`, then
+OP-TEE's early console (`qemu:U470` records the next stop).
 
 ## D75 — Multi-core lockstep icount shift: declare(..., cores=N) total-rate shift now, adaptive later (DX11)
 Store: qemu:D75

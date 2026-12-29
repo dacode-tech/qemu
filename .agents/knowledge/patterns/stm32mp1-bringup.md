@@ -3,13 +3,18 @@
 Store: qemu:U342/U344/U459 · Epic: E11 · Decisions: D18-D22, D1, D4, D5,
 D20, D27, D44, D59-D64, D65-D76, D78-D84, D86, D87 · Status: design
 analysis from heavy-explorer report, user-reviewed 2026-12-24; DX1-DX12
-signed as qemu:D65-D76; W4 landed 2026-12-25 (sections 4.4, 6.2, 8), W5
-open; W4 follow-up U383 (all 81 DECPROT gates) landed 2026-12-27
-(section 6.2); W4/W5 review outcomes in section 9. W5 stage-0 analysis
-done 2026-12-29 (qemu:U459, sections 4.5 and 8) and D87 signed
-(qemu:D87, section 9); W5 stage 1/2 S1/S2 in progress (qemu:U460 stub/SD
-context/MaskRomTarget/boot script, qemu:U461 I2C4/STPMIC1) in wave
-qemu:W67.
+signed as qemu:D65-D76; W4 landed 2026-12-25 (sections 4.4, 6.2, 8); W4
+follow-up U383 (all 81 DECPROT gates) landed 2026-12-27 (section 6.2);
+W4/W5 review outcomes in section 9. W5 stage-0 analysis done 2026-12-29
+(qemu:U459, sections 4.5 and 8), D87 signed (qemu:D87, section 9) and
+recorded by U462 (`5e4efe5eb1`); debug catalogue pins landed by U463
+(`d03a9b6c91`). W5 S1/S2/S3 landed 2026-12-29/30: U460 (`b15c2fb94f`,
+mask-ROM target/BOOT_CONTEXT/boot script/stub default), U461
+(`e8f003189f`, I2C4/STPMIC1) and U469 (`0a9ec78be3`, DDRPHYC ZQ0SR0
+ready value, BL2 through `BL2: Booting BL32` and OP-TEE early console);
+U468/U469 closed. S4+ open in wave qemu:W67: next stop is `qemu:U470`
+(OP-TEE data abort `0x33806ff0`, forced-reset loop). This docs pass is
+`qemu:U471`; section 4.5 has the S1-S3 results.
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -465,7 +470,12 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
 - Rewritten A32 ROM stub landed (`7576ad5aef`, U374; G2): source
   `pyqemu/machines/stm32mp1_rom_stub.S` is kept in tree and a build rule
   emits the flat blob `<build>/pyqemu/machines/stm32mp1_rom_stub.bin`
-  with `build_by_default=false` until W5 wires `build()`.  CPU0 passes
+  with `build_by_default=false` until W5 wires `build()`; landed by S1
+  (`qemu:U460`, `b15c2fb94f`, D87 D7(a)): `build_by_default:
+  have_stm32mp1_rom_stub` (llvm-mc/llvm-objcopy found), alias
+  `pyqemu-stm32mp1-rom-stub`, and the handoff is reached through the
+  board's generic `MaskRomTarget` (`'rom'`, format `'stm32-v1'`,
+  `Dk2Board.rom`; section 4.5).  CPU0 passes
   `r0=0x2FFC0000` and branches to the patched image entry; CPU1 enables
   GICD/GICC groups, PMR and SGI 0/8, sets `SCR.IRQ`, waits in WFI,
   reads `GICC_IAR`/EOI (not IFSR), and branches to TAMP BKP5 only when
@@ -475,10 +485,12 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   layout documented separately; `auth_status=0x7CFDD351` per D74/G2,
   to check against the pinned image in W5 where TF-A STM32MP15 spells
   `AUTH_NO=0`), and loads stub at 0, image at `load_address - 0x100`
-  and context at `0x2FFC0000`.  D68 view loader, signed-image checksum
-  tolerance and blob `build_by_default` remain W5 (stage 0 and D87
-  resolve them in section 4.5: `MaskRomTarget`, strict checksum,
-  stub built by default).  This keeps D74 2(a')
+  and context at `0x2FFC0000`.  S1 (`b15c2fb94f`) added the pinned-BL2
+  evidence to the docstring (D87 D4), `boot_handoff(context=)` and the
+  DK2 `BOOT_CONTEXT` (SD=1, SDMMC1=1; D87 D2(a), D3).  D68 view loader,
+  signed-image checksum tolerance and blob `build_by_default` were
+  resolved by stage 0 and D87 (section 4.5: `MaskRomTarget`, strict
+  checksum, stub built by default).  This keeps D74 2(a')
   and is needed so secondary cores boot through TF-A to Linux entry.
 - Boot chain milestone (G13): bring up step by step from FSBL/TF-A
   (BL2) into OP-TEE (BL32), U-Boot and Linux.  BL2 loads the FIP
@@ -486,7 +498,11 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   model and image are needed.  The SDMMC2 C qdev (`d1ce0b51f4`, U370),
   the eMMC partition backing (`f15cf84a18`, U369), I2C v2 and STPMIC1
   (`5d0db15dd0`, U372) landed; machine wiring (SDMMC2, I2C4/STPMIC1)
-  and the boot image are W5.  Do not use a direct-boot Linux smoke run
+  and the boot image are W5 (now landed: the DK2 microSD is **SDMMC1**
+  per D84 and wired by `qemu:U444`/`U446`; I2C4/STPMIC1 by `qemu:U461`
+  `e8f003189f`; the pinned image loads through the board's `'rom'`
+  target and the S1-S3 boot reaches OP-TEE's early console, section
+  4.5).  Do not use a direct-boot Linux smoke run
   as the first milestone: TF-A/OP-TEE services are absent and newer
   kernels hang.
 - Target board is MP157C-DK2; BL32 is OP-TEE; prebuilt ST images are
@@ -500,7 +516,9 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   has the D74 ready values and mirror hooks, and the RCC Python
   peripheral reports oscillator/PLL ready bits following their enable
   registers (`pyqemu/machines/stm32mp1.py` module doc); its RTC clock
-  model and `RCC_BDCR` write rules are there too.
+  model and `RCC_BDCR` write rules are there too.  The ready list is
+  extended by `qemu:U469`: DDRPHYC `ZQ0SR0 = 0x8000014A` (ZDONE set,
+  ZERR clear; D74 3(a) extension, section 4.5).
 - Static secure map G11 narrowed (user decision 2026-12-25) and
   implemented (`7a59d81080`, U380): only the boot ROM is permanently
   secure-view-only (`SECURE_ONLY = ('rom',)`).  SYSRAM sits behind the
@@ -733,7 +751,16 @@ def build(m):
     # DK2 BOOT_CONTEXT (SD=1, SDMMC1=1), stub at 0, image into SYSRAM.
 ```
 
-Log lines that prove BL2 started: "NOTICE:  CPU: STM32MP157… Rev.B",
+Landed S1 shape (`qemu:U460`, `tests/pyqemu/test_stm32mp1_ostl_boot.py`):
+`build(firmware=[{'target': 'rom', 'path': fsbl, 'format':
+'stm32-v1'}])` or `board.rom.load(fsbl, format='stm32-v1')`;
+`MaskRomTarget.load` takes no `stub_path` (the stub comes from the
+build's `stm32mp1_rom_stub.bin` or `PYQEMU_STM32MP1_ROM_STUB`;
+`Stm32Mp15MaskRom` accepts `stub_blob`/`stub_path` at construction, and
+the DK2 `construct` uses the default lookup).
+
+Log lines that prove BL2 started: "NOTICE:  CPU: STM32MP157… Rev.B"
+(the actual pinned boot prints `CPU: STM32MP157CAC Rev.?`, `qemu:U467`),
 "NOTICE:  Model: STMicroelectronics STM32MP157C-DK2 Discovery Board",
 and "Bootrom authentication succeeded" only when auth_status is not 0
 or 1. The silent pre-console steps are `bsec_probe`, the PWR DBP wait,
@@ -750,6 +777,77 @@ wave `qemu:W67`):**
 | S4 | OP-TEE: pager in SYSRAM, pageable in secure DDR, ETZPC/TZMA1 (OP-TEE semantics), GIC, CPU1 wake via BKP4/BKP5 + SGI 8, RNG/HASH/CRYP stubs, SCMI server; revisit D5(a) reset-reloaded `Machine.load` | OP-TEE "I/TC: OP-TEE version", "Primary CPU switching to normal world boot"; CPU1 leaves the stub |
 | S5 | U-Boot: IDMA into non-secure DDR (`qemu:U458` gate; `qemu:U456` only if it fails), SCMI via OP-TEE, env, extlinux from bootfs | "U-Boot 2026.04-stm32mp-r1", reaches the kernel; `U458` recorded |
 | S6 | Linux to login: D83 USART FIFO (landed in `qemu:U450`), card detect PB7 (`qemu:U455`), remaining devices | kernel log and login prompt on UART4 |
+
+**S1-S3 landed results (2026-12-29/30, `qemu:U460`, `U461`, `U463`,
+`U469`; `qemu:U468`/`U469` closed).**
+
+- S1 `qemu:U460` (`b15c2fb94f`): generic
+  `pyqemu.firmware.MaskRomTarget` (kind `'mask-rom'`) with
+  `MaskRomLoader`/`MaskRomHandoff` and the STM32MP15 adapter
+  `Stm32Mp15MaskRom` (`MASK_ROM_FORMAT = 'stm32-v1'`); DK2
+  `BOOT_CONTEXT` (SD=1, SDMMC1=1; `auth_status=0x7CFDD351` per D74/G2
+  and D87 D3), `ROM_TARGET = 'rom'`, `Dk2Board.rom`,
+  `boot_handoff(context=)`, stub `build_by_default:
+  have_stm32mp1_rom_stub`, `BOOT_PLACEHOLDERS` SD/GPT text, and the
+  opt-in script/test `tests/pyqemu/test_stm32mp1_ostl_boot.py`
+  (`PYQEMU_OSTL_TEST=1`).  On the pinned image BL2 prints the Model and
+  Board banner and `Bootrom authentication succeeded`
+  (`test_bl2_model_line`, `/tmp/opencode/u469-testA.out`).
+- S2 `qemu:U461` (`e8f003189f`): the generic SoC `i2c` map
+  (`I2cDevice`, `i2c_node`) and the DK2 wiring of `stm32-i2c-v2` on
+  I2C4 with `stpmic1` at 0x33 (`PMIC_I2C`, `PMIC`, `PMIC_ID`,
+  `PMIC_BUS`, `BOARD_I2C`), its one IRQ on EVT SPI 95 behind the
+  DECPROT 5 gate; ERR SPI 96 stays unwired (`qemu:U465`) and the pinned
+  DTB's EXTI line 24 is noted as the S6 risk `qemu:U466`
+  (`machine-definition-schema.md` section 7).
+- S3 `qemu:U469` (`0a9ec78be3`, fixing `qemu:U468`): DDRPHYC
+  `ZQ0SR0 = 0x8000014A` added to `ready_overrides` as a D74 3(a)
+  extension (no signed D74 value changed; decisions note of
+  2026-12-30).  Why: pinned BL2 `stm32mp1_ddrphy_init` reads DDRPHYC
+  `ZQ0SR0` at `0x5A004188` and requires ZDONE set with ZERR clear.
+  Pinned SVD v1.7 facts: `DDRPHYC_ZQ0SR0` offset `0x188`, reset
+  `0x14A`, ZCTRL bits 20:0, `ZERR` bit 30, `ZDONE` bit 31.  With the
+  reset value BL2 printed `RAM: DDR3-DDR3L 16bits 533000kHz` then
+  `PANIC at PC : 0x2ffecb21` in `stm32mp1_ddr_init`
+  (`/tmp/opencode/u375-boot1.log`).  The synthetic SVD fixture gained the
+  register and tests check the IR reset and the runtime read.
+
+**BL2 milestones now proven on the pinned image** (`/tmp/opencode/u469-testA.out`
+and the full log `/tmp/opencode/u469-bootA.log`; both opt-in tests pass):
+
+| milestone | console line / fact |
+|---|---|
+| PMIC over I2C4 | `INFO:    PMIC version = 0x21` (STPMIC1 `VERSION_SR`) |
+| SD boot device | `INFO:    Using SDMMC`, `INFO:      Instance 1`, `INFO:    Boot used partition fsbl1` |
+| DDR init passed | `INFO:    Memory size = 0x20000000 (512 MB)` (after `RAM: DDR3-DDR3L 16bits 533000kHz`) |
+| FIP loaded, BL32 handoff | `NOTICE:  BL2: Booting BL32` (entry `0x2ffc0000`; fw-config, OP-TEE header/pager/pageable, hw-config and BL33 loaded) |
+| OP-TEE early console | `I/TC: Early console on UART#4`, `Pager is enabled. Hashes: 3904 bytes`, `Pager pool size: 76kB`, `Embedded DTB found`, `OP-TEE version: 4.8.0-dev`, `Primary CPU initializing`, `Override the OTP 18: 0 to 0x1e0` |
+
+**Opt-in test timebase (test-only, `qemu:U469`).** The spawned DK2 runs
+with `cpus=2`, `icount='shift=0,sleep=off'` and `tcg_thread='single'`
+(icount requires single-thread TCG): the guest clock counts
+instructions instead of host time.  Reason: BL2's SDMMC FIFO read loop
+has a 2 s timeout, and on an ASan+UBSan debug build each MMIO access
+costs tens of microseconds of host time (I/O recompile and longjmp), so
+under the host clock the FIP read timed out.  This is a test-only
+timebase; the product default is unchanged.  The test asserts the
+PMIC/SD/DDR/BL32/OP-TEE-early-console lines and limits its PANIC/ERROR
+guard to BL2 output before OP-TEE's `I/TC: Early console on UART#4`
+(OP-TEE's own output after the handoff is a later stage).
+
+**Next stop — S4 (`qemu:U470`).** After `I/TC: WARNING: Embeds insecure
+stm32mp_provisioning driver`, OP-TEE hits `Core data-abort at address
+0x33806ff0 (Synchronous external abort)` (fsr `0x00000008`, pc
+`0x3002440e`, lr `0x30020285`, `cpu #0`) and `Panic 'external abort'`,
+then repeats `I/TC: Forced system reset Panic` / `E/TC:0 0 Panic` in a
+loop that does not reset the machine (the guest's RCC system reset
+request appears unmodelled).  Related open nodes: `qemu:U467` (BL2 prints
+`CPU: STM32MP157CAC Rev.?` / "Cannot get CPU version" / "debug
+disabled": BSEC OTP/debug profile mismatch, BL2 continues),
+`qemu:U464` (optional ECDSA verify), `qemu:U465` (I2C4 ERR SPI 96),
+`qemu:U466` (EXTI line 24 / runtime GIC delivery); `qemu:U406`
+deferred.  `qemu:W67` remains in_work for S4+; this S1-S3 docs pass is
+`qemu:U471`.
 
 ## 5. DTS importer and cached prebuilt DTB (D63)
 
@@ -952,7 +1050,9 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   (the model's `RCC_WRITE_ONCE` semantic rule; the SVD's read-only mark
   is not overridden).  The others are `svd_stub` with hooks (regblock)
   and the D74 ready values (`DDRCTRL` STAT=1, DBGCAM=`0x36000000`,
-  SWSTAT=1, `DDRPHYC` PGSR.IDONE=1; PWR OR). Unlisted peripherals
+  SWSTAT=1, `DDRPHYC` PGSR.IDONE=1 and, added by `qemu:U469` as a D74
+  3(a) extension, `DDRPHYC` ZQ0SR0=`0x8000014A` with ZDONE set and ZERR
+  clear; PWR OR). Unlisted peripherals
   return SVD reset values (Renode ApplySVD-style; confirmed
   2026-12-24).  The TZC-400 is the real `tzc400` C device wired in the
   machine (below); the old `svd_stub` `TZC_GATE_KEEPER` placeholder is
@@ -1140,7 +1240,9 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   `mmci-stm32` flow, 32-bit register accesses only, an optional
   `dma-memory` link for the IDMA AddressSpace, `STA`/`ICR`/`MASK`
   semantics with ICR clearing flags; `tests/qtest/stm32-sdmmc-test.c`.
-  Machine wiring is W5.  ETH DWMAC4, SPI v2, DMA/MDMA remain future C
+  Machine wiring is W5; in the landed W5 work the DK2 microSD is SDMMC1
+  (D84; wired by `qemu:U444`/`U446`), while SDMMC2 is the Wi-Fi SDIO
+  and stays an SVD stub (D84).  ETH DWMAC4, SPI v2, DMA/MDMA remain future C
   qdev (hot path). C devices go in upstreamable `hw/`, not fork-local
   `pyqemu/qemu/` (G5).
 - eMMC (D74, G3; user decision 2026-12-25, U369): per-partition raw
@@ -1206,9 +1308,12 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   `VMSTATE_I2C_SLAVE`) because Python cannot be an I2C slave.  Tests:
   `tests/qtest/stm32-i2c-test.c` (registers, IRQ/ICR, PMIC, repeated
   start, reload, autoend, ADD10 rejection, mid-transfer migration).
-  Machine wiring of I2C4/STPMIC1 is W5 stage S2 (`qemu:U461`, D87/D8(a)):
-  a generic SoC `i2c` map with `stpmic1` at 0x33, one model IRQ on EVT
-  SPI 95, ERR SPI 96 unwired as debt `qemu:U465` (section 4.5).
+  Machine wiring of I2C4/STPMIC1 landed as W5 stage S2 (`qemu:U461`,
+  `e8f003189f`, D87/D8(a)): a generic SoC `i2c` map with `stpmic1` at
+  0x33 on an `i2c-bus`, one model IRQ on EVT SPI 95, DECPROT 5 gate
+  kept, ERR SPI 96 unwired as debt `qemu:U465`; the pinned DTB's EXTI
+  line 24 / runtime GIC delivery is the S6 risk `qemu:U466`
+  (`machine-definition-schema.md` section 7, section 4.5).
 - Static secure map (G11, approved; narrowed by the user 2026-12-25;
   implemented `7a59d81080`, U380; all 81 DECPROT gates `bbfbd607b0`,
   U383): only the boot ROM is permanently secure-only in the machine
@@ -1323,10 +1428,11 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   `InputCache.member`) is a `ProvenanceError`
   (`tests/pyqemu/test_catalogue.py` `test_member_provenance`).  The W5
   loader that turns a pinned member into a firmware load is the generic
-  `MaskRomTarget` with the STM32MP1 adapter (D87/D6, `qemu:U460`);
-  its tests are `qemu:U460`.  The debug members `fsbl-elf`,
-  `bl32-elf`, `uboot-elf` and `bl2-dts` are pinned for symbolized
-  debugging (D87/D9, `qemu:U463`).  Licence records stay archive-level
+  `MaskRomTarget` with the STM32MP1 adapter (D87/D6, `qemu:U460`,
+  `b15c2fb94f`); its tests are `qemu:U460`.  The debug members
+  `fsbl-elf`, `bl32-elf`, `uboot-elf` and `bl2-dts` are pinned for
+  symbolized debugging (D87/D9, `qemu:U463`, `d03a9b6c91`; the entry now
+  lists 22 members, `tests/pyqemu/test_catalogue.py`).  Licence records stay archive-level
   (`qemu:U400`, D22 note).
 
 ### 6.4 Link mapping for the M4 second instance (D59/D60)
@@ -1710,27 +1816,39 @@ exercised** (`qemu:U406` deferred per D87/D10: the pinned chain is
 OP-TEE, no sp_min).  The W4 user decisions and confirmations of
 2026-12-25 are in section 9.
 
-W5 status (open): stage 0 analysis done 2026-12-29 (`qemu:U459`, section
-4.5) and D87 signed (`qemu:D87`); S1/S2 in progress (`qemu:U460` stub
-blob default/SD context/`MaskRomTarget`/boot script, `qemu:U461`
-I2C4/STPMIC1) in wave `qemu:W67`.  Blockers recorded before stage 0 and
+W5 status (in work: S1-S3 landed 2026-12-29/30, S4+ open in wave
+`qemu:W67`): stage 0 analysis done 2026-12-29 (`qemu:U459`, section
+4.5) and D87 signed (`qemu:D87`).  S1 (`qemu:U460`, `b15c2fb94f`: stub
+blob default/SD context/`MaskRomTarget`/boot script), S2 (`qemu:U461`,
+`e8f003189f`: I2C4/STPMIC1), debug pins (`qemu:U463`, `d03a9b6c91`)
+and S3 (`qemu:U469`, `0a9ec78be3`: DDRPHYC ZQ0SR0 ready value, BL2
+`Memory size = 0x20000000 (512 MB)`, `BL2: Booting BL32`, OP-TEE early
+console) landed; `qemu:U468`/`U469` closed.  Next stop is S4
+`qemu:U470` (OP-TEE data abort `0x33806ff0` pc `0x3002440e` and a
+forced-reset loop), with `qemu:U467` (BL2 `Rev.?`/BSEC) open; this
+S1-S3 docs pass is `qemu:U471`.  Section 4.5 has the full S1-S3
+results and the next-stop detail.  Blockers recorded before stage 0 and
 their outcome: D68 firmware view loader (replaced by D79/D87/D6
 `MaskRomTarget`); pinning the exact prebuilt OpenSTLinux/TF-A/OP-TEE
 image (G1, pinned 2026-12-28, section 6.3); ROM stub blob
-`build_by_default` (D7(a): flip by S1); machine wiring of SDMMC1/I2C4/
-STPMIC1 and the boot media image (SDMMC1/media landed `qemu:U444`/`U446`,
-I2C4 is S2 `qemu:U461`); and RCC_BDCR programming when booting without
-TF-A (downgraded: TF-A programs it; only D78's no-TF-A path needs it).
+`build_by_default` (D7(a): landed S1, `have_stm32mp1_rom_stub`);
+machine wiring of SDMMC1/I2C4/STPMIC1 and the boot media image (SDMMC1/
+media landed `qemu:U444`/`U446`, I2C4 landed S2 `qemu:U461`); and
+RCC_BDCR programming when booting without TF-A (downgraded: TF-A
+programs it; only D78's no-TF-A path needs it).
 W5 risks to verify against the pinned image/firmware: `auth_status`
-`0x7CFDD351` (resolved D3); 160-byte BootAPIContext vs public TF-A
+`0x7CFDD351` (resolved D3; BL2 logs "Bootrom authentication succeeded");
+160-byte BootAPIContext vs public TF-A
 148-byte layout (pinned BL2 only reads up to 0x93; D4 keeps 160);
 signed-image checksum tolerance (closed strict, D1); TZMA1 `R0SIZE`
 (deferred, `qemu:U406`); RCC reset-domain/LSI confirmations (open);
 `qemu:U458` NSAID-0 expectation from the pinned fw-config (bit 0 of
 `nsaid_permissions` 0x87FB87FB set; gate stays open until the S5 boot
-log); I2C4 ERR SPI 96 unwired debt `qemu:U465`; ROM signature
-verification debt `qemu:U464`.  The W5 ordered stages S1-S6 and their
-verification are in section 4.5.
+log); I2C4 ERR SPI 96 unwired debt `qemu:U465`; EXTI line 24 / runtime
+GIC delivery S6 risk `qemu:U466`; ROM signature
+verification debt `qemu:U464`; `qemu:U467` (BL2 `Rev.?`/BSEC);
+`qemu:U470` (OP-TEE S4 abort and reset loop).  The W5 ordered stages
+S1-S6 and their verification are in section 4.5.
 
 ## 9. Resolved decisions (DX1-DX12)
 
@@ -2021,6 +2139,37 @@ documentation update; `qemu:U463` pins the debug catalogue members;
 `qemu:U464` is the signature-verify debt; `qemu:U465` is the I2C4 ERR
 IRQ debt.
 
+### W5 S1-S3 landed results and S4 stop point (2026-12-29/30, `qemu:U460`, `U461`, `U463`, `U468`, `U469`, `U470`)
+
+S1 (`qemu:U460`, `b15c2fb94f`), S2 (`qemu:U461`, `e8f003189f`), the
+debug pins (`qemu:U463`, `d03a9b6c91`) and S3 (`qemu:U469`,
+`0a9ec78be3`; `qemu:U468`/`U469` closed) landed; details, BL2 console
+milestones, the ZQ0SR0 ready value and the test-only icount timebase
+are in section 4.5.
+
+- The generic `MaskRomTarget` (`'mask-rom'`) with the STM32MP1 adapter
+  `Stm32Mp15MaskRom`, DK2 `BOOT_CONTEXT` (SD=1, SDMMC1=1;
+  `auth_status=0x7CFDD351` per D74/G2 and D87 D3), `Dk2Board.rom`, the
+  stub build default and the S1-S3 opt-in boot test are landed.
+- The SoC `i2c` map (`I2cDevice`, `i2c_node`) and DK2 `BOARD_I2C`
+  (STPMIC1 at 0x33 on I2C4, EVT SPI 95, DECPROT 5 gate) are landed;
+  ERR SPI 96 is `qemu:U465`, EXTI line 24 / runtime GIC delivery is
+  `qemu:U466` (S6).
+- `DDRPHYC ZQ0SR0 = 0x8000014A` (ZDONE set, ZERR clear) was added to
+  the D74 3(a) ready list as an extension by `qemu:U469` (no signed D74
+  value changed; `.agents/decisions.md` D74 note of 2026-12-30) because
+  pinned BL2 `stm32mp1_ddrphy_init` requires it.
+- The opt-in test's `icount='shift=0,sleep=off'` + single-thread TCG
+  `cpus=2` is **test-only** (the product default is unchanged); BL2's
+  2 s SDMMC FIFO read times out under sanitizer-slowed host time.
+- Next stop S4 (`qemu:U470`): OP-TEE data abort at `0x33806ff0`
+  (Synchronous external abort, pc `0x3002440e`) after `Embeds insecure
+  stm32mp_provisioning driver`, then a `Forced system reset Panic` loop
+  that does not reset the machine (guest RCC system reset appears
+  unmodelled).  `qemu:U467` (BL2 `Rev.?`/BSEC) is open;
+  `qemu:U406` is deferred.  `qemu:W67` remains in_work for S4+; this
+  S1-S3 docs pass is `qemu:U471`.
+
 ### W5 boot image pin (2026-12-28, user)
 
 User choice A for `qemu:U375` (implemented by `qemu:U398`; D22 and D74
@@ -2258,5 +2407,11 @@ section 4.5).
   `hw/i2c/stm32-i2c-v2.c`, `hw/misc/stpmic1.c`; tests under
   `tests/pyqemu/test_stm32mp157c_*.py`,
   `tests/pyqemu/test_stm32mp1_*.py`, `tests/pyqemu/test_peripheral_*.py`,
-  `tests/qtest/stm32-*.c`, `tests/qtest/emmc-partition-test.c`
+  `tests/qtest/stm32-*.c`, `tests/qtest/emmc-partition-test.c`;
+  W5 boot-chain S1-S3: `pyqemu/firmware.py`,
+  `pyqemu/machines/stm32mp157.py`, `stm32mp157c_dk2.py`,
+  `stm32mp1_boot.py`, `meson.build`,
+  `tests/pyqemu/test_board_firmware.py`,
+  `tests/pyqemu/test_stm32mp1_boot.py`,
+  `tests/pyqemu/test_stm32mp1_ostl_boot.py`
 - [`.agents/knowledge/INDEX.md`](../INDEX.md) — local documentation index

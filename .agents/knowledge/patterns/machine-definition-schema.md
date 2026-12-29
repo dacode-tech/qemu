@@ -3802,6 +3802,143 @@ names and semantics below on 2026-12-29.
 - **Tests**: `tests/pyqemu/test_board_firmware.py` (meson
   `pyqemu-board-firmware`, `pyqemu-board-firmware-arm-softmmu`).
 
+### U460/U461/U469 W5 boot-chain S1-S3: mask-ROM target, DK2 boot context and SoC I2C map (2026-12-29/30)
+
+Implements D87 D2(a), D5(a), D6, D7(a) and D8(a) for the W5 STM32MP1
+boot chain (`qemu:U460` `b15c2fb94f`, `qemu:U461` `e8f003189f`,
+`qemu:U469` `0a9ec78be3`). The normalized machine IR schema is
+unchanged: the mask-ROM target is a board load target and the I2C map is
+a SoC constructor argument, not a new IR field (no `BootSpec` change).
+
+**Mask-ROM load target** (`pyqemu/firmware.py`, pure Python; D87 D6,
+`qemu:U460`):
+
+- `MaskRomTarget` has ``kind`` ``'mask-rom'``
+  (`pyqemu/firmware.py:487`) and takes a target name and a SoC loader;
+  the loader must have a non-empty ``formats`` tuple of non-empty str
+  and a callable ``handoff`` (TypeError otherwise), exposed as
+  `MaskRomTarget.formats`.
+- `MaskRomLoader` (`pyqemu/firmware.py:468`) is the SoC half:
+  ``formats`` and `handoff(data, *, format, path) -> MaskRomHandoff`;
+  it raises before any write for an image it refuses and holds the
+  machine's wrappers only (no module state). `MaskRomHandoff(format,
+  ranges, entry)` (`pyqemu/firmware.py:456`) carries the format, the
+  guest address ``ranges`` (non-empty ``(low, high)`` pairs, e.g. ROM
+  stub, image and BootAPIContext) and the image entry point.
+- `MaskRomTarget.load(path, *, format, address=None, offset=0, size=None,
+  load_address_offset=0, partition=None)` (`pyqemu/firmware.py:517`)
+  checks before the loader runs: TypeError for a wrong argument type;
+  ValueError for a ``format`` the loader does not take, an ``address``,
+  a ``partition``, a ``load_address_offset``, a negative ``offset``, or
+  an empty/out-of-file byte range; OSError for the file. ``offset`` and
+  ``size`` select the image bytes inside a larger file; the image format
+  places the image, not the caller.
+- Writes are one-shot secure-view debug writes and are not reloaded at a
+  system reset (D87 D5(a)); a later load is not refused (same debug
+  write into a machine that may be running; no CPU is reset). The STM32
+  adapter is meant for the construction hook.
+- `Loaded` (`pyqemu/firmware.py:105`) for a mask-ROM target:
+  ``low`` and ``high`` span every range the loader wrote, gaps
+  included (not one contiguous written block, e.g. stub at 0 and image
+  near the top of SYSRAM); ``size`` is the sum of the bytes written;
+  ``entry`` is the image entry point; ``kind`` is ``'mask-rom'`` and
+  ``path`` is absolute.
+- Board integration: `FirmwareLoad(target='rom', format='stm32-v1',
+  path=...)` or `Dk2Board.load('rom', ...)` (`Board.load` /
+  `load_all`) reaches the target; `Dk2Board.rom` property
+  (`pyqemu/machines/stm32mp157c_dk2.py:299`) is `ROM_TARGET = 'rom'`
+  (`stm32mp157c_dk2.py:184`), built as `MaskRomTarget('rom',
+  Stm32Mp15MaskRom(m, construction, context=BOOT_CONTEXT))`
+  (`stm32mp157c_dk2.py:445-447`).
+- Another SoC reuses the generic target with its own `MaskRomLoader`
+  adapter: the pure-Python STM32MP15 pieces live in
+  `pyqemu/machines/stm32mp1_boot.py` (STM32 v1 parser
+  `stm32_image_v1`/`read_stm32_v1_image`, stub patch `patch_rom_stub`,
+  `boot_api_context`, `default_stub_path`/`load_stub_blob`,
+  `handoff_boot`), and the adapter `Stm32Mp15MaskRom`
+  (`MASK_ROM_FORMAT = 'stm32-v1'`, `pyqemu/machines/stm32mp157.py:1755`,
+  `:1758`) lives in the SoC file, owns the ``secure`` view choice and
+  calls `boot_handoff`. `stm32mp1_boot` does not import
+  `pyqemu.firmware`. Its `MaskRomHandoff` ranges are the stub at
+  `ROM_STUB_ADDRESS`, the BootAPIContext and the image (header and
+  payload); the stub blob is read at the handoff, so a board without the
+  built stub can still be constructed.
+- `BOOT_CONTEXT` (`pyqemu/machines/stm32mp157c_dk2.py:180`) is the
+  DK2's `boot_api_context(boot_interface_selected=1 (SD),
+  boot_interface_instance=1 (SDMMC1))` with the SoC defaults otherwise
+  (eMMC/instance 2); the SoC default `boot_api_context` and
+  `boot_handoff` behaviour stay unchanged (D87 D2(a)).
+  `auth_status=0x7CFDD351` (D74/G2) is kept for the unsigned FSBL and
+  for signed images assumed valid (D87 D3; no ROM signature verification,
+  debt `qemu:U464`). `stm32mp157.boot_handoff(..., context=)`
+  (`stm32mp157.py:1734`) passes a board context through.
+- `BOOT_PLACEHOLDERS` (`pyqemu/machines/stm32mp157.py:673`) names the
+  pinned SD/GPT boot chain: `rom_stub` at address 0, `fsbl` in GPT
+  partitions `fsbl1`/`fsbl2` (handed over by the mask-ROM target; the
+  image is not read from the card), and `fip` in GPT `fip-a`, found by
+  the FWU metadata bank UUID.
+- Stub build default (D87 D7(a), `qemu:U460`):
+  `have_stm32mp1_rom_stub` is true when `llvm-mc` and `llvm-objcopy`
+  are found; both custom targets in `pyqemu/machines/meson.build:28,34`
+  use ``build_by_default: have_stm32mp1_rom_stub`` and the alias
+  `pyqemu-stm32mp1-rom-stub` builds the blob alone. Without the tools
+  the blob target is disabled and tests needing it skip;
+  `PYQEMU_STM32MP1_ROM_STUB` or an explicit `stub_path` overrides the
+  default lookup.
+- Ready-list extension (`qemu:U469`): `ready_overrides()`
+  (`pyqemu/machines/stm32mp157.py:1420`) adds DDRPHYC `ZQ0SR0 =
+  0x8000014A` (`:1431`; ZDONE bit 31 set, ZERR bit 30 clear, pinned
+  SVD reset `0x14A` at offset `0x188`). Pinned BL2
+  `stm32mp1_ddrphy_init` reads it at `0x5A004188`; without it BL2
+  panicked at `0x2ffecb21` (`qemu:U468`). This extends D74 3(a); no
+  signed D74 value changed.
+
+**Generic SoC `i2c` map** (`pyqemu/machines/stm32mp157.py`; D87 D8(a),
+`qemu:U461`):
+
+- `I2cDevice(qom_type, address, id=None)` (`stm32mp157.py:811`) is a
+  frozen dataclass: `qom_type` the QOM type of an I2C slave,
+  `address` the 7-bit address in `I2C_ADDRESSES` (`0x08..0x77`),
+  default id `<controller id>-<qom_type>` (e.g. `i2c4-stpmic1`).
+- The map shape is `i2c={'I2C4': (I2cDevice('stpmic1', 0x33),)}`, a
+  mapping of SVD I2C peripheral name to a sequence of `I2cDevice` (or
+  None/`()` for a controller with no device). It is accepted by
+  `soc_ir(..., i2c=None)`, `machine_ir(..., i2c=BOARD_I2C)` and
+  `prepare_machine(..., i2c=BOARD_I2C)`; `None` or `{}` leaves every I2C
+  controller an SVD stub. DK2 constants:
+  `PMIC_I2C = 'I2C4'`, `PMIC = I2cDevice('stpmic1', 0x33)`,
+  `PMIC_ID = 'i2c4-stpmic1'`, `PMIC_BUS = 'i2c4-i2c'`, `BOARD_I2C` an
+  immutable mapping `{I2C4: (PMIC,)}`
+  (`pyqemu/machines/stm32mp157c_dk2.py:171-177`), default `i2c`.
+- `i2c_node(periph, gic, spis, *, devices=(), bus=None)`
+  (`stm32mp157.py:1321`) lowers a named controller in place of its SVD
+  block: C `I2C_TYPE = 'stm32-i2c-v2'` at the SVD base with
+  `I2C_MMIO_SIZE = 0x400`; one IRQ output `irq` wired to the GIC SPI of
+  the SVD interrupt `<NAME>_EVT` (`I2C_IRQ = 'EVT'`; I2C4 = SPI 95); the
+  `<NAME>_ERR` SPI (I2C4 = 96) stays unwired as debt `qemu:U465`
+  (firmware polls); with devices, an `i2c-bus` `BusNode` (id
+  `<controller id>-i2c` by default, `local_name = I2C_BUS = 'i2c'`,
+  provider the controller) and per `I2cDevice` a QOM `DeviceNode` on
+  that bus with `bus_address` = its 7-bit address (lowered as the I2C
+  slave `address` property). The DECPROT gate is kept: the device id is
+  unchanged and `secure_overrides` covers the same gate window as the
+  SVD stub before it (DK2 I2C4: DECPROT 5, reset-secure).
+- Errors: TypeError for malformed maps/`I2cDevice` fields (a `str`,
+  bytes, mapping or `I2cDevice` in place of the sequence, wrong address
+  or id types); ValueError for two `I2cDevice` at one address of a bus;
+  `SchemaError` for a missing `<NAME>_EVT` SVD interrupt or an SPI
+  outside the GIC SPI range, for an I2C name the SVD lacks when
+  `strict_gates` is true (otherwise not modelled), for a peripheral
+  named by two of `uarts`/`sdmmc`/`i2c`/`card_detect` ports, and for two
+  devices of one bus with the same id or an id equal to the controller's
+  id. An `I2cDevice` id that clashes with another SoC device id is not
+  refused by `soc_ir`; `pyqemu.construct.prepare`'s duplicate-id check
+  refuses it (`DuplicateNameError`).
+- S6 risk `qemu:U466`: the pinned DK2 DTB routes the I2C4 event through
+  EXTI line 24 (and the error to SPI 96). EXTI is not modelled, so the
+  event goes straight to GIC SPI 95; runtime GIC delivery is not
+  exercised without a guest (`qemu:U407`), a Linux (S6) item.
+
 ## Pitfalls
 
 - A lower-priority fallback overlay only sees holes the higher-priority
@@ -3949,6 +4086,18 @@ names and semantics below on 2026-12-29.
   alias containing its own container) are validated before QEMU.
   `DeviceNode.bus_address` lowers through the `qemu:D43` bus-kind table
   (section 2.2), not a residual.
+- **W5 STM32MP1 boot-chain S1-S3 landed** (`qemu:U460`
+  `b15c2fb94f`, `qemu:U461` `e8f003189f`, `qemu:U463` `d03a9b6c91`,
+  `qemu:U469` `0a9ec78be3`; section 7 "U460/U461/U469 ..."): generic
+  `MaskRomTarget`/`MaskRomLoader`/`MaskRomHandoff` (`'mask-rom'`,
+  DK2 `'rom'` target and `BOOT_CONTEXT`), stub build default, and the
+  SoC `i2c` map (`I2cDevice`, `i2c_node`, DK2 `BOARD_I2C`). Open
+  follow-ups: `qemu:U464` optional ECDSA signature verification,
+  `qemu:U465` I2C4 ERR SPI 96 unwired, `qemu:U466` EXTI line 24 /
+  runtime GIC delivery for I2C4 (S6 Linux risk), `qemu:U467` BL2
+  `Rev.?`/BSEC OTP revision mismatch, `qemu:U470` OP-TEE S4 data abort
+  at `0x33806ff0` (pc `0x3002440e`) and forced-reset loop; `qemu:U468`
+  (BL2 DDR init panic) and `qemu:U469` are closed.
 
 ## References
 
@@ -3990,4 +4139,10 @@ names and semantics below on 2026-12-29.
   [`../../../docs/devel/reset.rst`](../../../docs/devel/reset.rst))
 - `pyqemu/board.py`, `pyqemu/peripheral.py`,
   `pyqemu/qemu/pyqemu-board.c`
+- W5 boot-chain S1-S3: `pyqemu/firmware.py`, `pyqemu/machines/stm32mp157.py`,
+  `pyqemu/machines/stm32mp157c_dk2.py`,
+  `pyqemu/machines/stm32mp1_boot.py`, `pyqemu/machines/meson.build`,
+  `tests/pyqemu/test_board_firmware.py`,
+  `tests/pyqemu/test_stm32mp1_boot.py`,
+  `tests/pyqemu/test_stm32mp1_ostl_boot.py`
 - [`.agents/knowledge/INDEX.md`](../INDEX.md) — local documentation index
