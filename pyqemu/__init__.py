@@ -16,6 +16,9 @@ link protocol between instances (E8, D6 R2) is the subpackage
 policy, the ``rtc=`` option of ``pyqemu.board.Machine.spawn``, and
 `SyncPolicy` (`pyqemu.sync`, U47, D5) its synchronization policy, the
 ``sync=`` option of the link ``Coordinator`` and of ``Machine.spawn``.
+The launcher CLI for a target script is `pyqemu.cli` (U445, D82):
+``python -m pyqemu <target.py> [args]`` sets the build environment and
+runs the script, which uses the high-level API itself.
 The API is provisional: machine definitions (E5, D18-D20) are not part
 of it yet.
 """

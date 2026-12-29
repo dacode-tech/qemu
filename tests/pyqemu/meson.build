@@ -916,3 +916,26 @@ foreach target, info : pyqemu_import_tests
          timeout: 300)
   endif
 endforeach
+
+# The launcher CLI (U445, D82): pyqemu.cli invoked as "python -m pyqemu
+# [--build DIR] [--target TARGET] <target.py> [args...]".  The pure-Python
+# test uses a fake build tree and a fake qemu._qemu_<target> module; the
+# per-target test runs a target script through the build pyvenv and the
+# real extension, builds and closes a pyqemu-board with Machine.local
+# (build and target auto-detected) and checks for sanitizer reports.
+test('pyqemu-cli', python,
+     args: [files('test_cli.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-cli-' + target, python,
+         args: [files('test_cli.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 180)
+  endif
+endforeach

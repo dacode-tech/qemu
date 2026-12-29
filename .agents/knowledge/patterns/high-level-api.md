@@ -9,7 +9,8 @@ child fault mapping and post-cleanup guard added 2026-12-10 (sections 4
 and 9); U18 Device/Bus/Clock and the U127 reference resolution added
 2026-12-11 (sections 2, 4 and 9); U20 usage guide and runnable example
 added 2026-12-11 (`workflows/high-level-api.md`,
-`tests/pyqemu/highlevel_example.py`).
+`tests/pyqemu/highlevel_example.py`); U445 launcher CLI added
+2026-12-29 (section 10).
 
 ## When to use
 
@@ -887,6 +888,89 @@ short `.so`. `add_cpu` twice raises `RuntimeError` (U133,
 `test_add_cpu_twice`); `_NAME` still accepts a trailing newline (`$`
 rather than `\Z`, U134).
 
+## 10. Launcher CLI (D82, U445)
+
+`python -m pyqemu [--build DIR] [--target TARGET] <target.py> [args...]`
+runs a target script with the build's environment (`pyqemu/cli.py`,
+`pyqemu/__main__.py`). It creates no machine and adds no process
+semantics (D1, D23, D82): the script itself uses `Machine.local` for
+single-machine tests and `Machine.spawn` plus a `Coordinator` for
+multi-machine or real runs. Run it under the build pyvenv from the
+source tree, e.g.:
+
+```bash
+cd <source>
+<build>/run python3 -m pyqemu target.py arg1
+```
+
+or `<build>/pyvenv/bin/python3 -m pyqemu ...` with the source root in
+the working directory or `PYTHONPATH`. On an ASan+UBSan build the
+extension needs the sanitizer runtime preloaded first, as in the
+[`high-level-api` workflow](../workflows/high-level-api.md) ("Run the
+example"): set `LD_PRELOAD=$(cc -print-file-name=libasan.so)`,
+`ASAN_OPTIONS=detect_leaks=0:abort_on_error=1` and
+`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1` for the launcher
+command (otherwise the extension load fails with "ASan runtime does not
+come first in initial library list"). No install step or generated
+`pyqemu` console script exists yet: the `pyqemu` console script/entry
+point needs a configure/meson packaging hook (a build-tree wrapper or a
+pyvenv entry point under `<build>/pyvenv/bin`), recorded as a follow-up.
+
+Launcher options precede the script (`--build`, `--target`, `-h/--help`,
+`--` ends them); everything from the target path on is passed to the
+script unchanged. The build tree is found from `--build`,
+`PYQEMU_BUILD`, `PYQEMU_PKGDIR`'s parent, the build pyvenv
+(`sys.prefix`), `MESON_BUILD_ROOT`, or the working directory and its
+parents (whichever has `meson-info`). The target is `--target`,
+`PYQEMU_TARGET`, or the only `qemu._qemu_<target>` extension built in
+`<build>/pyqemu/qemu`; a missing, invalid or ambiguous target is an
+error (exit 2). The script sees, exported for it and its spawned
+children:
+
+- `PYTHONPATH` with `<build>/pyqemu` and the source tree prepended;
+- `PYQEMU_BUILD`, `PYQEMU_PKGDIR` (`<build>/pyqemu`), `PYQEMU_TARGET`
+  (e.g. `arm`) and `PYQEMU_MODULE` (`qemu._qemu_<target>`);
+- `PYQEMU_STATE_DIR`, the catalogue user state root (`$XDG_STATE_HOME/qemu`
+  when absolute, else `~/.local/state/qemu`, created if missing; the
+  same root `InputCache.user()` uses, D22);
+- `PYQEMU_LINK_GENDIR`, the build tree for the generated link schema
+  (D33).
+
+`PYQEMU_LOG_LEVEL` (`DEBUG`..`CRITICAL`) configures the root logger to
+stderr; unset leaves logging untouched. The terminal is not redirected
+or reconfigured (stdin/stdout/stderr stay attached); D80 console/chardev
+setup (pty, socket or file chardev and terminal attachment) is the
+target script's job, not the launcher's.
+
+The script runs in the launcher process in a fresh `__main__` module,
+like `python <target.py>`: `__name__ == '__main__'`,
+`sys.argv == [<target.py>, *args]` with argv[0] as given, `__file__`
+absolute and the script's directory first on `sys.path`. A normal return
+exits 0, a script `SystemExit` value is the exit code (`sys.exit("text")`
+prints to stderr and exits 1), another exception propagates with its
+traceback and exits 1, and launcher errors print `pyqemu: error: ...`
+and exit 2. Minimal script:
+
+```python
+import os
+from pyqemu.board import Machine
+
+TARGET = os.environ.get('PYQEMU_TARGET', 'arm')
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu')
+    m.add_ram('sram', 0, 0x10000)
+
+if __name__ == '__main__':
+    with Machine.local(TARGET, build) as m:
+        print(m.phase, hex(m.cpus[0].pc))
+```
+
+Tests: `tests/pyqemu/test_cli.py`, meson `pyqemu-cli` (pure Python, a
+fake build tree and `_qemu_<target>` module; auto-target and ambiguity
+cases) and `pyqemu-cli-<target>` (`Machine.local` in a real build pyvenv,
+build auto-detected, target passed with `--target`, sanitizer checked).
+
 ## Pitfalls
 
 - Never call `cpu_create`, `qdev_prop_set_*` or a `sysbus_*_and_unref`
@@ -925,7 +1009,7 @@ include them.
 
 ## References
 
-- `.agents/decisions.md` — D1, D4, D8, D11, D17, D20, D23, D25
+- `.agents/decisions.md` — D1, D4, D8, D11, D17, D20, D23, D25, D82
 - [`high-level-api` usage guide](../workflows/high-level-api.md) — U20
   runnable example and recorded output
 - [`binding-boundary.md`](binding-boundary.md) — layers, L3 surface
@@ -936,6 +1020,8 @@ include them.
   consequences
 - `pyqemu/qemu/_qemu.pyx`, `pyqemu/qemu/main-shim.c`,
   `pyqemu/qemu/meson.build`, `pyqemu/process.py`
+- `pyqemu/cli.py`, `pyqemu/__main__.py`, `tests/pyqemu/test_cli.py` —
+  launcher CLI (section 10)
 - `tests/pyqemu/qom_object.py`, `test_lowlevel.py`, `prototype.py`
 - `docs/devel/qom.rst`, `qdev-api.rst`, `reset.rst`, `memory.rst`
 - `system/vl.c`, `system/runstate.c`, `hw/core/machine.c`,
