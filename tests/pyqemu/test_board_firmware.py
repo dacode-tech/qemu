@@ -182,43 +182,46 @@ def ir_digest(machine):
 #: digests change too): `U461_DIGESTS` are the current DK2 machines,
 #: with I2C4 wired, and the same plans with ``i2c={}`` (no I2C wiring)
 #: still give the U455 digests (`U455_DIGESTS`, the pre-U446 machines
-#: as amended up to U455), so U461 changed nothing else.
+#: as amended up to U455), so U461 changed nothing else.  Both sets
+#: were recomputed after U469 added the DDRPHYC ``ZQ0SR0`` ready value
+#: (`ready_overrides`, ZDONE; the synthetic SVD gained the register
+#: too); without it the digests are the U461 and U455 ones.
 U461_DIGESTS = {
     'synth/default':
-        '0c62e75cdae2aeca8aeeeaa5dc76cf57f31921331b7e643fc3d2aae1774b51e6',
+        '698cc8fda3ff28b36cc8e3747c423364f3c59cac8022b3cc8d50b65cfbb17261',
     'synth/media':
-        '0c62e75cdae2aeca8aeeeaa5dc76cf57f31921331b7e643fc3d2aae1774b51e6',
+        '698cc8fda3ff28b36cc8e3747c423364f3c59cac8022b3cc8d50b65cfbb17261',
     'synth/direct':
-        'd53afd0720bde3d8d9f6ef1771d61827a5f6f25ee94f78b8bd1b8af6d6fa6af4',
+        '40b1fd71b49e9ffcfe07269e1147c641bc6bf95e9c48a21a12e31af6b0cdc35e',
     'pinned/default':
-        'c27c9acfdd7a6a81297f51abb76351470bf3f4875027d07f58b458e39d78605f',
+        '0490f6cc8569654898d5d51dbc207035a9169f874de68ea1956af0165f0007f0',
     'pinned/media':
-        'bebf778bb264643a3613d1e10a6e3256263ce5515d59f10a3a7312de1d302865',
+        'ad45b5b9b8642064e24b1ce601827ccc2d8d857749f5b134bc72c325939e2fbf',
     'pinned/direct':
-        '8fef6ed9e92ac2dddb8229e43d43016d7e52a5851e3daca081362dc68bf9c62a',
+        'b9f936bfca6a75fa16540a34b691202ad71c7e7b489751633d15b99d82d964d6',
     'pinned/can':
-        'b65be05a71f591c601bb4272af597fec4189ec17e023ab0eef12d6c73677360e',
+        'f411b18322e2d89fddc750714360e27953498d40b5a4694cf87a689068f94422',
     'pinned/direct_can':
-        '5bce7290cb320e37434e2a7c3b374c29e20ed5dd0b4ae065a9070c41aaedf603',
+        '5627b859b85aee0d6dacbef1146420b61ba42dc2a9d436e6c7312720ce362e9e',
 }
 #: the same plans with ``i2c={}``: the digests before U461
 U455_DIGESTS = {
     'synth/default':
-        'aa6acc3e1530e0091a9a311f4c9fc6de4464626769d12ff732e20d05b08ef98c',
+        '7a55c65b423a0906fbcae51d187884d57abf8a31bd289cd19760f526d5639467',
     'synth/media':
-        'aa6acc3e1530e0091a9a311f4c9fc6de4464626769d12ff732e20d05b08ef98c',
+        '7a55c65b423a0906fbcae51d187884d57abf8a31bd289cd19760f526d5639467',
     'synth/direct':
-        '562ad6ececc98d43e5ff5e4a4f1c9f58cb26bd204f8f7b0d86d668a6c1b63e7e',
+        'fd8c101bbaab9dbb4a59e9e7d85641c86fb320b88345ab826b451bddb95b9218',
     'pinned/default':
-        '49832a375aa71e88a78650b3b93842b79e11afea8b2e9f5c1a0cbf54ba9ed831',
+        '1a619fcd6d112d79a5743a4d35c147999bb6b92aa0579bb427819b58ffc4877a',
     'pinned/media':
-        'd7b861ac73e72ece4f07ccdc6b7bcab5a44ca15e6730b06347671d18ac82c201',
+        '7de6187649472a0f0b8fe85ab08a4183cebff63658fd9a1798cb66840af3609e',
     'pinned/direct':
-        '9e6c3bcfdeaa93c096df7ad733c74e184ffef6458685f05eb4d427ccaa309de9',
+        '649fa69e7b560d9a0169f60643985b6a609ae94d328bf9e204aadc2138bcb786',
     'pinned/can':
-        'f1dd257d7bb11705afde76c7468db54ba3147c90740e8127be057cd6367873b9',
+        'b0fb4571748befa6b33deb28a353fc13a67d7a86fa31b16afe621acaf77e6c68',
     'pinned/direct_can':
-        'c7fbff3d1feff52464ffaaa6f0c998c5ae1421fc71d08a8c78077af7dbf1531c',
+        '112df1744f232a4d5cc22fa63f21da15154f199180353c3a7f38105e5c3ddcf6',
 }
 
 

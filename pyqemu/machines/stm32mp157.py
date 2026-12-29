@@ -187,9 +187,12 @@ Machine
   enables one (`pyqemu.machines.stm32mp1`).
 - Ready values and hooks (`ready_overrides`, D74 3(a), G7): DDRCTRL
   STAT=1 (normal mode), DBGCAM=0x36000000 (queues and pipelines
-  empty), SWSTAT=1, DDRPHYC PGSR.IDONE=1, SYSCFG CMPCR.READY=1 as
-  read-only reset values; PWR CR2/CR3 ready bits follow their enable
-  bits (`pyqemu.machines.stm32mp1.mirror_ready`); the TZC-400 model
+  empty), SWSTAT=1, DDRPHYC PGSR.IDONE=1, DDRPHYC ZQ0SR0.ZDONE=1
+  (the SVD reset 0x14A with ZDONE set and ZERR clear: TF-A's
+  ``stm32mp1_ddrphy_init`` fails without it, ``qemu:U469``),
+  SYSCFG CMPCR.READY=1 as read-only reset values; PWR CR2/CR3 ready
+  bits follow their enable bits
+  (`pyqemu.machines.stm32mp1.mirror_ready`); the TZC-400 model
   reports its own gate keeper status.
   STGEN and the rest answer their SVD reset values.
 - Static secure map (`secure_overrides`, G11, narrowed by the user on
@@ -1425,6 +1428,8 @@ def ready_overrides() -> tuple:
                'D74: quasi-dynamic register programming done'),
         _reset('ddrphyc.DDRPHYC_PGSR', 0x1,
                'D74: DDR PHY initialization done (IDONE)'),
+        _reset('ddrphyc.DDRPHYC_ZQ0SR0', 0x8000_014A,
+               'D74: DDR PHY impedance calibration done (ZDONE)'),
         _reset('syscfg.SYSCFG_CMPCR', 0x0087_0100,
                'G7: I/O compensation cell ready (READY, bit 8)'),
         _reset('pwr.PWR_CR3', 0xF000_0000,

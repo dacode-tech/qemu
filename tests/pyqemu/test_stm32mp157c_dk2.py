@@ -720,8 +720,9 @@ def check_plan(s, *, strict_gates=True):
             r('ddrctrl', 'DDRCTRL_DBGCAM').reset,
             r('ddrctrl', 'DDRCTRL_SWSTAT').reset,
             r('ddrphyc', 'DDRPHYC_PGSR').reset,
+            r('ddrphyc', 'DDRPHYC_ZQ0SR0').reset,
             r('syscfg', 'SYSCFG_CMPCR').reset & 0x100) == \
-        (1, 0x3600_0000, 1, 1, 0x100)
+        (1, 0x3600_0000, 1, 1, 0x8000_014A, 0x100)
     assert r('ddrctrl', 'DDRCTRL_STAT').access is Access.RO
     # the hooks bind and behave on the final IR
     assert {b.hook.id for b in plan.hooks} == \
@@ -853,7 +854,7 @@ with Machine.local('arm', b, **b.local_options()) as m:
     # DDRCTRL/DDRPHYC are secure at reset (ETZPC DECPROT, U380)
     out['ready'] = [rd(s, 0x5A003004, S), rd(s, 0x5A003308, S),
                     rd(s, 0x5A003324, S), rd(s, 0x5A00400C, S),
-                    rd(ns, dk2.DBGMCU_BASE)]
+                    rd(s, 0x5A004188, S), rd(ns, dk2.DBGMCU_BASE)]
     wr(ns, 0x50000000 + 0xC, 1 << 8)
     out['hserdy'] = rd(ns, 0x50000808) >> 8 & 1
     wr(ns, 0x50000000 + 0x10, 1 << 8)
@@ -954,7 +955,8 @@ def run_build(source):
     assert out['ddr_closed'] == ['MemoryAccessError'] * 2, out
     assert out['tzc_ns_reg'] == 'MemoryAccessError', out
     assert out['ddr_alias'] == [0xCAFEF00D, 0, 'MemoryAccessError'], out
-    assert out['ready'] == [1, 0x3600_0000, 1, 1, dk2.DBGMCU_IDC], out
+    assert out['ready'] == [1, 0x3600_0000, 1, 1, 0x8000_014A,
+                            dk2.DBGMCU_IDC], out
     assert (out['hserdy'], out['hserdy_off']) == (1, 0), out
     assert out['tzc_gk'] == 0x30003, out
     if source != 'synthetic':

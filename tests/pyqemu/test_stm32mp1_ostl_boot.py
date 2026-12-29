@@ -8,9 +8,19 @@
 # the board's mask-ROM target ('rom', format 'stm32-v1', the DK2 SD
 # BOOT_CONTEXT).  The test waits for BL2's board banner ("Model:
 # STMicroelectronics STM32MP157C-DK2 ...") and its "Bootrom
-# authentication succeeded" line on the console.  Later stages
-# extend the expected lines (until I2C4/STPMIC1 are wired, BL2 stops at
-# the PMIC right after these lines).
+# authentication succeeded" line on the console (S1), then (S3,
+# qemu:U469) for the STPMIC1 version, the SDMMC1 boot device, the
+# DDR size BL2 logs once stm32mp1_ddr_init has passed (the DDR PHY
+# ZQ0SR0.ZDONE ready value), BL2's "Booting BL32" handoff and OP-TEE's
+# early console line.  Later stages extend the expected lines.
+#
+# Timebase (U469, user choice, test-only): the machine runs under
+# `ICOUNT` (``-icount shift=0,sleep=off``, so round-robin single-thread
+# TCG): the guest clock counts instructions, not host time.  BL2's
+# SDMMC FIFO read loop has a 2 s timeout, and on an ASan/UBSan debug
+# build each MMIO access costs tens of microseconds of host time (an
+# I/O recompile and longjmp per access), so under the host clock the
+# FIP read timed out.  The default product timebase is unchanged.
 #
 # Opt-in: it runs only with PYQEMU_OSTL_TEST=1, the pinned STM32MP157
 # SVD and the pinned OpenSTLinux members in the user input cache (no
@@ -61,6 +71,19 @@ MODEL_LINE = 'Model: STMicroelectronics STM32MP157C-DK2 Discovery Board'
 #: BL2 logs "succeeded" for any auth_status but 0 or 1, so this line
 #: shows the board's BOOT_CONTEXT (D74/G2 0x7CFDD351, D87 D3) reached it
 AUTH_LINE = 'Bootrom authentication succeeded'
+#: S3 (qemu:U469): BL2 read the STPMIC1 over I2C4, booted from SDMMC1
+#: and initialised the DDR (the board's 512 MiB)
+PMIC_LINE = 'INFO:    PMIC version = 0x21'
+SDMMC_LINES = ('INFO:    Using SDMMC', 'INFO:      Instance 1')
+DDR_LINE = 'INFO:    Memory size = 0x20000000 (512 MB)'
+#: S3: BL2 loaded the FIP images and hands over to OP-TEE (BL32)
+BL32_LINE = 'NOTICE:  BL2: Booting BL32'
+#: OP-TEE's early console on the DK2's UART4, its first line
+OPTEE_LINE = 'I/TC: Early console on UART#4'
+#: the spawned machine's -icount (test-only timebase, module comment);
+#: icount requires single-thread TCG
+ICOUNT = 'shift=0,sleep=off'
+TCG_THREAD = 'single'
 #: seconds a spawned build may take (the first one generates the card)
 LAUNCH_TIMEOUT = 900
 #: seconds to wait for the console line (an ASan/UBSan build is slow)
@@ -104,7 +127,8 @@ def boot(pkgdir, log, *, until=MODEL_LINE, wait=WAIT, fsbl=None,
     found = False
     regs = ''
     with Machine.spawn(target, 'pyqemu.machines.stm32mp157c_dk2:build',
-                       cpus=2, pythonpath=[pkgdir, SRCROOT, TESTS],
+                       cpus=2, icount=ICOUNT, tcg_thread=TCG_THREAD,
+                       pythonpath=[pkgdir, SRCROOT, TESTS],
                        build_args=build_args(log, fsbl),
                        launch_timeout=LAUNCH_TIMEOUT) as p:
         deadline = time.monotonic() + wait
@@ -161,6 +185,29 @@ def test_bl2_model_line():
     assert MODEL_LINE in text, text
 
 
+def test_bl2_boots_bl32():
+    """
+    S3: BL2 reads the PMIC version, boots from SDMMC1 instance 1,
+    passes stm32mp1_ddr_init (it logs the DDR size), loads the FIP and
+    boots BL32, and OP-TEE prints its early console line.
+    """
+    with tempfile.TemporaryDirectory(prefix='u469-') as tmp:
+        log = os.path.join(tmp, 'console.log')
+        found, text, regs, output = boot(PKGDIR, log,
+                                         until=re.escape(OPTEE_LINE))
+    print(text)
+    assert not any(r in output for r in SANITIZER_REPORTS), output
+    assert found, f'no {OPTEE_LINE!r} on the console:\n{text}\n{regs}'
+    for line in (MODEL_LINE, AUTH_LINE, PMIC_LINE, *SDMMC_LINES,
+                 DDR_LINE, BL32_LINE):
+        assert line in text, (line, text)
+    assert text.index(DDR_LINE) < text.index(BL32_LINE) < \
+        text.index(OPTEE_LINE), text
+    # BL2 only: OP-TEE's own output after the handoff is a later stage
+    bl2 = text[:text.index(OPTEE_LINE)]
+    assert 'PANIC' not in bl2 and 'ERROR:' not in bl2, bl2
+
+
 def main():
     global PKGDIR, MODULE  # pylint: disable=global-statement
     parser = argparse.ArgumentParser()
@@ -174,7 +221,7 @@ def main():
     PKGDIR, MODULE = args.pkgdir, args.module
     reason = _skip()
     if reason:
-        print(f'SKIP test_bl2_model_line: {reason}')
+        print(f'SKIP test_bl2_model_line, test_bl2_boots_bl32: {reason}')
         return 77
     if args.log:
         found, text, regs, output = boot(PKGDIR, args.log,
@@ -184,14 +231,16 @@ def main():
             print(regs)
             print(output, file=sys.stderr)
         return 0 if found else 1
-    try:
-        test_bl2_model_line()
-        print('PASS test_bl2_model_line')
-    except Exception:  # pylint: disable=broad-except
-        print('FAIL test_bl2_model_line')
-        traceback.print_exc()
-        return 1
-    return 0
+    failed = 0
+    for test in (test_bl2_model_line, test_bl2_boots_bl32):
+        try:
+            test()
+            print(f'PASS {test.__name__}')
+        except Exception:  # pylint: disable=broad-except
+            print(f'FAIL {test.__name__}')
+            traceback.print_exc()
+            failed += 1
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

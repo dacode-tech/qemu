@@ -912,7 +912,9 @@ endforeach
 # The STM32MP157C-DK2 full boot of the pinned OpenSTLinux SD chain, stage
 # S1 (U375/U460; D87): a spawned DK2 with the generated SD card and the
 # pinned TF-A BL2 handed over through the board's mask-ROM target, its
-# console showing BL2's Model line.  Opt-in: it skips (77) unless
+# console showing BL2's Model line (S1) and, under -icount (U469, a
+# test-only timebase), BL2 booting BL32 and OP-TEE's early console
+# (S3).  Opt-in: it skips (77) unless
 # PYQEMU_OSTL_TEST=1, the pinned SVD and OpenSTLinux members are in the
 # user cache and the ROM stub is built.
 if have_stm32mp1_rom_stub

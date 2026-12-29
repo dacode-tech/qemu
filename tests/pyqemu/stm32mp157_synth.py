@@ -76,6 +76,8 @@ PERIPHERALS = (
     ]),
     ('DDRPHYC', 0x5A00_4000, 0x1000, [
         ('DDRPHYC_PGSR', 0xC, 0, RO, [('IDONE', 0, 1, RO)]),
+        ('DDRPHYC_ZQ0SR0', 0x188, 0x14A, RO,
+         [('ZCTRL', 0, 20, RO), ('ZERR', 30, 1, RO), ('ZDONE', 31, 1, RO)]),
     ]),
     ('TZC', 0x5C00_6000, 0x1000, [
         ('TZC_GATE_KEEPER', 0x8, 0, RW,
