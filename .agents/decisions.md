@@ -2127,6 +2127,10 @@ SDMMC1: IDMA memory attributes / `dma-memory` link, `sdmmc1_k` RCC
 kernel clock, and the card-detect GPIO (PA7 active low).
 On sign-off: qemu:U444's SDMMC1 wiring stands; the follow-ups are
 tracked as debt/finding nodes.
+Note (2026-12-29, user): the pinned DTB's `cd-gpios` is GPIOB pin 7
+(phandle 0x2a `gpio@50003000`, flags 0x11 active-low pull-up), not PA7;
+PB7 replaces PA7, and card detect is modelled by the SDBus
+`card-inserted` + GPIOB path in qemu:U455 (see the U451 entry below).
 
 ## D86 — W5 media: in-house qcow image manipulation and media serving API
 Store: qemu:D86
@@ -2159,6 +2163,35 @@ after review — Python `Machine.create_image`, `Machine.open_image`,
 `_image_create`, `_blockdev_*`, `_block_*`. Creation errors are
 `QEMUError` without poison; `add_drive`/`open_image` in the construction
 hook poison (D26).
+
+## U451 — STM32MP157 SDMMC1 W5 gaps: generic IR link, kernel clock, card detect and IDMA attrs
+Store: qemu:U451, qemu:U453, qemu:U454, qemu:U455, qemu:U456, qemu:U458
+Signed: 2026-12-29, user
+Resolution: (1) IDMA `dma-memory` link (option a): wire the host's QOM
+link through the generic `DeviceNode.links` with `LinkRef(view=...)` /
+`LinkRef(memory=...)`, the SoC choosing `SDMMC_DMA_VIEW = 'nonsecure'`
+(implemented in `f868d9b9e2`). (2) `sdmmc1_k` kernel clock (as
+recommended): uniform qdev `kclk` input on `stm32mp1-sdmmc`, RCC
+`sdmmc1_k`/`sdmmc2_k` clock outputs/gates (`RCC_KERNEL_GATES`,
+`RCC_MP_AHB6ENSETR` bits 16/17 at HSI 64 MHz; bus clock gating not
+modelled), wired via the generic qom `clock_in` (implemented in
+`21593ad797`); a missing qom `clock_in` name is a `SchemaError`.
+(3) Card detect: the pinned DK2 DTB `mmc@58005000` `cd-gpios` is phandle
+0x2a (`gpio@50003000` = GPIOB) pin 7, flags 0x11 (PB7, active low,
+pull-up) — PB7 replaces the earlier PA7 note in D84 — and RM0436 SDMMC
+has no card-detect input/status. Option (b): a pl181-style
+`card-inserted` output on `SDBus` plus a GPIOB model wired to PB7
+(generic, truthful for insertion/removal); qemu:U455 implements it.
+(4) IDMA attributes: keep the generic `dma-memory` link with the IDMA's
+unspecified `MemTxAttrs` (TZMA1 takes them as secure, TZC-400 as
+non-secure NSAID 0); the exit gate qemu:U458 verifies SDMMC1 IDMA
+through real TF-A's TZC during W5 bring-up, and if it fails the generic
+per-master `MemTxAttrs` follow-up in qemu:U456 is executed before U375
+closes.
+On sign-off: qemu:U453/U454 implemented and integrated; qemu:U455
+implement the SDBus `card-inserted` + GPIOB (PB7) path; qemu:U458 gate
+U375; qemu:U456 only on gate failure. Keep the mechanisms generic
+(shared IR/construct/board), with SoC/board values in the SoC/board.
 
 Format for a signed decision:
 
