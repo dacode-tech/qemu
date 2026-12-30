@@ -1467,6 +1467,184 @@ def test_tim_svd():
 test_tim_svd.svd = True
 
 
+# --- LPTIM (U481) -----------------------------------------------------------
+
+LSE = 32_768
+
+
+def lptim(hz=LSE):
+    """A bound LPTIM over the default register layout, its kernel clock
+    at hz (the DK2's LSE); the handle's virtual clock is settable."""
+    t = bind(mp.Lptim(''))
+    # pylint: disable=protected-access
+    t.handle._clock_in[0] = hz
+    t.clock_changed('ker_ck', hz)
+    return t, t.handle._vclock
+
+
+def lp_set_event(t, evt, periodic=False):
+    """Linux's stm32_clkevent_lp_set_timer on an MP15 LPTIM (VERR 0x14,
+    not the MP25 path): disable, IER ARRMIE, enable, ARR, start."""
+    wr(t, 0x10, 0)
+    wr(t, 0x08, 2)
+    wr(t, 0x10, 1)
+    wr(t, 0x18, evt)
+    wr(t, 0x10, 5 if periodic else 3)
+
+
+def lp_ticks(n, hz=LSE, psc=0):
+    """The virtual ns of n counter clocks (exact ceiling)."""
+    return -(-n * 10**9 * (1 << psc) // hz)
+
+
+def test_lptim_clockevent():
+    """
+    U481: the DK2 Linux broadcast clockevent (LPTIM4, stm32-lp): a
+    one-shot event raises ARRM and the IRQ at ARR counter clocks with no
+    guest access (the timer is armed for it), ICR clears it, the next
+    event re-arms; a periodic event repeats every ARR + 1 clocks.  The
+    pre-U481 SVD stub never set ARRM: a CPU waiting for its broadcast
+    tick waited forever (the CPU1 rcu_preempt stall).
+    """
+    t, vclock = lptim()
+    # probe: stm32_clkevent_lp_set_prescaler, 32768 Hz < 32000 * HZ
+    wr(t, 0x0C, 0)
+    v0 = vclock[0] = 1_000_000
+    lp_set_event(t, 328)                             # ~10 ms
+    assert rd(t, 0x00) == 0x10                       # ARROK only
+    assert deadline(t) == v0 + lp_ticks(328)
+    assert irqs(t) == [False]
+    # just before: nothing; the expiry (the extension sets vtime)
+    vclock[0] = deadline(t) - 1
+    t.timer_expired()
+    assert rd(t, 0x00) & 2 == 0 and irqs(t) == [False]
+    assert rd(t, 0x1C) == 327
+    vclock[0] += 1
+    t.handle._timer[1] = None      # pylint: disable=protected-access
+    t.timer_expired()
+    assert rd(t, 0x00) & 2 == 2 and irqs(t) == [True]
+    # the one-shot count stopped: no further event, CNT 0
+    assert deadline(t) is None and rd(t, 0x1C) == 0
+    # the handler: ICR ARRMCF drops the line, then the next event
+    wr(t, 0x04, 2)
+    assert irqs(t) == [False] and rd(t, 0x00) & 2 == 0
+    v1 = vclock[0] = vclock[0] + 5_000
+    lp_set_event(t, 1)
+    assert deadline(t) == v1 + lp_ticks(1)
+    # periodic: ARR 9 gives an event every 10 clocks; CMP 0 matches too
+    v2 = vclock[0] = v1 + 1_000_000
+    wr(t, 0x04, 0x7F)
+    lp_set_event(t, 9, periodic=True)
+    assert deadline(t) == v2 + lp_ticks(9)
+    vclock[0] = v2 + lp_ticks(9)
+    t.timer_expired()
+    assert irqs(t) == [True] and rd(t, 0x1C) == 9
+    wr(t, 0x04, 2)
+    # CMPM was set at 0 (position 10) not yet; the next is CMPM at 10
+    assert deadline(t) == v2 + lp_ticks(10)
+    vclock[0] = v2 + lp_ticks(25)
+    assert rd(t, 0x00) & 3 == 3 and rd(t, 0x1C) == 5
+    # shutdown: CR 0, IER 0, ICR ARRMCF: stopped, line low, no timer
+    wr(t, 0x10, 0)
+    wr(t, 0x08, 0)
+    wr(t, 0x04, 0x7F)
+    assert irqs(t) == [False] and deadline(t) is None
+    assert rd(t, 0x1C) == 0
+
+
+def test_lptim_rules():
+    """U481: RM0436 write rules (IER/CFGR only disabled, CMP/ARR only
+    enabled, start bits only once enabled and reading 0), the prescaler,
+    a kernel clock change, no clock, CMPM, reset."""
+    t, vclock = lptim()
+    # CMP/ARR need ENABLE; IER/CFGR need it clear
+    wr(t, 0x18, 50)
+    assert rd(t, 0x18) == 1 and rd(t, 0x00) == 0     # SVD reset ARR 1
+    wr(t, 0x10, 1)
+    wr(t, 0x08, 3)
+    wr(t, 0x0C, 7 << 9)
+    assert rd(t, 0x08) == 0 and rd(t, 0x0C) == 0
+    wr(t, 0x18, 50)
+    wr(t, 0x14, 20)
+    assert (rd(t, 0x18), rd(t, 0x14), rd(t, 0x00)) == (50, 20, 0x18)
+    # a start together with the enable does nothing (enable first)
+    wr(t, 0x10, 0)
+    assert rd(t, 0x1C) == 0
+    wr(t, 0x0C, 2 << 9)                              # PRESC /4
+    wr(t, 0x08, 1)                                   # CMPMIE
+    wr(t, 0x10, 3)
+    assert deadline(t) is None and rd(t, 0x10) == 1
+    # started: CR reads ENABLE only; CMPM at 20 clocks of LSE / 4
+    v = vclock[0]
+    wr(t, 0x10, 3)
+    assert rd(t, 0x10) == 1
+    assert deadline(t) == v + lp_ticks(20, psc=2)
+    vclock[0] = v + lp_ticks(20, psc=2)
+    t.timer_expired()
+    assert rd(t, 0x00) & 3 == 1 and irqs(t) == [True]  # CMPM, its IE
+    assert deadline(t) == v + lp_ticks(50, psc=2)    # ARRM next
+    # the kernel clock halves at 30 clocks: the counter keeps 30 and
+    # counts the last 20 at the new rate
+    vclock[0] = v + lp_ticks(30, psc=2)
+    t.clock_changed('ker_ck', LSE // 2)
+    assert rd(t, 0x1C) == 30
+    assert deadline(t) == vclock[0] + lp_ticks(20, LSE // 2, 2)
+    # a stopped clock holds the counter and arms nothing
+    t.clock_changed('ker_ck', 0)
+    vclock[0] += 10**9
+    assert rd(t, 0x1C) == 30 and deadline(t) is None
+    t.clock_changed('ker_ck', LSE)
+    # COUNTRST restarts the count at 0
+    wr(t, 0x10, 1 | 8)
+    assert rd(t, 0x1C) == 0 and rd(t, 0x10) == 1
+    # CR keeps its bits 4:0 only (the SVD leaves 31:5 writable)
+    wr(t, 0x10, 0xFFFF_FFE1)
+    assert rd(t, 0x10) == 1
+    wr(t, 0x10, 0x8000_0000)                         # ENABLE clear
+    assert rd(t, 0x10) == 0
+    wr(t, 0x10, 1)
+    # ISR and CNT are read-only, ICR reads 0
+    wr(t, 0x00, 0)
+    wr(t, 0x1C, 5)
+    assert rd(t, 0x00) & 1 == 1 and rd(t, 0x04) == 0
+    # reset: SVD/RM reset values, stopped, line low
+    t.reset(None)
+    assert [rd(t, o) for o in (0x0, 0x8, 0xC, 0x10, 0x14, 0x18, 0x1C)] \
+        == [0, 0, 0, 0, 0, 1, 0]
+    assert irqs(t) == [False] and deadline(t) is None
+
+
+def test_lptim_svd():
+    """U481: the ST SVD's LPTIM1-5 are the DK2's Python LPTIMs with their
+    SVD GIC SPIs and the RCC's lptim<n>_k kernel clocks; LPTIM4 (the DK2
+    Linux broadcast timer, timer@50023000) is SPI 140."""
+    s = svd()
+    devs, links = check_nodes(s)
+    for n, spi in ((1, 93), (2, 138), (3, 139), (4, 140), (5, 141)):
+        d = devs[f'lptim{n}']
+        assert d.python.class_ref == f'{mp.__name__}:Lptim'
+        assert [(o.name, o.line) for o in d.irq_out] == [('lptim', 0)]
+        assert (f'lptim{n}', spi) in links
+        ref = d.clock_in['ker_ck']
+        assert (ref.device, ref.output) == ('rcc', f'lptim{n}_k'), ref
+        assert d.python.init.keys() == {'regs'}
+    t = bind(mp.Lptim(**devs['lptim4'].python.init))
+    # SVD reset values: ARR 1, VERR 0x14 (the stm32-lp MP15 path), SIDR
+    assert rd(t, 0x18) == 1 and rd(t, 0x3F4) == 0x14
+    assert rd(t, 0x3FC) == 0xA3C5_DD01
+    # the SVD leaves the reserved bits of CR/IER/CFGR/ARR writable; the
+    # model keeps the RM0436 bits only
+    wr(t, 0x08, 0xFFFF_FFFF)
+    wr(t, 0x0C, 0xFFFF_FFFF)
+    wr(t, 0x10, 0xFFFF_FFE1)
+    wr(t, 0x18, 0xFFFF_FFFF)
+    assert (rd(t, 0x08), rd(t, 0x0C), rd(t, 0x10), rd(t, 0x18)) == \
+        (0x7F, 0x01FE_EEDF, 1, 0xFFFF)
+
+
+test_lptim_svd.svd = True
+
+
 def test_layout_checked():
     """An SVD register at another offset than the model's is refused."""
     block = RegisterBlock('hsem-block', 'hsem', 'little', 32, registers=(
@@ -1519,11 +1697,14 @@ def test_ir_svd():
     devs, links = check_nodes(s)
     # RM0436 interrupt list, A7 GIC SPIs: HSEM_IT1 125 (the SVD's
     # HSEM_IT2 number), IPCC RX0/TX0/RX1/TX1, RNG1/2, RTC (non-secure and
-    # secure), TAMP (non-secure and secure)
+    # secure), TAMP (non-secure and secure); U481: LPTIM1-5 (93,
+    # 138-141)
     assert links == {('hsem', 125), ('ipcc', 100), ('ipcc', 101),
                      ('ipcc', 103), ('ipcc', 104), ('rng1', 133),
                      ('rng2', 134), ('rtc', 3), ('rtc', 41), ('rtc', 198),
-                     ('rtc', 199), ('tamp', 2), ('tamp', 197)}, links
+                     ('rtc', 199), ('tamp', 2), ('tamp', 197),
+                     ('lptim1', 93), ('lptim2', 138), ('lptim3', 139),
+                     ('lptim4', 140), ('lptim5', 141)}, links
     assert [(o.name, o.line) for o in devs['hsem'].irq_out] == \
         [('hsem_it1', 0)]
     assert [o.line for o in devs['rtc'].irq_out] == [0, 1, 2, 3]
@@ -2032,6 +2213,45 @@ def test_rtc_rcc_events_icount():
 
 
 test_rtc_rcc_events_icount.machine = True
+
+
+def test_lptim_events_icount():
+    """
+    U481: in a built machine the Lptim's one-shot autoreload match
+    (16384 clocks of a 32768 Hz kernel clock: 0.5 s) raises its output
+    through the extension's virtual timer while the guest idles in WFI
+    and never polls the LPTIM (the DK2 Linux broadcast clockevent's
+    case: the CPUs wait in idle for this interrupt), under icount.
+    """
+    import pyqemu.board  # pylint: disable=C0415
+    p = pyqemu.board.Machine.spawn(
+        MODULE.split('_qemu_', 1)[-1], 'stm32mp1_periph_build:lptim_events',
+        pythonpath=[PKGDIR, TESTS], launch_timeout=120,
+        shutdown_timeout=120, icount='shift=0,sleep=off')
+    S = 10**9
+    try:
+        wait_for(lambda: xp(p, pb.PROBE_A + 4) >= 1, 60, 'the ARRM line')
+        first = xp(p, pb.PROBE_A + 8) | xp(p, pb.PROBE_A + 12) << 32
+        start = xp(p, pb.STAMP) | xp(p, pb.STAMP + 4) << 32
+        # the start write is one instruction group before STAMP
+        assert 0 < start < S // 100, start
+        assert start - 64 <= first - S // 2 <= start, (start, first)
+        # the guest's five writes only: the expiry was no access
+        assert xp(p, pb.PROBE_A + 0x10) == 5
+        assert xp(p, pb.PROBE_A) == 1 and xp(p, pb.PROBE_A + 4) == 1
+        # an access now: ISR has ARRM (and ARROK), the one-shot stopped
+        assert xp(p, pb.LPTIM_BASE) & 0x12 == 0x12
+        assert xp(p, pb.LPTIM_BASE + 0x1C) == 0
+        p.close()
+        assert p.exitcode == 0, (p.exitcode, p.output)
+        assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+            p.output
+        assert 'raised' not in (p.output or ''), p.output
+    finally:
+        p.kill()
+
+
+test_lptim_events_icount.machine = True
 
 
 # --- the HSEM synchronous path, two children over the link ------------------

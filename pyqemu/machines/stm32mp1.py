@@ -152,6 +152,24 @@ stm32mp1_peripherals.Tim`):
 A block without the `RCC_TREE` registers (a synthetic subset) leaves the
 three outputs stopped.
 
+Low-power timer clocks (``qemu:U481``)
+--------------------------------------
+
+`Rcc` drives the LPTIM kernel clocks of `RCC_LPTIM_GATES` on clock
+outputs ``lptim1_k`` .. ``lptim5_k``, which the SoC connects to the
+`pyqemu.machines.stm32mp1_peripherals.Lptim` ``ker_ck`` inputs.  Each is
+its enable bit (``RCC_MP_APB1ENSETR.LPTIM1EN`` bit 9,
+``RCC_MP_APB3ENSETR.LPTIM2EN``..``LPTIM5EN`` bits 0-3; set/clear
+pairs) gating the source its selection field picks
+(``RCC_LPTIM1CKSELR.LPTIM1SRC``, ``RCC_LPTIM23CKSELR.LPTIM23SRC``,
+``RCC_LPTIM45CKSELR.LPTIM45SRC``, bits 2:0): 3 the LSE (``lse_hz``)
+while ``RCC_BDCR.LSEON``, 4 the LSI (``lsi_hz``) while
+``RCC_RDLSICR.LSION`` (RM0436; the same values in the three fields).
+The bus-clock, PLL and ``ck_per`` sources (0-2, 5) are not modelled
+and give 0 Hz (a stopped LPTIM), as does a block without the ``rtc``
+record.  The MCU's enables and the low-power (``LPEN``) enables are not
+part of the gate.
+
 Guest system reset (``qemu:U472``, D88 2A)
 ------------------------------------------
 
@@ -178,7 +196,8 @@ from ..peripheral import AccessSize, MMIORegion, Peripheral
 __all__ = ('mirror_ready', 'Rcc', 'RCC_SIZE', 'RCC_READY',
            'RCC_ALWAYS_READY', 'RCC_WRITE_ONCE', 'RCC_BACKUP', 'RCC_RTC',
            'RCC_KERNEL_GATES', 'RCC_TREE', 'RCC_TIMER_GATES', 'RCC_SYSRST',
-           'RCC_OSC_CLOCKS', 'HSE_HZ', 'HSI_HZ', 'CSI_HZ', 'LSE_HZ',
+           'RCC_OSC_CLOCKS', 'RCC_LPTIM_GATES', 'RCC_LPTIM_LSE',
+           'RCC_LPTIM_LSI', 'HSE_HZ', 'HSI_HZ', 'CSI_HZ', 'LSE_HZ',
            'LSI_HZ', 'rcc_init')
 
 RCC_SIZE = 0x1000
@@ -260,6 +279,25 @@ RCC_OSC_CLOCKS = ('hsi_ck', 'csi_ck')
 RCC_TIMER_GATES = (
     ('tim15_k', 'RCC_MP_APB2ENSETR', 'TIM15EN', 2),
 )
+
+#: the low-power timer kernel clocks (module doc, U481): (clock output
+#: name, enable register, enable field, lsb, source register, source
+#: field); each source field is bits 2:0 of its register
+RCC_LPTIM_GATES = (
+    ('lptim1_k', 'RCC_MP_APB1ENSETR', 'LPTIM1EN', 9, 'RCC_LPTIM1CKSELR',
+     'LPTIM1SRC'),
+    ('lptim2_k', 'RCC_MP_APB3ENSETR', 'LPTIM2EN', 0, 'RCC_LPTIM23CKSELR',
+     'LPTIM23SRC'),
+    ('lptim3_k', 'RCC_MP_APB3ENSETR', 'LPTIM3EN', 1, 'RCC_LPTIM23CKSELR',
+     'LPTIM23SRC'),
+    ('lptim4_k', 'RCC_MP_APB3ENSETR', 'LPTIM4EN', 2, 'RCC_LPTIM45CKSELR',
+     'LPTIM45SRC'),
+    ('lptim5_k', 'RCC_MP_APB3ENSETR', 'LPTIM5EN', 3, 'RCC_LPTIM45CKSELR',
+     'LPTIM45SRC'),
+)
+#: the source field values selecting the LSE and the LSI (the same in
+#: the three LPTIM source registers, RM0436)
+RCC_LPTIM_LSE, RCC_LPTIM_LSI = 3, 4
 
 #: the guest system reset (module doc, U472): (register, field, lsb) of
 #: the request bit and of the reset flag it leaves
@@ -345,7 +383,10 @@ class Rcc(Peripheral):
     clock output without its ``gates`` record too; without ``tree``
     the ``hsi_ck``, ``csi_ck`` and timer outputs, and a timer output
     without its ``timers`` record; without ``sysrst`` a write of
-    ``RCC_MP_GRSTCSETR`` is an ordinary register write (U472).  ``preset``
+    ``RCC_MP_GRSTCSETR`` is an ordinary register write (U472); without
+    an ``lptims`` record (``I:ENOFF:BIT:SELOFF``, I the
+    `RCC_LPTIM_GATES` index) an LPTIM clock output stays stopped
+    (U481).  ``preset``
     (``"off:value[,...]"``, hex, `RCC_BACKUP` registers of ``backup``
     only, writable and write-once bits only, not bit 31 ``VSWRST``; else
     ValueError) gives a VSW-domain register the value a firmware would
@@ -357,14 +398,16 @@ class Rcc(Peripheral):
     REGIONS = (MMIORegion('rcc', RCC_SIZE, valid=AccessSize(1, 4),
                           impl=AccessSize(1, 4)),)
     CLOCK_OUTPUTS = ('rtc_ck',) + tuple(g[0] for g in RCC_KERNEL_GATES) \
-        + RCC_OSC_CLOCKS + tuple(g[0] for g in RCC_TIMER_GATES)
+        + RCC_OSC_CLOCKS + tuple(g[0] for g in RCC_TIMER_GATES) \
+        + tuple(g[0] for g in RCC_LPTIM_GATES)
 
     def __init__(self, regs: str, setclr: str = '', w1c: str = '',
                  ready: str = '', once: str = '', backup: str = '',
                  rtc: str = '', hse_hz: int = HSE_HZ, lse_hz: int = LSE_HZ,
                  lsi_hz: int = LSI_HZ, preset: str = '', gates: str = '',
                  hsi_hz: int = HSI_HZ, tree: str = '', timers: str = '',
-                 sysrst: str = '', csi_hz: int = CSI_HZ):
+                 sysrst: str = '', csi_hz: int = CSI_HZ,
+                 lptims: str = ''):
         reset, wmask = {}, {}
         for off, value, mask in _records(regs, 3, 'regs'):
             if off % 4 or off >= RCC_SIZE or off in reset or \
@@ -452,6 +495,16 @@ class Rcc(Peripheral):
             timer_m[idx] = (store.get(off, off), bit)
         self._timers = tuple((RCC_TIMER_GATES[i][0], off, bit)
                              for i, (off, bit) in sorted(timer_m.items()))
+        lptim_m = {}
+        for idx, off, bit, sel in _records(lptims, 4, 'lptims'):
+            if idx >= len(RCC_LPTIM_GATES) or off not in reset or \
+                    sel not in reset or sel in store or bit > 31 or \
+                    idx in lptim_m:
+                raise ValueError(f'Rcc lptims: bad gate {idx}:{off:#x}:'
+                                 f'{bit}:{sel:#x}')
+            lptim_m[idx] = (store.get(off, off), bit, sel)
+        self._lptims = tuple((RCC_LPTIM_GATES[i][0], *v)
+                             for i, v in sorted(lptim_m.items()))
         rst = _records(sysrst, 2, 'sysrst')
         if len(rst) > 1 or any(o not in reset for o in (rst or [()])[0]) \
                 or (rst and (rst[0][0] in store or rst[0][1] not in store)):
@@ -598,11 +651,36 @@ class Rcc(Peripheral):
                     else 0
         return 0
 
+    def lptim_hz(self, name: str) -> int:
+        """U481: the frequency in Hz of the low-power timer kernel
+        clock output ``name`` (`RCC_LPTIM_GATES`, module doc); 0: gated,
+        a source that is off or not modelled, no gate record or no
+        ``rtc`` record.  KeyError for another name."""
+        if name not in (g[0] for g in RCC_LPTIM_GATES):
+            raise KeyError(name)
+        if self._rtc is None:
+            return 0
+        for gname, off, bit, sel in self._lptims:
+            if gname != name:
+                continue
+            if not self._values[off] >> bit & 1:
+                return 0
+            src = self._values[sel] & 0x7
+            _hse, lse, lsi = self._osc
+            bdcr_off, _div, _ocen, lsi_off = self._rtc
+            if src == RCC_LPTIM_LSE:
+                return lse if self._values[bdcr_off] & 1 else 0
+            if src == RCC_LPTIM_LSI:
+                return lsi if self._values[lsi_off] & 1 else 0
+            return 0
+        return 0
+
     def _publish(self) -> None:
         """Request ``rtc_ck`` at `rtc_hz`, each kernel clock at its
-        `kernel_hz`, the oscillators at `osc_hz` and the timer clocks at
-        `timer_hz` (committed by the extension after the callback;
-        nothing without a handle)."""
+        `kernel_hz`, the oscillators at `osc_hz`, the timer clocks at
+        `timer_hz` and the low-power timer clocks at `lptim_hz`
+        (committed by the extension after the callback; nothing without
+        a handle)."""
         if self.handle is not None:
             self.handle.set_clock('rtc_ck', self.rtc_hz)
             for name, _r, _f, _b in RCC_KERNEL_GATES:
@@ -611,6 +689,8 @@ class Rcc(Peripheral):
                 self.handle.set_clock(name, self.osc_hz(name))
             for name, _r, _f, _b in RCC_TIMER_GATES:
                 self.handle.set_clock(name, self.timer_hz(name))
+            for gate in RCC_LPTIM_GATES:
+                self.handle.set_clock(gate[0], self.lptim_hz(gate[0]))
 
     def _word(self, off: int) -> int:
         value = self._values[self._store.get(off, off)]
@@ -721,7 +801,8 @@ def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
     `RCC_RTC` registers, the `RCC_KERNEL_GATES` the block has (a gate
     whose register the block lacks is left out: its output stays
     stopped; one whose field is elsewhere than RM0436 places it is
-    `SchemaError`), the `RCC_TREE` registers, the `RCC_TIMER_GATES` and
+    `SchemaError`), the `RCC_TREE` registers, the `RCC_TIMER_GATES`, the
+    `RCC_LPTIM_GATES` (U481) and
     the `RCC_SYSRST` registers (U472; each left out, its outputs stopped
     or the reset request unmodelled, when the block lacks one of its
     registers, `SchemaError` when it places a field elsewhere than
@@ -792,6 +873,12 @@ def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
         if reg in regs:
             off, _m = _field(regs, reg, fld, lsb, 1)
             timers.append(f'{i:x}:{off:x}:{lsb:x}')
+    lptims = []
+    for i, (_name, reg, fld, lsb, sreg, sfld) in enumerate(RCC_LPTIM_GATES):
+        if reg in regs and sreg in regs:
+            off, _m = _field(regs, reg, fld, lsb, 1)
+            sel, _m = _field(regs, sreg, sfld, 0, 3)
+            lptims.append(f'{i:x}:{off:x}:{lsb:x}:{sel:x}')
     sysrst = ''
     if all(reg in regs for reg, _f, _l in RCC_SYSRST):
         sysrst = ':'.join(f'{_field(regs, reg, fld, lsb, 1)[0]:x}'
@@ -801,7 +888,7 @@ def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
             'backup': ','.join(backup), 'rtc': rtc, 'gates': ','.join(gates),
             'hse_hz': hse_hz, 'lse_hz': lse_hz, 'lsi_hz': lsi_hz,
             'hsi_hz': hsi_hz, 'tree': tree, 'timers': ','.join(timers),
-            'sysrst': sysrst, 'csi_hz': csi_hz}
+            'sysrst': sysrst, 'csi_hz': csi_hz, 'lptims': ','.join(lptims)}
     try:
         Rcc(**init)
     except ValueError as e:

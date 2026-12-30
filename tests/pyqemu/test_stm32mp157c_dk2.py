@@ -254,7 +254,8 @@ class FakeHandle:
 
 #: every Rcc clock output stopped (the synthetic block has no tree)
 ZERO_CLOCKS = {'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0, 'hsi_ck': 0,
-               'csi_ck': 0, 'tim15_k': 0}
+               'csi_ck': 0, 'tim15_k': 0,
+               **{f'lptim{n}_k': 0 for n in range(1, 6)}}
 
 
 def test_rcc_rtc_clock():
@@ -341,7 +342,8 @@ def test_rcc_kernel_gates():
     sdmmc2_k at the HSI (RM0436, SVD RCC block offsets 0x218/0x21C)."""
     assert [g[0] for g in RCC_KERNEL_GATES] == ['sdmmc1_k', 'sdmmc2_k']
     assert Rcc.CLOCK_OUTPUTS == ('rtc_ck', 'sdmmc1_k', 'sdmmc2_k',
-                                 'hsi_ck', 'csi_ck', 'tim15_k')
+                                 'hsi_ck', 'csi_ck', 'tim15_k',
+                                 *(f'lptim{n}_k' for n in range(1, 6)))
     en = (fld('SDMMC1EN', 16), fld('SDMMC2EN', 17))
     blk = rcc_block()
     blk = RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=(
@@ -507,6 +509,77 @@ def test_rcc_osc_timer_clocks():
     wr(q, 0xA08, 1 << 2)
     assert q.handle.clocks == ZERO_CLOCKS
     assert rcc_init(rcc_block())['tree'] == ''
+
+
+def test_rcc_lptim_clocks():
+    """U481: lptim1_k..lptim5_k: LPTIMnEN gating the LSE (source 3,
+    while LSEON) or the LSI (4, while LSION) of LPTIM1SRC/LPTIM23SRC/
+    LPTIM45SRC (ST SVD v1.7 offsets); other sources are not modelled."""
+    sel = lambda n: (fld(n, 0, width=3),)            # noqa: E731
+    apb3 = tuple(fld(f'LPTIM{n}EN', n - 2) for n in range(2, 6))
+    regs = tuple(r for r in rcc_block().registers
+                 if not r.name.startswith('RCC_MP_APB1EN'))
+    blk = RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=(
+        *regs,
+        reg('RCC_LPTIM45CKSELR', 0x92C, 0, fields=sel('LPTIM45SRC')),
+        reg('RCC_LPTIM23CKSELR', 0x930, 0, fields=sel('LPTIM23SRC')),
+        reg('RCC_LPTIM1CKSELR', 0x934, 0, fields=sel('LPTIM1SRC')),
+        reg('RCC_MP_APB1ENSETR', 0xA00, 0, fields=(fld('LPTIM1EN', 9),)),
+        reg('RCC_MP_APB1ENCLRR', 0xA04, 0, fields=(fld('LPTIM1EN', 9),)),
+        reg('RCC_MP_APB3ENSETR', 0xA10, 0, fields=apb3),
+        reg('RCC_MP_APB3ENCLRR', 0xA14, 0, fields=apb3)))
+    init = rcc_init(blk)
+    assert init['lptims'] == ('0:a00:9:934,1:a10:0:930,2:a10:1:930,'
+                              '3:a10:2:92c,4:a10:3:92c'), init['lptims']
+    assert rcc_init(rcc_block())['lptims'] == ''
+    p = Rcc(**init)
+    h = p.handle = FakeHandle()
+    p.reset(None)
+    assert h.clocks == ZERO_CLOCKS
+    # the DK2 Linux broadcast timer LPTIM4: LSE selected, LSE on, gate
+    wr(p, 0x92C, 3)
+    assert h.clocks['lptim4_k'] == 0                 # gated, LSE off
+    wr(p, 0xA10, 1 << 2)
+    assert h.clocks['lptim4_k'] == 0                 # LSE off
+    wr(p, 0x140, 1)                                  # LSEON
+    assert h.clocks['lptim4_k'] == LSE_HZ == 32_768
+    assert h.clocks['lptim5_k'] == 0                 # its gate closed
+    wr(p, 0xA10, 1 << 3)
+    assert h.clocks['lptim5_k'] == LSE_HZ
+    wr(p, 0x92C, 4)                                  # LSI, off
+    assert h.clocks['lptim4_k'] == 0
+    wr(p, 0x144, 1)                                  # LSION
+    assert h.clocks['lptim4_k'] == LSI_HZ == p.lptim_hz('lptim5_k')
+    for src in (0, 1, 2, 5, 7):                      # not modelled
+        wr(p, 0x92C, src)
+        assert h.clocks['lptim4_k'] == 0, src
+    wr(p, 0x92C, 3)
+    wr(p, 0xA14, 1 << 2)                             # LPTIM4EN clear
+    assert h.clocks['lptim4_k'] == 0 and h.clocks['lptim5_k'] == LSE_HZ
+    # LPTIM1 and LPTIM2/3 have their own source fields and gates
+    wr(p, 0x934, 3)
+    wr(p, 0xA00, 1 << 9)
+    wr(p, 0x930, 4)
+    wr(p, 0xA10, 1 << 1)
+    assert (h.clocks['lptim1_k'], h.clocks['lptim2_k'],
+            h.clocks['lptim3_k']) == (LSE_HZ, 0, LSI_HZ)
+    try:
+        p.lptim_hz('tim15_k')
+    except KeyError:
+        pass
+    else:
+        raise AssertionError('tim15_k is no LPTIM clock')
+    # a system reset: the sources and gates to reset, LSEON (backup
+    # domain) kept, every LPTIM clock stopped
+    p.reset(None)
+    assert all(h.clocks[f'lptim{n}_k'] == 0 for n in range(1, 6))
+    for bad in ('5:a10:0:92c', '0:a10:0:92c,0:a10:1:92c', '0:a10:0:1234',
+                '0:a10:20:92c'):
+        try:
+            Rcc(**{**init, 'lptims': bad})
+        except ValueError:
+            continue
+        raise AssertionError(f'lptims={bad!r} accepted')
 
 
 def test_rcc_system_reset():
@@ -959,6 +1032,8 @@ def check_plan(s, *, strict_gates=True):
     # U472: the oscillator and TIM15 clocks the SVD RCC block yields
     if strict_gates:
         gates |= {'hsi_ck', 'csi_ck', 'tim15_k'}
+        # U481: the LPTIM kernel clocks
+        gates |= {f'lptim{n}_k' for n in range(1, 6)}
     assert dict(devs['rcc'].clock_out) == {
         'rtc_ck': 'rtc_ck', **{g: g for g in gates}}, devs['rcc'].clock_out
     if 'sdmmc1' in devs:

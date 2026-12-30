@@ -22,9 +22,13 @@
 # U-Boot's autoboot, the kernel ("Starting kernel ...", "Booting Linux
 # on physical CPU 0x0"); since D90 removed the false ETZPC DECPROT 6
 # GPIOZ gate (GPIOZ is secured by its own SECCFGR) Linux registers the
-# GPIOZ bank and runs /init, then stalls in RCU (CPU1 timer wakeups,
-# open; a non-sanitizer build gets there in about a minute of host
-# time).  On this ASan/UBSan build that takes tens of minutes, so the test
+# GPIOZ bank and runs /init; since U481 modelled LPTIM4 (the tick
+# broadcast clockevent of the CPU idle state, whose SVD stub never
+# raised its interrupt: CPU1 then waited for a broadcast tick forever,
+# an rcu_preempt stall from ~161 s guest time) it reaches the serial
+# login prompt at ~320 s guest time (about 25 minutes of host time on a
+# non-sanitizer build, --until 'login:').  On this ASan/UBSan build
+# Linux takes far longer, so the test
 # asserts up to U-Boot's DRAM line and that U-Boot does not see the
 # USER button pressed.  Later stages extend the expected lines.
 #

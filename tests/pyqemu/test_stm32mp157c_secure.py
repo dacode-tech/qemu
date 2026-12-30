@@ -446,6 +446,9 @@ def check_ir(s, *, strict_gates=True):
     py += [x for x in links.values() if x.source.device == 'i2c4']
     # U472: and the board inputs' USER button link (to GPIOA pin 14)
     py += [x for x in links.values() if x.source.device == 'inputs']
+    # U481: and the Python LPTIM1-5's GIC links
+    py += [x for x in links.values()
+           if x.source.device in {f'lptim{n}' for n in range(1, 6)}]
     assert len(links) == 9 + 3 * len(gated) + len(py)
     # TAMP and BSEC have no DECPROT index: no ETZPC gate; their own
     # registers secure them (U373, user decision 2026-12-25)

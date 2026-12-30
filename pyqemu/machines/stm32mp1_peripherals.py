@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 pyqemu.machines.stm32mp1_peripherals: the STM32MP15x BSEC, HSEM, IPCC,
-RNG, RTC and TAMP as pyqemu Python peripherals (E11 W4, U373; D62, D71,
-D74 G9).
+RNG, RTC, TAMP, TIM15 and LPTIM as pyqemu Python peripherals (E11 W4,
+U373; D62, D71, D74 G9; U472, U481).
 
 Behaviour follows RM0436 (the STM32MP15x reference manual; RM0441 and
 RM0442 carry the same IP chapters) and the public TF-A/OP-TEE/Linux
@@ -222,6 +222,43 @@ filters, break, DMA and the interrupt (the DK2's OP-TEE DT gives TIM15
 no interrupt).  A test injects its own ``clock`` (a callable returning
 ns) and calls `Tim.clock_changed` itself.
 
+LPTIM, low-power timer (`Lptim`, 1 KiB; ``qemu:U481``)
+-------------------------------------------------------
+
+The low-power timer as far as a clockevent needs it (RM0436 "Low-power
+timer (LPTIM)", the SVD LPTIM1 register layout; Linux's
+``timer-stm32-lp`` clockevent, which the DK2 DT enables on LPTIM4 and
+which becomes the tick broadcast device of the CPU idle state with
+``local-timer-stop``).  The counter counts the ``ker_ck`` clock input
+divided by 2^``LPTIM_CFGR.PRESC`` (the internal clock, ``CKSEL`` 0),
+up from 0.  ``LPTIM_CR``: ``ENABLE`` 0 stops the counter and resets it
+to 0; ``SNGSTRT``/``CNTSTRT``/``COUNTRST`` act only while ``ENABLE``
+already reads 1 (RM0436) and read 0 (one-shot start, continuous start,
+counter reset).  In continuous mode the counter wraps to 0 after
+``LPTIM_ARR``; in one-shot mode it stops at its first ``ARR`` match
+and then reads 0.  Each time the counter reaches ``LPTIM_ARR``
+``ISR.ARRM`` is set, each time it reaches ``LPTIM_CMP`` (when CMP <=
+ARR) ``ISR.CMPM``; ``LPTIM_ICR`` clears flags, and the one IRQ output is
+high while ``ISR & IER`` is not 0 (level, as the GIC line).  Write rules
+(RM0436): ``IER`` and ``CFGR`` are written only while ``ENABLE`` is 0,
+``CMP`` and ``ARR`` only while it is 1 (else the write is discarded);
+a ``CMP``/``ARR`` write completes at once (``CMPOK``/``ARROK`` set, the
+APB-to-kernel-clock synchronisation delay is not modelled) and the
+counter continues from its value with the new limits (a counter above
+a lowered ``ARR`` wraps modulo ``ARR`` + 1 rather than counting up to
+0xFFFF).  Counts are exact floors of the elapsed virtual time
+(``handle.vtime_ns``) from the last start or change; a ``ker_ck``
+change keeps the counter value and continues at the new rate (0 Hz
+holds it).  Without a guest access, the model arms the peripheral's
+timer at the instant the counter next sets a clear ``ARRM`` or
+``CMPM``, so the interrupt rises while every CPU is idle.  Not
+modelled: the external clock and encoder modes, the trigger inputs
+(``TRIGEN``), ``TIMOUT``, ``PRELOAD``, the waveform output, the
+``UP``/``DOWN``/``EXTTRIG`` flags and ``RSTARE``; those registers and
+bits are stored as the SVD gives them.  A test injects its own
+``clock`` (a callable returning ns; the timer is then not armed and
+`Lptim.next_event_ns` gives its instant).
+
 RTC (`Rtc`, 1 KiB)
 ------------------
 
@@ -411,8 +448,8 @@ __all__ = ('BSEC_OTP_WORDS', 'BSEC_OPEN', 'BSEC_CLOSED', 'BSEC_INVALID',
            'DK2_OTP', 'HSEM_COREID_MPU',
            'HSEM_COREID_MCU', 'HSEM_MCU_REQUESTER', 'IPCC_CHANNELS',
            'PERIPHERALS', 'Bsec', 'Hsem', 'HsemProxy', 'Ipcc', 'Rng',
-           'Rtc', 'Tamp', 'Tim', 'TIM_SOURCES', 'alarm_next', 'regs_init',
-           'otp_mode', 'otp_text', 'python_node')
+           'Rtc', 'Tamp', 'Tim', 'TIM_SOURCES', 'Lptim', 'alarm_next',
+           'regs_init', 'otp_mode', 'otp_text', 'python_node')
 
 _U32 = 0xffff_ffff
 _PEEK = Attrs(secure=True)
@@ -1295,6 +1332,275 @@ class Tim(_RegFile):
             self._store(off, value, lane)
 
 
+# --- LPTIM ------------------------------------------------------------------
+
+_L_ISR, _L_ICR, _L_IER, _L_CFGR, _L_CR = 0x0, 0x4, 0x8, 0xC, 0x10
+_L_CMP, _L_ARR, _L_CNT = 0x14, 0x18, 0x1C
+_L_CMPM, _L_ARRM, _L_CMPOK, _L_ARROK = 1 << 0, 1 << 1, 1 << 3, 1 << 4
+#: the ISR/ICR/IER flag bits (CMPM, ARRM, EXTTRIG, CMPOK, ARROK, UP,
+#: DOWN)
+_L_FLAGS = 0x7F
+_L_ENABLE, _L_SNGSTRT, _L_CNTSTRT, _L_COUNTRST = 1 << 0, 1 << 1, 1 << 2, \
+    1 << 3
+_L_PRESC_LSB, _L_PRESC_MASK = 9, 0x7 << 9
+#: the RM0436 bits of the registers the model gives behaviour: a write
+#: never stores a reserved bit, whatever write mask the SVD block gives
+#: (ST's SVD leaves the reserved bits of a read-write register writable)
+_L_RM_BITS = types.MappingProxyType({
+    _L_IER: _L_FLAGS, _L_CFGR: 0x01FE_EEDF, _L_CR: 0x1F,
+    _L_CMP: 0xFFFF, _L_ARR: 0xFFFF})
+
+
+class Lptim(_RegFile):
+    """
+    The STM32MP15x low-power timer's internally clocked up-counter and
+    its compare/autoreload matches and interrupt (module doc).
+    ``clock`` (not an IR init value) is a callable giving the time in
+    ns, None (the machine's case) the virtual clock the extension hands
+    to each callback; ``ker_ck`` is the counter's kernel clock input.
+    """
+
+    REGIONS = (_region('lptim', 0x400),)
+    IRQ_OUTPUTS = 1
+    IRQ_NAMES = ('lptim',)
+    CLOCK_INPUTS = ('ker_ck',)
+    LAYOUT = (('LPTIM_ISR', _L_ISR), ('LPTIM_ICR', _L_ICR),
+              ('LPTIM_IER', _L_IER), ('LPTIM_CFGR', _L_CFGR),
+              ('LPTIM_CR', _L_CR), ('LPTIM_CMP', _L_CMP),
+              ('LPTIM_ARR', _L_ARR), ('LPTIM_CNT', _L_CNT))
+    #: RM0436 reset values and write masks of the registers the model
+    #: needs, used when the SVD block lacks them
+    DEFAULTS = tuple((off, 1 if off == _L_ARR else 0, bits)
+                     for off, bits in _L_RM_BITS.items())
+
+    def __init__(self, regs: str,
+                 clock: Optional[Callable[[], int]] = None):
+        super().__init__(regs)
+        if clock is not None and not callable(clock):
+            raise TypeError('Lptim clock: expected a callable or None')
+        self._clock = clock
+        self._hz = 0
+        self.reset(None)
+
+    # the input and the time base
+
+    def _now(self) -> int:
+        if self._clock is not None:
+            return int(self._clock())
+        handle = self.handle
+        return int(handle.vtime_ns) if handle is not None else 0
+
+    def realize(self) -> None:
+        self._follow_input()
+        self._rearm()
+
+    def _follow_input(self) -> None:
+        handle = self.handle
+        if handle is None:
+            return
+        try:
+            self._hz = max(int(handle.clock_hz('ker_ck')), 0)
+        except KeyError:
+            pass
+
+    def clock_changed(self, name: str, hz: int) -> None:
+        """The kernel clock changed: count up to now at the old rate,
+        then continue at the new one."""
+        if name == 'ker_ck':
+            now = self._now()
+            self._sync(now)
+            self._reanchor_at(now)
+            self._hz = max(int(hz), 0)
+            self._drive()
+
+    def reset(self, kind) -> None:
+        self._table_reset()
+        self._follow_input()
+        self._isr = 0
+        # the counting state: None (stopped), else 'single' or
+        # 'continuous'; the counter reads _cnt0 at clock time _anchor,
+        # and _done counter clocks were counted since
+        self._mode: Optional[str] = None
+        self._cnt0 = 0
+        self._anchor = self._now()
+        self._done = 0
+        self._drive()
+
+    def _top(self) -> int:
+        return self._get(_L_ARR) & 0xFFFF
+
+    def _cmp(self) -> int:
+        return self._get(_L_CMP) & 0xFFFF
+
+    def _div(self) -> int:
+        return 1 << ((self._get(_L_CFGR) & _L_PRESC_MASK) >> _L_PRESC_LSB)
+
+    def _clocks(self, ns: int) -> int:
+        """Counter clocks in ns of running time (exact floor)."""
+        return ns * self._hz // (_NS * self._div())
+
+    def _clock_ns(self, k: int) -> int:
+        """The earliest ns after the anchor at which k counter clocks
+        were counted (exact ceiling)."""
+        den = self._hz
+        return -(-k * _NS * self._div() // den)
+
+    @staticmethod
+    def _hits(start: int, stop: int, value: int, period: int) -> int:
+        """How many positions n in (start, stop] have n = value modulo
+        period (0 <= value < period, 0 <= start)."""
+        def upto(n: int) -> int:
+            return 0 if n < value else (n - value) // period + 1
+        return upto(stop) - upto(start) if stop > start else 0
+
+    def _end(self) -> int:
+        """The counter clocks from the anchor to the next autoreload
+        match."""
+        period = self._top() + 1
+        return (self._top() - self._cnt0) % period or period
+
+    def _sync(self, now: int) -> None:
+        """Count up to now: set ARRM/CMPM for every match passed; a
+        one-shot count stops at its autoreload match (module doc)."""
+        if self._mode is None or self._hz <= 0:
+            self._reanchor_at(now)
+            return
+        total = self._clocks(now - self._anchor)
+        if total <= self._done:
+            return
+        period = self._top() + 1
+        stop = total
+        if self._mode == 'single':
+            stop = min(total, self._end())
+        start, stop_p = self._cnt0 + self._done, self._cnt0 + stop
+        if self._hits(start, stop_p, self._top(), period):
+            self._isr |= _L_ARRM
+        if self._cmp() < period and \
+                self._hits(start, stop_p, self._cmp(), period):
+            self._isr |= _L_CMPM
+        self._done = stop
+        if self._mode == 'single' and stop == self._end():
+            # the one-shot count ended: stopped, the counter reads 0
+            self._mode = None
+            self._reanchor_at(now, 0)
+
+    def _value(self) -> int:
+        """The counter now (after `_sync`)."""
+        if self._mode is None:
+            return self._cnt0
+        return (self._cnt0 + self._done) % (self._top() + 1)
+
+    def _reanchor_at(self, now: int, cnt: Optional[int] = None) -> None:
+        """Keep the counter value reached (or set ``cnt``) and count on
+        from now."""
+        self._cnt0 = self._value() if cnt is None else cnt
+        self._anchor = now
+        self._done = 0
+
+    def next_event_ns(self) -> Optional[int]:
+        """The virtual time at which the counter next sets a clear
+        ARRM or CMPM flag, or None (stopped, no clock, both set)."""
+        if self._mode is None or self._hz <= 0:
+            return None
+        period = self._top() + 1
+        pos = self._cnt0 + self._done
+        cands = []
+        if not self._isr & _L_ARRM:
+            cands.append((self._top() - pos) % period or period)
+        if not self._isr & _L_CMPM and self._cmp() < period:
+            step = (self._cmp() - pos) % period or period
+            if self._mode != 'single' or self._done + step <= self._end():
+                cands.append(step)
+        if not cands:
+            return None
+        return self._anchor + self._clock_ns(self._done + min(cands))
+
+    def timer_expired(self) -> None:
+        """The match instant the timer was armed for passed: set the
+        flags, drive the output, re-arm."""
+        self._sync(self._now())
+        self._drive()
+
+    def _rearm(self) -> None:
+        handle = self.handle
+        if handle is None or self._clock is not None:
+            return
+        at = self.next_event_ns()
+        if at is None:
+            handle.timer_cancel()
+        else:
+            handle.timer_mod_ns(at)
+
+    def _drive(self) -> None:
+        super()._drive()
+        self._rearm()
+
+    def _irqs(self) -> tuple:
+        return (bool(self._isr & self._get(_L_IER) & _L_FLAGS),)
+
+    # the registers
+
+    def _read(self, off: int, attrs: Any) -> int:
+        self._sync(self._now())
+        if off == _L_ISR:
+            return self._isr
+        if off == _L_CNT:
+            return self._value()
+        if off == _L_ICR:
+            return 0
+        return super()._read(off, attrs)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        now = self._now()
+        self._sync(now)
+        enabled = bool(self._get(_L_CR) & _L_ENABLE)
+        if off == _L_ISR or off == _L_CNT:
+            return
+        lane &= _L_RM_BITS.get(off, _U32)
+        if off == _L_ICR:
+            self._isr &= ~(value & lane & _L_FLAGS)
+        elif off in (_L_IER, _L_CFGR):
+            # RM0436: only while the LPTIM is disabled
+            if not enabled:
+                self._store(off, value, lane)
+        elif off in (_L_CMP, _L_ARR):
+            # RM0436: only while the LPTIM is enabled; the write
+            # completes at once (CMPOK/ARROK)
+            if enabled:
+                self._reanchor_at(now)
+                self._store(off, value, lane)
+                self._isr |= _L_CMPOK if off == _L_CMP else _L_ARROK
+        elif off == _L_CR:
+            self._write_cr(now, value & lane | self._get(_L_CR) & ~lane)
+        else:
+            self._store(off, value, lane)
+
+    def _write_cr(self, now: int, cr: int) -> None:
+        # the register's write mask and the RM0436 bits 4:0: reserved
+        # bits are neither stored nor acted on
+        cr &= self._wmask.get(_L_CR, 0) & _L_RM_BITS[_L_CR]
+        if not cr & _L_ENABLE:
+            # disabling stops and resets the counter
+            self._v[_L_CR] = cr & ~(_L_SNGSTRT | _L_CNTSTRT | _L_COUNTRST)
+            self._mode = None
+            self._reanchor_at(now, 0)
+            return
+        was = bool(self._get(_L_CR) & _L_ENABLE)
+        # the start and reset bits act once and read 0; they need the
+        # LPTIM enabled before (RM0436)
+        self._v[_L_CR] = cr & ~(_L_SNGSTRT | _L_CNTSTRT | _L_COUNTRST)
+        if not was:
+            return
+        if cr & _L_COUNTRST:
+            self._reanchor_at(now, 0)
+        if cr & _L_CNTSTRT:
+            self._reanchor_at(now)
+            self._mode = 'continuous'
+        elif cr & _L_SNGSTRT:
+            self._reanchor_at(now)
+            self._mode = 'single'
+
+
 # --- RTC --------------------------------------------------------------------
 
 _T_TR, _T_DR, _T_SSR, _T_ICSR, _T_PRER, _T_WUTR, _T_CR = \
@@ -2135,11 +2441,14 @@ PERIPHERALS = types.MappingProxyType({
     # U472: the timer OP-TEE's HSI/CSI calibration uses (no IRQ, module
     # doc); its tisel table and clocks come from the SoC
     'TIM15': ('Tim', ()),
+    # U481: the low-power timers (LPTIM4 is the DK2 Linux's broadcast
+    # clockevent); kernel clock from the RCC
+    **{f'LPTIM{n}': ('Lptim', ((0, f'LPTIM{n}'),)) for n in range(1, 6)},
 })
 
 _CLASSES = types.MappingProxyType({
     'Bsec': Bsec, 'Hsem': Hsem, 'Ipcc': Ipcc, 'Rng': Rng, 'Rtc': Rtc,
-    'Tamp': Tamp, 'Tim': Tim})
+    'Tamp': Tamp, 'Tim': Tim, 'Lptim': Lptim})
 
 
 def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,

@@ -23,6 +23,9 @@
 #   ck_spre wakeup at 0.5 s.
 # - "rtc_rcc_events" (U393, no link): an Rcc whose rtc_ck clock output
 #   drives the clock input of an Rtc that follows it (below).
+# - "lptim_events" (U481, no link): an Lptim clocked at 32768 Hz that
+#   the guest starts as Linux's stm32-lp clockevent does, then idles
+#   (below).
 #
 # MCU_PROG (llvm-mc -triple=armv7a -mcpu=cortex-a15, at 0): r0 = BASE,
 # r2 = RESULT; RLR3 (one-step lock, LOCK | core 2 expected) at RESULT +
@@ -44,7 +47,9 @@ import struct
 
 from pyqemu.board import AccessSize, Attrs, MMIORegion, Peripheral
 from pyqemu.machines.stm32mp1 import Rcc, rcc_init
-from pyqemu.machines.stm32mp1_peripherals import Hsem, HsemProxy, Rtc
+from pyqemu.machines.stm32mp1_peripherals import (
+    Hsem, HsemProxy, Lptim, Rtc,
+)
 
 CPU_TYPE = 'cortex-a15-arm-cpu'
 BASE = 0x4000_0000
@@ -158,7 +163,9 @@ class CountingRtc(Rtc):
 
 class EdgeProbe(Peripheral):
     """GPIO input 0: 0x0 level, 0x4 rising edges, 0x8/0xc the virtual
-    time of the first rise (low/high), 0x10 the RTC's accesses."""
+    time of the first rise (low/high), 0x10 the access count of the
+    counted peripheral it was built with (a CountingRtc's or, U481, a
+    CountingLptim's ``accesses``)."""
 
     REGIONS = (MMIORegion('edge', 0x20, valid=AccessSize(4, 4),
                           impl=AccessSize(4, 4)),)
@@ -323,3 +330,75 @@ def rtc_rcc_events(m):
         wr(RTC_BASE + off, value, sec)
     wr(bdcr, 0x20 | 3 << 16)                    # gate the RTC clock
     rtc.counting = True
+
+
+# U481: the LPTIM's autoreload match without a guest access.  A
+# ClockSource drives the Lptim's ker_ck at 32768 Hz (the LSE); LPTIM_PROG
+# (llvm-mc -triple=armv7a -mcpu=cortex-a15, at 0) programs the Lptim at
+# LPTIM_BASE as Linux's stm32_clkevent_lp_set_timer does on an MP15
+# (CR 0, IER ARRMIE, CR ENABLE, ARR 0x4000, CR SNGSTRT | ENABLE: a
+# one-shot event 16384 clocks = 0.5 s ahead), writes STAMP (the virtual
+# time just after the start) and idles in WFI.  The Lptim output drives
+# an EdgeProbe at PROBE_A; CountingLptim counts the guest's accesses
+# (five; the expiry is no access).
+#   movw r0, #0; movt r0, #0x4008
+#   mov r1, #0; str r1, [r0, #0x10]; mov r1, #2; str r1, [r0, #0x8]
+#   mov r1, #1; str r1, [r0, #0x10]; mov r1, #0x4000; str r1, [r0, #0x18]
+#   mov r1, #3; str r1, [r0, #0x10]
+#   movw r3, #0; movt r3, #0x4007; str r1, [r3]
+#   1: wfi; b 1b
+LPTIM_BASE = 0x4008_0000
+LPTIM_HZ = 32_768
+LPTIM_PROG = struct.pack(
+    '<17I',
+    0xe3000000, 0xe3440008, 0xe3a01000, 0xe5801010,     # 0x00
+    0xe3a01002, 0xe5801008, 0xe3a01001, 0xe5801010,     # 0x10
+    0xe3a01901, 0xe5801018, 0xe3a01003, 0xe5801010,     # 0x20
+    0xe3003000, 0xe3443007, 0xe5831000, 0xe320f003,     # 0x30
+    0xeafffffd)                                         # 0x40
+
+
+class ClockSource(Peripheral):
+    """No register: clock output ``out`` at ``hz`` from every reset."""
+
+    REGIONS = (MMIORegion('clk', 0x4, valid=AccessSize(4, 4),
+                          impl=AccessSize(4, 4)),)
+    CLOCK_OUTPUTS = ('out',)
+
+    def __init__(self, hz):
+        self.hz = hz
+
+    def reset(self, kind):
+        self.handle.set_clock('out', self.hz)
+
+    def read(self, region, offset, size, attrs):
+        return 0
+
+
+class CountingLptim(Lptim):
+    """An Lptim that counts its read/write callbacks."""
+
+    def __init__(self, regs, **kw):
+        self.accesses = 0
+        super().__init__(regs, **kw)
+
+    def read(self, region, offset, size, attrs):
+        self.accesses += 1
+        return super().read(region, offset, size, attrs)
+
+    def write(self, region, offset, value, size, attrs):
+        self.accesses += 1
+        super().write(region, offset, value, size, attrs)
+
+
+def lptim_events(m):
+    """An Lptim clocked by a ClockSource, started by the guest (above);
+    its output drives an EdgeProbe at PROBE_A."""
+    _machine(m, LPTIM_PROG)
+    src = m.add_peripheral(ClockSource(LPTIM_HZ), base=RCC_BASE)
+    lptim = CountingLptim('')
+    dev = m.add_peripheral(lptim, base=LPTIM_BASE,
+                           clocks={'ker_ck': src.clock_out('out')})
+    a = m.add_peripheral(EdgeProbe(lptim), base=PROBE_A)
+    m.add_peripheral(StampProbe(), base=STAMP)
+    dev.irq_out[0].connect(a.gpio_in(0))

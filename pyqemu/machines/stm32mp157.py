@@ -209,6 +209,18 @@ Machine
   ``<... 0 8>`` for the CSI) and its ``PRESCAL_HSI`` 10 /
   ``PRESCAL_CSI`` 7 symbols; the RM0436 ``TIM15_TISEL`` table was not
   checked.  The other timers stay SVD stubs.
+- LPTIM1-LPTIM5 (``qemu:U481``): each is the Python
+  `pyqemu.machines.stm32mp1_peripherals.Lptim` (internally clocked
+  up-counter, ``ARRM``/``CMPM`` and its interrupt at the SVD's GIC SPI,
+  93 and 138-141) with its ``ker_ck`` from the RCC's ``lptim<n>_k``
+  (`LPTIM_CLOCKS`; ``LPTIMnEN`` gating the LSE or LSI the
+  ``LPTIMxSRC`` field selects).  The DK2's Linux uses LPTIM4
+  (``timer@50023000``, ``st,stm32-lptimer-timer``) as the tick
+  broadcast clockevent of its CPU idle state with ``local-timer-stop``:
+  a stub that never sets ``ARRM`` leaves a CPU waiting for a broadcast
+  tick forever (the U481 RCU stall).  The SVD routes the line to the
+  GIC directly; the DT goes through EXTI direct line 52, which only
+  passes it on (EXTI is not modelled).
 - Guest system reset (``qemu:U472``, D88 2A): an ``RCC_MP_GRSTCSETR.
   MPSYSRST`` write resets the machine (`pyqemu.machines.stm32mp1`).
 - Ready values and hooks (`ready_overrides`, D74 3(a), G7): DDRCTRL
@@ -489,7 +501,7 @@ from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
 from .stm32mp1 import (
     HSE_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, RCC_OSC_CLOCKS,
-    RCC_TIMER_GATES, rcc_init,
+    RCC_TIMER_GATES, RCC_LPTIM_GATES, rcc_init,
 )
 from .stm32mp1_boot import (
     BOOT_API_CONTEXT_ADDR, BOOT_API_CONTEXT_SIZE, ROM_STUB_ADDRESS,
@@ -506,7 +518,8 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'TZMA_MEMORY', 'GATED', 'GATE_MEMBERS', 'GATE_MEMORY',
            'PORT_MEMORY',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
-           'TIM15_CLOCKS', 'TIM15_TISEL', 'INPUTS_ID', 'INPUTS_TYPE',
+           'TIM15_CLOCKS', 'TIM15_TISEL', 'LPTIM_CLOCKS', 'INPUTS_ID',
+           'INPUTS_TYPE',
            'FDCAN_TYPE', 'FDCAN', 'FDCAN_MMIO_SIZE', 'FDCAN_MRAM',
            'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
            'UART_TYPE', 'UART_MMIO_SIZE',
@@ -597,6 +610,9 @@ TIM15_CLOCKS = types.MappingProxyType({'ker_ck': 'tim15_k',
 #: 1024, 8 csi_ck / 128, from pinned OP-TEE evidence only, RM0436 not
 #: checked (module doc; D89 3)
 TIM15_TISEL = '7:0:400,8:1:80'
+#: U481: the low-power timers' kernel clock input -> RCC clock output
+LPTIM_CLOCKS = types.MappingProxyType({
+    f'LPTIM{n}': f'lptim{n}_k' for n in range(1, 6)})
 #: the FDCAN controllers (D77, U423/U425): the C ``stm32mp1-fdcan``
 #: (Bosch M_CAN 3.2.1) in place of the SVD blocks, as (SVD name, TTCAN);
 #: TTCAN (stubbed, O11) on FDCAN1 only
@@ -1191,6 +1207,8 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             rcc_gates |= {RCC_TIMER_GATES[int(g.split(':')[0], 16)][0]
                           for g in init['timers'].split(',')
                           if g and init['tree']}
+            rcc_gates |= {RCC_LPTIM_GATES[int(g.split(':')[0], 16)][0]
+                          for g in init['lptims'].split(',') if g}
             devices.append(DeviceNode(
                 did, impl='python', registers=block, mmio=mmio,
                 clock_out={RTC_CLOCK: RTC_CLOCK,
@@ -1206,6 +1224,9 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                 clocks = {k: ClockRef(device='rcc', output=v)
                           for k, v in TIM15_CLOCKS.items()}
                 extra = {'tisel': TIM15_TISEL}
+            elif p.name in LPTIM_CLOCKS:
+                clocks = {'ker_ck': ClockRef(device='rcc',
+                                             output=LPTIM_CLOCKS[p.name])}
             node, links = python_node(did, p, block, mmio, 'gic', spis,
                                       clock_in=clocks, init=extra)
             devices.append(node)
@@ -1214,10 +1235,12 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             devices.append(DeviceNode(did, impl='svd_stub', registers=block,
                                       mmio=mmio, provenance=p.provenance))
     # U472: TIM15's clock inputs are RCC outputs the SVD RCC block
-    # yields (a subset SVD may lack them: the input stays unconnected)
+    # yields (a subset SVD may lack them: the input stays unconnected);
+    # U481: the LPTIMs' too
+    clocked = {_dev_id(n) for n in ('TIM15', *LPTIM_CLOCKS)}
     devices = [dataclasses.replace(d, clock_in={
         k: v for k, v in d.clock_in.items() if v.output in rcc_gates})
-        if d.id == _dev_id('TIM15') else d for d in devices]
+        if d.id in clocked else d for d in devices]
     devices.append(_dbgmcu())
     devices.append(DeviceNode('etzpc', impl='qom', qom_type=ETZPC_TYPE,
                               mmio=(MMIOMapping(0, ETZPC_BASE, 0x400),),

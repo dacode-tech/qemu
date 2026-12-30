@@ -196,43 +196,47 @@ def ir_digest(machine):
 #: view and its three ETZPC links are gone (the synthetic SVD's too, its
 #: GPIOZ an ungated stub), GPIOZ is the C GPIO with ``secure-pins`` over
 #: the pinned SVD, and the direct variant's DECPROT0 reset is 0x03FFCFFF
-#: with GPIOZ's ``seccfgr-reset`` 0.
+#: with GPIOZ's ``seccfgr-reset`` 0.  Recomputed again after U481:
+#: over the pinned SVD LPTIM1-LPTIM5 are the Python `Lptim` with their
+#: GIC links and ``ker_ck`` from the RCC's new lptim1_k..lptim5_k clock
+#: outputs; the RCC init has the ``lptims`` record (empty for the
+#: synthetic SVD, which has no LPTIM: that is its only change).
 U461_DIGESTS = {
     'synth/default':
-        'cc60a47d13382ad0b50c8330d4bec2338b2895307e87fae5c6b24456ffad87bc',
+        '3f75cd46d8ccf5680c20f80cac0ce6bb748aed8cb62c73034c609b7a9a6247e2',
     'synth/media':
-        'cc60a47d13382ad0b50c8330d4bec2338b2895307e87fae5c6b24456ffad87bc',
+        '3f75cd46d8ccf5680c20f80cac0ce6bb748aed8cb62c73034c609b7a9a6247e2',
     'synth/direct':
-        'd697112a3f060f190854bc72cba3adce24f849a6e6a6372c9d0ed37d9f090c1b',
+        '4622316300a247135aee5fe5c62d882a25dbe7b151f1d1555750ccaea01400bc',
     'pinned/default':
-        'f5f92fc90d5aef92c65217bfea372b797410421c498ebdefd32ccabb3f3e27b5',
+        'ba6964b38d98ac306b165b6cebd5e62015483742a6dd9c24afc4a4fde122cec5',
     'pinned/media':
-        'd392965bcfdb36288ad5aa773d8120156aea422e89833ab9a94c8b699d3555b8',
+        'b03bad10cbd0da771b74b0368cb32bebb5fba4bf0296461682fde5eb190e539c',
     'pinned/direct':
-        'e52da146ba5f351eedc46f7b30e484e21af83e06b684718b93c0f59c8f2234df',
+        '51b14f294b91fc7e2b31b9aad6d9f5a14a31aa11e978934db2db82ed52e40547',
     'pinned/can':
-        '39cb067feead233f26a1b6d9cd8a95474c8aeb6b08f809ba390c786840df6cf2',
+        'bb8a39654e09126934fe13e50b9f0ee5706946b2c407624ae151d4ac325d2a02',
     'pinned/direct_can':
-        '84874b72023e64e1d600ded64ef0e81d521ae9cbd9de6dfc775fa70e9bb6b943',
+        'f7985b494d67a322a1ca5f871a3b8380b641ddac05571f60c5d51272b09e4907',
 }
 #: the same plans with ``i2c={}``: the digests before U461
 U455_DIGESTS = {
     'synth/default':
-        'e218b1c6fe82c5a53384989d6b8f598c7edc1e3a5b610e0312a9f4f358c29def',
+        '61d00f7159c8e4ed8a347768b2ac017aaab29e890c8dedc5d13f6451dd6a5058',
     'synth/media':
-        'e218b1c6fe82c5a53384989d6b8f598c7edc1e3a5b610e0312a9f4f358c29def',
+        '61d00f7159c8e4ed8a347768b2ac017aaab29e890c8dedc5d13f6451dd6a5058',
     'synth/direct':
-        'f7578d9635c1ae02bd482a55e59695ff118a530cd9c74a85e1ba65ced63e9fdf',
+        '8e494820d37f7b206272dd05ef8d56809691ed9cc7d7918d12eba998dfd9bc10',
     'pinned/default':
-        '3968fffad5bf795f9353729384f6bdba955e8a8325ee9586ab086bfe412ff887',
+        '6c8ddd4e2c917bb199aebe47cf4cd3c8bf3d91deaed5efc6f2ada35c04c12800',
     'pinned/media':
-        'ec90dc6ea4ab9393678daf4dcd64a83acd94de7f44c2dff6d09eaca91e2e07a3',
+        '4c6694e4d6f51fc4a853615640d0f5594930b6e3c07654507136e7dd57467f9d',
     'pinned/direct':
-        '41cbcf3fc42310283f5926b8eeeea2e7f2c4d9b599f78150491de0c3eed6cb8b',
+        'c70773b959729a1f36e7aa9fad10ed457d8a8a06a25311297ccd398ac78eb278',
     'pinned/can':
-        '5ad322cea769632292bb1438349fa994630e8610be487602eba56b0b80b6a36d',
+        'e3508b2bb965cceb794424ca381b178de16502837ed206a3744153e67139556d',
     'pinned/direct_can':
-        'bd509fc9660ae8353941783d7d85ec0c7f1a7fe029bc5cdc21a3b9fd1be16695',
+        '18a5447641616ea4a800f8131f517b4aec3ebd8abbcedee3e4f742a2e0a4e3bd',
 }
 
 
