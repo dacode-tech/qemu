@@ -134,6 +134,37 @@ make -C <build> clippy
 make -C <build> rustfmt
 ```
 
+## Command timeouts and pagers
+
+Every long command runs under an explicit timeout, and no shell command
+opens a pager or an unbounded wait:
+
+```bash
+timeout 600 ninja -C <build> 2>&1 | tail -40
+timeout 300 ./run meson test --no-rebuild <target> 2>&1 | tail -40
+timeout 120 <build>/pyvenv/bin/python3 tests/pyqemu/<boot-test>.py \
+    --pkgdir <build>/pyqemu --module qemu._qemu_arm \
+    --wait 90 --until '<milestone regex>' --log /tmp/opencode/boot.log
+```
+
+- `less`, `more`, the `man` pager and `top` are never used in a shell
+  command; read logs with `sed -n 'A,Bp'`, `tail`, `head` or `grep`.
+  Write `git --no-pager ...` when output may be paged.
+- Never write an unbounded loop such as
+  `while pgrep -f "foo"; do sleep 15; done`: `pgrep -f` matches the
+  loop's own command line, so it never exits. Use the command's own
+  completion or a bounded loop with a deadline.
+- A boot firmware test waits for a specific milestone line with a
+  bounded `--wait`, not for one condition that may never match (a kernel
+  oops is not a panic; the kernel may keep running or hang).
+- Do not start several long boots or test runs concurrently: they
+  compete for CPU and stretch each other's wall time. For long Linux
+  exploration use a non-sanitizer build or a proven faster icount
+  timebase; keep the sanitizer test to bounded narrow milestones.
+- Kill and clean up background test/QEMU processes (`timeout`, `ninja`,
+  `qemu-system-*`) before ending a task. The `timeout` command returns
+  124 on expiry — report that as a failure/timeout, not as a pass.
+
 ## Output discipline
 
 Build and test output is long. Pipe it (`2>&1 | tail -c 5000`) and

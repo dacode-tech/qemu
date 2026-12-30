@@ -31,6 +31,32 @@ environment. If you cannot see it in your context, omit it silently.
 Do not restate diffs, echo file contents the caller can read, or add
 preamble and closing summaries. Reference code as `path:line`.
 
+## Running shell commands
+
+- Put an explicit upper bound on every potentially long command:
+  `timeout <seconds> <command>` (or the tool's timeout parameter). Never
+  start a build, test, firmware/Linux boot, archive/network operation or
+  interactive command without one. Report a timeout as `skipped` or a
+  failure, never as success.
+- Never use an interactive pager or full-screen program in a shell
+  command (`less`, `more`, the `man` pager, `top`, `git log` without
+  `--no-pager`, ...). Redirect to a file or pipe through `head`/`tail`/
+  `sed -n`.
+- Never use an unbounded wait loop or a self-matching `pgrep`/`ps | grep`
+  loop (`while pgrep -f "foo"; do sleep 1; done` matches its own command
+  line). Prefer the command's own completion notification or a bounded
+  loop with a finite deadline; do not poll subagents or background jobs.
+- Keep test and script waits bounded: pass an explicit `--wait`/
+  `--until`/timeout rather than waiting for a condition that may never
+  occur (for example a kernel oops that is not a panic). Stop on the
+  first clear milestone or error and inspect the log.
+- Do not run several long boots or test runs concurrently — they
+  compete for CPU and slow each other down. For long firmware/Linux
+  exploration prefer a non-sanitizer build or a proven faster timebase,
+  and keep sanitizer tests to bounded narrow milestones.
+- Stop and clean up background processes before ending a task; never
+  leave orphaned `timeout`, `qemu-system-*`, `ninja` or test processes.
+
 ## AI policy is layered
 
 This repository is a QEMU fork. The fork's `AGENTS.md` and
