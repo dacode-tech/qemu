@@ -21,8 +21,18 @@
  * read-only HWCFGR10..HWCFGR0, VERR, IPIDR and SIDR at 0x3C8..0x3FC read
  * their SVD reset values, MODER resets to 0xFFFFFFFF (all analog, which
  * this model treats as input) and the bus clock "clk" may stay
- * unconnected (the RCC GPIOxEN gate is not modelled).  The secure
- * configuration register of GPIOZ (SECCFGR) is not modelled.
+ * unconnected (the RCC GPIOxEN gate is not modelled).
+ *
+ * GPIOZ is TrustZone-aware (RM0436 section 13.3.16, Table 83, section
+ * 13.4.12): "secure-pins" names its pins with a SECy bit (0xFF, pins
+ * 0..7) and enables SECCFGR at 0x30, which resets to "seccfgr-reset"
+ * (all ones by default: "after reset, all GPIOZ I/O pins are secure"),
+ * reads in both worlds and is written by a secure access only (a
+ * non-secure write is discarded).  The MODER..BRR bits of a pin whose
+ * SECy is set are RAZ/WI for a non-secure access, with no illegal
+ * access event; the other bits are open to both worlds.  An access
+ * with unspecified attributes is non-secure.  The other ports have no
+ * SECCFGR ("secure-pins" 0) and ignore the security attribute.
  */
 
 #include "qemu/osdep.h"
@@ -50,6 +60,7 @@
 #define GPIO_AFRH 0x24
 #define GPIO_BRR 0x28
 #define GPIO_ASCR 0x2C
+#define GPIO_MP15_SECCFGR 0x30
 
 /* STM32MP15 hardware configuration and identification (SVD values) */
 #define GPIO_MP15_HWCFGR10 0x3C8
@@ -133,6 +144,7 @@ static void stm32l4x5_gpio_reset_hold(Object *obj, ResetType type)
     s->afrl = 0x00000000;
     s->afrh = 0x00000000;
     s->ascr = 0x00000000;
+    s->seccfgr = s->seccfgr_reset & s->secure_pins;
 
     s->disconnected_pins = 0xFFFF;
     s->pins_connected_high = 0x0000;
@@ -446,9 +458,130 @@ static uint64_t stm32l4x5_gpio_read(void *opaque, hwaddr addr,
     return 0;
 }
 
+/* Spread each bit n of @pins to the @width bits of field n */
+static uint32_t gpio_pin_fields(uint32_t pins, unsigned width)
+{
+    uint32_t mask = 0;
+
+    for (unsigned i = 0; i < 32 / width; i++) {
+        if (pins & (1u << i)) {
+            mask |= MAKE_64BIT_MASK(i * width, width);
+        }
+    }
+    return mask;
+}
+
+/*
+ * The bits of register @addr that belong to the pins SECCFGR makes
+ * secure (RM0436 Table 83): RAZ/WI for a non-secure access.
+ */
+static uint32_t gpio_secured_bits(Stm32l4x5GpioState *s, hwaddr addr)
+{
+    uint32_t pins = s->seccfgr & s->secure_pins;
+
+    switch (addr) {
+    case GPIO_MODER:
+    case GPIO_OSPEEDR:
+    case GPIO_PUPDR:
+        return gpio_pin_fields(pins, 2);
+    case GPIO_OTYPER:
+    case GPIO_IDR:
+    case GPIO_ODR:
+    case GPIO_LCKR:
+    case GPIO_BRR:
+        return pins & 0xFFFF;
+    case GPIO_BSRR:
+        return (pins & 0xFFFF) | (pins & 0xFFFF) << GPIO_NUM_PINS;
+    case GPIO_AFRL:
+        return gpio_pin_fields(pins & 0xFF, 4);
+    case GPIO_AFRH:
+        return gpio_pin_fields((pins >> 8) & 0xFF, 4);
+    default:
+        return 0;
+    }
+}
+
+/* The current value of a read/write register merged on a partial write */
+static uint32_t gpio_reg_value(Stm32l4x5GpioState *s, hwaddr addr)
+{
+    switch (addr) {
+    case GPIO_MODER:
+        return s->moder;
+    case GPIO_OTYPER:
+        return s->otyper;
+    case GPIO_OSPEEDR:
+        return s->ospeedr;
+    case GPIO_PUPDR:
+        return s->pupdr;
+    case GPIO_ODR:
+        return s->odr;
+    case GPIO_LCKR:
+        return s->lckr;
+    case GPIO_AFRL:
+        return s->afrl;
+    case GPIO_AFRH:
+        return s->afrh;
+    default:
+        return 0;
+    }
+}
+
+static MemTxResult stm32l4x5_gpio_read_attrs(void *opaque, hwaddr addr,
+                                             uint64_t *data, unsigned size,
+                                             MemTxAttrs attrs)
+{
+    Stm32l4x5GpioState *s = opaque;
+
+    if (s->secure_pins && addr == GPIO_MP15_SECCFGR) {
+        /* both worlds read the pin security setting */
+        *data = s->seccfgr;
+        return MEMTX_OK;
+    }
+    *data = stm32l4x5_gpio_read(opaque, addr, size);
+    if (s->secure_pins && !attrs.secure) {
+        *data &= ~gpio_secured_bits(s, addr);
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult stm32l4x5_gpio_write_attrs(void *opaque, hwaddr addr,
+                                              uint64_t data, unsigned size,
+                                              MemTxAttrs attrs)
+{
+    Stm32l4x5GpioState *s = opaque;
+    uint32_t value = data;
+    uint32_t mask;
+
+    if (s->secure_pins && addr == GPIO_MP15_SECCFGR) {
+        if (!attrs.secure) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: %s: non-secure SECCFGR write discarded\n",
+                          __func__, s->name ? s->name : "");
+            return MEMTX_OK;
+        }
+        s->seccfgr = value & s->secure_pins;
+        return MEMTX_OK;
+    }
+    if (s->secure_pins && !attrs.secure) {
+        mask = gpio_secured_bits(s, addr);
+        switch (addr) {
+        case GPIO_IDR:
+        case GPIO_BSRR:
+        case GPIO_BRR:
+            value &= ~mask;
+            break;
+        default:
+            value = (gpio_reg_value(s, addr) & mask) | (value & ~mask);
+            break;
+        }
+    }
+    stm32l4x5_gpio_write(opaque, addr, value, size);
+    return MEMTX_OK;
+}
+
 static const MemoryRegionOps stm32l4x5_gpio_ops = {
-    .read = stm32l4x5_gpio_read,
-    .write = stm32l4x5_gpio_write,
+    .read_with_attrs = stm32l4x5_gpio_read_attrs,
+    .write_with_attrs = stm32l4x5_gpio_write_attrs,
     .endianness = DEVICE_NATIVE_ENDIAN,
     .impl = {
         .min_access_size = 4,
@@ -490,7 +623,30 @@ static void stm32l4x5_gpio_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "GPIO: clk input must be connected");
         return;
     }
+    if (s->secure_pins & ~MAKE_64BIT_MASK(0, GPIO_NUM_PINS)) {
+        error_setg(errp, "GPIO: secure-pins 0x%" PRIx32 " names a pin "
+                   "past %d", s->secure_pins, GPIO_NUM_PINS - 1);
+        return;
+    }
 }
+
+static bool stm32mp1_gpio_seccfgr_needed(void *opaque)
+{
+    Stm32l4x5GpioState *s = opaque;
+
+    return s->secure_pins != 0;
+}
+
+static const VMStateDescription vmstate_stm32mp1_gpio_seccfgr = {
+    .name = TYPE_STM32L4X5_GPIO "/seccfgr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = stm32mp1_gpio_seccfgr_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(seccfgr, Stm32l4x5GpioState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_stm32l4x5_gpio = {
     .name = TYPE_STM32L4X5_GPIO,
@@ -511,6 +667,10 @@ static const VMStateDescription vmstate_stm32l4x5_gpio = {
         VMSTATE_UINT16(pins_connected_high, Stm32l4x5GpioState),
         VMSTATE_CLOCK(clk, Stm32l4x5GpioState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_stm32mp1_gpio_seccfgr,
+        NULL
     }
 };
 
@@ -540,10 +700,19 @@ static void stm32mp1_gpio_init(Object *obj)
     s->moder_reset = STM32MP1_GPIO_MODER_RESET;
 }
 
+/* the TrustZone properties, on top of the STM32L4x5 ones */
+static const Property stm32mp1_gpio_properties[] = {
+    /* RM0436 13.4.12: GPIOZ "secure-pins" 0xFF, SECCFGR resets to 0xFF */
+    DEFINE_PROP_UINT32("secure-pins", Stm32l4x5GpioState, secure_pins, 0),
+    DEFINE_PROP_UINT32("seccfgr-reset", Stm32l4x5GpioState, seccfgr_reset,
+                       UINT32_MAX),
+};
+
 static void stm32mp1_gpio_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, stm32mp1_gpio_properties);
     STM32L4X5_GPIO_CLASS(klass)->mp15 = true;
     dc->desc = "STM32MP15 GPIO port";
 }

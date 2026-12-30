@@ -24,6 +24,13 @@
 # ELF that QEMU's loader fails after adding a segment (rolled back:
 # nothing is ever written), and a load outside the construction hook (at the
 # high level and directly at the C helper through the extension).
+# Machine.load_data (qemu:U472, D89), the in-memory raw blob: a blob
+# copied at the call (a later change of the caller's buffer is not
+# seen), restored by a reset, and its refusals: a view that is not one,
+# data that is not bytes-like or empty, a name that is not a str, empty
+# or with a NUL, an address that is not an int or wraps, a range outside
+# RAM/ROM or partly outside, overlapping an earlier load or blob, and a
+# call outside the construction hook (high level and C helper).
 #
 # Machine.local() initializes QEMU in its process, once, so the machine
 # scenario runs in a fresh child process that builds one machine,
@@ -213,6 +220,40 @@ def build(m):
     loads['system'] = m.memory.load(pathlib.Path(f('raw.bin')),
                                     format='raw', address=0x800,
                                     offset=0x40, size=0x10)
+    # U472: Machine.load_data, a raw blob from memory; the bytes are
+    # copied at the call
+    buf = bytearray(b'DATA-blob-0123')
+    loads['data'] = m.load_data(s, buf, address=SEC + 0xA000,
+                                name='data-a')
+    buf[:4] = b'XXXX'
+    ld = m.load_data
+    out['data_refused'] = {
+        'view_str': outcome(ld, 's', b'ab', address=SEC + 0xB000,
+                            name='x'),
+        'view_ram': outcome(ld, secram, b'ab', address=SEC + 0xB000,
+                            name='x'),
+        'data_str': outcome(ld, s, 'ab', address=SEC + 0xB000, name='x'),
+        'data_list': outcome(ld, s, [1, 2], address=SEC + 0xB000,
+                             name='x'),
+        'empty': outcome(ld, s, b'', address=SEC + 0xB000, name='x'),
+        'name_type': outcome(ld, s, b'ab', address=SEC + 0xB000, name=1),
+        'name_empty': outcome(ld, s, b'ab', address=SEC + 0xB000,
+                              name=''),
+        'name_nul': outcome(ld, s, b'ab', address=SEC + 0xB000,
+                            name='a\0b'),
+        'address_type': outcome(ld, s, b'ab', address=1.0, name='x'),
+        'address_bool': outcome(ld, s, b'ab', address=True, name='x'),
+        'address_neg': outcome(ld, s, b'ab', address=-4, name='x'),
+        'wrap': outcome(ld, s, b'abcd', address=(1 << 64) - 2, name='x'),
+        'unmapped': outcome(ld, s, b'ab', address=0x3000_0000, name='x'),
+        'partly': outcome(ld, s, b'abcd', address=SEC + 0x1_0000 - 2,
+                          name='x'),
+        'system': outcome(ld, m.memory, b'ab', address=SEC, name='x'),
+        'overlap_load': outcome(ld, s, b'ab', address=SEC + 0x1c,
+                                name='x'),
+        'overlap_blob': outcome(ld, s, b'abcd', address=SEC + 0xA00C,
+                                name='x'),
+    }
     out['system_path'] = [loads['system'].view == ext.system_memory_path(),
                           isinstance(loads['system'].path, str)]
     out['loads'] = {k: li(v) for k, v in loads.items()}
@@ -311,6 +352,8 @@ def images():
         'zerofill': rd(s, SEC + 0x2100, 0x10) + rd(s, SEC + 0x2180, 0x10),
         'sysram': rd(m.memory, 0x800, 0x10),
         'rollback': rd(s, SEC + 0x7000, 8),
+        'data': rd(s, SEC + 0xA000, 14),
+        'data_free': rd(s, SEC + 0xB000, 4),
     }
 
 
@@ -321,6 +364,7 @@ s.write(SEC + 0x4, b'XXXX')
 s.write(SEC + 0x1100, b'YYYY')
 s.write(SEC + 0x1230, b'ZZZZ')
 s.write(SEC + 0x5000, b'WWWW')
+s.write(SEC + 0xA000, b'QQQQ')
 m.memory.write(0x800, b'VVVV')
 out['rom_write'] = outcome(s.write, SECROM + 0x100, b'RRRR')
 out['written'] = images()
@@ -330,6 +374,11 @@ out['late'] = outcome(s.load, f('raw.bin'), format='raw',
                       address=SEC + 0x9000)
 out['c_late'] = outcome(m._ext._board_load, m.handle, s.path, f('raw.bin'),
                         'raw', SEC + 0x9000)
+out['data_late'] = outcome(m.load_data, s, b'ab', address=SEC + 0xB000,
+                           name='late')
+out['c_data_late'] = outcome(m._ext._board_load_data, m.handle, s.path,
+                             'late', b'ab', SEC + 0xB000)
+out['data_late_free'] = rd(s, SEC + 0xB000, 4)
 m.close()
 print(json.dumps(out))
 ''' % {'SEC': SEC, 'SECROM': SECROM}
@@ -368,6 +417,8 @@ def expected_images():
         'zerofill': SEG1.hex() + SEG1.hex(),
         'sysram': RAW[0x40:0x50].hex(),
         'rollback': bytes(8).hex(),
+        'data': b'DATA-blob-0123'.hex(),
+        'data_free': bytes(4).hex(),
     }
 
 
@@ -400,7 +451,30 @@ def check(out):
                      SEC + 0x2190, 0x20, SEC + 0x2100],
         'system': ['raw', 'raw.bin', loads['system'][2], 0x800, 0x810,
                    0x10, None],
+        # U472: the blob's name is its LoadedImage path
+        'data': ['raw', 'data-a', view, SEC + 0xA000, SEC + 0xA00E, 14,
+                 None],
     }, (d, loads)
+    # U472: every Machine.load_data refusal, before anything is loaded
+    assert out['data_refused'] == {
+        'view_str': 'TypeError',
+        'view_ram': 'TypeError',
+        'data_str': 'TypeError',
+        'data_list': 'TypeError',
+        'empty': 'ValueError',
+        'name_type': 'TypeError',
+        'name_empty': 'ValueError',
+        'name_nul': 'ValueError',
+        'address_type': 'TypeError',
+        'address_bool': 'TypeError',
+        'address_neg': 'ValueError',
+        'wrap': 'ValueError',
+        'unmapped': 'QEMUError',
+        'partly': 'QEMUError',
+        'system': 'QEMUError',
+        'overlap_load': 'QEMUError',
+        'overlap_blob': 'QEMUError',
+    }, out['data_refused']
     assert out['system_path'] == [True, True], out['system_path']
     assert out['rollback_msg'].endswith(
         'The image segments are too big to load'), out['rollback_msg']
@@ -453,6 +527,7 @@ def check(out):
     assert out['rom_write'] == 'MemoryAccessError', out['rom_write']
     written = out['written']
     assert written['raw'] != want['raw'], written
+    assert written['data'] != want['data'], written
     assert written['seg0'] != want['seg0'], written
     assert written['seg1'] != want['seg1'], written
     assert written['down'] != want['down'], written
@@ -461,6 +536,8 @@ def check(out):
     assert out['reset'] == want, out['reset']
     assert out['late'] == 'RuntimeError', out['late']
     assert out['c_late'] == 'QEMUError', out['c_late']
+    assert [out['data_late'], out['c_data_late'], out['data_late_free']] \
+        == ['RuntimeError', 'QEMUError', bytes(4).hex()], out
 
 
 def test_firmware_load():

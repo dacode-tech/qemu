@@ -62,11 +62,12 @@ ValueError before anything is written:
   `pyqemu.machines.stm32mp157.Stm32Mp15MaskRom`.  ``address``,
   ``partition`` and ``load_address_offset`` are refused: the image
   format places the image, not the caller.  The loader decides when it
-  may run.  The STM32MP15 one is meant for the construction hook, so
-  the image is in place before the CPUs first run.  Its writes are
-  one-shot and are not reloaded at a reset (D87 D5(a)).  A later load
-  is not refused: it is the same secure debug write into a machine
-  that may be running, and no CPU is reset.  The `Loaded` ``low`` and
+  may run.  The STM32MP15 one loads ROM blobs
+  (`pyqemu.board.Machine.load_data`; D87 D5(b), D89, ``qemu:U472``):
+  written at machine-ready and again at every system reset, so a guest
+  reset re-enters the fresh image; like `MemoryTarget`, it loads inside
+  the construction hook only (QEMUError/RuntimeError after it).  The
+  `Loaded` ``low`` and
   ``high`` span every range the loader wrote, gaps included, so they
   are not one contiguous written block; ``size`` is the sum of the
   bytes written.

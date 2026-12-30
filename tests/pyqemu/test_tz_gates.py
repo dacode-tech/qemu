@@ -56,6 +56,15 @@
 #   counters, a reset that clears the levels and the re-drive (U388),
 #   and the realize errors (size, downstream).  Guest execution from a
 #   port is in test_stm32mp157c_secure.py (test_ram_port_guest).
+# - D90, test_gpio_seccfgr: the TrustZone-aware stm32mp1-gpio (GPIOZ,
+#   "secure-pins" 0xFF; RM0436 13.3.16, Table 83, 13.4.12): SECCFGR
+#   resets to 0xFF and reads in both worlds, a non-secure SECCFGR write
+#   is discarded, a secure one takes effect; the MODER..BRR bits of a
+#   secure pin are RAZ/WI for non-secure (and unspecified) accesses,
+#   never a bus error, the other bits open; "seccfgr-reset"; a reset
+#   restores SECCFGR; a port without "secure-pins" keeps the old
+#   behaviour (0x30 reserved, no security); test_gate_migration also
+#   migrates a SECCFGR value (the "seccfgr" subsection).
 #
 # Why a pyqemu test and not a qtest: the behaviour under test depends on
 # the transaction attributes (secure, NSAID in requester_id, user,
@@ -321,6 +330,29 @@ t['reset'] = [treg(0x004), treg(0x008), treg(0x010), treg(0x100),
               lines.levels()[0]]
 t['ns_regs'] = [treg(0x000, attrs=NS), treg(0x004, 3, attrs=NS),
                 treg(0x004), treg(0x000, attrs=None)]
+
+
+def rdn(addr, n, attrs=S):
+    try:
+        return int.from_bytes(m.memory.read(addr, n, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def wrn(addr, value, n, attrs=S):
+    try:
+        m.memory.write(addr, value.to_bytes(n, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+# U472: OP-TEE reads the component ID by bytes (tzc_read_component_id)
+t['narrow'] = [rdn(TZC + 0xff0, 1), rdn(TZC + 0xff4, 1),
+               rdn(TZC + 0xff8, 1), rdn(TZC + 0xffc, 1),
+               rdn(TZC + 0x001, 1), rdn(TZC + 0x002, 2),
+               rdn(TZC + 0xff0, 1, NS), wrn(TZC + 0x004, 1, 1),
+               treg(0x004), rdn(TZC + 0x001, 2)]
 t['r0_fixed'] = [treg(0x100, 0x1000), treg(0x108, 0x2fff), treg(0x100),
                  treg(0x108), treg(0x110, 0xc0000000), treg(0x110)]
 ddrbus.write(0, (0x11223344).to_bytes(4, 'little'))
@@ -385,21 +417,6 @@ t['etzpc_reset'] = [ereg(0x000), ereg(0x004)] + \
     [ereg(0x030 + 4 * x) for x in range(3)] + \
     [ereg(0x3f0), ereg(0x3f4), ereg(0x3f8), ereg(0x3fc)]
 # narrow reads (TF-A/OP-TEE read VERR by byte), word-only writes
-def rdn(addr, n, attrs=S):
-    try:
-        return int.from_bytes(m.memory.read(addr, n, attrs=attrs), 'little')
-    except ext.MemoryAccessError as e:
-        return ['err', e.result]
-
-
-def wrn(addr, value, n, attrs=S):
-    try:
-        m.memory.write(addr, value.to_bytes(n, 'little'), attrs=attrs)
-        return 'ok'
-    except ext.MemoryAccessError as e:
-        return ['err', e.result]
-
-
 t['etzpc_narrow'] = [rdn(ETZPC + 0x3f4, 1), rdn(ETZPC + 0x3f4, 1, NS),
                      rdn(ETZPC + 0x3f1, 1), rdn(ETZPC + 0x016, 2),
                      rdn(ETZPC + 0x3fe, 2), wrn(ETZPC + 0x010, 0xff, 1),
@@ -483,6 +500,15 @@ def check(t):
     assert t['reset'] == [0, 0, 0, 0, 0xffffffff, 3, 0, 0xfff, 0], t
     # non-secure (and unspecified) register accesses: bus errors
     assert t['ns_regs'] == [ERR, ERR, 0, ERR], t
+    # byte/halfword reads return the lanes of the word (CID0..3,
+    # BUILD_CONFIG bytes 1 and 2..3); non-secure still a bus error; a
+    # byte write is a DECERR and leaves ACTION 0.  A misaligned halfword
+    # read (offset 1) never reaches the device as one access: the ops
+    # are not valid.unaligned, so the memory core splits it into two
+    # byte reads (BUILD_CONFIG bytes 1 and 2: 0x001f), which the model
+    # answers lane by lane
+    assert t['narrow'] == [0x0d, 0xf0, 0x05, 0xb1, 0x1f, 0x0100, ERR,
+                           DECERR, 0, 0x001f], t
     # region 0 bounds are fixed, its filter enables read as all
     assert t['r0_fixed'] == ['ok', 'ok', 0, 0xffffffff, 'ok',
                              0xc0000003], t
@@ -646,6 +672,128 @@ def test_etzpc_profile():
 
 
 test_etzpc_profile.machine = True
+
+
+# --- D90: the TrustZone-aware GPIO port (GPIOZ SECCFGR) ------------------
+
+GPIO_CHILD = r'''
+import json, sys
+from pyqemu.board import *
+target = sys.argv[1]
+
+GZ, GD, GA = 0x5400_4000, 0x5400_5000, 0x5000_2000
+S, NS = Attrs(secure=True), Attrs(secure=False)
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu', has_el3=True,
+              **{'start-powered-off': True})
+    m.add_ram('sram', 0, 0x1_0000)
+    # GPIOZ: RM0436 SEC0..7, SECCFGR reset 0xFF (every pin secure)
+    gz = Device('stm32mp1-gpio', name='GPIOZ', **{'secure-pins': 0xFF})
+    m.attach(gz, name='gz')
+    gz.mmio[0].map(GZ)
+    # a GPIOZ whose SECCFGR resets to 0 (the direct-boot profile)
+    gd = Device('stm32mp1-gpio', name='GPIOD0',
+                **{'secure-pins': 0xFF, 'seccfgr-reset': 0})
+    m.attach(gd, name='gd')
+    gd.mmio[0].map(GD)
+    # a port that is not TrustZone-aware (GPIOA)
+    ga = Device('stm32mp1-gpio', name='GPIOA')
+    m.attach(ga, name='ga')
+    ga.mmio[0].map(GA)
+
+
+m = Machine.local(target, build)
+ext = m._ext
+
+
+def rd(addr, attrs=S):
+    try:
+        return int.from_bytes(m.memory.read(addr, 4, attrs=attrs), 'little')
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def wr(addr, value, attrs=S):
+    try:
+        m.memory.write(addr, value.to_bytes(4, 'little'), attrs=attrs)
+        return 'ok'
+    except ext.MemoryAccessError as e:
+        return ['err', e.result]
+
+
+def regs(base, attrs):
+    # MODER, OTYPER, OSPEEDR, PUPDR, IDR, ODR, LCKR, AFRL, AFRH, SECCFGR
+    return [rd(base + off, attrs) for off in
+            (0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x1C, 0x20, 0x24, 0x30)]
+
+
+out = {}
+out['reset'] = [regs(GZ, S), regs(GZ, NS), regs(GZ, None)]
+# non-secure writes: SECCFGR discarded, the secure pins' bits kept
+out['ns_w'] = [wr(GZ + 0x30, 0, NS), wr(GZ + 0x00, 0, NS),
+               wr(GZ + 0x04, 0xFFFF, NS), wr(GZ + 0x08, 0xFFFF_FFFF, NS),
+               wr(GZ + 0x0C, 0x5555_5555, NS), wr(GZ + 0x14, 0xFFFF, NS),
+               wr(GZ + 0x1C, 0xFFFF, NS), wr(GZ + 0x20, 0x7777_7777, NS),
+               wr(GZ + 0x24, 0x7777_7777, NS), wr(GZ + 0x10, 0xFFFF, NS)]
+out['after_ns_w'] = regs(GZ, S)
+# a secure SECCFGR write: pins 0..3 secure, 4..15 open
+out['s_w'] = [wr(GZ + 0x30, 0xFFFF_FF0F, S), rd(GZ + 0x30, NS),
+              wr(GZ + 0x14, 0, S), wr(GZ + 0x18, 0x000F, S),
+              wr(GZ + 0x20, 0x1234_5678, S), wr(GZ + 0x00, 0xFFFF_FFFF, S)]
+out['split'] = [regs(GZ, S), regs(GZ, NS)]
+# BSRR/BRR from the non-secure world touch only the open pins
+out['bsrr'] = [wr(GZ + 0x18, 0x00F0_00F0, NS), rd(GZ + 0x14, S),
+               wr(GZ + 0x28, 0xFFFF, NS), rd(GZ + 0x14, S),
+               wr(GZ + 0x18, 0xFFFF_0000, NS), rd(GZ + 0x14, S),
+               wr(GZ + 0x28, 0x000F, S), rd(GZ + 0x14, S)]
+# the direct-boot profile and the port that is not TrustZone-aware
+out['open'] = [regs(GD, NS), wr(GD + 0x30, 0xFF, NS), rd(GD + 0x30),
+               wr(GD + 0x30, 0xFF, S), rd(GD, NS)]
+out['plain'] = [regs(GA, NS), wr(GA + 0x30, 0xFF, S), rd(GA + 0x30, S),
+                wr(GA, 0, NS), rd(GA, NS)]
+m.reset()
+out['after_reset'] = [regs(GZ, NS), rd(GD + 0x30), rd(GZ, S)]
+m.close()
+print(json.dumps(out))
+'''
+
+
+def test_gpio_seccfgr():
+    """D90: GPIOZ SECCFGR pin security of stm32mp1-gpio (RM0436 13.3.16)."""
+    out = run_child(script=GPIO_CHILD)
+    s_reset = [0xFFFF_FFFF, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF]
+    # non-secure (and unspecified): pins 0..7 RAZ, SECCFGR readable
+    ns_reset = [0xFFFF_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF]
+    assert out['reset'] == [s_reset, ns_reset, ns_reset], out['reset']
+    # no non-secure write is a bus error; only pins 8..15 change
+    assert out['ns_w'] == ['ok'] * 10, out['ns_w']
+    # (IDR: pins 8..15 inputs pulled up by the non-secure PUPDR write)
+    assert out['after_ns_w'] == [0x0000_FFFF, 0xFF00, 0xFFFF_0000,
+                                 0x5555_0000, 0xFF00, 0xFF00, 0xFF00, 0,
+                                 0x7777_7777, 0xFF], out['after_ns_w']
+    # SECCFGR keeps only SEC0..7; ODR pins 0..3 set by the secure BSRR
+    assert out['s_w'] == ['ok', 0x0F, 'ok', 'ok', 'ok', 'ok'], out['s_w']
+    s_split, ns_split = out['split']
+    assert s_split == [0xFFFF_FFFF, 0xFF00, 0xFFFF_0000, 0x5555_0000,
+                       0xFF00, 0x000F, 0xFF00, 0x1234_5678, 0x7777_7777,
+                       0x0F], s_split
+    assert ns_split == [0xFFFF_FF00, 0xFF00, 0xFFFF_0000, 0x5555_0000,
+                        0xFF00, 0, 0xFF00, 0x1234_0000, 0x7777_7777, 0x0F], \
+        ns_split
+    assert out['bsrr'] == ['ok', 0x00FF, 'ok', 0x000F, 'ok', 0x000F,
+                           'ok', 0], out['bsrr']
+    assert out['open'] == [[0xFFFF_FFFF, 0, 0, 0, 0, 0, 0, 0, 0, 0], 'ok',
+                           0, 'ok', 0xFFFF_0000], out['open']
+    assert out['plain'] == [[0xFFFF_FFFF] + [0] * 9, 'ok', 0, 'ok', 0], \
+        out['plain']
+    # a system reset: SECCFGR 0xFF again (and the GD profile 0)
+    assert out['after_reset'] == [ns_reset, 0, 0xFFFF_FFFF], \
+        out['after_reset']
+
+
+test_gpio_seccfgr.machine = True
 
 
 # --- U376: per-direction deny inputs, driven by a Python peripheral ------
@@ -1044,6 +1192,7 @@ GATE = 'pyqemu-attrs-gate'
 ETZPC = 0x5c00_7000
 GE, GL = 0x4000_0000, 0x4000_1000
 GP = 0x4000_2000            # a pyqemu-attrs-iommu port (U395)
+GZ = 0x4000_3000            # a TrustZone-aware stm32mp1-gpio (D90)
 I2C4, OTHER = 5, 6          # DECPROT0[11:10], [13:12]; secure at reset
 RNG1 = 7                    # DECPROT0[15:14], the port's; secure at reset
 S, NS = Attrs(secure=True), Attrs(secure=False)
@@ -1081,6 +1230,9 @@ def build(m):
     etzpc._connect_gpio_out(RNG1, 'deny-secure', gp.gpio_in(0))
     for name in ('deny-nonsecure-read', 'deny-nonsecure-write'):
         etzpc._connect_gpio_out(RNG1, name, gp.gpio_in(0, name))
+    gz = Device('stm32mp1-gpio', name='GPIOZ', **{'secure-pins': 0xFF})
+    m.attach(gz, name='gz')
+    gz.mmio[0].map(GZ)
 
 
 args = ['-qmp', f'unix:{qmp},server=on,wait=off']
@@ -1110,15 +1262,22 @@ def state():
                            'little'), acc(GP)]
 
 
+def seccfgr():
+    return int.from_bytes(m.memory.read(GZ + 0x30, 4, attrs=S), 'little')
+
+
 if variant == 'source':
     m.memory.write(ETZPC + 0x10, int(decprot, 0).to_bytes(4, 'little'),
                    attrs=S)
-print(json.dumps({'phase': 'ready', 'state': state()}), flush=True)
+    m.memory.write(GZ + 0x30, (0x5A).to_bytes(4, 'little'), attrs=S)
+print(json.dumps({'phase': 'ready', 'state': state(), 'gz': seccfgr()}),
+      flush=True)
 # the main loop serves QMP: migrate (source) or migrate-incoming, quit
 m.run()
 after = state()
+gz = seccfgr()
 m.close()
-print(json.dumps({'phase': 'done', 'state': after}), flush=True)
+print(json.dumps({'phase': 'done', 'state': after, 'gz': gz}), flush=True)
 '''
 
 
@@ -1259,6 +1418,11 @@ def migrate(tmp, decprot):
             c.kill()
     with open(stream, 'rb') as f:
         data = f.read()
+    # D90: the TrustZone-aware GPIO's SECCFGR, written by the source,
+    # reset in the destination, loaded from the "seccfgr" subsection
+    assert [src.ready['gz'], dst.ready['gz'], done['gz']] == \
+        [0x5A, 0xFF, 0x5A], (src.ready, dst.ready, done)
+    assert b'stm32l4x5-gpio/seccfgr' in data
     return src.ready['state'], dst.ready['state'], done['state'], data
 
 

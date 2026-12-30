@@ -80,6 +80,13 @@ then:
 - writes the packed BootAPIContext at `BOOT_API_CONTEXT_ADDR`
   (0x2FFC0000), matching the r0 value the stub puts in CPU0's r0.
 
+All three are QEMU ROM blobs (`pyqemu.board.Machine.load_data`, D87
+D5(b), D89; ``qemu:U472``) in the CPU's secure view, written at
+machine-ready and again at every system reset: a guest reset (e.g. the
+RCC ``MPSYSRST``) restarts from the fresh stub, FSBL and context, not
+from what the firmware left in SYSRAM.  The handoff therefore runs
+inside the construction hook only.
+
 The stub blob is a build output (``stm32mp1_rom_stub.bin`` under
 ``<build>/pyqemu/machines``), found next to the installed extension or
 overridden with ``PYQEMU_STM32MP1_ROM_STUB`` or an explicit path.
@@ -89,8 +96,6 @@ import dataclasses
 import importlib.util
 import os
 import struct
-
-from ..peripheral import Attrs
 
 __all__ = (
     'STM32_IMAGE_HEADER_SIZE', 'STM32_IMAGE_MAGIC',
@@ -105,8 +110,12 @@ __all__ = (
     'BOOT_API_CTX_BOOT_PARTITION_FSBL1',
     'Stm32Image', 'stm32_image_v1', 'read_stm32_v1_image',
     'boot_api_context', 'patch_rom_stub', 'default_stub_path',
-    'load_stub_blob', 'handoff_boot',
+    'load_stub_blob', 'handoff_boot', 'BOOT_BLOB_NAMES',
 )
+
+#: the ROM blob names of the handoff (stub, image, context; U472)
+BOOT_BLOB_NAMES = ('stm32mp1-rom-stub', 'stm32mp1-fsbl',
+                   'stm32mp1-boot-context')
 
 # STM32 image header v1 (struct stm32_header_v1, 256 bytes).
 STM32_IMAGE_HEADER_SIZE = 256
@@ -367,30 +376,37 @@ def load_stub_blob(path: 'str | os.PathLike | None' = None) -> bytes:
     return blob
 
 
-def _write_boot_memory(m, construction, view_id, addr: int,
-                       data: bytes) -> None:
+def _boot_target(m, construction, view_id):
     """
-    Fill a RAM or ROM address range of the CPU's view, falling back to
-    the system memory only when the machine has no views at all.  A
-    view write uses QEMU's debug access path because the boot ROM is
-    read-only to the guest but must be loaded by the handoff (one-shot,
-    not reloaded at a reset; D87 D5(a) keeps this over the D68 view
-    loader for now).  A system memory write uses
-    write_rom().  ValueError when the machine has views but the named
-    view is missing, so a typo cannot write unassigned system memory.
+    The view the handoff loads into: the CPU's ``view_id`` view, or the
+    system memory only when the machine has no views at all.
+    ValueError when the machine has views but the named view is
+    missing, so a typo cannot load into unassigned system memory.
     """
     if construction is not None:
         views = getattr(construction, 'views', None)
         if views is not None:
             if view_id in views:
-                views[view_id].write(
-                    addr, data, attrs=Attrs(secure=True, debug=True))
-                return
+                return views[view_id]
             if views:
                 names = ', '.join(sorted(views))
                 raise ValueError(f'view {view_id!r} is not in the '
                                  f'machine (available views: {names})')
-    m.memory.write_rom(addr, data)
+    return m.memory
+
+
+def _load_boot_memory(m, target, name: str, addr: int,
+                      data: bytes) -> None:
+    """
+    Load a RAM or ROM address range of ``target`` as a QEMU ROM blob
+    (`pyqemu.board.Machine.load_data`; D87 D5(b), D89): written at
+    machine-ready and again at every system reset, so a guest reset
+    re-enters the fresh stub, image and context (the boot ROM is
+    read-only to the guest, a ROM blob is not; SYSRAM is reached through
+    the ETZPC TZMA1 port, which treats the loader's unspecified
+    attributes as secure).
+    """
+    m.load_data(target, data, address=addr, name=name)
 
 
 def _rom_size(construction, override: 'int | None') -> int:
@@ -422,7 +438,9 @@ def handoff_boot(m, construction,
                  rom_size: 'int | None' = None) -> Stm32Image:
     """
     Load the rewritten mask-ROM stub and an STM32 v1 image into the
-    machine (module doc; D74 2(a'), G2).
+    machine (module doc; D74 2(a'), G2) as ROM blobs reloaded at every
+    system reset (D87 D5(b), D89: `pyqemu.board.Machine.load_data`, so
+    inside the construction hook only).
 
     ``image`` is the STM32 image bytes or a path; ``stub_blob`` is the
     unpatched generated stub, or ``stub_path``/`default_stub_path` is
@@ -431,7 +449,8 @@ def handoff_boot(m, construction,
     views) receives the stub at `ROM_STUB_ADDRESS`, the image at
     `Stm32Image.load_base` (its header; the payload is at
     ``load_address``), and the BootAPIContext at
-    `BOOT_API_CONTEXT_ADDR`.  ``rom_size`` bounds the stub blob
+    `BOOT_API_CONTEXT_ADDR`, as the ROM blobs named `BOOT_BLOB_NAMES`.
+    ``rom_size`` bounds the stub blob
     (default: the ``rom`` region's size, else `STM32MP1_ROM_SIZE`).
 
     Every range check runs before any write: the stub must fit the ROM,
@@ -489,9 +508,11 @@ def handoff_boot(m, construction,
         raise ValueError(f'the STM32 image [{load_base:#x}, '
                          f'{load_end:#x}) overlaps BootAPIContext at '
                          f'{BOOT_API_CONTEXT_ADDR:#x}')
+    target = _boot_target(m, construction, view_id)
     blob = patch_rom_stub(stub_bytes, entry)
-    _write_boot_memory(m, construction, view_id, ROM_STUB_ADDRESS, blob)
-    _write_boot_memory(m, construction, view_id, load_base, parsed.image)
-    _write_boot_memory(m, construction, view_id, BOOT_API_CONTEXT_ADDR,
-                       context)
+    _load_boot_memory(m, target, BOOT_BLOB_NAMES[0], ROM_STUB_ADDRESS, blob)
+    _load_boot_memory(m, target, BOOT_BLOB_NAMES[1], load_base,
+                      parsed.image)
+    _load_boot_memory(m, target, BOOT_BLOB_NAMES[2], BOOT_API_CONTEXT_ADDR,
+                      context)
     return parsed

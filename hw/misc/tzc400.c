@@ -474,6 +474,7 @@ static MemTxResult tzc400_reg_read(void *opaque, hwaddr addr,
                         s->num_filters * TZC400_FILTER_STRIDE;
     hwaddr region_end = A_REGION_BASE_LOW +
                         s->num_regions * TZC400_REGION_STRIDE;
+    unsigned shift = (addr & 3) * 8;
     uint32_t r = 0;
 
     *data = 0;
@@ -483,6 +484,11 @@ static MemTxResult tzc400_reg_read(void *opaque, hwaddr addr,
         return MEMTX_ERROR;
     }
 
+    /*
+     * A byte or halfword read returns its lanes of the word (the
+     * OP-TEE driver reads the ID registers by bytes).
+     */
+    addr &= ~(hwaddr)3;
     switch (addr) {
     case A_BUILD_CONFIG:
         r = FIELD_DP32(r, BUILD_CONFIG, NO_OF_REGIONS, s->num_regions - 1);
@@ -540,7 +546,7 @@ static MemTxResult tzc400_reg_read(void *opaque, hwaddr addr,
         }
         break;
     }
-    *data = r;
+    *data = extract32(r, shift, size * 8);
     return MEMTX_OK;
 }
 
@@ -558,6 +564,11 @@ static MemTxResult tzc400_reg_write(void *opaque, hwaddr addr,
         qemu_log_mask(LOG_GUEST_ERROR, "tzc400: non-secure write of "
                       "offset 0x%" HWADDR_PRIx "\n", addr);
         return MEMTX_ERROR;
+    }
+    if (size != 4) {
+        qemu_log_mask(LOG_GUEST_ERROR, "tzc400: %u-byte write of offset "
+                      "0x%" HWADDR_PRIx "\n", size, addr);
+        return MEMTX_DECODE_ERROR;
     }
 
     switch (addr) {
@@ -602,10 +613,10 @@ static const MemoryRegionOps tzc400_reg_ops = {
     .read_with_attrs = tzc400_reg_read,
     .write_with_attrs = tzc400_reg_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    /* the registers are accessed by words only */
-    .valid.min_access_size = 4,
+    /* aligned byte/halfword reads; writes by words only */
+    .valid.min_access_size = 1,
     .valid.max_access_size = 4,
-    .impl.min_access_size = 4,
+    .impl.min_access_size = 1,
     .impl.max_access_size = 4,
 };
 

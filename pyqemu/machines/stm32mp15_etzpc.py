@@ -10,15 +10,25 @@ and ``deny-nonsecure-write[n]``; which peripheral an index protects is
 SoC wiring, recorded here.
 
 Provenance: the index of each peripheral is the RM0436 ETZPC DECPROT
-assignment as published by ST in the public firmware headers, checked
-against both:
+assignment (RM0436 section 15.6, Table 94), as also published by ST in
+the public firmware headers, checked against both:
 
 - OP-TEE OS, ``core/include/dt-bindings/firewall/stm32mp15-etzpc.h``:
-  all 81 assigned ids of `DECPROT`, the reserved ones marked;
+  the 80 assigned ids of `DECPROT`, the reserved ones marked;
 - Trusted Firmware-A, ``plat/st/stm32mp1/stm32mp1_def.h``
   (``STM32MP1_ETZPC_<NAME>_ID``, ``STM32MP1_ETZPC_TZMA_ROM`` 0 and
-  ``STM32MP1_ETZPC_TZMA_SYSRAM`` 1): the same ids where it has them;
-  mainline TF-A lists no ``GPIOZ`` id (6), which comes from OP-TEE only.
+  ``STM32MP1_ETZPC_TZMA_SYSRAM`` 1): the same ids where it has them.
+
+Index 6 is reserved (D90, ``qemu:U472``): RM0436 Table 94 assigns it to
+no peripheral, and RM0436 Table 87 and section 13.3.16 make GPIOZ a
+TrustZone-aware peripheral with pin-level security of its own
+(``GPIOZ_SECCFGR`` at ``0x54004030``, modelled by the C
+``stm32mp1-gpio``, ``secure-pins``).  The OP-TEE header's
+``STM32MP1_ETZPC_GPIOZ_ID`` 6 contradicts the manual (the pinned OP-TEE
+``st,decprot`` list does not use it, and mainline TF-A has no such id),
+so GPIOZ has no DECPROT index here; an earlier table took it from that
+header and gated GPIOZ behind DECPROT 6, which made a non-secure Linux
+read of GPIOZ an external abort.
 
 Only the numbers (facts about the hardware) are used; no code is
 copied.  `DECPROT` uses those firmware names; `SVD_NAME` maps the ones
@@ -42,15 +52,17 @@ behind the same TT_FDCAN gate (``GATE_MEMORY`` of
 
 Reset: DECPROT0 resets to 0 (every index 0..15 secure read/write,
 ``0b00``) and DECPROT1..5 to all ones (``0b11``, non-secure), so the
-peripherals secure at reset are those of indices 0..12 (13..15 are
-reserved), `RESET_SECURE`; the secure firmware reprograms any index
-later, so a machine gates every one of them (``qemu:U383``).
+peripherals secure at reset are those of the assigned indices 0..12
+(6 and 13..15 are reserved), `RESET_SECURE`; the secure firmware
+reprograms any index later, so a machine gates every one of them
+(``qemu:U383``).
 
-TAMP and BSEC have no DECPROT index in either table: they are
-TrustZone-aware peripherals whose secure access rules are their own
+TAMP, BSEC and GPIOZ have no DECPROT index: they are TrustZone-aware
+peripherals whose secure access rules are their own
 registers (TAMP ``TAMP_SMCR`` and its backup-register zones; the BSEC
-OTP/shadow rules), modelled by those peripherals (``qemu:U373``,
-user decision 2026-12-25), so the ETZPC does not gate them.  The ROM
+OTP/shadow rules; GPIOZ ``SECCFGR``, D90), modelled by those
+peripherals (``qemu:U373``, user decision 2026-12-25), so the ETZPC
+does not gate them.  The ROM
 and the SYSRAM are the TZMA0 and TZMA1 memories, not DECPROT indices.
 
 Pure data: every table is a tuple or a read-only mapping, so the
@@ -70,10 +82,11 @@ NUM_PER = 96
 TZMA_ROM = 0
 TZMA_SYSRAM = 1
 
-#: (index, firmware name): every assigned DECPROT index (others reserved)
+#: (index, firmware name): every assigned DECPROT index (others reserved,
+#: 6 included: RM0436 Table 94, D90)
 DECPROT = (
     (0, 'STGENC'), (1, 'BKPSRAM'), (2, 'IWDG1'), (3, 'USART1'),
-    (4, 'SPI6'), (5, 'I2C4'), (6, 'GPIOZ'), (7, 'RNG1'), (8, 'HASH1'),
+    (4, 'SPI6'), (5, 'I2C4'), (7, 'RNG1'), (8, 'HASH1'),
     (9, 'CRYP1'), (10, 'DDRCTRL'), (11, 'DDRPHYC'), (12, 'I2C6'),
     (16, 'TIM2'), (17, 'TIM3'), (18, 'TIM4'), (19, 'TIM5'), (20, 'TIM6'),
     (21, 'TIM7'), (22, 'TIM12'), (23, 'TIM13'), (24, 'TIM14'),
@@ -124,7 +137,8 @@ def _reset_field(n: int) -> int:
 
 
 #: (index, firmware name) of the peripherals not non-secure (0b11) at
-#: reset: indices 0..12 (every index of `DECPROT` is gated, U383)
+#: reset: the assigned indices 0..12, 6 reserved (every index of
+#: `DECPROT` is gated, U383)
 RESET_SECURE = tuple((n, name) for n, name in DECPROT if _reset_field(n) != 3)
 
 

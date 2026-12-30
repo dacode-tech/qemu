@@ -19,6 +19,8 @@
  * SVD GPIOA..GPIOK): the same MODER..BRR registers at 0x00..0x28, no
  * ASCR, the hardware configuration and identification registers at
  * 0x3C8..0x3FC, MODER resetting to all-analog, and an optional "clk".
+ * A TrustZone-aware port (GPIOZ, RM0436 section 13.3.16) sets
+ * "secure-pins": the pins with a SECy bit in its SECCFGR at 0x30.
  */
 
 #ifndef HW_STM32L4X5_GPIO_H
@@ -51,11 +53,17 @@ struct Stm32l4x5GpioState {
     uint32_t afrl;
     uint32_t afrh;
     uint32_t ascr;
+    /* STM32MP15 GPIOZ secure configuration (RM0436 13.4.12) */
+    uint32_t seccfgr;
 
     /* GPIO registers reset values */
     uint32_t moder_reset;
     uint32_t ospeedr_reset;
     uint32_t pupdr_reset;
+    uint32_t seccfgr_reset;
+
+    /* The pins with a SECCFGR bit; 0: not TrustZone-aware, no SECCFGR */
+    uint32_t secure_pins;
 
     /*
      * External driving of pins.

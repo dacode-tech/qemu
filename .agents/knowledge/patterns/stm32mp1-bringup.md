@@ -25,8 +25,11 @@ request, reset-reloaded `Machine.load_data` ROM blobs and DK2 USER
 button implemented; boot reaches U-Boot autoboot and Linux 6.18.37
 `pinctrl@50002000`, then Linux oopses reading GPIOZ, diagnosed as the
 false ETZPC DECPROT 6 gate (D90). D89 and D90 signed 2026-12-30
-(section 9), recorded by `qemu:U480` (this pass); `qemu:U472` is
-blocked on D90 B1, the next step for the next fresh session.
+(section 9), recorded by `qemu:U480`.  D90 B1 implemented (staged on
+`qemu/u472`, rebased on `cfc67c7318`, 2026-12-30): 80 DECPROT gates,
+GPIOZ the C `stm32mp1-gpio` with `SECCFGR`; Linux now registers the
+GPIOZ bank and runs `/init` (systemd-udevd), then stalls in RCU with
+CPU1 timer wakeups missing (section 4.5, the next S5 blocker).
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -261,8 +264,9 @@ for a `cpus`/IR mismatch.
 - Static secure map (G11, 2026-12-24, approved; narrowed by the user
   2026-12-25): only the boot ROM is permanently secure-only, mapped
   into the secure view alone. SYSRAM/BKPSRAM/TAMP/BSEC and the ETZPC
-  DECPROT peripherals (all 81 assigned indices gated since `qemu:U383`,
-  `bbfbd607b0`) are left to the gate/TZMA devices (`qemu:U380`, landed)
+  DECPROT peripherals (all assigned indices gated since `qemu:U383`,
+  `bbfbd607b0`: 81 then, 80 since D90 removed the false GPIOZ index 6;
+  GPIOZ is secured by its own `SECCFGR`) are left to the gate/TZMA devices (`qemu:U380`, landed)
   and must be openable by firmware; the machine docstring does not
   derive the map from ETZPC reset defaults.
 - The per-access gate must be C (tz-ppc-like); the config registers
@@ -471,8 +475,8 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
   (`pyqemu.machines.stm32mp1_peripherals`, Python peripherals, U373),
   the ETZPC/TZC-400 C devices and FDCAN1/FDCAN2 (`stm32mp1-fdcan`,
   U423/U425, section 6.2), D74 ready hooks, hand-written DBGMCU
-  block, and the narrowed G11 map (ROM only permanent; all 81 DECPROT
-  indices gated, U383).  The RCC
+  block, and the narrowed G11 map (ROM only permanent; all 80 assigned
+  DECPROT indices gated, U383/D90; GPIOZ by its `SECCFGR`).  The RCC
   `rtc_ck` clock output drives the RTC `rtc_ck` input through an IR
   `clock_in` `ClockRef` (`qemu:U393`): at reset `RCC_BDCR` selects no
   source and gates it, so firmware must program the RCC before the RTC
@@ -534,9 +538,10 @@ dtb=ref, cmdline, secure_boot, psci_conduit))`.
 - Static secure map G11 narrowed (user decision 2026-12-25) and
   implemented (`7a59d81080`, U380): only the boot ROM is permanently
   secure-view-only (`SECURE_ONLY = ('rom',)`).  SYSRAM sits behind the
-  ETZPC TZMA1 port, all 81 assigned DECPROT indices behind a firewall
-  driven by the ETZPC (`U383`, `bbfbd607b0`; 13 reset-secure at reset,
-  3 SVD groups): 75 `pyqemu-attrs-gate` MMIO gates and, since
+  ETZPC TZMA1 port, all 80 assigned DECPROT indices (81 before D90)
+  behind a firewall driven by the ETZPC (`U383`, `bbfbd607b0`; 12
+  reset-secure at reset, 3 SVD groups): 74 `pyqemu-attrs-gate` MMIO
+  gates (75 before D90) and, since
   `qemu:U395`, 6 `pyqemu-attrs-iommu` IOMMU ports for the memories with
   an index of their own (BKPSRAM, SRAM1..4, RETRAM), TAMP/BSEC rely on
   their own register security (no DECPROT index), and the real TZC-400
@@ -888,9 +893,9 @@ loop that did not reset the machine.
 
 **S4/S5 results after D88 and D89, and the D90 GPIOZ diagnosis
 (2026-12-30, `qemu:U472` staged on `qemu/u472`, D89/D90, `qemu:U480`
-docs).** All items below except the D90 B1 correction are staged in
-worktree `qemu-wt-u472` (24-file diff, branch `qemu/u472`, base
-`e81da71c56`); `qemu:U468`/`U469` are closed, `qemu:U470` is the
+docs).** All items below, the D90 B1 correction included, are staged
+in worktree `qemu-wt-u472` (33-file diff, branch `qemu/u472`, rebased
+on `cfc67c7318`; 24 files and base `e81da71c56` before B1); `qemu:U468`/`U469` are closed, `qemu:U470` is the
 OP-TEE/GPIOZ finding.
 
 - **TZC-400 narrow reads (fixed, staged).** Aligned 1/2-byte reads of a
@@ -936,7 +941,8 @@ OP-TEE/GPIOZ finding.
   `DRAM: 512 MiB`, no download mode and 0 QMP RESET events.  An
   ASan+icount Linux boot takes tens of minutes, so long Linux
   exploration needs a non-sanitizer build.
-- **D90 GPIOZ secure-map correction (pending, next fresh session).**
+- **D90 GPIOZ secure-map correction (implemented, staged 2026-12-30;
+  the text below is the work order, the outcome follows it).**
   RM0436 §15.6 Table 94 makes ETZPC DECPROT index 6 **reserved** (not
   GPIOZ); Table 87 lists GPIOZ as TrustZone-aware with pin-level
   security (`GPIOZ_SECCFGR` at `0x54004030`).  The machine's
@@ -956,8 +962,33 @@ OP-TEE/GPIOZ finding.
   `SECCFGR`); C open DECPROT 6 (index 6 is reserved in RM0436).
   The 81-gate descriptions elsewhere in this note are historical and
   are corrected to 80 by B1.
-- **Store state.** `qemu:U472` is blocked on D90; staged 24-file diff
-  in `qemu-wt-u472`; `qemu:U474` is deferred docs after U472 lands;
+- **D90 B1 outcome (staged on `qemu/u472`).** `stm32mp15_etzpc.DECPROT`
+  has 80 indices (6 reserved, provenance RM0436 Table 94), 12
+  `RESET_SECURE`; DK2 74 gates + 6 RAM ports (synthetic SVD 13 + 6).
+  `stm32mp1-gpio` gained `secure-pins` and `seccfgr-reset`
+  (`hw/gpio/stm32l4x5_gpio.c`, RM0436 13.3.16/Table 83/13.4.12):
+  SECCFGR at 0x30 (reset `seccfgr-reset & secure-pins`), read by both
+  worlds, written by secure accesses only (non-secure write discarded,
+  `LOG_GUEST_ERROR`); MODER..BRR bits of a secure pin RAZ/WI for
+  non-secure or unspecified attributes, never a bus error; migration
+  subsection `stm32l4x5-gpio/seccfgr` only when `secure-pins` != 0.
+  `soc_ir` makes every `GPIO_SECURE_PORTS` block with a `SECCFGR`
+  (pinned SVD GPIOZ) the C GPIO, `secure-pins` from its `SEC<n>` fields
+  (0xFF) and `seccfgr-reset` from the SVD reset (0xFF); strict builds
+  reject a GPIOZ block without `SECCFGR`.  The direct-boot variant sets
+  GPIOZ `seccfgr-reset` 0 (`DIRECT_GPIOZ_SECCFGR`) and its DECPROT0
+  reset becomes `0x03FFCFFF`.  Boot (non-sanitizer
+  `qemu-wt-u472-build-fast`, `icount shift=4`): Linux 6.18.37 adds the
+  GPIOZ bank (`pinctrl@54004000`) at ~30 s guest time, runs `/init` at
+  ~99 s, mounts the rootfs and starts systemd-udevd, then from ~161 s
+  repeated `rcu_preempt detected stalls` on CPU1 ("timer wakeup didn't
+  happen", "possible timer handling issue on cpu=1"); no login in 270 s
+  host wait.  Other probe failures on the way (vrefbuf/ADC, USB PHY,
+  ETH MDIO, IWDG IRQ trigger, DSI, Bluetooth) are modelling gaps, not
+  stops.
+- **Store state.** D90 B1 is implemented; `qemu:U472` is in review
+  with a staged 33-file diff in `qemu-wt-u472` (rebased on
+  `cfc67c7318`); its next S5 blocker is the CPU1 RCU stall above; `qemu:U474` is deferred docs after U472 lands;
   debts `qemu:U475` (runtime button press), `qemu:U476` (timer
   callbacks reset request), `qemu:U477` (TIM PSC/ARR preload/UEV);
   `qemu:U480` is this docs pass.
@@ -1241,14 +1272,18 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   the level of the reset configuration, so a gate that clears its
   inputs on reset (tz_ppc_reset precedent) is blocked again after a
   system reset.  `pyqemu/machines/stm32mp15_etzpc.py` is the public
-  DECPROT table (81 assigned indices from OP-TEE/TF-A headers, no
-  private names) with `RESET_SECURE` (the 13 indices secure at reset),
+  DECPROT table (80 assigned indices, RM0436 Table 94, checked against
+  the OP-TEE/TF-A headers, no private names; 81 before D90 took the
+  OP-TEE header's GPIOZ id 6, which RM0436 reserves) with
+  `RESET_SECURE` (the 12 indices secure at reset, 13 before D90),
   `SVD_GROUP` (`:98`) and `svd_names` (`:140`) for the peripherals the
   ST SVD splits into several blocks: TT_FDCAN (FDCAN1/FDCAN2), ADC
   (ADC/ADC2/ADC_common) and ETH (ETH_MAC_MMC/ETH_MTL/ETH_DMA).
-  `qemu:U383` (`bbfbd607b0`) gates all 81 assigned DECPROT indices:
-  `GATED` (`pyqemu/machines/stm32mp157c_dk2.py:307`) covers 6 memory
-  nodes, 72 one-block devices and the 3 SVD groups; `GATE_MEMBERS`
+  `qemu:U383` (`bbfbd607b0`) gates all assigned DECPROT indices (81
+  then, 80 since D90; 71 one-block devices now):
+  `GATED` (`pyqemu/machines/stm32mp157.py`, re-exported by the DK2
+  file) covers 6 memory nodes, 71 one-block devices (72 before D90)
+  and the 3 SVD groups; `GATE_MEMBERS`
   (`:309`) lists the device blocks behind each gate; one
   `pyqemu-attrs-gate` per DECPROT index sits over the 4 KiB pages of
   its memory node or devices, with one shared gate window for each
@@ -1261,8 +1296,9 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   `SchemaError`, while synthetic/subset SVDs pass `strict_gates=False`
   explicitly and skip absent targets; a present member without exactly
   one MMIO mapping is always `SchemaError` (U396, `690016b215`).  The
-  synthetic test SVD builds 20 gates (TT_FDCAN over the message RAM
-  alone, U402), the ST SVD 81.
+  synthetic test SVD builds 19 firewalls (TT_FDCAN over the message RAM
+  alone, U402; 13 gates and 6 RAM ports), the ST SVD 80 (74 gates and 6
+  ports); 20 and 81 before D90 removed the false GPIOZ index 6.
   TAMP and BSEC have no DECPROT index and keep their own register
   security (U373 user decision).  The TT_FDCAN CCU is in the pinned SVD
   at 0x44010000 and joins the TT_FDCAN gate window.  The FDCAN message
@@ -1440,14 +1476,15 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   line 24 / runtime GIC delivery is the S6 risk `qemu:U466`
   (`machine-definition-schema.md` section 7, section 4.5).
 - Static secure map (G11, approved; narrowed by the user 2026-12-25;
-  implemented `7a59d81080`, U380; all 81 DECPROT gates `bbfbd607b0`,
-  U383): only the boot ROM is permanently secure-only in the machine
+  implemented `7a59d81080`, U380; all DECPROT gates `bbfbd607b0`,
+  U383; 80 since D90): only the boot ROM is permanently secure-only in the machine
   (`SECURE_ONLY = ('rom',)`), mapped into the `secure` view only.
-  SYSRAM sits behind the ETZPC TZMA1 port, all 81 assigned DECPROT
+  SYSRAM sits behind the ETZPC TZMA1 port, all 80 assigned DECPROT
   indices sit behind `pyqemu-attrs-gate` driven by the ETZPC (6 memory
-  nodes, 72 one-block devices and the TT_FDCAN/ADC/ETH SVD groups; 13
+  nodes, 71 one-block devices and the TT_FDCAN/ADC/ETH SVD groups; 12
   reset-secure at reset: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
-  GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6), TAMP/BSEC keep
+  RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6; index 6 is reserved,
+  D90), TAMP/BSEC and GPIOZ (`SECCFGR`, the C `stm32mp1-gpio`, D90) keep
   their own register security, and DDR sits behind the real TZC-400.
   All are openable by secure firmware; the machine docstring does not
   derive the map from ETZPC reset defaults (the old `secure-status` /
@@ -1662,7 +1699,10 @@ only the 81 DECPROT gate overrides from `secure_overrides()` (493
 overrides: 81 `<id>-bus` view adds, 81 `<id>-gate` device adds, 88
 moved target mappings, 243 ETZPC IRQ links; the U401 run dropped 492
 with 87 moves, before `qemu:U402` added the `memory.fdcan_mram` move,
-counted from the current IR, not re-run); the boot-ROM secure-only
+counted from the current IR, not re-run; since D90 the control drops
+487: 80 views, 80 firewalls, 87 moves, 240 links, re-run 2026-12-30
+on the non-sanitizer `qemu-wt-u472-build-fast` with one run per
+variant, topology only, no timing figures recorded); the boot-ROM secure-only
 override, the TZMA1 `sysram-bus` view and the ETZPC override are kept,
 so the difference isolates the 81 gates.  The child checks the gate
 counts (81/0), `dropped_overrides` (0/493; 0/492 in the U401 run)
@@ -1712,7 +1752,8 @@ number.
 #### U395 re-measurement: RAM IOMMU ports (2026-12-28)
 
 `qemu:U395` puts BKPSRAM, SRAM1..4 and RETRAM behind
-`pyqemu-attrs-iommu` ports (75 gates, 6 ports, 81 `<id>-bus` views).
+`pyqemu-attrs-iommu` ports (75 gates, 6 ports, 81 `<id>-bus` views;
+74/6/80 since D90).
 The bench gained a `memgates` variant (the pre-U395 topology: the child
 sets `dk2.PORT_MEMORY = ()` before `machine_ir()`, so all 81 firewalls
 are gates) and an `exec` mode: a small machine of its own (one
@@ -1994,8 +2035,9 @@ verification are in section 4.5.  Update (2026-12-30, D89/D90): the
 D88 work, reset-reloaded firmware and DK2 USER button are staged; boot
 reaches Linux `pinctrl@50002000` and stops on the false ETZPC DECPROT 6
 GPIOZ gate, which D90/B1 removes (81 -> 80 gates; GPIOZ is SECCFGR
-pin-security) before continuing U472 to Linux.  Next step: B1 in the
-next fresh session.
+pin-security) before continuing U472 to Linux.  B1 is now implemented
+and staged (33 files on `cfc67c7318`); Linux runs `/init` and then
+stalls in RCU on CPU1 (section 4.5).
 
 W5 status update (2026-12-30, `qemu:U472` staged on `qemu/u472`, D89,
 D90, `qemu:U480` docs pass): D88's RCC `hsi_ck`/`csi_ck`/`tim15_k` and
@@ -2011,8 +2053,9 @@ cause is the false ETZPC DECPROT 6 gate from the OP-TEE header
 pinned OP-TEE `st,decprot` omits id 6).  D90 signed the B1 correction:
 remove the false gate (81 -> 80 gates, `RESET_SECURE` without index 6),
 model GPIOZ as C `stm32mp1-gpio` with `SECCFGR`, update the
-G11/U380/U383 docs and tests, then continue to Linux.  `qemu:U472` is
-blocked on D90 B1, which is the next step for the next fresh session.
+G11/U380/U383 docs and tests, then continue to Linux.  B1 is
+implemented and staged in `qemu:U472` (33 files on `cfc67c7318`);
+Linux now runs `/init`, then stalls in RCU on CPU1 (section 4.5).
 New debts: `qemu:U475` (runtime button press reaches the pin only at
 the next device callback), `qemu:U476` (timer callbacks cannot request
 reset yet), `qemu:U477` (TIM PSC/ARR preload and UEV not modelled).
@@ -2128,8 +2171,9 @@ subsection below.
     reset for ROM/SYSRAM/BKPSRAM/TAMP/BSEC etc., derived from DTS
     `secure-status` + ETZPC reset defaults, recorded in alias/L3
     overrides or DTS `secure-status`. Narrowed 2026-12-25: ROM only
-    permanent; the rest gate/TZMA wiring (`qemu:U380`; all 81 assigned
-    DECPROT indices gated since `qemu:U383`, `bbfbd607b0`). D74 note.
+    permanent; the rest gate/TZMA wiring (`qemu:U380`; all assigned
+    DECPROT indices gated since `qemu:U383`, `bbfbd607b0`: 80 since D90
+    removed the false GPIOZ index 6). D74 note.
 12. **G12.** No recorded answer in this review.
 13. **G13 boot milestone.** No direct-boot Linux smoke run as the first
     milestone (TF-A/OP-TEE services absent, newer kernels hang); step
@@ -2178,8 +2222,9 @@ final W4 additions follow the first six items.
    ETZPC reset-default secure peripherals move to gate/TZMA wiring
    (`qemu:U380`) and must be openable by firmware; the machine
    docstring does not claim a derivation from ETZPC reset defaults
-   (`319cb955ff`).  All 81 assigned DECPROT indices are gated since
-   `qemu:U383` (`bbfbd607b0`).
+   (`319cb955ff`).  All assigned DECPROT indices are gated since
+   `qemu:U383` (`bbfbd607b0`): 81 then, 80 since D90 (index 6 is
+   reserved in RM0436 Table 94; GPIOZ is secured by its `SECCFGR`).
 6. **G14 provenance wording** kept unchanged (D62 note).
 7. **Python peripherals and virtual time (U373, D5/D44/D62/D71/D74;
    `3a13c1ea19`).** BSEC, HSEM, IPCC, RNG, RTC and TAMP landed as
@@ -2203,10 +2248,13 @@ final W4 additions follow the first six items.
    TZMA1 fronts SYSRAM at `0x2FFC0000` with R0SIZE in 4 KiB pages as
    OP-TEE reads it (TF-A sp_min writes pages-1: W5 risk); unspecified
    attrs count as secure on the TZMA ports only (D72 exception);
-   `qemu:U383` (`bbfbd607b0`) gates all 81 assigned DECPROT indices with
-   `pyqemu-attrs-gate` (13 reset-secure at reset; 6 memory nodes, 72
+   `qemu:U383` (`bbfbd607b0`) gates all 81 (80 since D90) assigned
+   DECPROT indices with
+   `pyqemu-attrs-gate` (13 reset-secure at reset, 12 since D90; 6 memory
+   nodes, 72 (71 since D90)
    one-block devices, 3 SVD groups TT_FDCAN/ADC/ETH; subset SVDs skip
-   absent targets, synthetic SVD has 20 gates); the real `tzc400` is
+   absent targets, synthetic SVD has 20 firewalls, 19 since D90); the
+   real `tzc400` is
    wired in front of DDR and answers DECERR until firmware opens its
    filters; TAMP/BSEC have no DECPROT and keep their own register
    security; TZMA1 TLB invalidation is tested.  TT_FDCAN includes the
@@ -2408,7 +2456,7 @@ User sign-off D89 (`qemu:D89`, recorded in `.agents/decisions.md`):
   (HSI 7 -> `hsi_ck`/1024, CSI 8 -> `csi_ck`/128), with the caveat that
   RM0436 was not checked.
 - **Work order.** `qemu:U472` continues S4/S5 (worktree `qemu-wt-u472`,
-  staged, blocked on D90 B1 for the next fresh session); `qemu:U474`
+  staged; D90 B1 implemented there since); `qemu:U474`
   and `qemu:U480` are the docs passes.
 
 User sign-off D90 (`qemu:D90`, recorded in `.agents/decisions.md`):
@@ -2432,7 +2480,8 @@ unblock (defer `SECCFGR`); C open DECPROT 6 (index 6 is reserved in
 RM0436).
 
 S4/S5 results staged in `qemu-wt-u472` (24-file diff, branch
-`qemu/u472`, base `e81da71c56`; details in section 4.5):
+`qemu/u472`, base `e81da71c56` at sign-off; with D90 B1 now 33 files
+rebased on `cfc67c7318`; details in section 4.5):
 
 - TZC-400 aligned 1/2-byte reads fixed; narrower writes log and return
   `DECODE_ERROR`; a misaligned halfword read is split into two byte
@@ -2466,7 +2515,8 @@ S4/S5 results staged in `qemu-wt-u472` (24-file diff, branch
   up to U-Boot `DRAM: 512 MiB`, no download mode, 0 QMP RESET events.
   ASan+icount Linux boot takes tens of minutes; long Linux exploration
   needs a non-sanitizer build.
-- Store state: `qemu:U472` blocked on D90; `qemu:U468`/`U469` closed;
+- Store state (at D90 sign-off; B1 since implemented and staged, see
+  section 4.5): `qemu:U472` blocked on D90; `qemu:U468`/`U469` closed;
   `qemu:U470` is the OP-TEE/GPIOZ finding; debts `qemu:U475`/`U476`/
   `U477`; `qemu:U474` deferred docs after U472 lands; `qemu:U480` this
   pass.
@@ -2546,7 +2596,8 @@ card-detect input or status.  Mechanism, generic first:
   0.., VERR 0x40, IPIDR 0x000F0002, SIDR 0xA3C5DD01), ``mode-reset``
   default 0xFFFFFFFF (all analog; the model treats analog as input, real
   silicon reads 0 in IDR for an analog pin), ``clk`` optional (the RCC
-  GPIOxEN gate is not modelled).  GPIOZ ``SECCFGR`` is not modelled.
+  GPIOxEN gate is not modelled).  GPIOZ ``SECCFGR`` is modelled since
+  D90 (``secure-pins``/``seccfgr-reset``, section 4.5).
 - IR (``pyqemu.ir.IRQLink``): ``invert: bool = False`` (kw-only), the
   board-level ``qemu_irq_invert`` of QEMU boards (realview wires pl181
   ``card-inserted`` this way).  The lowering wraps the target line with

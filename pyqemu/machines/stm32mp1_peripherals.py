@@ -180,6 +180,48 @@ part; ``CEIS``/``SEIS`` are write-0-to-clear.  IRQ output 0: ``IE`` and
 (``DRDY`` or an error flag).  A test injects its own source
 (``Rng(regs, source=callable)``).
 
+TIM, input capture (`Tim`, 1 KiB; ``qemu:U472``, D88 1A)
+--------------------------------------------------------
+
+The general-purpose timer as far as an oscillator measurement needs it
+(RM0436 "TIM15/TIM16/TIM17", the register layout of the SVD TIM15 block;
+OP-TEE's ``stm32_tim`` counter driver and its HSI/CSI calibration).  The
+counter counts the ``ker_ck`` clock input divided by ``TIMx_PSC`` + 1
+while ``TIMx_CR1.CEN``, from ``TIMx_CNT`` and wrapping after
+``TIMx_ARR`` (no update event, ``UIF`` or repetition counter).  Channel
+1 captures in input mode (``TIMx_CCMR1.CC1S`` = 01, ``TIMx_CCER.CC1E``)
+the edges of ``TI1``, which ``TIMx_TISEL.TI1SEL`` connects to one of
+the internal clock sources of the ``tisel`` init string
+(``SEL:SRC:DIV`` records: TI1SEL value, clock input ``ti_src<SRC>``,
+divider), one rising edge per ``DIV`` periods of that clock; the
+polarity bits do not matter for a clock.  Every 1, 2, 4 or 8 edges
+(``CCMR1.IC1PSC``) the counter value is latched in ``TIMx_CCR1``,
+``TIMx_SR.CC1IF`` set, and ``CC1OF`` set as well if ``CC1IF`` still was.
+In the slave reset mode on ``TI1FP1`` (``TIMx_SMCR`` ``SMS`` = 0100,
+``TS`` = 00101) the counter restarts at each ``TI1`` edge, so a capture
+reads the counter clocks of one ``TI1`` period, floor(``ker_ck`` x
+``DIV`` / (source x (``PSC`` + 1))) modulo ``ARR`` + 1 (the model has no
+sub-cycle phase: a constant rate captures a constant count); in the
+other slave modes the counter runs freely.  Edges and counts follow the
+virtual clock (``handle.vtime_ns``; under icount the instruction count)
+from the last configuration change (a write of ``CR1``, ``SMCR``,
+``CCMR1``, ``CCER``, ``CNT``, ``PSC``, ``ARR``, ``TISEL``, or a clock
+input change), which keeps the counter value reached and restarts the
+edge phase.  ``SR`` flags are write-0-to-clear, a read of ``CCR1``
+clears ``CC1IF``, ``CCR1`` is read-only in input mode, ``EGR.CC1G``
+captures now and ``EGR.UG`` restarts the counter.  Counts are exact
+rational floors of the elapsed time (no double rounding).  ``PSC`` and
+``ARR`` take effect at once: their preload (``ARPE``, the prescaler's
+load at the update event) and the update event itself (overflow,
+``UIF``, ``UDIS``/``URS``) are not modelled, so a driver that changes
+them while the counter runs (a Linux clocksource/clockevent) sees the
+new values without waiting for an update event (debt, ``qemu:U472``
+review).  Not modelled:
+channel 2, the outputs, the GPIO ``TI1`` input (TI1SEL 0: no edge),
+filters, break, DMA and the interrupt (the DK2's OP-TEE DT gives TIM15
+no interrupt).  A test injects its own ``clock`` (a callable returning
+ns) and calls `Tim.clock_changed` itself.
+
 RTC (`Rtc`, 1 KiB)
 ------------------
 
@@ -369,8 +411,8 @@ __all__ = ('BSEC_OTP_WORDS', 'BSEC_OPEN', 'BSEC_CLOSED', 'BSEC_INVALID',
            'DK2_OTP', 'HSEM_COREID_MPU',
            'HSEM_COREID_MCU', 'HSEM_MCU_REQUESTER', 'IPCC_CHANNELS',
            'PERIPHERALS', 'Bsec', 'Hsem', 'HsemProxy', 'Ipcc', 'Rng',
-           'Rtc', 'Tamp', 'alarm_next', 'regs_init', 'otp_mode',
-           'otp_text', 'python_node')
+           'Rtc', 'Tamp', 'Tim', 'TIM_SOURCES', 'alarm_next', 'regs_init',
+           'otp_mode', 'otp_text', 'python_node')
 
 _U32 = 0xffff_ffff
 _PEEK = Attrs(secure=True)
@@ -520,15 +562,18 @@ def regs_init(block: RegisterBlock, size: int) -> str:
     """
     The ``regs`` init string of a `_RegFile` from the SVD ``block``:
     ``OFF:RESET:WMASK:RMASK`` records of every register.  A register
-    that is not a 32-bit top-level register inside ``size`` bytes is
-    `SchemaError`.
+    narrower than 32 bits (U472: the SVD's 16-bit TIM15 registers) is
+    the low bits of its word, the rest reading 0 and not writable.  A
+    register that is not a top-level register of at most 32 bits at a
+    word offset inside ``size`` bytes is `SchemaError`.
     """
     recs = []
     for r in sorted(block.registers, key=lambda x: x.offset):
-        if r.width != 32 or r.offset % 4 or r.offset >= size or \
-                r.cluster_path:
+        if r.width not in (8, 16, 32) or r.offset % 4 or \
+                r.offset >= size or r.cluster_path:
             raise SchemaError(f'{block.peripheral}: register {r.name} is '
-                              f'not a 32-bit top-level register of the '
+                              f'not a top-level register of at most 32 '
+                              f'bits at a word offset of the '
                               f'{size:#x}-byte block',
                               at=f'{block.peripheral}.{r.name}')
         wm, rm = _masks(r)
@@ -1015,6 +1060,238 @@ class Rng(_RegFile):
         if off == _R_SR:
             self._err &= value | ~(lane & _R_ERR)
         elif off != _R_DR:
+            self._store(off, value, lane)
+
+
+# --- TIM --------------------------------------------------------------------
+
+_M_CR1, _M_SMCR, _M_DIER, _M_SR, _M_EGR = 0x0, 0x8, 0xC, 0x10, 0x14
+_M_CCMR1, _M_CCER, _M_CNT, _M_PSC, _M_ARR = 0x18, 0x20, 0x24, 0x28, 0x2C
+_M_CCR1, _M_TISEL = 0x34, 0x68
+_M_CEN = 1 << 0
+_M_UIF, _M_CC1IF, _M_CC1OF = 1 << 0, 1 << 1, 1 << 9
+_M_CC1G, _M_UG = 1 << 1, 1 << 0
+_M_CC1E = 1 << 0
+#: SMCR: SMS[2:0] | SMS[3] (bit 16), TS[2:0] (bits 6:4) | TS[4:3]
+#: (bits 21:20); the reset mode on TI1FP1
+_M_SMS_MASK, _M_TS_MASK = 0x0001_0007, 0x0030_0070
+_M_SMS_RESET, _M_TS_TI1FP1 = 0x4, 0x5 << 4
+#: the registers whose write changes the counting or capture: the
+#: counter value is kept and the edge phase restarts (module doc)
+_M_CONFIG = (_M_CR1, _M_SMCR, _M_CCMR1, _M_CCER, _M_CNT, _M_PSC, _M_ARR,
+             _M_TISEL)
+#: the number of internal clock sources a `Tim` can select
+TIM_SOURCES = 4
+
+
+class Tim(_RegFile):
+    """
+    The STM32MP15x general-purpose timer's counter and channel-1 input
+    capture of an internal clock (module doc).  ``tisel`` is the
+    ``SEL:SRC:DIV`` table (hex); ``clock`` (not an IR init value) is a
+    callable giving the time in ns, None (the machine's case) the
+    virtual clock the extension hands to each callback.
+    """
+
+    REGIONS = (_region('tim', 0x400),)
+    CLOCK_INPUTS = ('ker_ck',) + tuple(f'ti_src{i}'
+                                       for i in range(TIM_SOURCES))
+    LAYOUT = (('TIM15_CR1', _M_CR1), ('TIMx_SMCR', _M_SMCR),
+              ('TIM15_DIER', _M_DIER), ('TIM15_SR', _M_SR),
+              ('TIMx_EGR', _M_EGR), ('TIMx_CCMR1_Output', _M_CCMR1),
+              ('TIM15_CCER', _M_CCER), ('TIM15_CNT', _M_CNT),
+              ('TIM15_PSC', _M_PSC), ('TIM15_ARR', _M_ARR),
+              ('TIM15_CCR1', _M_CCR1), ('TIM15_TISEL', _M_TISEL))
+    #: RM0436 reset values and write masks of the registers the model
+    #: needs, used when the SVD block lacks them
+    DEFAULTS = ((_M_CR1, 0, 0xB8F), (_M_SMCR, 0, 0x0031_FFF7),
+                (_M_DIER, 0, 0x67E7), (_M_SR, 0, 0x6E7),
+                (_M_CCMR1, 0, 0x0101_FFFF), (_M_CCER, 0, 0xBF),
+                (_M_CNT, 0, 0xFFFF), (_M_PSC, 0, 0xFFFF),
+                (_M_ARR, 0xFFFF, 0xFFFF), (_M_CCR1, 0, 0xFFFF),
+                (_M_TISEL, 0, 0x0F0F))
+
+    def __init__(self, regs: str, tisel: str = '',
+                 clock: Optional[Callable[[], int]] = None):
+        super().__init__(regs)
+        if clock is not None and not callable(clock):
+            raise TypeError('Tim clock: expected a callable or None')
+        table = {}
+        for sel, src, div in _records(tisel, 3, 'Tim tisel'):
+            if not 0 < sel <= 0xF or sel in table or \
+                    src >= TIM_SOURCES or not div:
+                raise ValueError(f'Tim tisel: bad record '
+                                 f'{sel:x}:{src:x}:{div:x}')
+            table[sel] = (src, div)
+        self._tisel = types.MappingProxyType(table)
+        self._clock = clock
+        self._hz = dict.fromkeys(self.CLOCK_INPUTS, 0)
+        self.reset(None)
+
+    # the inputs and the time base
+
+    def _now(self) -> int:
+        if self._clock is not None:
+            return int(self._clock())
+        handle = self.handle
+        return handle.vtime_ns if handle is not None else 0
+
+    def realize(self) -> None:
+        self._follow_inputs()
+
+    def _follow_inputs(self) -> None:
+        handle = self.handle
+        if handle is None:
+            return
+        for name in self.CLOCK_INPUTS:
+            try:
+                self._hz[name] = handle.clock_hz(name)
+            except KeyError:
+                pass
+
+    def clock_changed(self, name: str, hz: int) -> None:
+        """A clock input changed: count up to now at the old rate, then
+        continue at the new one (the edge phase restarts)."""
+        if name in self._hz:
+            self._reanchor()
+            self._hz[name] = max(int(hz), 0)
+
+    def reset(self, kind) -> None:
+        self._table_reset()
+        self._follow_inputs()
+        # the counter value at the anchor time, and the captures counted
+        # since the anchor (module doc)
+        self._cnt0 = 0
+        self._anchor = self._now()
+        self._caps = 0
+
+    def _running(self) -> bool:
+        return bool(self._get(_M_CR1) & _M_CEN) and self._hz['ker_ck'] > 0
+
+    def _source(self) -> Optional[tuple]:
+        """(Hz, divider) of the clock TI1 follows, or None (no edge)."""
+        entry = self._tisel.get(self._get(_M_TISEL) & 0xF)
+        if entry is None:
+            return None
+        hz = self._hz[f'ti_src{entry[0]}']
+        return (hz, entry[1]) if hz > 0 else None
+
+    def _capturing(self) -> bool:
+        return self._running() and self._get(_M_CCER) & _M_CC1E and \
+            self._get(_M_CCMR1) & 3 == 1
+
+    def _reset_mode(self) -> bool:
+        smcr = self._get(_M_SMCR)
+        return smcr & _M_SMS_MASK == _M_SMS_RESET and \
+            smcr & _M_TS_MASK == _M_TS_TI1FP1
+
+    def _counts(self, ns: int, den: int = 1) -> int:
+        """Counter clocks in ns / den ns of running time (exact: one
+        floor of the rational, U472 review)."""
+        return ns * self._hz['ker_ck'] // \
+            (_NS * den * ((self._get(_M_PSC) & 0xFFFF) + 1))
+
+    def _edges(self, ns: int, src: tuple) -> int:
+        """TI1 edges in ns after the anchor."""
+        hz, div = src
+        return ns * hz // (div * _NS)
+
+    def _edge_ns(self, k: int, src: tuple) -> tuple:
+        """The time of TI1 edge k after the anchor, exact: (numerator
+        ns, denominator)."""
+        hz, div = src
+        return k * div * _NS, hz
+
+    def _wrap(self, value: int) -> int:
+        return value % ((self._get(_M_ARR) & 0xFFFF) + 1)
+
+    def _cnt_at(self, ns: int) -> int:
+        """The counter ns after the anchor (running)."""
+        src = self._source()
+        if self._reset_mode() and src is not None:
+            k = self._edges(ns, src)
+            if k:
+                num, den = self._edge_ns(k, src)
+                return self._wrap(self._counts(ns * den - num, den))
+        return self._wrap(self._cnt0 + self._counts(ns))
+
+    def _cnt(self, now: int) -> int:
+        if not self._running():
+            return self._cnt0
+        return self._cnt_at(now - self._anchor)
+
+    def _sync(self, now: int) -> None:
+        """Latch the captures that happened up to now."""
+        src = self._source()
+        if not self._capturing() or src is None:
+            return
+        per = 1 << (self._get(_M_CCMR1) >> 2 & 3)
+        caps = self._edges(now - self._anchor, src) // per
+        if caps <= self._caps:
+            return
+        sr = self._get(_M_SR)
+        if sr & _M_CC1IF or caps - self._caps > 1:
+            sr |= _M_CC1OF
+        k = caps * per
+        if self._reset_mode():
+            # the counter restarted at the edge before: one TI1 period
+            value = self._wrap(self._counts(*self._edge_ns(1, src)))
+        else:
+            value = self._wrap(self._cnt0 +
+                               self._counts(*self._edge_ns(k, src)))
+        self._v[_M_CCR1] = value
+        self._v[_M_SR] = sr | _M_CC1IF
+        self._caps = caps
+
+    def _reanchor(self, cnt: Optional[int] = None) -> None:
+        """Count up to now, keep the counter value (or set ``cnt``) and
+        restart the edge phase."""
+        now = self._now()
+        self._sync(now)
+        self._cnt0 = self._cnt(now) if cnt is None else cnt & 0xFFFF
+        self._anchor = now
+        self._caps = 0
+
+    # the registers
+
+    def _read(self, off: int, attrs: Any) -> int:
+        self._sync(self._now())
+        if off == _M_CNT:
+            return self._cnt(self._now())
+        if off == _M_CCR1:
+            value = self._get(_M_CCR1)
+            if self._get(_M_CCMR1) & 3:
+                self._v[_M_SR] = self._get(_M_SR) & ~_M_CC1IF
+            return value
+        return super()._read(off, attrs)
+
+    def _write(self, off: int, value: int, lane: int, attrs: Any) -> None:
+        now = self._now()
+        self._sync(now)
+        if off == _M_SR:
+            # rc_w0: a 0 written to a flag of the lane clears it
+            self._v[_M_SR] = self._get(_M_SR) & (value | ~lane)
+        elif off == _M_EGR:
+            if value & _M_UG:
+                self._reanchor(0)
+                self._v[_M_SR] = self._get(_M_SR) | _M_UIF
+            if value & _M_CC1G and self._get(_M_CCER) & _M_CC1E:
+                sr = self._get(_M_SR)
+                if sr & _M_CC1IF:
+                    sr |= _M_CC1OF
+                self._v[_M_CCR1] = self._cnt(now)
+                self._v[_M_SR] = sr | _M_CC1IF
+        elif off == _M_CCR1:
+            if not self._get(_M_CCMR1) & 3:
+                self._store(off, value, lane)
+        elif off == _M_CNT:
+            cnt = self._cnt(now)
+            m = lane & 0xFFFF
+            self._reanchor((cnt & ~m) | (value & m))
+        elif off in _M_CONFIG:
+            self._reanchor()
+            self._store(off, value, lane)
+        else:
             self._store(off, value, lane)
 
 
@@ -1855,15 +2132,19 @@ PERIPHERALS = types.MappingProxyType({
     'RTC': ('Rtc', ((0, 'RTC_WKUP_ALARM'), (1, 'RTC_TS'),
                     (2, 'RTC_WKUP_ALARM_S'), (3, 'RTC_TS_S'))),
     'TAMP': ('Tamp', ((0, 'TAMP'), (1, 'TAMP_S'))),
+    # U472: the timer OP-TEE's HSI/CSI calibration uses (no IRQ, module
+    # doc); its tisel table and clocks come from the SoC
+    'TIM15': ('Tim', ()),
 })
 
 _CLASSES = types.MappingProxyType({
     'Bsec': Bsec, 'Hsem': Hsem, 'Ipcc': Ipcc, 'Rng': Rng, 'Rtc': Rtc,
-    'Tamp': Tamp})
+    'Tamp': Tamp, 'Tim': Tim})
 
 
 def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
-                gic: str, spis: int, clock_in: dict | None = None) -> tuple:
+                gic: str, spis: int, clock_in: dict | None = None,
+                init: dict | None = None) -> tuple:
     """
     The IR node of SVD peripheral ``periph`` (a `PERIPHERALS` key) as
     its Python peripheral, id ``did`` with register ``block`` and
@@ -1871,7 +2152,9 @@ def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
     the SVD interrupt's number, below ``spis``): ``(DeviceNode,
     links)``.  ``clock_in`` maps the class's clock inputs to
     `pyqemu.ir.ClockRef`s (U393); an `Rtc` whose ``rtc_ck`` is connected
-    follows it (``rtcclk_hz=None``).  An interrupt the SVD does not list
+    follows it (``rtcclk_hz=None``).  ``init`` adds IR init values the
+    SoC chooses (U472: a `Tim`'s ``tisel``).  An interrupt the SVD does
+    not list
     leaves its output unwired (and undeclared); an SVD layout that
     contradicts the model, an interrupt number outside the GIC or a
     clock input the class lacks is `SchemaError`.
@@ -1879,7 +2162,7 @@ def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
     name, lines = PERIPHERALS[periph.name]
     cls = _CLASSES[name]
     _check_layout(cls, block)
-    init: dict = {'regs': regs_init(block, cls.SIZE)}
+    init = {**(init or {}), 'regs': regs_init(block, cls.SIZE)}
     if cls is Bsec:
         init['otp'] = otp_text()
     clock_in = dict(clock_in or {})

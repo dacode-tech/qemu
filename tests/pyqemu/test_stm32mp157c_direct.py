@@ -101,8 +101,9 @@ RCC_BDCR = 0x5000_0140
 ETZPC = dk2.ETZPC_BASE
 DECPROT0 = ETZPC + 0x10
 NS_STORE = 0x600D_0001
-#: DECPROT0 of the variant: indices 0..12 0b11, 13..15 0b00
-DECPROT0_OPEN = 0x03FF_FFFF
+#: DECPROT0 of the variant: the assigned indices 0..12 0b11, the
+#: reserved 6 (D90) and 13..15 0b00
+DECPROT0_OPEN = 0x03FF_CFFF
 
 
 def svd():
@@ -255,6 +256,13 @@ def check_plan(source, **kw):
     assert dict(etz.props) == {'decprot0-reset': DECPROT0_OPEN}, etz.props
     nprops = next(d for d in nm.devices if d.id == 'etzpc').props
     assert 'decprot0-reset' not in nprops, nprops
+    # D90: GPIOZ (no DECPROT index) opens its pins in its own SECCFGR
+    # (over the ST SVD; the synthetic GPIOZ is an SVD stub)
+    if 'gpioz' in devs and devs['gpioz'].qom_type == dk2.GPIO_TYPE:
+        assert devs['gpioz'].props['seccfgr-reset'] == \
+            dk2.DIRECT_GPIOZ_SECCFGR == 0, devs['gpioz'].props
+        nz = next(d for d in nm.devices if d.id == 'gpioz').props
+        assert nz['seccfgr-reset'] == 0xFF, nz
     links = {x.id for x in m.irq_links}
     assert links == {x.id for x in nm.irq_links} - {'tzc_tzcint'}
     opened = 0

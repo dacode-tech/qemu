@@ -435,6 +435,21 @@ bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
                        int64_t load_address_offset,
                        PyqemuBoardLoadInfo *info, Error **errp);
 /*
+ * pyqemu_board_load() of bytes (qemu:U472, D89): load the @len bytes at
+ * @data at @addr of the AddressSpace of @view as one QEMU ROM blob named
+ * @name (the blob's name in "info roms" and in the overlap errors),
+ * with rom_add_blob_fixed_as(), which copies them: written at machine
+ * ready and again at every system reset, with the same RAM/ROM and
+ * overlap checks, construction-hook-only rule, isrom caveat and *@info
+ * (@entry 0) as a raw file image.  false with @errp set, nothing added,
+ * for an empty @name or @data, a wrapping range or what
+ * pyqemu_board_load() refuses.
+ */
+bool pyqemu_board_load_data(MachineState *ms, MemoryRegion *view,
+                            const char *name, const void *data,
+                            uint64_t len, uint64_t addr,
+                            PyqemuBoardLoadInfo *info, Error **errp);
+/*
  * Console transport (D80): create the character device @id from
  * @backend_json, a QAPI ChardevBackend in JSON (the "backend" argument
  * of the QMP command chardev-add, e.g. {"type": "pty", "data": {}}),

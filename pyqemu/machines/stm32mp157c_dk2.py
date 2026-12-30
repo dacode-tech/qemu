@@ -30,6 +30,14 @@ imports it and adds what the DK2 board decides:
   0x2a, ``gpio@50003000``, pin 7, flags 0x11), so GPIOB is the C
   ``stm32mp1-gpio`` whose ``GPIOB_IDR`` bit 7 reads 0 with a card in the
   slot and 1 without, following insertion and removal;
+- the USER button (`USER_BUTTON`, ``qemu:U472``, D89 1A): PA14, active
+  low with a pull-up, the pinned U-Boot DTS ``button-user`` (``gpios =
+  <&gpioa 14 0x11>``, the key U-Boot's STM32CubeProgrammer check
+  reads), driven by the board inputs device (`BOARD_INPUTS`, name
+  ``user``, `pyqemu.machines.inputs.BoardInputs`), so GPIOA is the C
+  ``stm32mp1-gpio`` and ``GPIOA_IDR`` bit 14 reads 1 (released) unless
+  the board is built with it pressed (``pressed=('user',)``: U-Boot
+  then enters STM32CubeProgrammer USB download mode);
 - the PMIC (`PMIC_I2C`, `PMIC`; U461, D87 D8(a)): the STPMIC1 at
   0x33 on I2C4 (the pinned DTB's ``i2c@5c002000`` ``pmic@33``,
   ``st,stpmic1``), so I2C4 is the C ``stm32-i2c-v2`` with an ``stpmic1``
@@ -67,7 +75,8 @@ without reaching into private structures:
   ``'stm32-v1'``, e.g. the pinned TF-A BL2 FSBL) handed over as the
   mask ROM would after reading it from the card: the ROM stub at 0,
   the image at its load address, the BootAPIContext at 0x2FFC0000
-  (one-shot secure-view writes, not reloaded at a reset; D87 D5(a)).
+  (secure-view ROM blobs reloaded at every system reset, D87 D5(b),
+  D89, ``qemu:U472``; so loaded inside the construction hook only).
   The stub blob is the build's ``pyqemu/machines/stm32mp1_rom_stub.bin``
   (or ``PYQEMU_STM32MP1_ROM_STUB``), read at the load.
 
@@ -110,17 +119,21 @@ from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
     GIC_NUM_IRQ, DDR_BASE, DDR_WINDOW, DDR_MIN_SIZE, MEMORY, SECURE_ONLY,
     NOT_MAPPED, ETZPC_BASE, ETZPC_TYPE, GATE_TYPE, PORT_TYPE, TZMA_MEMORY,
     GATED, GATE_MEMBERS, GATE_MEMORY, PORT_MEMORY, TZC_BASE, TZC_TYPE,
-    TZC_IRQ, SVD_DEVICES, FDCAN_TYPE, FDCAN, FDCAN_MMIO_SIZE, FDCAN_MRAM,
-    FDCAN_CLOCK, FDCAN_IRQS, fdcan_node, UART_TYPE, UART_MMIO_SIZE,
-    UART_CLOCK, UART_CLOCK_HZ, uart_node, SDMMC_TYPE, SDMMC_MMIO_SIZE,
+    TZC_IRQ, SVD_DEVICES, TIM15_CLOCKS, TIM15_TISEL, INPUTS_ID,
+    INPUTS_TYPE, FDCAN_TYPE, FDCAN,
+    FDCAN_MMIO_SIZE, FDCAN_MRAM, FDCAN_CLOCK, FDCAN_IRQS, fdcan_node,
+    UART_TYPE, UART_MMIO_SIZE, UART_CLOCK, UART_CLOCK_HZ, uart_node,
+    SDMMC_TYPE, SDMMC_MMIO_SIZE,
     SDCARD_TYPE, SDMMC_DMA_VIEW, SDMMC_KERNEL_CLOCKS, sdmmc_node,
     GPIO_TYPE, GPIO_MMIO_SIZE, GPIO_NUM_PINS, SDMMC_CARD_DETECT, gpio_node,
+    GPIO_SECURE_PORTS,
     I2C_TYPE, I2C_MMIO_SIZE, I2C_BUS, I2C_IRQ, I2C_ADDRESSES, i2c_node,
     DBGMCU_BASE, DBGMCU_IDC,
     RTC_CLOCK, BOOT_PLACEHOLDERS, load_svd, ready_overrides,
     secure_overrides, boot_handoff, Stm32Mp15MaskRom, MASK_ROM_FORMAT,
     DIRECT_ENTRY_CPU, DIRECT_PSCI_CONDUIT,
-    DIRECT_RCC_HOOK, DIRECT_ETZPC_DECPROT0, direct_rcc_construct, _gate_id,
+    DIRECT_RCC_HOOK, DIRECT_ETZPC_DECPROT0, DIRECT_GPIOZ_SECCFGR,
+    direct_rcc_construct, _gate_id,
     _decprot0_open,
 )
 from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ
@@ -133,8 +146,9 @@ __all__ = tuple(x for x in soc.__all__
                 if x != 'direct_boot_overrides') + (
     'NAME', 'COMPATIBLE', 'DDR_SIZE', 'CONSOLE_UART', 'CONSOLE_CHARDEV',
     'SDCARD_SDMMC', 'SDCARD_DRIVE', 'SDCARD_BUS', 'SDCARD_CARD',
-    'SDCARD_TARGET', 'SDCARD_DETECT', 'PMIC_I2C', 'PMIC', 'PMIC_ID',
-    'PMIC_BUS', 'BOARD_I2C', 'BOOT_CONTEXT', 'ROM_TARGET',
+    'SDCARD_TARGET', 'SDCARD_DETECT', 'USER_BUTTON', 'BOARD_INPUTS',
+    'PMIC_I2C', 'PMIC', 'PMIC_ID', 'PMIC_BUS', 'BOARD_I2C', 'BOOT_CONTEXT',
+    'ROM_TARGET',
     'VIEW_TARGETS', 'DIRECT_RCC_BDCR', 'machine_ir',
     'direct_boot_overrides', 'prepare_machine', 'Dk2Board', 'construct',
     'build', 'generate_sdcard')
@@ -165,6 +179,12 @@ SDCARD_TARGET = 'sdcard'
 #: GPIOB port gpio@50003000, pin 7, GPIO_ACTIVE_LOW | GPIO_PULL_UP (PB7;
 #: D84's PA7 note was wrong)
 SDCARD_DETECT = GpioPin('GPIOB', 7, active_low=True)
+#: the USER button (U472, D89 1A; module doc): the pinned U-Boot DTS
+#: button-user gpios = <&gpioa 14 0x11> (GPIO_ACTIVE_LOW |
+#: GPIO_PULL_UP), PA14
+USER_BUTTON = GpioPin('GPIOA', 14, active_low=True)
+#: the board's ``inputs`` map (`soc_ir`), immutable
+BOARD_INPUTS = types.MappingProxyType({'user': USER_BUTTON})
 #: the DK2's PMIC (U461, D87 D8(a)): an STPMIC1 at 0x33 on I2C4, the
 #: pinned DTB's i2c@5c002000 pmic@33 (compatible st,stpmic1, reg 0x33);
 #: its device id (``/machine/i2c4-stpmic1``) and the I2C4 ``i2c-bus`` id
@@ -206,7 +226,7 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
                strict_gates: bool = True,
                console: 'str | None' = None,
                sdcard: 'str | None' = None,
-               i2c=BOARD_I2C) -> MachineIR:
+               i2c=BOARD_I2C, pressed=()) -> MachineIR:
     """
     The board constructor's IR (D79): `pyqemu.machines.stm32mp157.soc_ir`
     of the imported SVD with the DK2's choices (module doc).
@@ -222,7 +242,9 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     leaves the slot empty.  The slot's card-detect switch
     (`SDCARD_DETECT`) is wired either way.  ``i2c`` is `soc_ir`'s
     I2C map, by default the DK2's `BOARD_I2C` (the STPMIC1 on I2C4);
-    None or ``{}`` leaves every I2C controller an SVD stub.
+    None or ``{}`` leaves every I2C controller an SVD stub.  The USER
+    button (`BOARD_INPUTS`) is wired, released unless ``pressed`` (a
+    sequence of `BOARD_INPUTS` names) names it.
     """
     if console is not None and not isinstance(console, str):
         raise TypeError('console must be a chardev id str or None')
@@ -237,7 +259,7 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
         sdmmc={SDCARD_SDMMC: None if sdcard is None else SdSlot(
             sdcard, card=SDCARD_CARD, bus=SDCARD_BUS)},
         card_detect={SDCARD_SDMMC: SDCARD_DETECT},
-        i2c=i2c)
+        i2c=i2c, inputs=BOARD_INPUTS, pressed=tuple(pressed))
 
 
 def direct_boot_overrides(ir: MachineIR, direct, *,
@@ -325,6 +347,12 @@ class Dk2Board(Board):
         """The console `pyqemu.board.Chardev` on UART4, or None."""
         return self.chardevs.get('console')
 
+    @property
+    def inputs(self):
+        """The board inputs (`pyqemu.machines.inputs.BoardInputs`: the
+        USER button ``user``; U472, D89)."""
+        return self.devices[INPUTS_ID].peripheral
+
 
 def _check_args(console, sdcard, firmware) -> tuple:
     """The board arguments checked before the machine is touched:
@@ -378,7 +406,8 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     The board constructor (D79): build the DK2 into ``m`` inside its
     construction hook (``m`` configured with ``cpus=2``) and return the
     `Dk2Board`.  ``svd`` (default `load_svd` of ``cache``, the user
-    cache) and ``kw`` (``ddr_size``, ``strict_gates``, ``i2c``) are
+    cache) and ``kw`` (``ddr_size``, ``strict_gates``, ``i2c``,
+    ``pressed``: the `BOARD_INPUTS` names held from power-up, U472) are
     those of `machine_ir`; ``can``, ``direct`` and ``dtbs`` those of
     `prepare_machine`.
 
@@ -454,7 +483,7 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
 
 
 def build(m, can=None, direct=None, console=None, sdcard=None,
-          firmware=None) -> None:
+          firmware=None, pressed=None) -> None:
     """
     The M1 construction hook (an importable ``module:function`` for a
     spawned child): `construct` with JSON arguments, the board instance
@@ -469,11 +498,13 @@ def build(m, can=None, direct=None, console=None, sdcard=None,
     ``Machine.spawn``) and ``firmware`` (a list of mappings of
     `pyqemu.firmware.FirmwareLoad` fields, e.g. ``[{'target': 'rom',
     'path': fsbl, 'format': 'stm32-v1'}]``) as `construct` takes them,
-    the SVD from the default user cache (`load_svd`).  A caller that
-    needs the board instance uses `construct` in its own hook.
+    and ``pressed`` (a list of `BOARD_INPUTS` names held from power-up,
+    ``{'pressed': ['user']}``; U472), the SVD from the default user
+    cache (`load_svd`).  A caller that needs the board instance uses
+    `construct` in its own hook.
     """
     construct(m, can=can, direct=direct, console=console, sdcard=sdcard,
-              firmware=firmware)
+              firmware=firmware, pressed=tuple(pressed or ()))
 
 
 def generate_sdcard(m, *, directory=None, regenerate: bool = False,

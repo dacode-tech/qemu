@@ -68,6 +68,7 @@ from pyqemu.ir import (  # noqa: E402
 )
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines import stm32mp1_peripherals as mp  # noqa: E402
+from pyqemu.machines import stm32mp157 as soc  # noqa: E402
 from pyqemu.peripheral import (  # noqa: E402
     Attrs, PeripheralBusError, PeripheralDecodeError, PeripheralHandle,
 )
@@ -1265,6 +1266,205 @@ def test_tamp():
     p.backup_reset()
     assert rd(p, 0x120) == 0 and rd(p, 0x20) == 0x8000_0000
     assert irqs(p) == [False, False]
+
+
+# --- TIM (U472) -------------------------------------------------------------
+
+#: the DK2 TF-A's timg2_ck (test_stm32mp157c_dk2)
+TIM15_HZ = 208_877_929
+
+
+def tim(clock, tisel='7:0:400,8:1:80'):
+    """A TIM15 over the default register layout, clocked like the DK2."""
+    t = mp.Tim(regs='', tisel=tisel, clock=clock)
+    t.clock_changed('ker_ck', TIM15_HZ)
+    t.clock_changed('ti_src0', 64_000_000)
+    t.clock_changed('ti_src1', 4_000_000)
+    return t
+
+
+def optee_start(t, sel):
+    """OP-TEE's stm32_tim_counter_start (pinned 4.8 ELF): CC1 input
+    capture of TI1, reset slave mode on TI1FP1, TISEL, CEN."""
+    for off, value in ((0x0, 0), (0x4, 0), (0x10, 0), (0xC, 2), (0x18, 1),
+                       (0x20, 1), (0x24, 0), (0x8, 0x54), (0x68, sel),
+                       (0x0, 1)):
+        wr(t, off, value)
+
+
+def optee_get_value(t, now, step=1000, limit=10_000):
+    """OP-TEE's stm32_tim_counter_get_value: wait for two equal
+    consecutive captures; (value, polls)."""
+    old, polls = rd(t, 0x34), 0
+    while True:
+        wr(t, 0x10, rd(t, 0x10) & ~2)
+        while not rd(t, 0x10) & 2:
+            now[0] += step
+            polls += 1
+            assert polls < limit, 'no capture'
+        value = rd(t, 0x34)
+        if value == old:
+            return value, polls
+        old = value
+
+
+def test_tim_calibration():
+    """U472: OP-TEE's HSI/CSI measurement through TIM15 reads the
+    oscillators (HSI/1024 at TISEL 7, CSI/128 at TISEL 8)."""
+    now = [0]
+    t = tim(lambda: now[0])
+    for sel, shift, osc in ((7, 10, 64_000_000), (8, 7, 4_000_000)):
+        optee_start(t, sel)
+        value, polls = optee_get_value(t, now)
+        # floor(ker_ck x DIV / osc) clocks per TI1 period
+        assert value == TIM15_HZ * (1 << shift) // osc, (sel, value)
+        # clk_stm32_get_frequency: (rate / value) << shift, within 0.1 %
+        assert abs(((TIM15_HZ // value) << shift) - osc) < osc // 1000
+        # one TI1 period (16 us / 32 us) per capture, 1 us polls
+        assert polls == 2 * ((1 << shift) * 10 ** 9 // osc) // 1000
+    # the CCR1 read cleared CC1IF; the next edge sets it, no overcapture
+    assert value == 6684 and rd(t, 0x10) & 0x202 == 0
+    now[0] += 32_000
+    assert rd(t, 0x10) & 0x202 == 2
+    rd(t, 0x34)
+    assert rd(t, 0x10) & 2 == 0
+
+
+def test_tim_capture_rules():
+    """U472: flags, overcapture, prescaler, free-running counter,
+    configuration changes, reset."""
+    now = [0]
+    t = tim(lambda: now[0])
+    # stopped: no capture, the counter holds
+    wr(t, 0x68, 7)
+    wr(t, 0x18, 1)
+    wr(t, 0x20, 1)
+    now[0] = 100_000
+    assert rd(t, 0x10) == 0 and rd(t, 0x24) == 0
+    # running, free (no slave mode), PSC 1: CNT counts ker_ck / 2
+    wr(t, 0x28, 1)
+    wr(t, 0x0, 1)
+    now[0] += 10_000
+    assert rd(t, 0x24) == 10_000 * TIM15_HZ // 2 // 10 ** 9
+    assert rd(t, 0x10) == 0                     # no edge yet (16 us)
+    now[0] += 6_000
+    assert rd(t, 0x10) == 2                     # the first capture
+    assert rd(t, 0x34) == 16_000 * TIM15_HZ // 2 // 10 ** 9
+    # the CCR1 read cleared CC1IF; two edges before the next look: the
+    # second one overcaptures
+    assert rd(t, 0x10) == 0
+    now[0] += 32_000
+    assert rd(t, 0x10) == 0x202
+    wr(t, 0x10, ~0x200 & 0xFFFF)                # rc_w0: CC1OF only
+    assert rd(t, 0x10) == 2
+    wr(t, 0x10, 0)
+    # IC1PSC /4: a capture every 4 edges (64 us)
+    wr(t, 0x18, 1 | 2 << 2)
+    now[0] += 63_000
+    assert rd(t, 0x10) == 0
+    now[0] += 1_000
+    assert rd(t, 0x10) == 2
+    # ARR wraps the counter (208 clocks in 1 us, ARR 99)
+    wr(t, 0x2C, 99)
+    wr(t, 0x28, 0)
+    wr(t, 0x24, 0)
+    now[0] += 1_000
+    assert rd(t, 0x24) == 1_000 * TIM15_HZ // 10 ** 9 % 100 == 8
+    # CCR1 is read-only in input mode, writable in output mode
+    before = rd(t, 0x34)
+    wr(t, 0x34, 0x1234)
+    assert rd(t, 0x34) == before
+    wr(t, 0x18, 0)
+    wr(t, 0x34, 0x1234)
+    assert rd(t, 0x34) == 0x1234
+    # EGR.CC1G captures now (CC1E), EGR.UG restarts the counter, UIF
+    wr(t, 0x18, 1)
+    wr(t, 0x10, 0)
+    wr(t, 0x14, 2)
+    assert rd(t, 0x10) & 2 == 2
+    wr(t, 0x14, 1)
+    assert rd(t, 0x24) == 0 and rd(t, 0x10) & 1 == 1
+    # an unselected TI1 (TISEL 0, the GPIO) or a stopped source: no edge
+    wr(t, 0x10, 0)
+    wr(t, 0x68, 0)
+    now[0] += 1_000_000
+    assert rd(t, 0x10) == 0
+    wr(t, 0x68, 8)
+    t.clock_changed('ti_src1', 0)
+    now[0] += 1_000_000
+    assert rd(t, 0x10) == 0
+    t.clock_changed('ti_src1', 4_000_000)
+    now[0] += 32_000
+    assert rd(t, 0x10) == 2
+    # the kernel clock stopped: the counter holds
+    t.clock_changed('ker_ck', 0)
+    held = rd(t, 0x24)
+    now[0] += 1_000_000
+    assert rd(t, 0x24) == held
+    # reset: the SVD/RM reset values
+    t.reset(None)
+    assert [rd(t, o) for o in (0x0, 0x10, 0x18, 0x24, 0x2C, 0x34, 0x68)] \
+        == [0, 0, 0, 0, 0xFFFF, 0, 0]
+    for bad in ('0:0:400', '7:4:400', '7:0:0', '7:0:400,7:1:80', '10:0:1',
+                '7:0'):
+        try:
+            mp.Tim(regs='', tisel=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'tisel={bad!r} accepted')
+
+
+def test_tim_exact():
+    """
+    U472 review: a capture is one floor of the exact rational count (a
+    3 MHz timer measuring a 3 MHz clock reads 1, not 0 from a period
+    floored to 333 ns first); the DIER fallback mask is RM0436's 0x67E7.
+    """
+    now = [0]
+    t = mp.Tim(regs='', tisel='1:0:1', clock=lambda: now[0])
+    t.clock_changed('ker_ck', 3_000_000)
+    t.clock_changed('ti_src0', 3_000_000)
+    optee_start(t, 1)
+    value, _polls = optee_get_value(t, now, step=100)
+    assert value == 1, value
+    # the counter since the last edge, exact too: 222 ns after edge 9
+    # (3000 ns) is 0.67 of a clock, so 0
+    now[0] = 3_222
+    rd(t, 0x10)
+    assert rd(t, 0x24) == 0
+    wr(t, 0x0C, 0xFFFF)
+    assert rd(t, 0x0C) == 0x67E7
+
+
+def test_tim_svd():
+    """U472: the ST SVD's TIM15 (16-bit registers) is the DK2's Python
+    TIM15, clocked by the RCC's tim15_k/hsi_ck/csi_ck outputs."""
+    s = svd()
+    devs, _links = check_nodes(s)
+    d = devs['tim15']
+    # behind its DECPROT gate (the gate maps 0x44006000), no IRQ
+    assert (d.mmio[0].container, d.mmio[0].base) == ('tim15-bus', 0)
+    assert devs['tim15-gate'].mmio[0].base == 0x4400_6000
+    assert not d.irq_out
+    assert {k: (v.device, v.output) for k, v in d.clock_in.items()} == {
+        'ker_ck': ('rcc', 'tim15_k'), 'ti_src0': ('rcc', 'hsi_ck'),
+        'ti_src1': ('rcc', 'csi_ck')}
+    assert d.python.init['tisel'] == soc.TIM15_TISEL == '7:0:400,8:1:80'
+    now = [0]
+    t = mp.Tim(**d.python.init, clock=lambda: now[0])
+    for name, hz in (('ker_ck', TIM15_HZ), ('ti_src0', 64_000_000)):
+        t.clock_changed(name, hz)
+    # TIM15_AF1 reset 1 (SVD), ARR 0xFFFF; a 16-bit register's upper
+    # half reads 0 and is not writable
+    assert rd(t, 0x60) == 1 and rd(t, 0x2C) == 0xFFFF
+    wr(t, 0x28, 0xFFFF_FFFF)
+    assert rd(t, 0x28) == 0xFFFF
+    wr(t, 0x28, 0)                  # OP-TEE leaves PSC at its reset 0
+    optee_start(t, 7)
+    assert optee_get_value(t, now)[0] == 3342
+
+
+test_tim_svd.svd = True
 
 
 def test_layout_checked():

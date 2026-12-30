@@ -654,6 +654,18 @@ class PeripheralHandle:
       a guest's doorbell write): committed by the extension, under the
       BQL, after the next callback of the device returns, as IRQ levels
       are.  A refused flush is a recorded callback error.
+    - `request_system_reset` (qemu:U472, D88): request a guest-initiated
+      machine reset, as a hardware reset controller does on a guest
+      write; committed by the extension, under the BQL, after the
+      current ``read``/``write`` callback returns normally, as
+      ``qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET)``: the
+      main loop then resets the whole machine (or, with QEMU's
+      no-reboot policy, shuts it down).  A request made in any other
+      callback (``reset``, ``unrealize``, ``gpio_input``,
+      ``timer_expired``, ``clock_changed``, a link callback), in a
+      callback that raised, or outside a callback and still pending at
+      such a commit, is dropped and counted as a callback error, so a
+      ``reset()`` that requests a reset cannot loop.
 
     The link service queues at most ``PORT_QUEUE_MAX`` operations of a
     child; past that, without a link service, or once it stopped, an
@@ -681,6 +693,9 @@ class PeripheralHandle:
         # U373: item 0 set by the extension to QEMU_CLOCK_VIRTUAL (ns)
         # before each callback; never replaced
         self._vclock: List[int] = [0]
+        # U472: item 0 set here by request_system_reset(), cleared by
+        # the extension when it commits the request; never replaced
+        self._reset_req: List[bool] = [False]
         # U386: [pending, deadline]: the extension arms or cancels the
         # timer when pending after a callback; never replaced
         self._timer: List[Any] = [False, None]
@@ -773,6 +788,32 @@ class PeripheralHandle:
         if name in self._clock_out_names:
             return self._clock_out[self._clock_out_names.index(name)]
         raise KeyError(f'no clock {name!r}')
+
+    @property
+    def system_reset_pending(self) -> bool:
+        """
+        U472: whether a `request_system_reset` is waiting for its commit
+        (the extension clears it when it hands the request to QEMU).
+        """
+        return self._reset_req[0]
+
+    def request_system_reset(self) -> None:
+        """
+        U472 (D88): request a guest-initiated reset of the whole machine,
+        as a reset controller does when the guest writes its reset bit.
+        Pure Python: it only records the request; when the current
+        ``read`` or ``write`` callback returns normally, the extension,
+        under the BQL, calls
+        ``qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET)`` once
+        (two requests before a commit are one).  The commit after any
+        other callback, or after one that raised, drops the request and
+        records an error (class doc): call it from the access that
+        writes the guest's reset bit.  The main loop then
+        resets every device, this one included (``reset()`` is called),
+        asynchronously: the guest may run on briefly before the reset,
+        as after a write to a real reset controller.
+        """
+        self._reset_req[0] = True
 
     def timer_cancel(self) -> None:
         """U386: cancel the timer (committed like `timer_mod_ns`)."""

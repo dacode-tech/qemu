@@ -59,7 +59,8 @@ from pyqemu.ir import (  # noqa: E402
 )
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines.stm32mp1 import (  # noqa: E402
-    HSE_HZ, HSI_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, RCC_READY, Rcc,
+    CSI_HZ, HSE_HZ, HSI_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, RCC_READY,
+    Rcc,
     mirror_ready, rcc_init,
 )
 from pyqemu.machines.stm32mp1_peripherals import PERIPHERALS  # noqa: E402
@@ -78,9 +79,10 @@ _SVD = []
 # synthetic count includes TT_FDCAN: its gate is kept over the FDCAN
 # message RAM alone, a memory node of the machine file (U402).  The six
 # memories with a DECPROT index of their own (BKPSRAM, SRAM1..4, RETRAM)
-# sit behind IOMMU ports since U395 (PORT_COUNT), not gates.
-SYNTH_GATE_COUNT = 14
-ST_GATE_COUNT = 75
+# sit behind IOMMU ports since U395 (PORT_COUNT), not gates.  D90
+# removed the false GPIOZ gate (DECPROT 6 is reserved in RM0436).
+SYNTH_GATE_COUNT = 13
+ST_GATE_COUNT = 74
 PORT_COUNT = 6
 
 
@@ -237,13 +239,22 @@ def test_rcc_rules():
 
 
 class FakeHandle:
-    """The clock side of a PeripheralHandle, for a pure Rcc."""
+    """The clock and reset side of a PeripheralHandle, for a pure Rcc."""
 
     def __init__(self):
         self.clocks = {}
+        self.resets = 0
 
     def set_clock(self, name, hz):
         self.clocks[name] = hz
+
+    def request_system_reset(self):
+        self.resets += 1
+
+
+#: every Rcc clock output stopped (the synthetic block has no tree)
+ZERO_CLOCKS = {'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0, 'hsi_ck': 0,
+               'csi_ck': 0, 'tim15_k': 0}
 
 
 def test_rcc_rtc_clock():
@@ -258,7 +269,7 @@ def test_rcc_rtc_clock():
     p.reset(None)
     # reset 0x20: RTCSRC=0, RTCCKEN=0: no RTC clock
     assert rd(p, 0x140) == 0x20 and p.rtc_hz == 0
-    assert h.clocks == {'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0}
+    assert h.clocks == ZERO_CLOCKS
     # RTCCKEN without a source: still none; LSE selected but LSE off:
     # none; LSEON: 32768 Hz
     wr(p, 0x140, 0x20 | 1 << 20)
@@ -322,15 +333,15 @@ def test_rcc_rtc_clock():
     q = Rcc(**{**init, 'rtc': ''})
     q.handle = FakeHandle()
     wr(q, 0x140, 0x21 | 1 << 16 | 1 << 20)
-    assert q.rtc_hz == 0 and q.handle.clocks == {
-        'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0}
+    assert q.rtc_hz == 0 and q.handle.clocks == ZERO_CLOCKS
 
 
 def test_rcc_kernel_gates():
     """U454: RCC_MP_AHB6ENSETR/CLRR SDMMC1EN/SDMMC2EN gate sdmmc1_k and
     sdmmc2_k at the HSI (RM0436, SVD RCC block offsets 0x218/0x21C)."""
     assert [g[0] for g in RCC_KERNEL_GATES] == ['sdmmc1_k', 'sdmmc2_k']
-    assert Rcc.CLOCK_OUTPUTS == ('rtc_ck', 'sdmmc1_k', 'sdmmc2_k')
+    assert Rcc.CLOCK_OUTPUTS == ('rtc_ck', 'sdmmc1_k', 'sdmmc2_k',
+                                 'hsi_ck', 'csi_ck', 'tim15_k')
     en = (fld('SDMMC1EN', 16), fld('SDMMC2EN', 17))
     blk = rcc_block()
     blk = RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=(
@@ -345,7 +356,7 @@ def test_rcc_kernel_gates():
     p = Rcc(**init)
     h = p.handle = FakeHandle()
     p.reset(None)
-    assert h.clocks == {'rtc_ck': 0, 'sdmmc1_k': 0, 'sdmmc2_k': 0}
+    assert h.clocks == ZERO_CLOCKS
     wr(p, 0x218, 1 << 16)
     assert (h.clocks['sdmmc1_k'], h.clocks['sdmmc2_k']) == (64_000_000, 0)
     wr(p, 0x218, 1 << 17)
@@ -382,6 +393,173 @@ def test_rcc_kernel_gates():
         raise AssertionError('a moved SDMMC1EN accepted')
 
 
+def tree_block():
+    """The synthetic RCC plus the U472 clock-tree, timer-gate and system
+    reset registers at their ST SVD v1.7 offsets."""
+    on = (fld('HSION', 0), fld('CSION', 4), fld('HSEON', 8))
+    rdy = fld('RDY', 31, RO)
+    regs = tuple(r for r in rcc_block().registers
+                 if r.name not in ('RCC_OCENSETR', 'RCC_OCENCLRR',
+                                   'RCC_MP_RSTSSETR', 'RCC_MP_RSTSCLRR'))
+    return RegisterBlock('rcc-block', 'rcc', 'little', 32, registers=(
+        *regs,
+        reg('RCC_OCENSETR', 0x0C, 0x1, fields=on),
+        reg('RCC_OCENCLRR', 0x10, 0x1, fields=on),
+        reg('RCC_HSICFGR', 0x18, 0, fields=(fld('HSIDIV', 0, width=2),)),
+        reg('RCC_MSSCKSELR', 0x48, 0x8000_0000,
+            fields=(fld('MCUSSRC', 0, width=2), rdy)),
+        reg('RCC_MP_GRSTCSETR', 0x404, 0,
+            fields=(fld('MPSYSRST', 0), fld('MCURST', 1),
+                    fld('MPUP0RST', 4), fld('MPUP1RST', 5))),
+        reg('RCC_MP_RSTSCLRR', 0x408, 0, fields=(fld('MPSYSRSTF', 6),)),
+        reg('RCC_MP_RSTSSETR', 0x420, 0, fields=(fld('MPSYSRSTF', 6),)),
+        reg('RCC_RCK3SELR', 0x820, 0x8000_0000,
+            fields=(fld('PLL3SRC', 0, width=2), rdy)),
+        reg('RCC_TIMG2PRER', 0x82C, 0x8000_0000,
+            fields=(fld('TIMG2PRE', 0), rdy)),
+        reg('RCC_MCUDIVR', 0x830, 0x8000_0000,
+            fields=(fld('MCUDIV', 0, width=4), rdy)),
+        reg('RCC_APB2DIVR', 0x838, 0x8000_0000,
+            fields=(fld('APB2DIV', 0, width=3), rdy)),
+        reg('RCC_PLL3CR', 0x880, 0,
+            fields=(fld('PLLON', 0), fld('PLL3RDY', 1, RO),
+                    fld('DIVPEN', 4))),
+        reg('RCC_PLL3CFGR1', 0x884, 0x0001_0031,
+            fields=(fld('DIVN', 0, width=9), fld('DIVM3', 16, width=6))),
+        reg('RCC_PLL3CFGR2', 0x888, 0x0001_0101,
+            fields=(fld('DIVP', 0, width=7),)),
+        reg('RCC_PLL3FRACR', 0x88C, 0,
+            fields=(fld('FRACV', 3, width=13), fld('FRACLE', 16))),
+        reg('RCC_MP_APB2ENSETR', 0xA08, 0, fields=(fld('TIM15EN', 2),)),
+        reg('RCC_MP_APB2ENCLRR', 0xA0C, 0, fields=(fld('TIM15EN', 2),)),
+    ))
+
+
+def test_rcc_osc_timer_clocks():
+    """U472: hsi_ck, csi_ck and tim15_k from the RCC registers (RM0436;
+    the DK2 TF-A's PLL3/MCU/APB2 programming gives 208.88 MHz)."""
+    init = rcc_init(tree_block())
+    assert init['tree'] == 'c:18:48:820:880:884:888:88c:830:838:82c', init
+    assert init['timers'] == '0:a08:2' and init['csi_hz'] == CSI_HZ
+    p = Rcc(**init)
+    h = p.handle = FakeHandle()
+    p.reset(None)
+    # HSI on at reset (64 MHz, MCUSS = HSI), CSI and the gate off
+    assert h.clocks == {**ZERO_CLOCKS, 'hsi_ck': 64_000_000}
+    assert p.timg2_hz() == 64_000_000 and p.timer_hz('tim15_k') == 0
+    wr(p, 0x0C, 1 << 4)                              # CSION
+    assert h.clocks['csi_ck'] == 4_000_000
+    wr(p, 0x18, 2)                                   # HSIDIV /4
+    assert h.clocks['hsi_ck'] == 16_000_000
+    wr(p, 0x18, 0)
+    wr(p, 0xA08, 1 << 2)                             # TIM15EN
+    assert h.clocks['tim15_k'] == 64_000_000
+    # the DK2 TF-A: HSE on, PLL3 from HSE, M 1, N 0x21, FRACV 0x1a04
+    # latched, P 1, MCUSS PLL3, MCUDIV /1, APB2DIV /2
+    wr(p, 0x0C, 1 << 8)
+    wr(p, 0x820, 1)
+    wr(p, 0x884, 1 << 16 | 0x21)
+    wr(p, 0x88C, 0x1A04 << 3 | 1 << 16)
+    wr(p, 0x888, 0x24_10_01)
+    assert p.pll3_p_hz() == 0                        # PLL3 off
+    wr(p, 0x880, 1)
+    assert p.pll3_p_hz() == 0                        # DIVPEN off
+    wr(p, 0x880, 1 | 1 << 4)
+    assert p.pll3_p_hz() == 208_877_929
+    wr(p, 0x48, 3)
+    wr(p, 0x838, 1)
+    assert h.clocks['tim15_k'] == 208_877_929 == p.timg2_hz()
+    # the timer clock rules: TIMG2PRE 0 doubles pclk2 past /2, 1 past /4
+    for apb2, pre, hz in ((0, 0, 208_877_929), (2, 0, 104_438_964),
+                          (4, 0, 26_109_740), (2, 1, 208_877_929),
+                          (3, 1, 104_438_964), (7, 1, 52_219_480)):
+        wr(p, 0x838, apb2)
+        wr(p, 0x82C, pre)
+        assert p.timg2_hz() == hz, (apb2, pre, p.timg2_hz())
+    wr(p, 0x82C, 0)
+    wr(p, 0x838, 1)
+    wr(p, 0x830, 1)                                  # MCUDIV /2
+    assert h.clocks['tim15_k'] == 104_438_964
+    wr(p, 0x88C, 0x1A04 << 3)                        # FRACLE 0: integer
+    assert p.pll3_p_hz() == 24_000_000 * 34 // 2 // 2
+    wr(p, 0xA0C, 1 << 2)                             # TIM15EN clear
+    assert h.clocks['tim15_k'] == 0
+    for src, hz in ((0, 64_000_000), (1, 24_000_000), (2, 4_000_000)):
+        wr(p, 0x48, src)
+        wr(p, 0x830, 0)
+        assert p.timg2_hz() == hz, src
+    wr(p, 0x820, 3)                                  # PLL3: no source
+    wr(p, 0x48, 3)
+    assert p.timg2_hz() == 0
+    # a system reset restores the reset tree: HSI, gate closed
+    p.reset(None)
+    assert h.clocks == {**ZERO_CLOCKS, 'hsi_ck': 64_000_000}
+    try:
+        p.osc_hz('lse_ck')
+    except KeyError:
+        pass
+    else:
+        raise AssertionError('lse_ck is no oscillator output')
+    # without the tree record the outputs stay stopped
+    q = Rcc(**{**init, 'tree': ''})
+    q.handle = FakeHandle()
+    q.reset(None)
+    wr(q, 0xA08, 1 << 2)
+    assert q.handle.clocks == ZERO_CLOCKS
+    assert rcc_init(rcc_block())['tree'] == ''
+
+
+def test_rcc_system_reset():
+    """U472: RCC_MP_GRSTCSETR.MPSYSRST requests a machine reset; the
+    reset keeps the reset flags and sets MPSYSRSTF; nothing else."""
+    init = rcc_init(tree_block())
+    assert init['sysrst'] == '404:420', init['sysrst']
+    p = Rcc(**init)
+    h = p.handle = FakeHandle()
+    p.reset(None)
+    wr(p, 0x420, 1 << 0)                             # a PORRSTF flag
+    wr(p, 0x0C, 1 << 8)                              # HSEON
+    wr(p, 0x140, 0x21)                               # LSEON (VSW)
+    # 0s and the unmodelled MCU/core resets: no request, nothing stored
+    for value in (0, 1 << 1, 1 << 4, 1 << 5):
+        wr(p, 0x404, value)
+        assert h.resets == 0 and rd(p, 0x404) == 0, value
+    wr(p, 0x404, 1)
+    assert h.resets == 1 and rd(p, 0x404) == 0
+    # a byte write of lane 0 requests too
+    wr(p, 0x404, 1, 1)
+    assert h.resets == 2
+    # the machine reset that follows: flags kept + MPSYSRSTF, the other
+    # registers back to reset values, the VSW domain kept
+    p.reset(None)
+    assert rd(p, 0x420) == rd(p, 0x408) == 1 | 1 << 6
+    assert rd(p, 0x0C) == 0x1 and rd(p, 0x140) == 0x25
+    # the firmware clears the flags (RSTSCLRR, the pair's clear side)
+    wr(p, 0x408, 1 << 6)
+    assert rd(p, 0x420) == 1
+    # any other reset (power-on, host) restores the flags' reset value
+    p.reset(None)
+    assert rd(p, 0x420) == 0 and h.resets == 2
+    # without a handle the request is only the flag for the next reset
+    q = Rcc(**init)
+    wr(q, 0x404, 1)
+    q.reset(None)
+    assert rd(q, 0x420) == 1 << 6
+    # without the sysrst record it is an ordinary register
+    r = Rcc(**{**init, 'sysrst': ''})
+    r.handle = FakeHandle()
+    wr(r, 0x404, 1)
+    assert r.handle.resets == 0 and rd(r, 0x404) == 1
+    assert rcc_init(rcc_block())['sysrst'] == ''
+    for bad in ('404', '420:404', '404:999', '404:420,404:420',
+                '408:420'):
+        try:
+            Rcc(**{**init, 'sysrst': bad})
+        except ValueError:
+            continue
+        raise AssertionError(f'sysrst={bad!r} accepted')
+
+
 def test_rcc_init_errors():
     """Malformed init strings and SVD blocks fail before QEMU."""
     good = rcc_init(rcc_block())
@@ -405,7 +583,12 @@ def test_rcc_init_errors():
                      # U454: gates (index, register, bit), hsi_hz
                      ('gates', '2:c:0'), ('gates', '0:999:0'),
                      ('gates', '0:c:20'), ('gates', '0:c:0,0:c:1'),
-                     ('gates', '0:c'), ('hsi_hz', -1)):
+                     ('gates', '0:c'), ('hsi_hz', -1),
+                     # U472: tree (11 offsets), timers, csi_hz
+                     ('tree', 'c'), ('tree', 'c:18:48:820:880:884:888:88c:'
+                                             '830:838:999'),
+                     ('timers', '1:a00:2'), ('timers', '0:999:2'),
+                     ('timers', '0:a00:20'), ('csi_hz', -1)):
         try:
             Rcc(**{**good, key: bad})
         except ValueError:
@@ -589,8 +772,33 @@ def check_plan(s, *, strict_gates=True):
         assert (cd.source, cd.target, cd.invert) == (
             IRQRef('sdmmc1', 'card_inserted', 'gpio'),
             IRQRef('gpiob', 'pin7', 'gpio'), True), cd
-        assert all(devs[i].impl == 'svd_stub' for i in svd_ids
-                   if i.startswith('gpio') and i != 'gpiob')
+    # U472 (D89): the USER button PA14 (active low): GPIOA is the C
+    # stm32mp1-gpio, the board inputs device's 'user' output drives its
+    # pin 14 (high: released); the other GPIO ports stay SVD stubs
+    if 'gpioa' in svd_ids:
+        c_ids |= {'gpioa'}
+        assert (devs['gpioa'].impl, devs['gpioa'].qom_type) == \
+            ('qom', dk2.GPIO_TYPE)
+        inp = devs[dk2.INPUTS_ID]
+        assert (inp.impl, inp.python.class_ref, inp.mmio) == \
+            ('python', dk2.INPUTS_TYPE, ()), inp
+        assert dict(inp.python.init) == {'inputs': 'user:1',
+                                         'pressed': ''}, inp
+        (btn,) = [x for x in m.irq_links if x.source.device == 'inputs']
+        assert (btn.source, btn.target, btn.invert) == (
+            IRQRef('inputs', 'user'), IRQRef('gpioa', 'pin14', 'gpio'),
+            False), btn
+    else:
+        assert dk2.INPUTS_ID not in devs
+    # D90: GPIOZ, TrustZone-aware by its SECCFGR, is the C GPIO where
+    # its SVD block has one (the pinned SVD; not the synthetic stub)
+    if devs.get('gpioz') is not None and devs['gpioz'].impl == 'qom':
+        c_ids |= {'gpioz'}
+        assert devs['gpioz'].qom_type == dk2.GPIO_TYPE
+        assert devs['gpioz'].props['secure-pins'] == 0xFF
+        assert 'gpioz-gate' not in devs
+    assert all(devs[i].impl == 'svd_stub' for i in svd_ids
+               if i.startswith('gpio') and i not in c_ids)
     assert stubs == (svd_ids - py_ids - c_ids) | {'dbgmcu'}, \
         stubs ^ svd_ids
     assert devs['etzpc'].qom_type == dk2.ETZPC_TYPE
@@ -602,7 +810,8 @@ def check_plan(s, *, strict_gates=True):
     assert [(x.region, x.base, x.size) for x in tzc.mmio] == \
         [(0, 0x5C00_6000, 0x1000), (1, 0xC000_0000, 1 << 30)]
     assert set(plan.descriptors) == stubs
-    assert {i for i, d in devs.items() if d.impl == 'python'} == py_ids
+    assert {i for i, d in devs.items() if d.impl == 'python'} == \
+        py_ids | ({dk2.INPUTS_ID} & set(devs))
     assert devs['gic'].qom_type == 'a15mpcore_priv'
     assert 'gicd' not in devs
     for cpu in ('cpu0', 'cpu1'):
@@ -613,7 +822,7 @@ def check_plan(s, *, strict_gates=True):
     gates = [i for i in devs if i.endswith('-gate')]
     ports = [i for i in devs if i.endswith('-port')]
     # one firewall per DECPROT index the machine has a target of (U383):
-    # all 81 over the ST SVD; over the synthetic SVD its 13 reset-secure
+    # all 80 over the ST SVD; over the synthetic SVD its 12 reset-secure
     # targets, USART2, the five SRAM1..4/RETRAM memories and TT_FDCAN
     # over the FDCAN message RAM (U402); a memory with an index of its
     # own has an IOMMU port, the others a gate (U395)
@@ -653,9 +862,12 @@ def check_plan(s, *, strict_gates=True):
     assert sorted(x.id for x in m.irq_links if x.target.device ==
                   'i2c4-gate') == ['etzpc_i2c4_ns_r', 'etzpc_i2c4_ns_w',
                                    'etzpc_i2c4_s']
+    # U472: and the board inputs' USER button link
+    in_links = [x for x in m.irq_links if x.source.device == 'inputs']
+    assert len(in_links) == len({'gpioa'} & c_ids)
     assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
         len(py_links) + len(can_links) + len(uart_links) + \
-        len(sdmmc_links) + len(i2c_links)
+        len(sdmmc_links) + len(i2c_links) + len(in_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in
@@ -744,6 +956,9 @@ def check_plan(s, *, strict_gates=True):
     # U454: and the SDMMC kernel clock gates the SVD has (none in the
     # synthetic SVD), sdmmc1_k driving SDMMC1's kclk
     gates = {'sdmmc1_k', 'sdmmc2_k'} if strict_gates else set()
+    # U472: the oscillator and TIM15 clocks the SVD RCC block yields
+    if strict_gates:
+        gates |= {'hsi_ck', 'csi_ck', 'tim15_k'}
     assert dict(devs['rcc'].clock_out) == {
         'rtc_ck': 'rtc_ck', **{g: g for g in gates}}, devs['rcc'].clock_out
     if 'sdmmc1' in devs:

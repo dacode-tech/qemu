@@ -117,6 +117,56 @@ command and data path wait).  The UART and FDCAN kernel clocks are not
 RCC outputs: the SoC keeps them fixed sources (``qemu:U457``).  SDMMC3
 (``RCC_MP_AHB2ENSETR`` bit 16, ``SDMMC3SRC`` reset 0, ``hclk2``) has no
 gate here.
+
+Oscillator and timer clocks (``qemu:U472``, D88 1A)
+---------------------------------------------------
+
+`Rcc` drives three more clock outputs from its registers (RM0436 "RCC",
+the field places checked against the SVD by `rcc_init`, `RCC_TREE`), so
+that a timer can measure the internal oscillators as OP-TEE's HSI/CSI
+calibration does (TIM15 input capture, `pyqemu.machines.
+stm32mp1_peripherals.Tim`):
+
+- ``hsi_ck``: ``hsi_hz`` (64 MHz) divided by 2^``RCC_HSICFGR.HSIDIV``
+  while ``RCC_OCENSETR.HSION``; ``csi_ck``: ``csi_hz`` (4 MHz) while
+  ``CSION``; 0 Hz while off.  ``HSITRIM``/``CSITRIM`` do not move the
+  modelled oscillators (they run at their nominal rate).
+- ``tim15_k``: the APB2 timer-group clock ``timg2_ck`` gated by
+  ``RCC_MP_APB2ENSETR.TIM15EN`` (bit 2, `RCC_TIMER_GATES`).  ``timg2_ck``
+  derives from the MCU subsystem clock: ``RCC_MSSCKSELR.MCUSSRC`` picks
+  ``hsi_ck``, ``hse_ck`` (``hse_hz`` while ``HSEON``), ``csi_ck`` or
+  PLL3's P output; ``mlahb_ck`` is that divided by 2^``RCC_MCUDIVR.
+  MCUDIV`` (at most 512), ``pclk2`` ``mlahb_ck`` divided by 2^``RCC_
+  APB2DIVR.APB2DIV`` (at most 16); with ``RCC_TIMG2PRER.TIMG2PRE`` 0
+  ``timg2_ck`` is ``mlahb_ck`` while ``APB2DIV`` divides by 1 or 2, else
+  2 x ``pclk2``; with 1, ``mlahb_ck`` up to a division by 4, else
+  4 x ``pclk2`` (RM0436 ``RCC_TIMG2PRER``).  PLL3 runs while
+  ``RCC_PLL3CR.PLLON``, its P output while ``DIVPEN``: VCO = ref x
+  (``DIVN`` + 1 + ``FRACV``/8192, the fraction while ``RCC_PLL3FRACR.
+  FRACLE``) / (``DIVM3`` + 1), ref ``hsi_ck``/``hse_ck``/``csi_ck`` per
+  ``RCC_RCK3SELR.PLL3SRC`` (3: none), P = VCO / (``DIVP`` + 1), in whole
+  Hz with OP-TEE's integer order (``stm32mp1_read_pll_freq``).  The
+  DK2's TF-A programs PLL3 to 417.76 MHz, P /2, ``MCUDIV`` /1, ``APB2DIV``
+  /2: ``tim15_k`` is 208.88 MHz.
+
+A block without the `RCC_TREE` registers (a synthetic subset) leaves the
+three outputs stopped.
+
+Guest system reset (``qemu:U472``, D88 2A)
+------------------------------------------
+
+A write of 1 to ``RCC_MP_GRSTCSETR.MPSYSRST`` (bit 0) requests a reset
+of the whole machine (`pyqemu.peripheral.PeripheralHandle.
+request_system_reset`, ``qemu_system_reset_request`` with the guest
+cause); writing 0 has no effect and the register reads 0 (RM0436:
+the bits generate resets, they hold no state).  The machine reset then
+resets every device; the reset that follows the request keeps
+``RCC_MP_RSTSSETR``/``RCC_MP_RSTSCLRR`` (the reset flags are not
+cleared by a system reset) and sets ``MPSYSRSTF`` (bit 6), so the
+firmware sees why it restarted; any other reset (power-on, a host
+reset) restores the flags' reset value.  ``MCURST`` (the Cortex-M4)
+and ``MPUP0RST``/``MPUP1RST`` (one Cortex-A7 core) are not modelled:
+writing them has no effect.
 """
 
 import re
@@ -127,8 +177,9 @@ from ..peripheral import AccessSize, MMIORegion, Peripheral
 
 __all__ = ('mirror_ready', 'Rcc', 'RCC_SIZE', 'RCC_READY',
            'RCC_ALWAYS_READY', 'RCC_WRITE_ONCE', 'RCC_BACKUP', 'RCC_RTC',
-           'RCC_KERNEL_GATES', 'HSE_HZ', 'HSI_HZ', 'LSE_HZ', 'LSI_HZ',
-           'rcc_init')
+           'RCC_KERNEL_GATES', 'RCC_TREE', 'RCC_TIMER_GATES', 'RCC_SYSRST',
+           'RCC_OSC_CLOCKS', 'HSE_HZ', 'HSI_HZ', 'CSI_HZ', 'LSE_HZ',
+           'LSI_HZ', 'rcc_init')
 
 RCC_SIZE = 0x1000
 _U32 = 0xffff_ffff
@@ -182,6 +233,41 @@ RCC_KERNEL_GATES = (
     ('sdmmc2_k', 'RCC_MP_AHB6ENSETR', 'SDMMC2EN', 17),
 )
 
+#: the registers and fields of the oscillator and timer clocks (module
+#: doc, U472): (register, ((field, lsb, width), ...)) as RM0436 places
+#: them, in the order of the ``tree`` init record; `rcc_init` checks
+#: them against the SVD block
+RCC_TREE = (
+    ('RCC_OCENSETR', (('HSION', 0, 1), ('CSION', 4, 1), ('HSEON', 8, 1))),
+    ('RCC_HSICFGR', (('HSIDIV', 0, 2),)),
+    ('RCC_MSSCKSELR', (('MCUSSRC', 0, 2),)),
+    ('RCC_RCK3SELR', (('PLL3SRC', 0, 2),)),
+    ('RCC_PLL3CR', (('PLLON', 0, 1), ('DIVPEN', 4, 1))),
+    ('RCC_PLL3CFGR1', (('DIVN', 0, 9), ('DIVM3', 16, 6))),
+    ('RCC_PLL3CFGR2', (('DIVP', 0, 7),)),
+    ('RCC_PLL3FRACR', (('FRACV', 3, 13), ('FRACLE', 16, 1))),
+    ('RCC_MCUDIVR', (('MCUDIV', 0, 4),)),
+    ('RCC_APB2DIVR', (('APB2DIV', 0, 3),)),
+    ('RCC_TIMG2PRER', (('TIMG2PRE', 0, 1),)),
+)
+
+#: the oscillator clock outputs (module doc, U472)
+RCC_OSC_CLOCKS = ('hsi_ck', 'csi_ck')
+
+#: the timer kernel clock gates (module doc, U472): (clock output name,
+#: enable register, enable field, lsb); each output runs at timg2_ck
+#: while its bit is set
+RCC_TIMER_GATES = (
+    ('tim15_k', 'RCC_MP_APB2ENSETR', 'TIM15EN', 2),
+)
+
+#: the guest system reset (module doc, U472): (register, field, lsb) of
+#: the request bit and of the reset flag it leaves
+RCC_SYSRST = (
+    ('RCC_MP_GRSTCSETR', 'MPSYSRST', 0),
+    ('RCC_MP_RSTSSETR', 'MPSYSRSTF', 6),
+)
+
 #: the STM32MP157C-DK2 oscillators: HSE 24 MHz crystal, LSE 32.768 kHz
 #: crystal; LSI 32 kHz typical (RM0436/datasheet)
 HSE_HZ = 24_000_000
@@ -189,6 +275,8 @@ HSE_HZ = 24_000_000
 HSI_HZ = 64_000_000
 LSE_HZ = 32_768
 LSI_HZ = 32_000
+#: the internal CSI oscillator, 4 MHz (RM0436)
+CSI_HZ = 4_000_000
 
 _PAIRS = re.compile(r'[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*\Z')
 
@@ -225,7 +313,9 @@ def mirror_ready(ctx) -> int:
 # SRC:SBIT:DST:DBIT, "once": OFF:MASK, "backup": OFF, "rtc":
 # BDCR:RTCDIVR:OCENSETR:RDLSICR, the RCC_RTC registers' offsets;
 # "preset": OFF:VALUE; "gates": I:OFF:BIT, I the RCC_KERNEL_GATES
-# index).
+# index; "tree": the 11 RCC_TREE register offsets in order; "timers":
+# I:OFF:BIT, I the RCC_TIMER_GATES index; "sysrst": GRSTCSETR:RSTSSETR,
+# the RCC_SYSRST register offsets).
 
 _HEX = re.compile(r'[0-9a-f]{1,8}\Z')
 
@@ -250,9 +340,12 @@ class Rcc(Peripheral):
     The STM32MP15x RCC as a Python peripheral (module doc).  ``regs``,
     ``setclr``, ``w1c``, ``ready``, ``once``, ``backup``, ``rtc`` and
     ``gates`` are the `rcc_init` strings; ``hse_hz``, ``lse_hz``,
-    ``lsi_hz`` and ``hsi_hz`` the oscillators of the board.  Without
-    ``rtc`` the ``rtc_ck`` output stays stopped, and a kernel clock
-    output without its ``gates`` record too.  ``preset``
+    ``lsi_hz``, ``hsi_hz`` and ``csi_hz`` the oscillators of the board.
+    Without ``rtc`` the ``rtc_ck`` output stays stopped, and a kernel
+    clock output without its ``gates`` record too; without ``tree``
+    the ``hsi_ck``, ``csi_ck`` and timer outputs, and a timer output
+    without its ``timers`` record; without ``sysrst`` a write of
+    ``RCC_MP_GRSTCSETR`` is an ordinary register write (U472).  ``preset``
     (``"off:value[,...]"``, hex, `RCC_BACKUP` registers of ``backup``
     only, writable and write-once bits only, not bit 31 ``VSWRST``; else
     ValueError) gives a VSW-domain register the value a firmware would
@@ -263,13 +356,15 @@ class Rcc(Peripheral):
 
     REGIONS = (MMIORegion('rcc', RCC_SIZE, valid=AccessSize(1, 4),
                           impl=AccessSize(1, 4)),)
-    CLOCK_OUTPUTS = ('rtc_ck',) + tuple(g[0] for g in RCC_KERNEL_GATES)
+    CLOCK_OUTPUTS = ('rtc_ck',) + tuple(g[0] for g in RCC_KERNEL_GATES) \
+        + RCC_OSC_CLOCKS + tuple(g[0] for g in RCC_TIMER_GATES)
 
     def __init__(self, regs: str, setclr: str = '', w1c: str = '',
                  ready: str = '', once: str = '', backup: str = '',
                  rtc: str = '', hse_hz: int = HSE_HZ, lse_hz: int = LSE_HZ,
                  lsi_hz: int = LSI_HZ, preset: str = '', gates: str = '',
-                 hsi_hz: int = HSI_HZ):
+                 hsi_hz: int = HSI_HZ, tree: str = '', timers: str = '',
+                 sysrst: str = '', csi_hz: int = CSI_HZ):
         reset, wmask = {}, {}
         for off, value, mask in _records(regs, 3, 'regs'):
             if off % 4 or off >= RCC_SIZE or off in reset or \
@@ -319,7 +414,8 @@ class Rcc(Peripheral):
                                     for o in (rtc_regs or [()])[0]):
             raise ValueError(f'Rcc rtc: bad record {rtc!r}')
         for what, hz in (('hse_hz', hse_hz), ('lse_hz', lse_hz),
-                         ('lsi_hz', lsi_hz), ('hsi_hz', hsi_hz)):
+                         ('lsi_hz', lsi_hz), ('hsi_hz', hsi_hz),
+                         ('csi_hz', csi_hz)):
             if isinstance(hz, bool) or not isinstance(hz, int) or \
                     not 0 <= hz <= _U32:
                 raise ValueError(f'Rcc {what}: expected an int in '
@@ -339,6 +435,30 @@ class Rcc(Peripheral):
             gate_m[idx] = (store.get(off, off), bit)
         self._gates = tuple((RCC_KERNEL_GATES[i][0], off, bit)
                             for i, (off, bit) in sorted(gate_m.items()))
+        tree_r = _records(tree, len(RCC_TREE), 'tree')
+        if len(tree_r) > 1 or any(o not in reset
+                                  for o in (tree_r or [()])[0]):
+            raise ValueError(f'Rcc tree: bad record {tree!r}')
+        # each register's state key (a set/clear pair reads one state)
+        self._tree = tuple(store.get(o, o) for o in tree_r[0]) \
+            if tree_r else None
+        self._csi_hz = csi_hz
+        timer_m = {}
+        for idx, off, bit in _records(timers, 3, 'timers'):
+            if idx >= len(RCC_TIMER_GATES) or off not in reset or \
+                    bit > 31 or idx in timer_m:
+                raise ValueError(f'Rcc timers: bad gate {idx}:{off:#x}:'
+                                 f'{bit}')
+            timer_m[idx] = (store.get(off, off), bit)
+        self._timers = tuple((RCC_TIMER_GATES[i][0], off, bit)
+                             for i, (off, bit) in sorted(timer_m.items()))
+        rst = _records(sysrst, 2, 'sysrst')
+        if len(rst) > 1 or any(o not in reset for o in (rst or [()])[0]) \
+                or (rst and (rst[0][0] in store or rst[0][1] not in store)):
+            raise ValueError(f'Rcc sysrst: bad record {sysrst!r}')
+        self._sysrst = (rst[0][0], store[rst[0][1]]) if rst else None
+        # a guest MPSYSRST request waiting for its machine reset
+        self._sysrst_pending = False
         self._values = dict(reset)
         seen = set()
         for off, value in _records(preset, 2, 'preset'):
@@ -360,9 +480,14 @@ class Rcc(Peripheral):
 
     def reset(self, kind) -> None:
         """A system reset: every register but the VSW domain's
-        (`RCC_BACKUP`) to its reset value; publish ``rtc_ck`` and the
-        kernel clock gates (`RCC_KERNEL_GATES`)."""
+        (`RCC_BACKUP`) to its reset value; after a guest ``MPSYSRST``
+        request the reset flags are kept and ``MPSYSRSTF`` set (module
+        doc, U472); publish every clock output."""
         kept = {off: self._values[off] for off in self._backup}
+        if self._sysrst_pending and self._sysrst is not None:
+            flags = self._sysrst[1]
+            kept[flags] = self._values[flags] | 1 << RCC_SYSRST[1][2]
+        self._sysrst_pending = False
         self._values = dict(self._reset)
         self._values.update(kept)
         self._publish()
@@ -408,14 +533,84 @@ class Rcc(Peripheral):
                 return self._hsi_hz if self._values[off] >> bit & 1 else 0
         return 0
 
+    def _tree_field(self, reg: int, field: int) -> int:
+        """Field ``field`` of `RCC_TREE` register index ``reg``."""
+        _name, lsb, width = RCC_TREE[reg][1][field]
+        return self._values[self._tree[reg]] >> lsb & ((1 << width) - 1)
+
+    def osc_hz(self, name: str) -> int:
+        """
+        U472: the frequency in Hz of the oscillator clock output
+        ``name`` (``hsi_ck``, ``csi_ck``; module doc), or of
+        ``hse_ck``; 0 while off or without the ``tree`` record.
+        KeyError for another name.
+        """
+        if name not in RCC_OSC_CLOCKS + ('hse_ck',):
+            raise KeyError(name)
+        if self._tree is None:
+            return 0
+        if name == 'hsi_ck':
+            if not self._tree_field(0, 0):
+                return 0
+            return self._hsi_hz >> self._tree_field(1, 0)
+        if name == 'csi_ck':
+            return self._csi_hz if self._tree_field(0, 1) else 0
+        return self._osc[0] if self._tree_field(0, 2) else 0
+
+    def pll3_p_hz(self) -> int:
+        """U472: PLL3's P output in Hz (module doc); 0 when stopped."""
+        if self._tree is None or not self._tree_field(4, 0) or \
+                not self._tree_field(4, 1):
+            return 0
+        src = self._tree_field(3, 0)
+        if src == 3:
+            return 0
+        ref = self.osc_hz(('hsi_ck', 'hse_ck', 'csi_ck')[src])
+        divn, divm = self._tree_field(5, 0), self._tree_field(5, 1)
+        frac = self._tree_field(7, 0) if self._tree_field(7, 1) else 0
+        vco = ref * (((divn + 1) << 13) + frac) // ((divm + 1) << 13)
+        return vco // (self._tree_field(6, 0) + 1)
+
+    def timg2_hz(self) -> int:
+        """U472: the APB2 timer-group clock ``timg2_ck`` in Hz (module
+        doc); 0 without the ``tree`` record or a running source."""
+        if self._tree is None:
+            return 0
+        src = self._tree_field(2, 0)
+        mcuss = self.pll3_p_hz() if src == 3 else \
+            self.osc_hz(('hsi_ck', 'hse_ck', 'csi_ck')[src])
+        mlahb = mcuss >> min(self._tree_field(8, 0), 9)
+        apb2 = min(self._tree_field(9, 0), 4)
+        pclk2 = mlahb >> apb2
+        if self._tree_field(10, 0):
+            return mlahb if apb2 <= 2 else 4 * pclk2
+        return mlahb if apb2 <= 1 else 2 * pclk2
+
+    def timer_hz(self, name: str) -> int:
+        """U472: the frequency in Hz of the timer kernel clock output
+        ``name`` (`RCC_TIMER_GATES`); 0: gated, or no gate record.
+        KeyError for a name that is not a timer clock output."""
+        if name not in (g[0] for g in RCC_TIMER_GATES):
+            raise KeyError(name)
+        for gname, off, bit in self._timers:
+            if gname == name:
+                return self.timg2_hz() if self._values[off] >> bit & 1 \
+                    else 0
+        return 0
+
     def _publish(self) -> None:
-        """Request ``rtc_ck`` at `rtc_hz` and each kernel clock at its
-        `kernel_hz` (committed by the extension after the callback;
+        """Request ``rtc_ck`` at `rtc_hz`, each kernel clock at its
+        `kernel_hz`, the oscillators at `osc_hz` and the timer clocks at
+        `timer_hz` (committed by the extension after the callback;
         nothing without a handle)."""
         if self.handle is not None:
             self.handle.set_clock('rtc_ck', self.rtc_hz)
             for name, _r, _f, _b in RCC_KERNEL_GATES:
                 self.handle.set_clock(name, self.kernel_hz(name))
+            for name in RCC_OSC_CLOCKS:
+                self.handle.set_clock(name, self.osc_hz(name))
+            for name, _r, _f, _b in RCC_TIMER_GATES:
+                self.handle.set_clock(name, self.timer_hz(name))
 
     def _word(self, off: int) -> int:
         value = self._values[self._store.get(off, off)]
@@ -443,6 +638,14 @@ class Rcc(Peripheral):
             return
         lane = (((1 << (8 * size)) - 1) << shift) & _U32
         bits = (value << shift) & lane & self._wmask[word]
+        if self._sysrst is not None and word == self._sysrst[0]:
+            # U472: the request bits hold no state (read 0); MPSYSRST
+            # requests the machine reset, the others are not modelled
+            if bits >> RCC_SYSRST[0][2] & 1:
+                self._sysrst_pending = True
+                if self.handle is not None:
+                    self.handle.request_system_reset()
+            return
         key = self._store.get(word, word)
         old = self._values[key]
         if word in self._set:
@@ -508,7 +711,7 @@ def _field(regs: Mapping, reg: str, fld: str, lsb: int,
 
 def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
              lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ,
-             hsi_hz: int = HSI_HZ) -> dict:
+             hsi_hz: int = HSI_HZ, csi_hz: int = CSI_HZ) -> dict:
     """
     The `Rcc` init strings from the SVD RCC ``block``: every 32-bit
     register with its reset value (plus `RCC_ALWAYS_READY`) and write
@@ -518,9 +721,13 @@ def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
     `RCC_RTC` registers, the `RCC_KERNEL_GATES` the block has (a gate
     whose register the block lacks is left out: its output stays
     stopped; one whose field is elsewhere than RM0436 places it is
-    `SchemaError`), plus the oscillator frequencies.  A rule naming a
-    register or field the block lacks (or places elsewhere than RM0436)
-    is `SchemaError`.
+    `SchemaError`), the `RCC_TREE` registers, the `RCC_TIMER_GATES` and
+    the `RCC_SYSRST` registers (U472; each left out, its outputs stopped
+    or the reset request unmodelled, when the block lacks one of its
+    registers, `SchemaError` when it places a field elsewhere than
+    RM0436), plus the oscillator frequencies.  A rule naming a register
+    or field the block lacks (or places elsewhere than RM0436) is
+    `SchemaError`.
     """
     regs = {}
     for r in block.registers:
@@ -574,11 +781,27 @@ def rcc_init(block: RegisterBlock, *, hse_hz: int = HSE_HZ,
         if reg in regs:
             off, _m = _field(regs, reg, fld, lsb, 1)
             gates.append(f'{i:x}:{off:x}:{lsb:x}')
+    tree = ''
+    if all(reg in regs for reg, _f in RCC_TREE):
+        for reg, fields in RCC_TREE:
+            for fld, lsb, width in fields:
+                _field(regs, reg, fld, lsb, width)
+        tree = ':'.join(f'{regs[reg].offset:x}' for reg, _f in RCC_TREE)
+    timers = []
+    for i, (_name, reg, fld, lsb) in enumerate(RCC_TIMER_GATES):
+        if reg in regs:
+            off, _m = _field(regs, reg, fld, lsb, 1)
+            timers.append(f'{i:x}:{off:x}:{lsb:x}')
+    sysrst = ''
+    if all(reg in regs for reg, _f, _l in RCC_SYSRST):
+        sysrst = ':'.join(f'{_field(regs, reg, fld, lsb, 1)[0]:x}'
+                          for reg, fld, lsb in RCC_SYSRST)
     init = {'regs': table, 'setclr': ','.join(pairs), 'w1c': ','.join(w1c),
             'ready': ','.join(ready), 'once': ','.join(once),
             'backup': ','.join(backup), 'rtc': rtc, 'gates': ','.join(gates),
             'hse_hz': hse_hz, 'lse_hz': lse_hz, 'lsi_hz': lsi_hz,
-            'hsi_hz': hsi_hz}
+            'hsi_hz': hsi_hz, 'tree': tree, 'timers': ','.join(timers),
+            'sysrst': sysrst, 'csi_hz': csi_hz}
     try:
         Rcc(**init)
     except ValueError as e:

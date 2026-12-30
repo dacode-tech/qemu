@@ -4,12 +4,15 @@
 # The STM32MP157C-DK2 secure map (qemu:U380, U383; G11 narrowed on
 # 2026-12-25, D65, G6): the boot ROM is the only permanently secure-only
 # memory; SYSRAM is behind the ETZPC TZMA1 port, and every peripheral
-# and memory with an ETZPC DECPROT index (all 81 assigned indices, those
-# secure at reset, DECPROT0 indices 0..12, and those non-secure at reset
-# alike) behind a firewall driven by its DECPROT lines: a
+# and memory with an ETZPC DECPROT index (all 80 assigned indices, those
+# secure at reset, DECPROT0 indices 0..12 but the reserved 6, and those
+# non-secure at reset alike) behind a firewall driven by its DECPROT lines: a
 # pyqemu-attrs-gate for a peripheral, a pyqemu-attrs-iommu IOMMU port for
 # the six memories with an index of their own (BKPSRAM, SRAM1..4,
-# RETRAM; qemu:U395).
+# RETRAM; qemu:U395).  GPIOZ has no DECPROT index (D90: RM0436 Table 94
+# reserves index 6; GPIOZ is TrustZone-aware by its own SECCFGR): over
+# the ST SVD it is the C stm32mp1-gpio with secure-pins, not gated, and a
+# non-secure access to a secure pin's bits reads zero without an error.
 #
 # - pure Python: the public DECPROT table (pyqemu.machines.
 #   stm32mp15_etzpc) and the IR of the secure map (views, gates, links,
@@ -128,11 +131,12 @@ _SVD = []
 # multi-block gate window sizes are pinned so a change to the synthetic
 # fixture (stm32mp157_synth.py) or the ST SVD pin (D22, D76) is noticed
 # here.  Update them together with the fixture/SVD pin, not silently.
-# The DECPROT targets are 20 (synthetic) and 81 (ST); the six memories
-# with an index of their own (BKPSRAM, SRAM1..4, RETRAM) are behind an
-# IOMMU port since U395, not a pyqemu-attrs-gate, so 14 and 75 gates.
-SYNTH_GATE_COUNT = 14
-ST_GATE_COUNT = 75
+# The DECPROT targets are 19 (synthetic) and 80 (ST; 81 before D90
+# removed the false GPIOZ index 6); the six memories with an index of
+# their own (BKPSRAM, SRAM1..4, RETRAM) are behind an IOMMU port since
+# U395, not a pyqemu-attrs-gate, so 13 and 74 gates.
+SYNTH_GATE_COUNT = 13
+ST_GATE_COUNT = 74
 PORT_COUNT = 6
 GATE_PAGE = 0x1000
 # A single-block peripheral spans one 4 KiB page; the multi-block SVD
@@ -178,13 +182,19 @@ def test_decprot_table():
     """The public DECPROT table and its reset-secure set."""
     ids = [n for n, _ in etzpc.DECPROT]
     assert ids == sorted(set(ids)) and ids[-1] < etzpc.NUM_PER
-    assert len(etzpc.DECPROT) == 81
-    # indices reserved in the firmware headers
-    for n in (13, 14, 15, 42, 43, 45, 46, 47, 50, 63, 76, 77, 78, 79, 95):
+    assert len(etzpc.DECPROT) == 80
+    # indices reserved in the firmware headers, and 6 (RM0436 Table 94,
+    # D90: not GPIOZ)
+    for n in (6, 13, 14, 15, 42, 43, 45, 46, 47, 50, 63, 76, 77, 78, 79,
+              95):
         assert n not in ids, n
     assert [name for _, name in etzpc.RESET_SECURE] == [
-        'STGENC', 'BKPSRAM', 'IWDG1', 'USART1', 'SPI6', 'I2C4', 'GPIOZ',
+        'STGENC', 'BKPSRAM', 'IWDG1', 'USART1', 'SPI6', 'I2C4',
         'RNG1', 'HASH1', 'CRYP1', 'DDRCTRL', 'DDRPHYC', 'I2C6']
+    # D90: GPIOZ is TrustZone-aware by its SECCFGR, not ETZPC-gated
+    assert 'GPIOZ' not in {name for _, name in etzpc.DECPROT}
+    assert 'gpioz' not in {i for _, i in dk2.GATED}
+    assert dk2.GPIO_SECURE_PORTS == ('GPIOZ',)
     assert etzpc.index_of('I2C4') == 5 and etzpc.index_of('TIM2') == 16
     assert etzpc.reset_secure(15) and not etzpc.reset_secure(16)
     for bad in (-1, 96):
@@ -223,7 +233,7 @@ def test_decprot_table():
     # the DK2 gates every assigned index (U383), one gate id each
     assert [n for n, _ in dk2.GATED] == ids
     gids = [i for _, i in dk2.GATED]
-    assert len(set(gids)) == 81
+    assert len(set(gids)) == 80
     assert dict(dk2.GATED)[30] == 'usart2' and dict(dk2.GATED)[16] == 'tim2'
     assert dict(dk2.GATED)[32] == 'usart4'
     assert dk2.GATE_MEMBERS['eth'] == ('eth_mac_mmc', 'eth_mtl', 'eth_dma')
@@ -434,6 +444,8 @@ def check_ir(s, *, strict_gates=True):
     py += [x for x in links.values() if x.source.device == 'sdmmc1']
     # U461: and the C I2C4 controller's (the STPMIC1's bus) GIC link
     py += [x for x in links.values() if x.source.device == 'i2c4']
+    # U472: and the board inputs' USER button link (to GPIOA pin 14)
+    py += [x for x in links.values() if x.source.device == 'inputs']
     assert len(links) == 9 + 3 * len(gated) + len(py)
     # TAMP and BSEC have no DECPROT index: no ETZPC gate; their own
     # registers secure them (U373, user decision 2026-12-25)
@@ -472,27 +484,79 @@ def _check_counts(gated, gates):
 def test_ir_synthetic():
     """The secure map over the synthetic SVD (pure Python)."""
     gated = check_ir(synth.svd(), strict_gates=False)
-    # Deliberate pin: the 13 reset-secure targets, USART2, SRAM1..4,
+    # Deliberate pin: the 12 reset-secure targets, USART2, SRAM1..4,
     # RETRAM and TT_FDCAN (the FDCAN message RAM alone, U402) over the
     # synthetic SVD; BKPSRAM, SRAM1..4 and RETRAM behind ports (U395),
-    # the 14 others behind gates (SYNTH_GATE_COUNT).
+    # the 13 others behind gates (SYNTH_GATE_COUNT).  The synthetic
+    # GPIOZ block has no SECCFGR: an ungated SVD stub (D90).
     _check_counts(gated, SYNTH_GATE_COUNT)
-    assert sum(etzpc.reset_secure(n) for n, _ in gated) == 13
+    assert sum(etzpc.reset_secure(n) for n, _ in gated) == 12
 
 
 def test_ir():
     """The secure map over the pinned ST SVD (pure Python)."""
     gated = check_ir(svd())
     # Deliberate pin: every assigned DECPROT index, multi-block ones
-    # included (U383), over the pinned ST SVD: 75 gates (ST_GATE_COUNT)
+    # included (U383), over the pinned ST SVD: 74 gates (ST_GATE_COUNT)
     # and the 6 memory ports (U395).
     _check_counts(gated, ST_GATE_COUNT)
     ids = {i for _, i in gated}
     assert {'tim2', 'usart2', 'usart4', 'hdmi_cec', 'quadspi', 'rng2',
             'tt_fdcan', 'adc', 'eth'} <= ids
+    # D90: GPIOZ is the C GPIO with its SECCFGR pins, in the system
+    # memory without a gate (RM0436 Table 87, 13.4.12: SEC0..7, reset
+    # 0xFF)
+    devs = {d.id: d for d in dk2.prepare_machine(svd()).machine.devices}
+    z = devs['gpioz']
+    assert (z.impl, z.qom_type) == ('qom', dk2.GPIO_TYPE), z
+    assert (z.props['secure-pins'], z.props['seccfgr-reset']) == \
+        (0xFF, 0xFF), z.props
+    assert [(x.base, x.size, x.container) for x in z.mmio] == \
+        [(0x5400_4000, dk2.GPIO_MMIO_SIZE, None)], z.mmio
+    assert 'gpioz-gate' not in devs and 'gpioz' not in ids
 
 
 test_ir.svd = True
+
+
+def test_gpioz_strict():
+    """
+    D90: a strict build fails closed when the TrustZone-aware GPIOZ is
+    absent, renamed or without SECCFGR (it has no DECPROT gate whose
+    strict check would catch it); a subset build accepts the three.
+    """
+    s = svd()
+
+    def variant(fn):
+        return dataclasses.replace(s, peripherals=tuple(
+            q for q in (fn(p) for p in s.peripherals) if q is not None))
+
+    def no_seccfgr(p):
+        if p.name != 'GPIOZ':
+            return p
+        regs = tuple(r for r in p.registers.registers
+                     if not r.name.endswith('SECCFGR'))
+        return dataclasses.replace(p, registers=dataclasses.replace(
+            p.registers, registers=regs))
+
+    for what, fn, want in (
+            ('absent', lambda p: None if p.name == 'GPIOZ' else p,
+             'no such block'),
+            ('renamed', lambda p: dataclasses.replace(p, name='GPIOZZ')
+             if p.name == 'GPIOZ' else p, 'no such block'),
+            ('no SECCFGR', no_seccfgr, 'has no SECCFGR')):
+        cut = variant(fn)
+        try:
+            dk2.machine_ir(cut)
+        except SchemaError as e:
+            assert want in str(e) and 'GPIOZ' in str(e), (what, e)
+            assert e.at == 'devices.gpioz', (what, e.at)
+        else:
+            raise AssertionError(f'strict build accepted GPIOZ {what}')
+        assert dk2.machine_ir(cut, strict_gates=False), what
+
+
+test_gpioz_strict.svd = True
 
 
 # The DK2 machine, built
@@ -655,6 +719,19 @@ with Machine.local('arm', b, **b.local_options()) as m:
     ereg(0x010, 0)
     out['ram_kept'] = [rd(mem, SRAM1 + 0x20, NS), rd(mem, BKPSRAM + 4, S)]
     # the D74 ready values stay readable by the secure world
+    # D90: GPIOZ (the C GPIO, no ETZPC gate) at reset, every pin secure:
+    # a non-secure read of a secure pin's bits is zero, not a bus error
+    # (Linux stm32_pmx_get_mode reads GPIOZ+0x20), a non-secure write
+    # to SECCFGR is discarded, a secure one opens the pins
+    if c.devices.get('gpioz') and c.devices['gpioz'].type == 'stm32mp1-gpio':
+        Z = 0x5400_4000
+        out['gpioz'] = [rd(mem, Z + 0x20, NS), rd(mem, Z + 0x30, NS),
+                        rd(mem, Z + 0x30, S), rd(mem, Z, S), rd(mem, Z, NS),
+                        wr(mem, Z + 0x30, 0, NS), rd(mem, Z + 0x30, S),
+                        wr(mem, Z + 0x30, 0, S), rd(mem, Z, NS),
+                        wr(mem, Z + 0x20, 0x7777_7777, NS),
+                        rd(mem, Z + 0x20, S), wr(mem, Z + 0x30, 0xFF, S),
+                        rd(mem, Z + 0x20, NS)]
     out['ready'] = [rd(mem, 0x5A003004, S), rd(mem, 0x5A00400C, S),
                     rd(mem, 0x5A003004, NS)]
     # non-secure ETZPC writes are bus errors and change nothing
@@ -843,6 +920,12 @@ def check_machine(out):
     if any(i == 'usart2' for _, i in gated):
         check_usart2(out)
     assert out['ready'] == [1, 1, ERR], out['ready']
+    if 'gpioz' in out:
+        # D90: SECCFGR 0xFF at reset, readable by both worlds; secure
+        # pins 0..7 RAZ/WI for non-secure accesses, no bus error
+        assert out['gpioz'] == [0, 0xFF, 0xFF, 0xFFFF_FFFF, 0xFFFF_0000,
+                                OK, 0xFF, OK, 0xFFFF_FFFF, OK,
+                                0x7777_7777, OK, 0], out['gpioz']
     assert out['ns_etzpc'] == [ERR, ERR, 0, 0x3ff], out['ns_etzpc']
     assert out['open_w'] == [OK] * 8, out['open_w']
     t = out['open']
@@ -898,6 +981,7 @@ test_machine_synthetic.machine = True
 def test_machine():
     """The secure map of the DK2 built over the pinned ST SVD."""
     out = run_child(CHILD, os.environ.get(SVD_ENV, ''))
+    assert 'gpioz' in out, 'D90: GPIOZ is not the C GPIO'
     assert len(out['gated']) == ST_GATE_COUNT + PORT_COUNT, \
         f'target count pin: {len(out["gated"])} != ' \
         f'{ST_GATE_COUNT} + {PORT_COUNT}'

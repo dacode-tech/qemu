@@ -477,6 +477,12 @@ cdef extern from "pyqemu-board.h":
                              uint64_t addr, uint64_t file_offset,
                              uint64_t size, int64_t load_address_offset,
                              PyqemuBoardLoadInfo *info, Error **errp)
+    # U472 (D89): the same for bytes, one raw ROM blob
+    c_bool pyqemu_board_load_data(MachineState *ms,
+                                  memory.MemoryRegion *view,
+                                  const char *name, const void *data,
+                                  uint64_t len, uint64_t addr,
+                                  PyqemuBoardLoadInfo *info, Error **errp)
     # D80: the console transport, QEMU's chardev-add path
     qom.Object *pyqemu_board_chardev_add(const char *id,
                                          const char *backend_json,
@@ -683,6 +689,7 @@ cdef extern from "qapi/qapi-types-run-state.h":
         RUN_STATE_INMIGRATE
         RUN_STATE_SHUTDOWN
         SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET
+        SHUTDOWN_CAUSE_GUEST_RESET
 
 # Macros of exec/memattrs.h that the generated tree does not declare.
 cdef extern from "exec/memattrs.h":
@@ -2425,6 +2432,33 @@ def _board_load(ObjectHandle machine not None, str view, object path,
     return info.low, info.last, info.size, info.entry
 
 
+def _board_load_data(ObjectHandle machine not None, str view, str name,
+                     bytes data, uint64_t addr):
+    """
+    U472 (D89): _board_load() of the bytes data as one raw ROM blob
+    named name at addr of the address space of the region at view
+    (pyqemu_board_load_data()): written at the machine's first reset and
+    again at every system reset; inside the construction hook only.
+    (low, last, size, 0).  KeyError for no region at view, ValueError
+    for a NUL in name, QEMUError for every refusal of the helper (empty
+    name or data, wrapping, outside RAM/ROM, overlapping an earlier
+    load, not a view, outside the hook).
+    """
+    _check_machine('_board_load_data()')
+    cdef bytes n = name.encode()
+    if b'\0' in n:
+        raise ValueError('the name contains a NUL byte')
+    cdef MachineState *ms = _get_board(machine)
+    cdef memory.MemoryRegion *mr = _region(view)
+    cdef PyqemuBoardLoadInfo info
+    cdef Error *err = NULL
+    cdef const unsigned char *buf = data
+    if not pyqemu_board_load_data(ms, mr, n, buf, len(data), addr, &info,
+                                  &err):
+        _raise_error(err)
+    return info.low, info.last, info.size, info.entry
+
+
 def cpu_reset(ObjectHandle obj not None):
     """Reset the CPU (cpu_reset()); the VM is stopped."""
     cpu.cpu_reset(_get_realized_cpu(obj, 'cpu_reset()'))
@@ -3444,6 +3478,18 @@ cdef class _PeripheralBinding:
     realize hands every output that changed to
     pyqemu_peripheral_set_clock() with the GIL released (the propagation
     may run another peripheral's clock_changed()).
+
+    System reset requests (U472, D88): the handle's one-item list
+    [requested]; request_system_reset() sets it, and the commit after
+    the callback clears it.  Only after a read or write callback that
+    returned normally (a guest access to a reset register) does the
+    commit call qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET),
+    once, under the BQL (the request only sets the main loop's pending
+    reset and kicks the vCPUs; no callback runs inside it).  After any
+    other callback (reset, unrealize, gpio_input, timer_expired,
+    clock_changed, a link callback) or one that raised, the request is
+    dropped and recorded as an error: a reset() that requested a reset
+    would otherwise reset the machine forever.
     """
     cdef object _impl
     cdef object _access_error
@@ -3481,6 +3527,12 @@ cdef class _PeripheralBinding:
     cdef object _clk_out
     cdef tuple _clk_in_names
     cdef list _clk_committed
+    # U472: the handle's one-item reset-request list; None: not shared
+    cdef object _reset_req
+    # U472: set by a read or write callback that returned normally, read
+    # and cleared by the commit after it (the only commit that hands a
+    # reset request to QEMU)
+    cdef bint _access_ok
 
     def __init__(self):
         raise TypeError('_PeripheralBinding comes from _peripheral_bind()')
@@ -3510,6 +3562,7 @@ cdef class _PeripheralBinding:
     cdef uint32_t _read(self, unsigned region, uint64_t addr, unsigned size,
                         const PyqemuMemAttrs *a, uint64_t *data) noexcept:
         self._set_vclock()
+        self._access_ok = False
         try:
             value = self._impl.read(region, addr, size, self._make_attrs(a))
             # conversion and masking inside the try: a value that is not
@@ -3518,6 +3571,7 @@ cdef class _PeripheralBinding:
                 raise TypeError(f'read() returned {type(value).__name__}, '
                                 f'not an int')
             data[0] = (<uint64_t>(value & _UINT64_MASK)) & _size_mask(size)
+            self._access_ok = True
             return MEMTX_OK
         except BaseException as e:
             return self._failed(e, 'read')
@@ -3525,8 +3579,10 @@ cdef class _PeripheralBinding:
     cdef uint32_t _write(self, unsigned region, uint64_t addr, uint64_t data,
                          unsigned size, const PyqemuMemAttrs *a) noexcept:
         self._set_vclock()
+        self._access_ok = False
         try:
             self._impl.write(region, addr, data, size, self._make_attrs(a))
+            self._access_ok = True
             return MEMTX_OK
         except BaseException as e:
             return self._failed(e, 'write')
@@ -3695,6 +3751,27 @@ cdef class _PeripheralBinding:
         except BaseException as e:
             self._lifecycle_failed(e, 'timer commit', NULL)
 
+    cdef void _reset_commit(self, c_bool allowed) noexcept:
+        """
+        U472, from _commit(), BQL and GIL held: hand a pending guest
+        reset request to the main loop if ``allowed`` (the callback was
+        a read or write that returned normally), else drop it and
+        record the error (class doc).  Raises nothing.
+        """
+        try:
+            if self._reset_req is None or not self._reset_req[0]:
+                return
+            self._reset_req[0] = False
+            if not allowed:
+                raise RuntimeError('a system reset is requested from a '
+                                   'read or write callback that returns '
+                                   'normally only; dropped')
+        except BaseException as e:
+            self._lifecycle_failed(e, 'reset request', NULL)
+            return
+        runstate.qemu_system_reset_request(
+            <runstate.ShutdownCause>SHUTDOWN_CAUSE_GUEST_RESET)
+
     cdef void _lifecycle_failed(self, object exc, str where,
                                 Error **errp) noexcept:
         """
@@ -3747,6 +3824,7 @@ cdef class _PeripheralBinding:
         cdef c_bool level
         cdef c_bool old
         cdef c_bool ok
+        cdef c_bool allowed
         cdef int64_t vtime
         if d == NULL:
             return
@@ -3762,6 +3840,10 @@ cdef class _PeripheralBinding:
             self._timer_commit(d)
         if self._clk_committed:
             self._clock_commit(d)
+        allowed = self._access_ok
+        self._access_ok = False
+        if self._reset_req is not None:
+            self._reset_commit(allowed)
         if self.nirqs == 0:
             return
         try:
@@ -4002,6 +4084,7 @@ cdef int _pp_release_with_gil(void *opaque) noexcept with gil:
     b._clk_in = None
     b._clk_out = None
     b._clk_committed = None
+    b._reset_req = None
     b._on_release = None
     if hook is not None:
         b._call(hook, ())
@@ -4050,7 +4133,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
                      list gpio_levels=None, list flushes=None,
                      list vclock=None, list timer=None,
                      tuple clock_inputs=(), tuple clock_outputs=(),
-                     list clock_in_hz=None, list clock_out_hz=None):
+                     list clock_in_hz=None, list clock_out_hz=None,
+                     list reset_request=None):
     """
     Bind the Python peripheral impl to the unrealized pyqemu-peripheral
     dev, before it is realized; the binding (a new _PeripheralBinding).
@@ -4104,6 +4188,11 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
     callback; clock_out_hz (one int per output) is the Hz the peripheral
     requests, committed after each callback but realize (ValueError for
     another length).
+    reset_request (U472, D88) is the handle's one-item list [requested]:
+    a true item makes the commit after the next callback clear it and
+    call qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET); without
+    it the peripheral cannot request a reset (ValueError for another
+    length).
     TypeError, ValueError or OverflowError for a bad argument; QEMUError
     if the shim refuses.
     """
@@ -4156,6 +4245,8 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         raise ValueError('vclock must be a one-item list')
     if timer is not None and len(timer) != 2:
         raise ValueError('timer must be a two-item list')
+    if reset_request is not None and len(reset_request) != 1:
+        raise ValueError('reset_request must be a one-item list')
     if len(clock_inputs) > PYQEMU_PERIPHERAL_MAX_CLOCKS or \
             len(clock_outputs) > PYQEMU_PERIPHERAL_MAX_CLOCKS:
         raise ValueError(f'at most {PYQEMU_PERIPHERAL_MAX_CLOCKS} clock '
@@ -4231,6 +4322,7 @@ def _peripheral_bind(ObjectHandle dev not None, impl, specs, access_error,
         binding._clk_out = clock_out_hz
         binding._clk_in_names = clock_inputs
         binding._clk_committed = [0] * len(clock_outputs)
+        binding._reset_req = reset_request
         binding._on_release = on_release
         # the device's reference, dropped by _pp_release_cb()
         Py_INCREF(binding)

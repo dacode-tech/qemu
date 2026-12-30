@@ -914,7 +914,8 @@ endforeach
 # pinned TF-A BL2 handed over through the board's mask-ROM target, its
 # console showing BL2's Model line (S1) and, under -icount (U469, a
 # test-only timebase), BL2 booting BL32 and OP-TEE's early console
-# (S3).  Opt-in: it skips (77) unless
+# (S3), then OP-TEE's handoff and U-Boot's banner and DRAM line (S4,
+# U472; -icount shift=4).  Opt-in: it skips (77) unless
 # PYQEMU_OSTL_TEST=1, the pinned SVD and OpenSTLinux members are in the
 # user cache and the ROM stub is built.
 if have_stm32mp1_rom_stub
@@ -982,6 +983,24 @@ foreach target, info : pyqemu_import_tests
   if target in pyqemu_highlevel_cpus
     test('pyqemu-peripheral-timer-' + target, python,
          args: [files('test_peripheral_timer.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module']],
+         depends: info['ext'],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 300)
+  endif
+endforeach
+
+# Guest-initiated machine reset from a Python peripheral (U472, D88):
+# the handle's request API in pure Python, and its commit
+# (qemu_system_reset_request, guest cause) from a guest write to a
+# generic peripheral and to the STM32MP1 RCC's RCC_MP_GRSTCSETR in a
+# local machine; one child process each.
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    test('pyqemu-peripheral-reset-' + target, python,
+         args: [files('test_peripheral_reset.py'),
                 '--pkgdir', meson.project_build_root() / 'pyqemu',
                 '--module', info['module']],
          depends: info['ext'],

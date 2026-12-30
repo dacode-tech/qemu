@@ -12,15 +12,33 @@
 # qemu:U469) for the STPMIC1 version, the SDMMC1 boot device, the
 # DDR size BL2 logs once stm32mp1_ddr_init has passed (the DDR PHY
 # ZQ0SR0.ZDONE ready value), BL2's "Booting BL32" handoff and OP-TEE's
-# early console line.  Later stages extend the expected lines.
+# early console line, then (S4, qemu:U472) OP-TEE's primary CPU init
+# past the TZC-400 probe (byte reads of its component ID) and the
+# HSI/CSI calibration on TIM15 (the RCC's tim15_k/hsi_ck/csi_ck clocks,
+# D88) to its normal-world handoff, and U-Boot's banner and DRAM line.
+# Since D89 (U472) the USER button reads released, so U-Boot does not
+# enter STM32CubeProgrammer download mode, and a guest reset reloads
+# the mask-ROM handoff.  Manual runs (U472) with this timebase reach
+# U-Boot's autoboot, the kernel ("Starting kernel ...", "Booting Linux
+# on physical CPU 0x0"); since D90 removed the false ETZPC DECPROT 6
+# GPIOZ gate (GPIOZ is secured by its own SECCFGR) Linux registers the
+# GPIOZ bank and runs /init, then stalls in RCU (CPU1 timer wakeups,
+# open; a non-sanitizer build gets there in about a minute of host
+# time).  On this ASan/UBSan build that takes tens of minutes, so the test
+# asserts up to U-Boot's DRAM line and that U-Boot does not see the
+# USER button pressed.  Later stages extend the expected lines.
 #
-# Timebase (U469, user choice, test-only): the machine runs under
-# `ICOUNT` (``-icount shift=0,sleep=off``, so round-robin single-thread
-# TCG): the guest clock counts instructions, not host time.  BL2's
-# SDMMC FIFO read loop has a 2 s timeout, and on an ASan/UBSan debug
-# build each MMIO access costs tens of microseconds of host time (an
-# I/O recompile and longjmp per access), so under the host clock the
-# FIP read timed out.  The default product timebase is unchanged.
+# Timebase (U469, U472, user choices, test-only): the machine runs
+# under `ICOUNT` (``-icount shift=4,sleep=off``, so round-robin
+# single-thread TCG): the guest clock counts 16 ns per instruction, not
+# host time.  BL2's SDMMC FIFO read loop has a 2 s timeout, and on an
+# ASan/UBSan debug build each MMIO access costs tens of microseconds
+# of host time (an I/O recompile and longjmp per access), so under the
+# host clock the FIP read timed out.  With shift=0 U-Boot's 1 s
+# autoboot countdown (udelay polling CNTPCT) advanced the guest clock
+# by about 0.6 ms per host second, so it never finished in a test's
+# time; shift=4 (U472, option A) gets through it (shift=3 too, more
+# slowly).  The default product timebase is unchanged.
 #
 # Opt-in: it runs only with PYQEMU_OSTL_TEST=1, the pinned STM32MP157
 # SVD and the pinned OpenSTLinux members in the user input cache (no
@@ -68,6 +86,9 @@ SANITIZER_REPORTS = tm.SANITIZER_REPORTS
 FSBL_ROLE = 'fsbl'
 #: BL2's board banner (S1): the pinned DK2 BL2 DTB's model
 MODEL_LINE = 'Model: STMicroelectronics STM32MP157C-DK2 Discovery Board'
+#: BL2's CPU banner (TF-A's NOTICE; U-Boot prints its own "CPU:" line
+#: without the prefix): once per run of BL2
+BL2_CPU_LINE = 'NOTICE:  CPU: STM32MP157C'
 #: BL2 logs "succeeded" for any auth_status but 0 or 1, so this line
 #: shows the board's BOOT_CONTEXT (D74/G2 0x7CFDD351, D87 D3) reached it
 AUTH_LINE = 'Bootrom authentication succeeded'
@@ -80,14 +101,32 @@ DDR_LINE = 'INFO:    Memory size = 0x20000000 (512 MB)'
 BL32_LINE = 'NOTICE:  BL2: Booting BL32'
 #: OP-TEE's early console on the DK2's UART4, its first line
 OPTEE_LINE = 'I/TC: Early console on UART#4'
+#: S4 (qemu:U472): OP-TEE's primary CPU init got past the TZC-400 probe
+#: (stm32mp1_tzc_probe reads the component ID by bytes) and logs its
+#: platform DT and ST profile
+OPTEE_INIT_LINE = 'I/TC: Primary CPU initializing'
+OPTEE_DT_LINE = 'I/TC: Platform stm32mp1: DT stm32mp157c-dk2.dts'
+OPTEE_PROFILE_LINE = \
+    'I/TC: OP-TEE ST profile: secure_and_system_services'
+#: S4 (U472, D88): past the TIM15 HSI/CSI calibration, OP-TEE hands over
+#: to the normal world, and U-Boot (BL33) prints its banner and the DDR
+OPTEE_NW_LINE = 'I/TC: Primary CPU switching to normal world boot'
+UBOOT_LINE = 'U-Boot 2026.04-stm32mp-r1'
+UBOOT_DRAM_LINE = 'DRAM:  512 MiB'
+#: U472 (D89): U-Boot's download-mode line, absent with the USER button
+#: released
+UBOOT_DOWNLOAD_LINE = 'STM32Programmer key pressed'
 #: the spawned machine's -icount (test-only timebase, module comment);
 #: icount requires single-thread TCG
-ICOUNT = 'shift=0,sleep=off'
+ICOUNT = 'shift=4,sleep=off'
 TCG_THREAD = 'single'
 #: seconds a spawned build may take (the first one generates the card)
 LAUNCH_TIMEOUT = 900
 #: seconds to wait for the console line (an ASan/UBSan build is slow)
 WAIT = 180
+#: seconds to wait for U-Boot's DRAM line (S4: OP-TEE's init and
+#: U-Boot's start take minutes more on an ASan/UBSan build)
+S4_WAIT = 600
 
 
 def fsbl_path():
@@ -112,12 +151,15 @@ def build_args(log, fsbl):
 
 
 def boot(pkgdir, log, *, until=MODEL_LINE, wait=WAIT, fsbl=None,
-         target='arm'):
+         target='arm', icount=None):
     """
     Spawn the DK2 with the S1 boot (`build_args`), wait up to ``wait``
     seconds for ``until`` (a regular expression) on the console log
     ``log``, and close the machine.  Returns (found, console text,
-    ``info registers`` when not found, the child's output).
+    ``info registers`` when not found, the child's output, the ``data``
+    of every QMP ``RESET`` event: the machine-ready reset sends none, a
+    guest reset such as the RCC's ``MPSYSRST`` one with reason
+    ``guest-reset``).
     """
     # pylint: disable=import-outside-toplevel
     from pyqemu.board import Machine
@@ -127,7 +169,8 @@ def boot(pkgdir, log, *, until=MODEL_LINE, wait=WAIT, fsbl=None,
     found = False
     regs = ''
     with Machine.spawn(target, 'pyqemu.machines.stm32mp157c_dk2:build',
-                       cpus=2, icount=ICOUNT, tcg_thread=TCG_THREAD,
+                       cpus=2, icount=icount or ICOUNT,
+                       tcg_thread=TCG_THREAD,
                        pythonpath=[pkgdir, SRCROOT, TESTS],
                        build_args=build_args(log, fsbl),
                        launch_timeout=LAUNCH_TIMEOUT) as p:
@@ -142,11 +185,13 @@ def boot(pkgdir, log, *, until=MODEL_LINE, wait=WAIT, fsbl=None,
         if not found:
             regs = p.qmp('human-monitor-command',
                          **{'command-line': 'info registers'})
+        resets = [e.get('data', {}) for e in p.events.drain()
+                  if e.get('event') == 'RESET']
     text = ''
     if os.path.isfile(log):
         with open(log, 'r', errors='replace') as fh:
             text = fh.read()
-    return found, text, regs, p.output or ''
+    return found, text, regs, p.output or '', resets
 
 
 def _skip():
@@ -177,7 +222,8 @@ def test_bl2_model_line():
     with tempfile.TemporaryDirectory(prefix='u460-') as tmp:
         log = os.path.join(tmp, 'console.log')
         # wait for the later of the two lines; BL2 prints it after Model
-        found, text, regs, output = boot(PKGDIR, log, until=AUTH_LINE)
+        found, text, regs, output, _resets = boot(PKGDIR, log,
+                                                  until=AUTH_LINE)
     print(text)
     assert not any(r in output for r in SANITIZER_REPORTS), output
     assert found, f'no {AUTH_LINE!r} on the console:\n{text}\n{regs}'
@@ -189,23 +235,43 @@ def test_bl2_boots_bl32():
     """
     S3: BL2 reads the PMIC version, boots from SDMMC1 instance 1,
     passes stm32mp1_ddr_init (it logs the DDR size), loads the FIP and
-    boots BL32, and OP-TEE prints its early console line.
+    boots BL32, and OP-TEE prints its early console line.  S4: OP-TEE's
+    primary CPU init gets past the TZC-400 probe and the TIM15
+    calibration without an abort or panic, hands over to the normal
+    world, and U-Boot prints its banner and DRAM size.
     """
     with tempfile.TemporaryDirectory(prefix='u469-') as tmp:
         log = os.path.join(tmp, 'console.log')
-        found, text, regs, output = boot(PKGDIR, log,
-                                         until=re.escape(OPTEE_LINE))
+        found, text, regs, output, resets = boot(
+            PKGDIR, log, until=re.escape(UBOOT_DRAM_LINE), wait=S4_WAIT)
     print(text)
     assert not any(r in output for r in SANITIZER_REPORTS), output
-    assert found, f'no {OPTEE_LINE!r} on the console:\n{text}\n{regs}'
-    for line in (MODEL_LINE, AUTH_LINE, PMIC_LINE, *SDMMC_LINES,
-                 DDR_LINE, BL32_LINE):
+    assert found, \
+        f'no {UBOOT_DRAM_LINE!r} on the console:\n{text}\n{regs}'
+    order = (MODEL_LINE, AUTH_LINE, PMIC_LINE, *SDMMC_LINES, DDR_LINE,
+             BL32_LINE, OPTEE_LINE, OPTEE_INIT_LINE, OPTEE_DT_LINE,
+             OPTEE_PROFILE_LINE, OPTEE_NW_LINE, UBOOT_LINE,
+             UBOOT_DRAM_LINE)
+    for line in order:
         assert line in text, (line, text)
-    assert text.index(DDR_LINE) < text.index(BL32_LINE) < \
-        text.index(OPTEE_LINE), text
+    assert [text.index(x) for x in order] == \
+        sorted(text.index(x) for x in order), text
     # BL2 only: OP-TEE's own output after the handoff is a later stage
     bl2 = text[:text.index(OPTEE_LINE)]
     assert 'PANIC' not in bl2 and 'ERROR:' not in bl2, bl2
+    # S4: no OP-TEE abort or panic from its start to the U-Boot banner
+    # (U472: the TZC-400 byte reads, the TIM15 calibration)
+    tee = text[text.index(OPTEE_LINE):text.index(UBOOT_LINE)]
+    assert 'E/TC:' not in tee and 'Panic' not in tee, tee
+    # and no reset restarted the chain: no QMP RESET event (a guest
+    # reset, e.g. OP-TEE's panic through RCC MPSYSRST, sends one), and,
+    # as the reset reloads the mask-ROM handoff (D89 2A), BL2 ran once
+    assert resets == [], resets
+    assert text.count(BL2_CPU_LINE) == 1, text
+    assert text.count(BL32_LINE) == 1, text
+    # D89: the USER button reads released: no download mode (U-Boot
+    # prints the line after DRAM, so this holds up to where we stop)
+    assert UBOOT_DOWNLOAD_LINE not in text, text
 
 
 def main():
@@ -217,6 +283,9 @@ def main():
                         help='boot once, keeping this console log')
     parser.add_argument('--until', default=MODEL_LINE)
     parser.add_argument('--wait', type=float, default=WAIT)
+    parser.add_argument('--icount', default=None,
+                        help=f'the -icount of a --log boot (default '
+                             f'{ICOUNT})')
     args = parser.parse_args()
     PKGDIR, MODULE = args.pkgdir, args.module
     reason = _skip()
@@ -224,8 +293,9 @@ def main():
         print(f'SKIP test_bl2_model_line, test_bl2_boots_bl32: {reason}')
         return 77
     if args.log:
-        found, text, regs, output = boot(PKGDIR, args.log,
-                                         until=args.until, wait=args.wait)
+        found, text, regs, output, _resets = boot(
+            PKGDIR, args.log, until=args.until, wait=args.wait,
+            icount=args.icount)
         print(text)
         if not found:
             print(regs)

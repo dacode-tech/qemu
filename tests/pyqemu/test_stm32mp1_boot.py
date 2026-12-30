@@ -261,21 +261,21 @@ class _FakeMemory:
     def __init__(self):
         self.writes = []
 
-    def write_rom(self, addr, data):
-        self.writes.append((addr, bytes(data)))
-
 
 class _FakeMachine:
+    """Machine.load_data (U472): each ROM blob recorded on its target as
+    (address, data, name)."""
+
     def __init__(self):
         self.memory = _FakeMemory()
+
+    def load_data(self, target, data, *, address, name):
+        target.writes.append((address, bytes(data), name))
 
 
 class _FakeView:
     def __init__(self):
         self.writes = []
-
-    def write(self, addr, data, attrs=None):
-        self.writes.append((addr, bytes(data), attrs))
 
 
 class _FakeConstruction:
@@ -307,8 +307,9 @@ def test_handoff_boot_views():
     assert not machine.memory.writes
     assert [(addr, len(blob)) for addr, blob, _ in view.writes] == [
         (0, 0xD4), (0x2FFC2400, len(data)), (0x2FFC0000, 160)]
-    assert all(attrs.secure and attrs.debug
-               for _, _, attrs in view.writes)
+    # U472 (D89): reset-reloaded ROM blobs of the secure view
+    assert [name for _, _, name in view.writes] == \
+        list(boot.BOOT_BLOB_NAMES)
     assert struct.unpack_from('<I', view.writes[0][1], 0x20)[0] == \
         PAYLOAD_LOAD
     assert view.writes[1][1] == data
@@ -323,7 +324,7 @@ def test_handoff_boot_fallback():
         boot.handoff_boot(machine, construction, data,
                           stub_blob=_zero_stub())
         assert [(addr, len(blob))
-                for addr, blob in machine.memory.writes] == [
+                for addr, blob, _ in machine.memory.writes] == [
             (0, 0xD4), (0x2FFC2400, len(data)),
             (0x2FFC0000, 160)]
 
@@ -766,6 +767,139 @@ def test_cpu1_boot_handoff():
 
 
 test_cpu1_boot_handoff.machine = True
+
+
+# U472 (D89 2A): a guest reset (RCC_MP_GRSTCSETR.MPSYSRST) on the
+# pinned-SVD DK2 reloads the mask-ROM handoff: the FSBL stand-in below
+# dirties its own data word and the BootAPIContext, requests the reset,
+# and after it (RCC_MP_RSTSSETR.MPSYSRSTF set) finds both fresh.
+RELOAD_CHILD = r"""
+import json, os, signal, struct, sys, tempfile, threading, time
+from pyqemu.board import Machine
+from pyqemu.peripheral import Attrs
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.machines import stm32mp1_boot as boot
+
+LOAD = 0x2FFC2500
+DATA = LOAD + 0x100
+RESULT = 0x2FFF0000
+
+
+def movw(rd, imm):
+    return 0xe3000000 | (imm >> 12) << 16 | rd << 12 | imm & 0xfff
+
+
+def movt(rd, imm):
+    return 0xe3400000 | (imm >> 12) << 16 | rd << 12 | imm & 0xfff
+
+
+def mov32(rd, v):
+    return [movw(rd, v & 0xffff), movt(rd, v >> 16)]
+
+
+def ldr(rt, rn, off=0):
+    return 0xe5900000 | rn << 16 | rt << 12 | off
+
+
+def strw(rt, rn, off=0):
+    return 0xe5800000 | rn << 16 | rt << 12 | off
+
+
+code = (mov32(4, 0x5000_0420) +            # r4 = RCC_MP_RSTSSETR
+        [ldr(5, 4)] +                      # r5 = reset flags
+        mov32(6, RESULT) +
+        [ldr(7, 6), 0xe2877001, strw(7, 6),    # ++boot count
+         0xe086a207] +                     # r10 = RESULT + 16 * count
+        mov32(8, DATA) +
+        [ldr(9, 8), ldr(12, 0),            # own data word, context[0]
+         strw(5, 10), strw(9, 10, 4), strw(12, 10, 8),
+         0xe3150040])                      # tst r5, #MPSYSRSTF
+tail = (mov32(11, 0xdead) + [strw(11, 8),  # dirty the image
+        0xe3a0b000, strw(11, 0)] +         # and the context
+        mov32(4, 0x5000_0404) +            # RCC_MP_GRSTCSETR
+        [0xe3a0b001, strw(11, 4), 0xeafffffe])
+code += [0x1a000000 | len(tail) - 1] + tail      # bne done
+code += [0xe320f003, 0xeafffffd]                 # done: wfi; b .-4
+payload = b''.join(w.to_bytes(4, 'little') for w in code)
+payload += bytes(0x100 - len(payload)) + (0x11111111).to_bytes(4, 'little')
+header = bytearray(256)
+struct.pack_into('<I', header, 0, boot.STM32_IMAGE_MAGIC)
+struct.pack_into('<I', header, 68, sum(payload) & 0xffffffff)
+struct.pack_into('<I', header, 72, boot.STM32_IMAGE_VERSION_V1)
+struct.pack_into('<I', header, 76, len(payload))
+struct.pack_into('<I', header, 80, LOAD)
+struct.pack_into('<I', header, 88, LOAD)
+struct.pack_into('<IIII', header, 96, 1, 1, 1, 0)
+header[255] = 0x10
+tmp = tempfile.mkdtemp(prefix='u472-')
+path = os.path.join(tmp, 'fsbl.stm32')
+with open(path, 'wb') as fh:
+    fh.write(bytes(header) + payload)
+held = {}
+
+
+def build(m):
+    held['b'] = dk2.construct(m, firmware=[
+        {'target': 'rom', 'path': path, 'format': 'stm32-v1'}])
+    held['loaded'] = True
+
+
+out = {}
+with Machine.local(sys.argv[1], build, cpus=2) as m:
+    threading.Thread(target=lambda: (time.sleep(3.0), os.kill(
+        os.getpid(), signal.SIGTERM)), daemon=True).start()
+    out['run'] = m.run()
+    view = held['b'].construction.views['secure']
+    sec = Attrs(secure=True)
+    words = struct.unpack('<13I', view.read(RESULT, 52, sec))
+    out['count'] = words[0]
+    out['boots'] = [list(words[4 + 4 * i:7 + 4 * i]) for i in range(2)]
+    out['data'] = struct.unpack('<I', view.read(DATA, 4, sec))[0]
+    out['ctx'] = view.read(boot.BOOT_API_CONTEXT_ADDR, 4, sec).hex()
+print(json.dumps(out))
+"""
+
+
+def test_guest_reset_reload():
+    """
+    U472 (D89 2A): the DK2's mask-ROM handoff is reloaded at a guest
+    reset: the FSBL stand-in's second boot (MPSYSRSTF set) sees its own
+    data word and the BootAPIContext fresh, not what its first boot
+    wrote before it requested the reset through RCC_MP_GRSTCSETR.
+    """
+    reason = _skip_machine()
+    if reason:
+        raise Skip(reason)
+    # pylint: disable=import-outside-toplevel
+    from pyqemu import catalogue as cat
+    from pyqemu.ir import ProvenanceError
+    from pyqemu.machines import stm32mp157c_dk2 as dk2
+    try:
+        dk2.load_svd(cat.InputCache.user(allow_fetch=False))
+    except ProvenanceError as e:
+        raise Skip(f'the pinned STM32MP157 SVD is not available ({e})') \
+            from e
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env[boot.STUB_BLOB_ENV] = STUB
+    proc = subprocess.run([sys.executable, '-c', RELOAD_CHILD, 'arm'],
+                          env=env, cwd=PKGDIR, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=180)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    assert out['run'] == 0, out
+    ctx0 = int.from_bytes(dk2.BOOT_CONTEXT[:4], 'little')
+    # two boots: the first without reset flag, the second after the
+    # guest reset (MPSYSRSTF), both with the fresh data word and context
+    assert out['count'] == 2, out
+    assert out['boots'] == [[0, 0x11111111, ctx0],
+                            [0x40, 0x11111111, ctx0]], out
+    # the second boot did not dirty them again
+    assert out['data'] == 0x11111111, out
+    assert out['ctx'] == dk2.BOOT_CONTEXT[:4].hex(), out
 
 
 def main():

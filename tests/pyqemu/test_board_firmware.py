@@ -185,43 +185,54 @@ def ir_digest(machine):
 #: as amended up to U455), so U461 changed nothing else.  Both sets
 #: were recomputed after U469 added the DDRPHYC ``ZQ0SR0`` ready value
 #: (`ready_overrides`, ZDONE; the synthetic SVD gained the register
-#: too); without it the digests are the U461 and U455 ones.
+#: too); without it the digests are the U461 and U455 ones.  Recomputed
+#: again after U472 (D88, D89): the RCC's tree/timers/sysrst/csi_hz
+#: init values, its hsi_ck/csi_ck/tim15_k clock outputs and TIM15 as
+#: the Python `Tim` clocked by them (pinned SVD only: the synthetic
+#: SVD's RCC lacks those registers and yields rtc_ck alone, and it has
+#: no TIM15), and the board inputs device driving the USER button
+#: (PA14, GPIOA the C GPIO model where the SVD has GPIOA).  Recomputed
+#: again after D90 (U472): DECPROT 6 is reserved, so the GPIOZ gate, its
+#: view and its three ETZPC links are gone (the synthetic SVD's too, its
+#: GPIOZ an ungated stub), GPIOZ is the C GPIO with ``secure-pins`` over
+#: the pinned SVD, and the direct variant's DECPROT0 reset is 0x03FFCFFF
+#: with GPIOZ's ``seccfgr-reset`` 0.
 U461_DIGESTS = {
     'synth/default':
-        '698cc8fda3ff28b36cc8e3747c423364f3c59cac8022b3cc8d50b65cfbb17261',
+        'cc60a47d13382ad0b50c8330d4bec2338b2895307e87fae5c6b24456ffad87bc',
     'synth/media':
-        '698cc8fda3ff28b36cc8e3747c423364f3c59cac8022b3cc8d50b65cfbb17261',
+        'cc60a47d13382ad0b50c8330d4bec2338b2895307e87fae5c6b24456ffad87bc',
     'synth/direct':
-        '40b1fd71b49e9ffcfe07269e1147c641bc6bf95e9c48a21a12e31af6b0cdc35e',
+        'd697112a3f060f190854bc72cba3adce24f849a6e6a6372c9d0ed37d9f090c1b',
     'pinned/default':
-        '0490f6cc8569654898d5d51dbc207035a9169f874de68ea1956af0165f0007f0',
+        'f5f92fc90d5aef92c65217bfea372b797410421c498ebdefd32ccabb3f3e27b5',
     'pinned/media':
-        'ad45b5b9b8642064e24b1ce601827ccc2d8d857749f5b134bc72c325939e2fbf',
+        'd392965bcfdb36288ad5aa773d8120156aea422e89833ab9a94c8b699d3555b8',
     'pinned/direct':
-        'b9f936bfca6a75fa16540a34b691202ad71c7e7b489751633d15b99d82d964d6',
+        'e52da146ba5f351eedc46f7b30e484e21af83e06b684718b93c0f59c8f2234df',
     'pinned/can':
-        'f411b18322e2d89fddc750714360e27953498d40b5a4694cf87a689068f94422',
+        '39cb067feead233f26a1b6d9cd8a95474c8aeb6b08f809ba390c786840df6cf2',
     'pinned/direct_can':
-        '5627b859b85aee0d6dacbef1146420b61ba42dc2a9d436e6c7312720ce362e9e',
+        '84874b72023e64e1d600ded64ef0e81d521ae9cbd9de6dfc775fa70e9bb6b943',
 }
 #: the same plans with ``i2c={}``: the digests before U461
 U455_DIGESTS = {
     'synth/default':
-        '7a55c65b423a0906fbcae51d187884d57abf8a31bd289cd19760f526d5639467',
+        'e218b1c6fe82c5a53384989d6b8f598c7edc1e3a5b610e0312a9f4f358c29def',
     'synth/media':
-        '7a55c65b423a0906fbcae51d187884d57abf8a31bd289cd19760f526d5639467',
+        'e218b1c6fe82c5a53384989d6b8f598c7edc1e3a5b610e0312a9f4f358c29def',
     'synth/direct':
-        'fd8c101bbaab9dbb4a59e9e7d85641c86fb320b88345ab826b451bddb95b9218',
+        'f7578d9635c1ae02bd482a55e59695ff118a530cd9c74a85e1ba65ced63e9fdf',
     'pinned/default':
-        '1a619fcd6d112d79a5743a4d35c147999bb6b92aa0579bb427819b58ffc4877a',
+        '3968fffad5bf795f9353729384f6bdba955e8a8325ee9586ab086bfe412ff887',
     'pinned/media':
-        '7de6187649472a0f0b8fe85ab08a4183cebff63658fd9a1798cb66840af3609e',
+        'ec90dc6ea4ab9393678daf4dcd64a83acd94de7f44c2dff6d09eaca91e2e07a3',
     'pinned/direct':
-        '649fa69e7b560d9a0169f60643985b6a609ae94d328bf9e204aadc2138bcb786',
+        '41cbcf3fc42310283f5926b8eeeea2e7f2c4d9b599f78150491de0c3eed6cb8b',
     'pinned/can':
-        'b0fb4571748befa6b33deb28a353fc13a67d7a86fa31b16afe621acaf77e6c68',
+        '5ad322cea769632292bb1438349fa994630e8610be487602eba56b0b80b6a36d',
     'pinned/direct_can':
-        '112df1744f232a4d5cc22fa63f21da15154f199180353c3a7f38105e5c3ddcf6',
+        'bd509fc9660ae8353941783d7d85ec0c7f1a7fe029bc5cdc21a3b9fd1be16695',
 }
 
 
@@ -283,7 +294,9 @@ def test_board_is_soc():
                                        bus='sdmmc1-sd')},
                 card_detect={'SDMMC1': soc.GpioPin('GPIOB', 7,
                                                    active_low=True)},
-                i2c={'I2C4': (soc.I2cDevice('stpmic1', 0x33),)})
+                i2c={'I2C4': (soc.I2cDevice('stpmic1', 0x33),)},
+                inputs={'user': soc.GpioPin('GPIOA', 14,
+                                            active_low=True)})
             assert _strip(board) == _strip(chip)
             assert board.name == 'stm32mp157c-dk2', board.name
             assert board.compatible == ('st,stm32mp157c-dk2',
@@ -389,7 +402,13 @@ def test_soc_parameters():
             no_gate(p) for p in source.peripherals))
         rcc = next(d for d in soc.soc_ir(bare, **kw).devices
                    if d.id == 'rcc')
-        assert dict(rcc.clock_out) == {'rtc_ck': 'rtc_ck'}, rcc.clock_out
+        # U472: the oscillator and timer outputs do not need AHB6ENSETR
+        full = next(d for d in soc.soc_ir(source, **kw).devices
+                    if d.id == 'rcc')
+        assert dict(rcc.clock_out) == {
+            k: v for k, v in full.clock_out.items()
+            if k not in soc.SDMMC_KERNEL_CLOCKS.values()}, rcc.clock_out
+        assert 'rtc_ck' in rcc.clock_out
         check_raises(SchemaError, soc.soc_ir, bare,
                      sdmmc={sdmmc: None}, **kw,
                      text=soc.SDMMC_KERNEL_CLOCKS[sdmmc])
@@ -445,7 +464,8 @@ def test_soc_card_detect():
         print('note: no pinned SVD, the card-detect port checks skipped')
         return
     # wired: the host's output on the port's pin, inverted when active
-    # low; only that port becomes the C GPIO
+    # low; only that port becomes the C GPIO, besides the TrustZone-aware
+    # GPIOZ, always the C GPIO (D90)
     for low in (True, False):
         links, outs, ports = _card_detect(soc.soc_ir(
             source, sdmmc={'SDMMC1': None},
@@ -454,6 +474,7 @@ def test_soc_card_detect():
                           IRQRef('gpiob', 'pin7', 'gpio'), low)], links
         assert outs == [('sdmmc1', 'card-inserted[0]')], outs
         assert ports.pop('gpiob') == 'qom' and \
+            ports.pop('gpioz') == 'qom' and \
             set(ports.values()) == {'svd_stub'}, ports
     # a port the SVD lacks: SchemaError when strict, not wired otherwise
     cd = {'SDMMC1': soc.GpioPin('GPIOQ', 1)}
@@ -463,7 +484,8 @@ def test_soc_card_detect():
         source, strict_gates=False, sdmmc={'SDMMC1': None},
         card_detect=cd, **kw))
     assert (links, outs) == ([], []), (links, outs)
-    assert set(ports.values()) == {'svd_stub'}, ports
+    assert ports.pop('gpioz') == 'qom' and \
+        set(ports.values()) == {'svd_stub'}, ports
     # a host the SVD lacks: SchemaError when strict (its sdmmc name)
     check_raises(SchemaError, soc.soc_ir, source, sdmmc={'SDMMC9': None},
                  card_detect={'SDMMC9': pin}, **kw, text="'SDMMC9'")
@@ -1185,14 +1207,13 @@ def _skip_rom():
 
 def scenario_rom(tmp, source):
     """
-    The DK2 mask-ROM target (D87 D6).  firmware=[{'target': 'rom', ...}]
-    of a synthetic STM32 v1 image hands it over with the DK2's SD
-    BOOT_CONTEXT; its stub, context and image are checked at
-    machine-ready, before anything else is loaded.  Then a manual
-    Dk2Board.rom.load of a second image (another payload and entry) on
-    the ready machine gives the Loaded record and rewrites the stub entry
-    and the image.  That load is not refused; it is the same secure debug
-    write, with no CPU reset.
+    The DK2 mask-ROM target (D87 D6; reloaded at every reset since
+    U472, D89 2A).  Dk2Board.rom.load of a synthetic STM32 v1 image in
+    the hook hands it over with the DK2's SD BOOT_CONTEXT (the Loaded
+    record); its stub, context and image are checked at machine-ready.
+    The guest-side copies are then dirtied (secure debug writes) and a
+    system reset restores all three: they are ROM blobs.  A load on the
+    ready machine is refused (no ROM blob after the hook).
     """
     # pylint: disable=import-outside-toplevel
     from pyqemu.board import Machine
@@ -1206,18 +1227,17 @@ def scenario_rom(tmp, source):
     held = {}
 
     def build(m):
-        board = dk2.construct(
-            m, svd=dk2.load_svd(local=source or None),
-            firmware=[{'target': 'rom', 'path': str(img),
-                       'format': 'stm32-v1'}])
+        board = dk2.construct(m, svd=dk2.load_svd(local=source or None))
         held['board'] = board
         out['rom_is'] = board.rom is board.target('rom')
         # refused before any write
         out['err_fmt'] = tm.err(board.rom.load, img2, format='raw')
         out['err_addr'] = tm.err(board.load, 'rom', img2,
                                  format='stm32-v1', address=0)
+        out['loaded'] = list(board.rom.load(img2, format='stm32-v1'))
 
     S = Attrs(secure=True)
+    D = Attrs(secure=True, debug=True)
 
     def state(sec, stub, entry, image):
         return {
@@ -1233,19 +1253,21 @@ def scenario_rom(tmp, source):
         sec = board.secure.view
         stub = Path(boot.default_stub_path()).read_bytes()
         out['stub_len'] = len(stub)
-        # the firmware= load alone
-        out['firmware'] = state(sec, stub, ROM_LOAD + 4,
-                                stm32_image(ROM_PAYLOAD))
-        # a manual reload of another image, separately
-        out['loaded'] = list(board.rom.load(img2, format='stm32-v1'))
-        out['reload'] = state(sec, stub, ROM_LOAD + 8,
-                              stm32_image(ROM_PAYLOAD2,
-                                          entry=ROM_LOAD + 8))
+        image = stm32_image(ROM_PAYLOAD2, entry=ROM_LOAD + 8)
+        out['ready'] = state(sec, stub, ROM_LOAD + 8, image)
+        # dirty the three copies, then a system reset reloads them
+        for addr in (0, boot.BOOT_API_CONTEXT_ADDR, ROM_LOAD):
+            sec.write(addr, b'\xde\xad\xbe\xef', attrs=D)
+        out['dirty'] = state(sec, stub, ROM_LOAD + 8, image)
+        m.reset()
+        out['reset'] = state(sec, stub, ROM_LOAD + 8, image)
+        # no ROM blob once the machine is created
+        out['late'] = tm.err(board.rom.load, img, format='stm32-v1')
     return out
 
 
 def test_rom_target():
-    """The DK2 'rom' target through firmware= and Dk2Board.rom.load."""
+    """The DK2 'rom' target: Dk2Board.rom.load, reloaded at a reset."""
     with tempfile.TemporaryDirectory(prefix='u460-') as tmp:
         out = run_scenario('rom', tmp, _svd_arg())
     n = out.pop('stub_len')
@@ -1253,13 +1275,16 @@ def test_rom_target():
     ok = {'stub': True, 'ctx': True, 'image': True}
     assert out == {
         'rom_is': True, 'err_fmt': 'ValueError', 'err_addr': 'ValueError',
-        'firmware': ok,
         # low/high span the stub at 0 to the image end (gaps included);
-        # size is the bytes written: stub + context + image
+        # size is the bytes loaded: stub + context + image
         'loaded': ['rom', 'mask-rom', 'stm32-v1',
                    str(Path(tmp, 'fsbl2.stm32')), 0, ROM_LOAD - 256 + size,
                    n + 160 + size, ROM_LOAD + 8],
-        'reload': ok}, out
+        'ready': ok,
+        # the debug writes changed all three (a debug write reaches the
+        # boot ROM too), the reset restored them
+        'dirty': {'stub': False, 'ctx': False, 'image': False},
+        'reset': ok, 'late': 'RuntimeError'}, out
 
 
 test_rom_target.machine = True

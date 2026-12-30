@@ -157,7 +157,20 @@ Machine
   SVD block, and an IR `IRQLink` wires the output to the pin's input,
   with ``invert`` for an active-low switch (card present reads 0 in
   ``GPIOx_IDR``, an empty slot 1).  The other GPIO ports stay SVD
-  stubs.
+  stubs, except a TrustZone-aware one.
+- GPIOZ security (D90, ``qemu:U472``): GPIOZ (``0x54004000``) has no
+  ETZPC DECPROT index (RM0436 Table 94: index 6 is reserved); it is
+  TrustZone-aware with pin-level security (RM0436 Table 87, section
+  13.3.16, ``GPIOZ_SECCFGR`` at offset ``0x30``).  A GPIO port whose SVD
+  block has a ``SECCFGR`` register (`GPIO_SECURE_PORTS`: GPIOZ; with
+  ``strict_gates`` a missing GPIOZ block, or one without ``SECCFGR``,
+  is a `SchemaError`) is
+  always the C `GPIO_TYPE` (`gpio_node`) with ``secure-pins`` the
+  register's ``SEC<n>`` fields (0xFF) and ``seccfgr-reset`` its SVD
+  reset value (0xFF: every pin secure at reset): a non-secure access to
+  the MODER..BRR bits of a secure pin reads zero and its write is
+  ignored, without a bus error, SECCFGR reads in both worlds and only a
+  secure write changes it.
 - I2C controllers (``qemu:U461``, D87 D8(a); ``stm32mp1-bringup``
   S2): each I2C controller the board names in ``i2c`` (the DK2: I2C4,
   SVD ``I2C4`` at ``0x5C002000``, the pinned DTB's ``i2c@5c002000``
@@ -185,6 +198,19 @@ Machine
   24 MHz, LSE 32.768 kHz, LSI 32 kHz), so at reset (``RTCSRC=0``,
   ``RTCCKEN=0``) the RTC has no clock until the firmware selects and
   enables one (`pyqemu.machines.stm32mp1`).
+- TIM15 and the oscillator clocks (``qemu:U472``, D88 1A): TIM15 is the
+  Python `pyqemu.machines.stm32mp1_peripherals.Tim` (counter and
+  channel-1 input capture, no IRQ) with its ``ker_ck`` from the RCC's
+  ``tim15_k`` (``timg2_ck`` gated by ``TIM15EN``) and the internal
+  sources `TIM15_TISEL` selects: ``TI1SEL`` 7 the RCC's ``hsi_ck`` / 1024,
+  8 its ``csi_ck`` / 128 (ti_src0, ti_src1).  The evidence for this
+  mapping is the pinned DK2 OP-TEE alone (accepted by D89 3): its
+  embedded DT (``counter = <&timers15 0 7>`` for the HSI,
+  ``<... 0 8>`` for the CSI) and its ``PRESCAL_HSI`` 10 /
+  ``PRESCAL_CSI`` 7 symbols; the RM0436 ``TIM15_TISEL`` table was not
+  checked.  The other timers stay SVD stubs.
+- Guest system reset (``qemu:U472``, D88 2A): an ``RCC_MP_GRSTCSETR.
+  MPSYSRST`` write resets the machine (`pyqemu.machines.stm32mp1`).
 - Ready values and hooks (`ready_overrides`, D74 3(a), G7): DDRCTRL
   STAT=1 (normal mode), DBGCAM=0x36000000 (queues and pipelines
   empty), SWSTAT=1, DDRPHYC PGSR.IDONE=1, DDRPHYC ZQ0SR0.ZDONE=1
@@ -208,7 +234,7 @@ Machine
     SYSRAM address: the first ``TZMA1_SIZE.R0SIZE`` 4 KiB pages are
     secure (all of it at reset, R0SIZE 0x3FF), the rest open to both
     worlds; a non-secure access to the secure part is a bus error.
-  - each peripheral and memory with a DECPROT index (all 81 assigned
+  - each peripheral and memory with a DECPROT index (all 80 assigned
     ones of `pyqemu.machines.stm32mp15_etzpc.DECPROT`, ``qemu:U383``;
     `GATED`, SVD names through
     `pyqemu.machines.stm32mp15_etzpc.svd_names`) sits in its own view
@@ -256,8 +282,8 @@ Machine
     SVD without the FDCAN blocks (and so without the controllers) the
     TT_FDCAN gate covers it alone
     (``0x44011000``+``0x3000``).  At reset
-    DECPROT0 (indices 0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4,
-    GPIOZ, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6,
+    DECPROT0 (indices 0..12, 6 reserved: STGENC, BKPSRAM, IWDG1, USART1,
+    SPI6, I2C4, RNG1, HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6,
     `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`) is 0b00, denying
     non-secure reads and writes, and the other indices are 0b11, open
     to both worlds; any secure DECPROT write later closes or opens an
@@ -283,10 +309,11 @@ Machine
     503 ms more than the same IR with only the 81 DECPROT gate
     overrides removed (median 270 ms, 270-272 ms; the boot-ROM
     secure-only and TZMA1 sysram-bus overrides kept; U401 dropped 492
-    overrides, the current IR 493: 81 view adds, 81 gate devices, 88
-    target moves since the FDCAN message RAM move of ``qemu:U402``
-    (87 before), 243 IRQ links; the timings are U401's, not re-run
-    with the 88th move); before that the pinned SVD import took
+    overrides, 493 after the FDCAN message RAM move of ``qemu:U402``
+    (81 view adds, 81 gate devices, 88 target moves, 243 IRQ links),
+    and the current IR, since D90, 487 (80 view adds, 80 firewalls, 87
+    target moves, 240 IRQ links); the timings are U401's, not re-run);
+    before that the pinned SVD import took
     median 808 ms and pure-Python override preparation 148 ms (101 ms
     without the gates); one topology commit (``Region.unmap()`` of a 4 KiB RAM
     region from the system memory on a ready machine:
@@ -297,7 +324,9 @@ Machine
     ms) vs 1.58 ms for the gate-less control (1.52-1.76 ms), so the 81
     gates add about 2.83 ms per commit.  Raw run, command and
     configuration: ``.agents/knowledge/patterns/stm32mp1-bringup.md``
-    section 6.7 (``qemu:U401``).  Those are 81-gate figures; since
+    section 6.7 (``qemu:U401``).  Those are 81-gate figures (before D90
+    removed the false GPIOZ gate of DECPROT 6: 80 firewalls now, 74
+    gates and 6 RAM ports); since
     ``qemu:U395`` (75 gates, 6 RAM ports, the same section, same host
     and build, a loaded host) a commit took median 4.59 ms with the
     ports vs 4.37 ms with 81 gates and 1.61 ms without firewalls.  The
@@ -364,8 +393,9 @@ is the same handoff as the SoC loader of a board's
 boot context, and ``firmware=[{'target': 'rom', 'format': 'stm32-v1',
 ...}]`` reaches it.  On hardware the mask ROM reads the FSBL from the
 boot medium; here the handoff stands in for that, and the image is not
-read from the card.  The writes are one-shot secure-view debug writes,
-not reloaded at a reset (D87 D5(a)).
+read from the card.  The stub, image and context are secure-view ROM
+blobs reloaded at every system reset (D87 D5(b), D89, ``qemu:U472``),
+so a guest reset re-enters fresh firmware.
 
 Direct boot (D69, D78; ``qemu:U417``)
 -------------------------------------
@@ -408,9 +438,12 @@ get the same machine.
   system memory (no TZMA1 port).  The ETZPC resets DECPROT0 to
   `DIRECT_ETZPC_DECPROT0` (its ``decprot0-reset`` property): the
   indices of `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE` (DECPROT0
-  0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4, GPIOZ, RNG1,
-  HASH1, CRYP1, DDRCTRL, DDRPHYC, I2C6) are ``0b11`` (non-secure
-  read/write), the reserved 13..15 keep ``0b00``.  The ETZPC still
+  0..12: STGENC, BKPSRAM, IWDG1, USART1, SPI6, I2C4, RNG1, HASH1,
+  CRYP1, DDRCTRL, DDRPHYC, I2C6) are ``0b11`` (non-secure read/write),
+  the reserved 6 and 13..15 keep ``0b00`` (``0x03FFCFFF``).  GPIOZ,
+  which has no DECPROT index (D90), resets with every pin non-secure
+  (its ``seccfgr-reset`` 0, `DIRECT_GPIOZ_SECCFGR`), as ST U-Boot's
+  ``security_init`` leaves it.  The ETZPC still
   drives every gate and RAM port, so the registers and the firewalls
   agree: those targets pass both worlds, DECPROT0 reads the open value
   to a Linux that consults the ETZPC (the ``st,stm32-etzpc``
@@ -454,11 +487,15 @@ from ..ir import (
 from ..overrides import apply_overrides
 from ..svd import SvdImport, parse_svd
 from . import stm32mp15_etzpc as etzpc
-from .stm32mp1 import HSE_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, rcc_init
+from .stm32mp1 import (
+    HSE_HZ, LSE_HZ, LSI_HZ, RCC_KERNEL_GATES, RCC_OSC_CLOCKS,
+    RCC_TIMER_GATES, rcc_init,
+)
 from .stm32mp1_boot import (
     BOOT_API_CONTEXT_ADDR, BOOT_API_CONTEXT_SIZE, ROM_STUB_ADDRESS,
     handoff_boot, load_stub_blob,
 )
+from .inputs import MAX_INPUTS, inputs_init
 from .stm32mp1_peripherals import PERIPHERALS, python_node
 
 __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
@@ -469,6 +506,7 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'TZMA_MEMORY', 'GATED', 'GATE_MEMBERS', 'GATE_MEMORY',
            'PORT_MEMORY',
            'TZC_BASE', 'TZC_TYPE', 'TZC_IRQ', 'SVD_DEVICES',
+           'TIM15_CLOCKS', 'TIM15_TISEL', 'INPUTS_ID', 'INPUTS_TYPE',
            'FDCAN_TYPE', 'FDCAN', 'FDCAN_MMIO_SIZE', 'FDCAN_MRAM',
            'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
            'UART_TYPE', 'UART_MMIO_SIZE',
@@ -476,7 +514,7 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'SDMMC_TYPE', 'SDMMC_MMIO_SIZE', 'SDCARD_TYPE',
            'SDMMC_DMA_VIEW', 'SDMMC_KERNEL_CLOCKS', 'sdmmc_node',
            'GpioPin', 'GPIO_TYPE', 'GPIO_MMIO_SIZE', 'GPIO_NUM_PINS',
-           'SDMMC_CARD_DETECT', 'gpio_node',
+           'SDMMC_CARD_DETECT', 'gpio_node', 'GPIO_SECURE_PORTS',
            'I2cDevice', 'I2C_TYPE', 'I2C_MMIO_SIZE', 'I2C_BUS', 'I2C_IRQ',
            'I2C_ADDRESSES', 'i2c_node',
            'DBGMCU_BASE', 'DBGMCU_IDC', 'RTC_CLOCK',
@@ -485,6 +523,7 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'MASK_ROM_FORMAT',
            'DIRECT_ENTRY_CPU', 'DIRECT_PSCI_CONDUIT', 'DIRECT_RCC_BDCR',
            'DIRECT_RCC_HOOK', 'DIRECT_ETZPC_DECPROT0',
+           'DIRECT_GPIOZ_SECCFGR',
            'direct_boot_overrides', 'direct_rcc_construct')
 
 #: the SoC's name (provenance of its IR elements) and the compatible
@@ -546,6 +585,18 @@ TZC_IRQ = 4
 RTC_CLOCK = 'rtc_ck'
 #: SVD peripherals replaced by C devices
 SVD_DEVICES = ('ETZPC', 'TZC')
+#: the board inputs device (`soc_ir` ``inputs``, U472, D89): its id and
+#: Python class
+INPUTS_ID = 'inputs'
+INPUTS_TYPE = 'pyqemu.machines.inputs:BoardInputs'
+#: TIM15's clock inputs (U472, module doc): input -> RCC clock output
+TIM15_CLOCKS = types.MappingProxyType({'ker_ck': 'tim15_k',
+                                       'ti_src0': 'hsi_ck',
+                                       'ti_src1': 'csi_ck'})
+#: TIM15's TI1SEL table (`Tim` ``tisel``, SEL:SRC:DIV hex): 7 hsi_ck /
+#: 1024, 8 csi_ck / 128, from pinned OP-TEE evidence only, RM0436 not
+#: checked (module doc; D89 3)
+TIM15_TISEL = '7:0:400,8:1:80'
 #: the FDCAN controllers (D77, U423/U425): the C ``stm32mp1-fdcan``
 #: (Bosch M_CAN 3.2.1) in place of the SVD blocks, as (SVD name, TTCAN);
 #: TTCAN (stubbed, O11) on FDCAN1 only
@@ -608,6 +659,10 @@ SDMMC_CARD_DETECT = 'card_inserted'
 #: QEMU's ``stm32mp1-gpio`` (the STM32MP15 subtype of the STM32L4x5 GPIO
 #: model, ``hw/gpio/stm32l4x5_gpio.c``) in place of its SVD block
 GPIO_TYPE = 'stm32mp1-gpio'
+#: the TrustZone-aware GPIO ports (D90; RM0436 Table 87, section
+#: 13.3.16): each has a ``SECCFGR`` register and no ETZPC DECPROT index,
+#: and is always `GPIO_TYPE` (`gpio_node`, ``secure-pins``)
+GPIO_SECURE_PORTS = ('GPIOZ',)
 #: the port's register window (the SVD address block, MODER..SIDR)
 GPIO_MMIO_SIZE = 0x400
 #: the port's pins: unnamed GPIO inputs 0..15, IR inputs ``pin0``..
@@ -703,8 +758,12 @@ def _decprot0_open(indices) -> int:
 #: the variant's ETZPC DECPROT0 reset value: the reset-secure indices
 #: (`pyqemu.machines.stm32mp15_etzpc.RESET_SECURE`, all in DECPROT0)
 #: non-secure read/write (0b11), the reserved 13..15 kept at 0b00
-#: (0x03FFFFFF; `_decprot0_open` refuses an index outside DECPROT0)
+#: (0x03FFCFFF, the reserved index 6 too, D90; `_decprot0_open` refuses
+#: an index outside DECPROT0)
 DIRECT_ETZPC_DECPROT0 = _decprot0_open(n for n, _ in etzpc.RESET_SECURE)
+#: the variant's GPIOZ SECCFGR reset value (``seccfgr-reset``, D90):
+#: every pin non-secure, as ST U-Boot ``security_init`` leaves it
+DIRECT_GPIOZ_SECCFGR = 0
 
 _HERE = 'pyqemu/machines/stm32mp157.py'
 _IR = Provenance('ir', SOC_NAME, _HERE)
@@ -918,6 +977,22 @@ def _pin(name: str, v) -> GpioPin:
     return v
 
 
+def _inputs_map(value) -> dict:
+    """``inputs`` of `soc_ir` (U472): input name -> `GpioPin`."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError('inputs must be a mapping of input name to GpioPin')
+    out = {}
+    for name, v in value.items():
+        if not isinstance(name, str) or not isinstance(v, GpioPin):
+            raise TypeError('inputs: an input name str and a GpioPin')
+        out[name] = v
+    if len(out) > MAX_INPUTS:
+        raise ValueError(f'inputs: at most {MAX_INPUTS}')
+    return out
+
+
 def _i2c_devices(name: str, v) -> tuple:
     if v is None:
         return ()
@@ -941,7 +1016,8 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
            strict_gates: bool = True, hse_hz: int = HSE_HZ,
            lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ,
            cntfrq_hz: int = CNTFRQ_HZ, uarts=None,
-           sdmmc=None, card_detect=None, i2c=None) -> MachineIR:
+           sdmmc=None, card_detect=None, i2c=None, inputs=None,
+           pressed=()) -> MachineIR:
     """
     The SoC constructor (D79): the STM32MP157 machine IR named ``name``
     from the imported SVD, with `ready_overrides` and `secure_overrides`
@@ -976,7 +1052,17 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
       empty slot or not (module doc, U455): the host's
       `SDMMC_CARD_DETECT` output is linked to that pin of the port,
       inverted when ``active_low``; each port named is `GPIO_TYPE`
-      (`gpio_node`), the other ports stay SVD stubs.
+      (`gpio_node`), the other ports stay SVD stubs but the
+      TrustZone-aware ones (`GPIO_SECURE_PORTS` with a ``SECCFGR``,
+      always `GPIO_TYPE`, D90);
+    - ``inputs`` (``qemu:U472``, D89): a mapping of board input name
+      (a button, a strap; ``[a-z][a-z0-9_]*``) to the `GpioPin` it
+      drives, ``active_low`` for a button to ground with a pull-up: a
+      `pyqemu.machines.inputs.BoardInputs` device `INPUTS_ID` whose
+      output of that name drives the pin (`INPUTS_TYPE`), released at
+      construction unless its name is in ``pressed``; each port named is
+      `GPIO_TYPE` too.  Two signals (card detects, inputs) on one pin
+      are a `SchemaError`.
 
     TypeError for a value of the wrong type; ValueError for a bad size
     or frequency, or two `I2cDevice` at one address of a bus;
@@ -999,10 +1085,19 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     sd_map = _board_map('sdmmc', sdmmc, _slot)
     cd_map = _board_map('card_detect', card_detect, _pin)
     i2c_map = _board_map('i2c', i2c, _i2c_devices)
+    in_map = _inputs_map(inputs)
+    if isinstance(pressed, str) or not all(
+            isinstance(x, str) for x in pressed):
+        raise TypeError('pressed must be a sequence of input names')
+    for x in pressed:
+        if x not in in_map:
+            raise ValueError(f'pressed: no board input {x!r}')
     claimed = {}
     for what, chosen in (('uarts', uart_map), ('sdmmc', sd_map),
                          ('i2c', i2c_map),
-                         ('card_detect', {v.port for v in cd_map.values()})):
+                         ('card_detect', {v.port for v in cd_map.values()}),
+                         ('inputs', {v.port for v in in_map.values()} -
+                          {v.port for v in cd_map.values()})):
         for n in chosen:
             if n in claimed:
                 raise SchemaError(f'{what}: {n!r} is also named by '
@@ -1024,10 +1119,16 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     names = {p.name for p in svd.peripherals}
     if not strict_gates:
         # a subset SVD: a card detect whose host or port it lacks is
-        # not wired
+        # not wired, nor an input whose port it lacks
         cd_map = {n: v for n, v in cd_map.items()
                   if n in names and v.port in names}
-    gpio_ports = {v.port for v in cd_map.values()}
+        in_map = {n: v for n, v in in_map.items() if v.port in names}
+    pins = [(v.port, v.pin) for v in (*cd_map.values(), *in_map.values())]
+    for pin in pins:
+        if pins.count(pin) > 1:
+            raise SchemaError(f'{pin[0]} pin {pin[1]}: two board signals '
+                              'drive it', at=f'devices.{pin[0].lower()}')
+    gpio_ports = {v.port for v in (*cd_map.values(), *in_map.values())}
     devices, wires = _cpus_and_gic(cntfrq_hz)
     devices = list(devices)
     spis = GIC_NUM_IRQ - 32
@@ -1053,7 +1154,7 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             buses += more
             wires += links
             continue
-        if p.name in gpio_ports:
+        if p.name in gpio_ports or _seccfgr(p) is not None:
             devices.append(gpio_node(p))
             continue
         if p.name in i2c_map:
@@ -1086,6 +1187,10 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                             lsi_hz=lsi_hz)
             rcc_gates = {RCC_KERNEL_GATES[int(g.split(':')[0], 16)][0]
                          for g in init['gates'].split(',') if g}
+            rcc_gates |= set(RCC_OSC_CLOCKS) if init['tree'] else set()
+            rcc_gates |= {RCC_TIMER_GATES[int(g.split(':')[0], 16)][0]
+                          for g in init['timers'].split(',')
+                          if g and init['tree']}
             devices.append(DeviceNode(
                 did, impl='python', registers=block, mmio=mmio,
                 clock_out={RTC_CLOCK: RTC_CLOCK,
@@ -1093,15 +1198,26 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                 python=PythonImpl('pyqemu.machines.stm32mp1:Rcc', init),
                 provenance=p.provenance))
         elif p.name in PERIPHERALS:
-            clocks = {RTC_CLOCK: ClockRef(device='rcc', output=RTC_CLOCK)} \
-                if p.name == 'RTC' else None
+            clocks, extra = None, None
+            if p.name == 'RTC':
+                clocks = {RTC_CLOCK: ClockRef(device='rcc',
+                                              output=RTC_CLOCK)}
+            elif p.name == 'TIM15':
+                clocks = {k: ClockRef(device='rcc', output=v)
+                          for k, v in TIM15_CLOCKS.items()}
+                extra = {'tisel': TIM15_TISEL}
             node, links = python_node(did, p, block, mmio, 'gic', spis,
-                                      clock_in=clocks)
+                                      clock_in=clocks, init=extra)
             devices.append(node)
             wires += links
         else:
             devices.append(DeviceNode(did, impl='svd_stub', registers=block,
                                       mmio=mmio, provenance=p.provenance))
+    # U472: TIM15's clock inputs are RCC outputs the SVD RCC block
+    # yields (a subset SVD may lack them: the input stays unconnected)
+    devices = [dataclasses.replace(d, clock_in={
+        k: v for k, v in d.clock_in.items() if v.output in rcc_gates})
+        if d.id == _dev_id('TIM15') else d for d in devices]
     devices.append(_dbgmcu())
     devices.append(DeviceNode('etzpc', impl='qom', qom_type=ETZPC_TYPE,
                               mmio=(MMIOMapping(0, ETZPC_BASE, 0x400),),
@@ -1119,6 +1235,19 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     # names: a subset SVD fails on its gates as before U446
     overrides = ready_overrides() + secure_overrides(devices,
                                                      strict=strict_gates)
+    if strict_gates:
+        # D90: a TrustZone-aware port absent (or renamed) or without its
+        # SECCFGR fails closed, as a missing GATED target does
+        blocks = {p.name: p for p in svd.peripherals}
+        for port in GPIO_SECURE_PORTS:
+            if port not in blocks:
+                raise SchemaError(f'{port}: the SVD has no such block (a '
+                                  'TrustZone-aware GPIO port, D90)',
+                                  at=f'devices.{port.lower()}')
+            if _seccfgr(blocks[port]) is None:
+                raise SchemaError(f'{port}: the SVD block has no SECCFGR '
+                                  '(a TrustZone-aware GPIO port, D90)',
+                                  at=f'devices.{port.lower()}')
     for what, chosen in (('uarts', uart_map), ('sdmmc', sd_map),
                          ('i2c', i2c_map),
                          ('card_detect', {v.port: v
@@ -1134,6 +1263,26 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             IRQRef(_dev_id(n), SDMMC_CARD_DETECT, 'gpio'),
             IRQRef(_dev_id(pin.port), f'pin{pin.pin}', 'gpio'),
             provenance=_IR, invert=pin.active_low),)
+    # U472 (D89): the board inputs, each driving its GPIO pin
+    if in_map:
+        order = sorted(in_map)
+        devices.append(DeviceNode(
+            INPUTS_ID, impl='python',
+            irq_out=tuple(IRQOutput(n, i) for i, n in enumerate(order)),
+            python=PythonImpl(INPUTS_TYPE, inputs_init(
+                [(n, in_map[n].active_low) for n in order],
+                [n for n in order if n in pressed])),
+            provenance=_IR))
+        for n in order:
+            pin = in_map[n]
+            if strict_gates and pin.port not in names:
+                raise SchemaError(f'inputs: the SVD has no peripheral '
+                                  f'{pin.port!r}',
+                                  at=f'devices.{pin.port.lower()}')
+            wires += (IRQLink(
+                f'{INPUTS_ID}_{n}', IRQRef(INPUTS_ID, n),
+                IRQRef(_dev_id(pin.port), f'pin{pin.pin}', 'gpio'),
+                provenance=_IR),)
     # U454: an SD/MMC host's kernel clock is an RCC gate the SVD has
     for n in sd_map:
         clk = SDMMC_KERNEL_CLOCKS.get(n)
@@ -1376,6 +1525,17 @@ def i2c_node(periph, gic: str, spis: int, *, devices: tuple = (),
     return tuple(nodes), (i2c_bus,), (link,)
 
 
+def _seccfgr(periph):
+    """
+    The ``SECCFGR`` register of TrustZone-aware GPIO port SVD peripheral
+    ``periph`` (`GPIO_SECURE_PORTS`), or None.
+    """
+    if periph.name not in GPIO_SECURE_PORTS:
+        return None
+    return next((r for r in periph.registers.registers
+                 if r.name.rsplit('_', 1)[-1] == 'SECCFGR'), None)
+
+
 def gpio_node(periph) -> DeviceNode:
     """
     The IR node of the GPIO port SVD peripheral ``periph`` as the C
@@ -1386,8 +1546,12 @@ def gpio_node(periph) -> DeviceNode:
     IR inputs ``pin0``..``pin15`` (unnamed GPIO inputs 0..15: an external
     level on a pin not driven as an output reads in ``IDR``).  The pin
     outputs are not declared, and the bus clock input ``clk`` is not
-    connected (the RCC ``GPIOxEN`` gate is not modelled).  `SchemaError`
-    for a port whose SVD block lacks one of the three registers.
+    connected (the RCC ``GPIOxEN`` gate is not modelled).  A
+    TrustZone-aware port (`GPIO_SECURE_PORTS`, D90) with a ``SECCFGR``
+    also gets ``secure-pins``, the pins of its ``SEC<n>`` fields, and
+    ``seccfgr-reset``, the register's SVD reset value (RM0436 13.4.12).
+    `SchemaError` for a port whose SVD block lacks one of the three
+    registers, or whose ``SECCFGR`` has no ``SEC<n>`` field.
     """
     did = _dev_id(periph.name)
     regs = {r.name.rsplit('_', 1)[-1]: r for r in periph.registers.registers}
@@ -1397,6 +1561,16 @@ def gpio_node(periph) -> DeviceNode:
         if reg not in regs:
             raise SchemaError(f'{did}: the SVD block has no {reg}', at=did)
         props[prop] = regs[reg].reset & _U32
+    sec = _seccfgr(periph)
+    if sec is not None:
+        pins = 0
+        for f in sec.fields:
+            if f.name.startswith('SEC') and f.name[3:].isdigit():
+                pins |= ((1 << f.width) - 1) << f.lsb
+        if not pins:
+            raise SchemaError(f'{did}: SECCFGR has no SEC<n> field', at=did)
+        props['secure-pins'] = pins
+        props['seccfgr-reset'] = sec.reset & _U32
     return DeviceNode(
         did, impl='qom', qom_type=GPIO_TYPE, props=props,
         mmio=(MMIOMapping(0, periph.base, GPIO_MMIO_SIZE,
@@ -1635,6 +1809,8 @@ def direct_boot_overrides(ir: MachineIR, direct, *,
     system memory, the ETZPC's DECPROT0 reset value
     `DIRECT_ETZPC_DECPROT0` (the
     `pyqemu.machines.stm32mp15_etzpc.RESET_SECURE` indices open), the
+    TrustZone-aware GPIO ports' ``seccfgr-reset`` `DIRECT_GPIOZ_SECCFGR`
+    (every GPIOZ pin non-secure at reset, D90), the
     `DIRECT_RCC_HOOK` construction hook on ``rcc`` (``RCC_BDCR`` =
     ``rcc_bdcr``, default `DIRECT_RCC_BDCR`; ``rcc_hook`` the hook
     function's ``module:function`` path, default this module's
@@ -1701,6 +1877,11 @@ def direct_boot_overrides(ir: MachineIR, direct, *,
         mmio=tuple(x for x in etz.mmio
                    if x.region != 1 + etzpc.TZMA_SYSRAM)),
         why_open, prov))
+    # D90: GPIOZ has no DECPROT index; its pins open in its SECCFGR
+    out += [Override(d.id, 'merge', {'props': {
+        'seccfgr-reset': DIRECT_GPIOZ_SECCFGR}}, why_open, prov)
+        for d in final.devices
+        if d.qom_type == GPIO_TYPE and 'secure-pins' in d.props]
     out.append(Override('rcc', 'add', Hook(
         DIRECT_RCC_HOOK, 'construct', 'rcc',
         rcc_hook or f'{__name__}:direct_rcc_construct', 'construct',
@@ -1767,11 +1948,12 @@ class Stm32Mp15MaskRom(MaskRomLoader):
     BootAPIContext and the image (header and payload); its entry is the
     image entry point.  Holds the machine's wrappers only.
 
-    Use it in the construction hook (D87 D5(a)): the writes are one-shot
-    secure debug writes and are not reloaded at a reset.  A load on a
-    ready or running machine is not refused.  It writes the same bytes,
-    but no CPU is reset, so CPU0 only reaches the stub after a reset,
-    which no longer reloads it.
+    Use it in the construction hook (D87 D5(b), D89, ``qemu:U472``): the
+    stub, image and context are secure-view ROM blobs
+    (`pyqemu.board.Machine.load_data`) written at machine-ready and
+    again at every system reset, so a guest reset (RCC ``MPSYSRST``)
+    restarts the chain from fresh firmware; a load after the hook is
+    refused by `pyqemu.board.Machine.load_data`.
 
     The adapter lives here, in the SoC file, with `boot_handoff`.  The
     SoC-independent pieces stay in the pure-Python

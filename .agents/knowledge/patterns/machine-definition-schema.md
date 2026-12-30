@@ -3741,7 +3741,8 @@ names and semantics below on 2026-12-29.
 
 - **SoC layer** (`pyqemu/machines/stm32mp157.py`, new): the STM32MP157
   chip moved out of the DK2 file unchanged (CPUs, GIC, memories, DDR
-  window, TZC-400, ETZPC and the 81 DECPROT gates, Python/C peripherals,
+  window, TZC-400, ETZPC and the 81 DECPROT gates (80 since D90, GPIOZ
+  secured by its own `SECCFGR`), Python/C peripherals,
   ready/secure/direct-boot overrides, `boot_handoff`). The SoC
   constructor is `soc_ir(svd, *, name, ddr_size, compatible=
   ('st,stm32mp157',), description=..., strict_gates=True, hse_hz,

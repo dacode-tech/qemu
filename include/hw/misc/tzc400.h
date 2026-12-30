@@ -50,7 +50,10 @@
  * itself or load and run from the downstream directly.
  *
  * The register block is secure-only: a non-secure access reads as zero,
- * ignores the write and returns a bus error (MEMTX_ERROR).
+ * ignores the write and returns a bus error (MEMTX_ERROR).  A register
+ * reads as an aligned word, halfword or byte (the byte lanes of the
+ * word); it is written by words only, a narrower write is ignored and
+ * returns MEMTX_DECODE_ERROR.
  */
 
 #ifndef HW_MISC_TZC400_H

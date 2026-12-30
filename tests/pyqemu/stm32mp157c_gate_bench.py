@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# The startup, remap and execution cost of the 81 DECPROT firewalls of
+# The startup, remap and execution cost of the 80 DECPROT firewalls of
 # the STM32MP157C-DK2 machine over the pinned ST SVD (E11 W4,
 # qemu:U401; the RAM IOMMU ports of qemu:U395).  A measurement, not a
 # timing gate (no threshold is asserted).
@@ -11,32 +11,32 @@
 # - startup: in a fresh child process per run, load_svd(), machine_ir()
 #   and prepare() (pure Python), then Machine.local() (qemu_init(), the
 #   construction hook lowering the plan, device realize, to a ready
-#   machine with all 81 firewalls): the wall times of the four phases
+#   machine with all 80 firewalls): the wall times of the four phases
 #   and the construct (QEMU) time.
 # - remap: on a ready machine, one topology commit: Region.unmap() of a
 #   machine-owned 4 KiB RAM region from the system memory
 #   (memory_region_del_subregion() -> memory_region_transaction_
 #   commit() -> flatviews_reset()), which re-renders the FlatView of
-#   every AddressSpace, the 81 firewall views and the ports' own
+#   every AddressSpace, the 80 firewall views and the ports' own
 #   address spaces among them.  An ETZPC DECPROT write only drives the
 #   deny GPIO lines (on a port, it also unmaps the port's IOMMU
 #   translations) and commits no memory topology, so it is not the
 #   event measured here.  COMMITS such unmaps are timed in one child
 #   (each its own commit).
 # - variants of the DK2 IR (startup and remap):
-#   - gates: the machine as built (U395): 75 pyqemu-attrs-gate devices
+#   - gates: the machine as built (U395): 74 pyqemu-attrs-gate devices
 #     and 6 pyqemu-attrs-iommu ports (BKPSRAM, SRAM1..4, RETRAM), each
 #     with its view <id>-bus;
 #   - memgates: the topology before U395, the six memories behind
-#     pyqemu-attrs-gate as well (81 gates, no port; the child sets
+#     pyqemu-attrs-gate as well (80 gates, no port; the child sets
 #     PORT_MEMORY of the SoC module, pyqemu.machines.stm32mp157, to ()
 #     before machine_ir(), in its own process);
-#   - nogates control: the same machine IR with only the 81 DECPROT
+#   - nogates control: the same machine IR with only the 80 DECPROT
 #     firewall overrides removed (their <id>-bus views, moved memory/
-#     device mappings, <id>-gate/<id>-port devices and 243 ETZPC IRQ
+#     device mappings, <id>-gate/<id>-port devices and 240 ETZPC IRQ
 #     links); the boot-ROM secure-only override, the TZMA1 sysram-bus
 #     view and the ETZPC wiring are kept, so the difference isolates
-#     the 81 firewalls.  The control's machine_ir() still builds and
+#     the 80 firewalls.  The control's machine_ir() still builds and
 #     discards the firewall override tuples, so only the construct/
 #     remap and prepare differences are read as the firewall cost.
 # - exec (U395): guest execution from a gated RAM, in a small machine
@@ -59,10 +59,12 @@
 #
 # Topology: the pinned ST SVD (stm32mp157-svd, ST v1.7, sha256
 # 141e7a4fdb0438bf4ea9fe41439d9f8e7a834021896c22d4ef22a11c8c9ed14f)
-# and all 81 assigned DECPROT indices (pyqemu.machines.
-# stm32mp15_etzpc.DECPROT): 6 memory nodes, 72 one-block devices and
+# and all 80 assigned DECPROT indices (pyqemu.machines.
+# stm32mp15_etzpc.DECPROT): 6 memory nodes, 71 one-block devices and
 # the TT_FDCAN/ADC/ETH groups, each behind its own firewall and view
-# <id>-bus.
+# <id>-bus.  The U395/U401 figures recorded in stm32mp1-bringup.md were
+# measured with 81 (D90 removed the false GPIOZ index 6, reserved in
+# RM0436 Table 94; GPIOZ is secured by its own SECCFGR).
 #
 # Run from the source tree root with the build's pyvenv and the
 # tests/pyqemu/meson.build environment, e.g.:
@@ -119,7 +121,7 @@ FIREWALL = ('-gate', '-port')
 
 
 def without_gate_overrides(ir):
-    """The DK2 IR with only the 81 DECPROT firewall overrides removed."""
+    """The DK2 IR with only the 80 DECPROT firewall overrides removed."""
     mem_ids = {k for k, *_ in dk2.MEMORY}
     gate_targets = set()
     for _n, gid in GATED_IDS:
@@ -179,7 +181,7 @@ def prepare_plan():
                              f'{len(ports)} ports, '
                              f'{len(views)} gate views')
         if (len(gates), len(ports)) != \
-                ((75, 6) if VARIANT == 'gates' else (81, 0)):
+                ((74, 6) if VARIANT == 'gates' else (80, 0)):
             raise SystemExit(f'{VARIANT}: {len(gates)} gates, '
                              f'{len(ports)} ports')
         if dropped:

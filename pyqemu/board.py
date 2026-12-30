@@ -3135,6 +3135,44 @@ class Machine:
                 load_address_offset)
         return LoadedImage(format, path, vpath, low, last + 1, nbytes, entry)
 
+    def load_data(self, view: Region, data: Any, *, address: int,
+                  name: str) -> LoadedImage:
+        """
+        Load the bytes ``data`` (bytes-like, not empty) at ``address`` of
+        ``view`` (`Machine.memory` or a `View` of this machine) as one
+        QEMU ROM blob named ``name`` (qemu:U472, D89): `load` of a raw
+        image from memory instead of a file, with the same rules (written
+        at machine-ready and again at every system reset, RAM and ROM
+        alike; RAM/ROM and overlap checks; the reset caveat; inside the
+        construction hook only).  ``name`` (a non-empty str without NUL)
+        names the blob in QEMU's ROM list and the overlap errors; it is
+        the `LoadedImage` ``path``.  The bytes are copied.  Returns a
+        `LoadedImage` (``format`` 'raw', ``entry`` None).  TypeError,
+        ValueError for a bad argument; QEMUError for what QEMU refuses.
+        """
+        self._check_thread('load_data()')
+        self._check_hook('load_data()')
+        if not isinstance(view, (Memory, View)):
+            raise TypeError('view must be the machine\'s Memory or a View')
+        if view._machine is not self:
+            raise ValueError('view belongs to another machine')
+        vpath = view.path
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError('data must be bytes-like')
+        data = bytes(data)
+        if not data:
+            raise ValueError('data is empty')
+        if not isinstance(name, str):
+            raise TypeError('name must be a str')
+        if not name or '\0' in name:
+            raise ValueError(f'invalid blob name {name!r}')
+        if isinstance(address, bool) or not isinstance(address, int):
+            raise TypeError('address must be an int')
+        _check_range(address, len(data))
+        low, last, nbytes, _ = self._ext._board_load_data(
+            self.handle, vpath, name, data, address)
+        return LoadedImage('raw', name, vpath, low, last + 1, nbytes, None)
+
     def add_view(self, name: str, base: Optional[str] = 'system') -> View:
         """
         Add an address-space view named name (D65): a root container of
@@ -3915,7 +3953,8 @@ class Machine:
                 gpio_levels=handle._inputs, flushes=handle._flushes,
                 vclock=handle._vclock, timer=handle._timer,
                 clock_inputs=clk_in, clock_outputs=clk_out,
-                clock_in_hz=handle._clock_in, clock_out_hz=handle._clock_out)
+                clock_in_hz=handle._clock_in, clock_out_hz=handle._clock_out,
+                reset_request=handle._reset_req)
         except BaseException:
             dev.close()
             raise

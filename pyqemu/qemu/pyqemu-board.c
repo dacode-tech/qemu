@@ -1672,6 +1672,143 @@ static bool pyqemu_board_load_backed(AddressSpace *as, uint64_t addr,
     return true;
 }
 
+/*
+ * The checks common to every load: the machine is a pyqemu-board inside
+ * its construction hook, @view is the system memory or a view root of
+ * @ms.  Its AddressSpace, or NULL with @errp set.
+ */
+static AddressSpace *pyqemu_board_load_as(MachineState *ms,
+                                          MemoryRegion *view, Error **errp)
+{
+    AddressSpace *as;
+
+    assert(bql_locked());
+    /* rom_insert() aborts once the machine is created */
+    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
+        !PYQEMU_BOARD(ms)->hook_ran ||
+        phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "an image is loaded inside the pyqemu-board "
+                   "construction hook only");
+        return NULL;
+    }
+    as = view ? pyqemu_board_view_as(ms, view) : NULL;
+    if (!as) {
+        error_setg(errp, "the region %s is not the system memory or the "
+                   "root of a view", view ? memory_region_name(view) : "NULL");
+    }
+    return as;
+}
+
+/*
+ * Each non-empty range of @ranges is RAM or ROM of @as and overlaps no
+ * earlier load into @as; false with @errp set (naming @name) otherwise.
+ */
+static bool pyqemu_board_load_ranges_ok(PyqemuBoardState *s, AddressSpace *as,
+                                        MemoryRegion *view, const char *name,
+                                        GArray *ranges, Error **errp)
+{
+    guint i, j;
+
+    for (i = 0; i < ranges->len; i++) {
+        PyqemuBoardLoadRange *r =
+            &g_array_index(ranges, PyqemuBoardLoadRange, i);
+        uint64_t last = r->addr + r->data - 1;
+        uint64_t bad;
+
+        if (!r->data) {
+            continue;
+        }
+        if (!pyqemu_board_load_backed(as, r->addr, r->data, &bad)) {
+            error_setg(errp, "%s: [0x%" PRIx64 ", 0x%" PRIx64 "] of the "
+                       "view %s is not RAM or ROM at 0x%" PRIx64, name,
+                       r->addr, last, memory_region_name(view), bad);
+            return false;
+        }
+        for (j = 0; j < s->loads->len; j++) {
+            PyqemuBoardLoaded *l = g_ptr_array_index(s->loads, j);
+
+            if (l->as == as && r->addr <= l->last && l->first <= last) {
+                error_setg(errp, "%s: [0x%" PRIx64 ", 0x%" PRIx64 "] of "
+                           "the view %s overlaps %s at [0x%" PRIx64 ", 0x%"
+                           PRIx64 "]", name, r->addr, last,
+                           memory_region_name(view), l->path, l->first,
+                           l->last);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Record the non-empty ranges of @ranges as loaded into @as by @name. */
+static void pyqemu_board_load_record(PyqemuBoardState *s, AddressSpace *as,
+                                     const char *name, GArray *ranges)
+{
+    guint i;
+
+    for (i = 0; i < ranges->len; i++) {
+        PyqemuBoardLoadRange *r =
+            &g_array_index(ranges, PyqemuBoardLoadRange, i);
+        PyqemuBoardLoaded *l;
+
+        if (!r->data) {
+            continue;
+        }
+        l = g_new0(PyqemuBoardLoaded, 1);
+        l->as = as;
+        l->first = r->addr;
+        l->last = r->addr + r->data - 1;
+        l->path = g_strdup(name);
+        g_ptr_array_add(s->loads, l);
+    }
+}
+
+bool pyqemu_board_load_data(MachineState *ms, MemoryRegion *view,
+                            const char *name, const void *data,
+                            uint64_t len, uint64_t addr,
+                            PyqemuBoardLoadInfo *info, Error **errp)
+{
+    AddressSpace *as = pyqemu_board_load_as(ms, view, errp);
+    g_autoptr(GArray) ranges =
+        g_array_new(false, false, sizeof(PyqemuBoardLoadRange));
+    PyqemuBoardLoadRange r;
+
+    if (!as) {
+        return false;
+    }
+    if (!name || !*name) {
+        error_setg(errp, "a data image needs a name");
+        return false;
+    }
+    if (!data || !len) {
+        error_setg(errp, "%s: a data image needs bytes", name);
+        return false;
+    }
+    if (addr + len - 1 < addr) {
+        error_setg(errp, "%s: 0x%" PRIx64 " bytes at 0x%" PRIx64 " wrap",
+                   name, len, addr);
+        return false;
+    }
+    r.addr = addr;
+    r.len = len;
+    r.data = len;
+    g_array_append_val(ranges, r);
+    if (!pyqemu_board_load_ranges_ok(PYQEMU_BOARD(ms), as, view, name,
+                                     ranges, errp)) {
+        return false;
+    }
+    /* copies the data; a reset writes it again */
+    rom_add_blob_fixed_as(name, data, len, addr, as);
+    pyqemu_board_load_record(PYQEMU_BOARD(ms), as, name, ranges);
+    if (info) {
+        info->low = addr;
+        info->last = addr + len - 1;
+        info->size = len;
+        info->entry = 0;
+    }
+    return true;
+}
+
 bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
                        const char *path, PyqemuBoardLoadFormat format,
                        uint64_t addr, uint64_t file_offset, uint64_t size,
@@ -1687,24 +1824,13 @@ bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
     PyqemuBoardLoadInfo li = { 0 };
     const uint8_t *buf;
     size_t len;
-    guint i, j;
+    guint i;
 
-    assert(bql_locked());
-    /* rom_insert() aborts once the machine is created */
-    if (!object_dynamic_cast(OBJECT(ms), TYPE_PYQEMU_BOARD) ||
-        !PYQEMU_BOARD(ms)->hook_ran ||
-        phase_check(PHASE_MACHINE_INITIALIZED)) {
-        error_setg(errp, "an image is loaded inside the pyqemu-board "
-                   "construction hook only");
+    as = pyqemu_board_load_as(ms, view, errp);
+    if (!as) {
         return false;
     }
     s = PYQEMU_BOARD(ms);
-    as = view ? pyqemu_board_view_as(ms, view) : NULL;
-    if (!as) {
-        error_setg(errp, "the region %s is not the system memory or the "
-                   "root of a view", view ? memory_region_name(view) : "NULL");
-        return false;
-    }
     if (!path || !*path) {
         error_setg(errp, "an image needs a file");
         return false;
@@ -1772,33 +1898,8 @@ bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
         return false;
     }
 
-    for (i = 0; i < ranges->len; i++) {
-        PyqemuBoardLoadRange *r =
-            &g_array_index(ranges, PyqemuBoardLoadRange, i);
-        uint64_t last = r->addr + r->data - 1;
-        uint64_t bad;
-
-        if (!r->data) {
-            continue;
-        }
-        if (!pyqemu_board_load_backed(as, r->addr, r->data, &bad)) {
-            error_setg(errp, "%s: [0x%" PRIx64 ", 0x%" PRIx64 "] of the "
-                       "view %s is not RAM or ROM at 0x%" PRIx64, path,
-                       r->addr, last, memory_region_name(view), bad);
-            return false;
-        }
-        for (j = 0; j < s->loads->len; j++) {
-            PyqemuBoardLoaded *l = g_ptr_array_index(s->loads, j);
-
-            if (l->as == as && r->addr <= l->last && l->first <= last) {
-                error_setg(errp, "%s: [0x%" PRIx64 ", 0x%" PRIx64 "] of "
-                           "the view %s overlaps %s at [0x%" PRIx64 ", 0x%"
-                           PRIx64 "]", path, r->addr, last,
-                           memory_region_name(view), l->path, l->first,
-                           l->last);
-                return false;
-            }
-        }
+    if (!pyqemu_board_load_ranges_ok(s, as, view, path, ranges, errp)) {
+        return false;
     }
 
     if (format == PYQEMU_BOARD_LOAD_RAW) {
@@ -1838,21 +1939,7 @@ bool pyqemu_board_load(MachineState *ms, MemoryRegion *view,
         li.size = ret;
     }
 
-    for (i = 0; i < ranges->len; i++) {
-        PyqemuBoardLoadRange *r =
-            &g_array_index(ranges, PyqemuBoardLoadRange, i);
-        PyqemuBoardLoaded *l;
-
-        if (!r->data) {
-            continue;
-        }
-        l = g_new0(PyqemuBoardLoaded, 1);
-        l->as = as;
-        l->first = r->addr;
-        l->last = r->addr + r->data - 1;
-        l->path = g_strdup(path);
-        g_ptr_array_add(s->loads, l);
-    }
+    pyqemu_board_load_record(s, as, path, ranges);
     if (info) {
         *info = li;
     }

@@ -1203,6 +1203,13 @@ prebuilt images and the boot chain remain W5.  W5 risks: `auth_status`
 loader, RCC reset-domain/LSI confirmations, `handoff_boot` does not
 program `RCC_BDCR` (a boot without TF-A must program the RCC), and the
 TZMA1 `R0SIZE` pages-1 TF-A sp_min mismatch.
+Note (2026-12-30, D90, `qemu:U472`): ETZPC DECPROT index 6 is reserved
+(RM0436 Table 94), so the map gates 80 assigned indices (74 gates and 6
+RAM ports), 12 reset-secure; the `gpioz-gate` taken from the OP-TEE
+header id 6 is removed and GPIOZ, TrustZone-aware by its own
+`GPIOZ_SECCFGR` (RM0436 Table 87, 13.3.16, 13.4.12), is the C
+`stm32mp1-gpio` with `secure-pins` 0xFF (non-secure accesses to a secure
+pin's bits RAZ/WI, no bus error).
 
 ## D62 — STM32MP1 peripheral source: re-implement from user-authored private Renode models
 Store: qemu:D62

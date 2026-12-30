@@ -1524,6 +1524,52 @@ test_dk2_card_detect.machine = True
 test_dk2_card_detect.skip = _skip_svd
 
 
+#: GPIOA_IDR on the DK2 (U472, D89): bit 14 is the USER button (PA14)
+GPIOA_IDR = 0x5000_2010
+
+
+def _pa14_run(build_args):
+    """GPIOA_IDR bit 14 of a spawned DK2 with ``build_args``: as built,
+    then after a system reset."""
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+
+    def pa14(p):
+        out = p.qmp('human-monitor-command',
+                    **{'command-line': f'xp /1wx {GPIOA_IDR:#x}'})
+        return int(out.split(':', 1)[1].split()[0], 16) >> 14 & 1
+
+    with board.Machine.spawn(
+            target, 'pyqemu.machines.stm32mp157c_dk2:build', cpus=2,
+            pythonpath=[PKGDIR, SRCROOT, TESTS],
+            build_args=build_args) as p:
+        out = [pa14(p)]
+        p.qmp('system_reset')
+        assert p.events.wait('RESET', timeout=120) is not None
+        out.append(pa14(p))
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    return out
+
+
+def test_dk2_user_button():
+    """
+    U472 (D89 1A): the DK2's USER button, PA14 active low with a
+    pull-up (the pinned U-Boot DTS button-user): GPIOA_IDR bit 14 reads
+    1 released (the default) and 0 when the board is built with it
+    pressed, across a system reset.
+    """
+    assert dk2.USER_BUTTON == dk2.GpioPin('GPIOA', 14, active_low=True)
+    assert _pa14_run({}) == [1, 1]
+    assert _pa14_run({'pressed': ['user']}) == [0, 0]
+
+
+test_dk2_user_button.machine = True
+test_dk2_user_button.skip = _skip_svd
+
+
 def _skip_ostl_machine():
     if os.environ.get('PYQEMU_OSTL_TEST') != '1':
         return 'PYQEMU_OSTL_TEST=1 is not set'
