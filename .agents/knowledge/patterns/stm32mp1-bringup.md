@@ -18,18 +18,22 @@ then stops in TIM15 clock calibration, and the guest system-reset write
 is not acted on. D88 signed (qemu:D88, section 9): RCC tim15 kernel
 clock output plus a TIM15 input-capture peripheral, and a generic pyqemu
 guest reset-request path; `qemu:U472` implements them. S4+ stays open in
-wave qemu:W67; this docs pass is `qemu:U473` (U471 was S1-S3); section
-4.5 has the S1-S3 results and the S4 stop point. W5 S4/S5 work staged
-2026-12-30 on `qemu/u472`: D88 TIM15/RCC/TIM, generic guest reset
-request, reset-reloaded `Machine.load_data` ROM blobs and DK2 USER
-button implemented; boot reaches U-Boot autoboot and Linux 6.18.37
-`pinctrl@50002000`, then Linux oopses reading GPIOZ, diagnosed as the
-false ETZPC DECPROT 6 gate (D90). D89 and D90 signed 2026-12-30
-(section 9), recorded by `qemu:U480`.  D90 B1 implemented (staged on
-`qemu/u472`, rebased on `cfc67c7318`, 2026-12-30): 80 DECPROT gates,
-GPIOZ the C `stm32mp1-gpio` with `SECCFGR`; Linux now registers the
-GPIOZ bank and runs `/init` (systemd-udevd), then stalls in RCU with
-CPU1 timer wakeups missing (section 4.5, the next S5 blocker).
+wave qemu:W67; the S4 docs pass was `qemu:U473` (U471 was S1-S3); section
+4.5 has the S1-S3 results and the S4 stop point. W5 S4/S5 work landed
+2026-12-30 as `62eb9f4b7f` (on `qemu/u472` base `cfc67c7318`): D88
+TIM15/RCC/TIM, generic guest reset request, reset-reloaded
+`Machine.load_data` ROM blobs and DK2 USER button implemented; boot
+reaches U-Boot autoboot and Linux 6.18.37 `pinctrl@50002000`, then
+Linux oopses reading GPIOZ, diagnosed as the false ETZPC DECPROT 6
+gate (D90). D89 and D90 signed 2026-12-30 (section 9), recorded by
+`qemu:U480`.  D90 B1 in the same landing: 80 DECPROT gates, GPIOZ the
+C `stm32mp1-gpio` with `SECCFGR`; Linux registers the GPIOZ bank and
+runs `/init` (systemd-udevd), then from ~161 s stalls in RCU on CPU1
+because the LPTIM4 broadcast clockevent was an SVD stub.  U481
+(`d1d790a1e5`, 2026-12-30) models it (Python `Lptim`, RCC
+`lptim1_k`..`lptim5_k`, DK2 SoC IR wiring): the opt-in full-chain boot
+reaches the serial login prompt (`stm32mp1unknown login:`) at ~319 s
+guest time with 0 `rcu_preempt` stalls (was 23; section 4.5).
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -643,7 +647,10 @@ read/write); 0xDE000000+0x02000000 is secure. So the SDMMC IDMA reaches
 the TZC-400 as non-secure NSAID 0, which is allowed in non-secure DDR:
 the `qemu:U458` expectation is that U-Boot and Linux IDMA pass without
 `qemu:U456`. This is a prediction; the gate stays open until the S5 boot
-log shows it.
+log shows it.  Closed satisfied 2026-12-31 from
+`/tmp/opencode/u481-boot.log`: U-Boot and Linux `mmci-pl18x` mmc0 IDMA
+reach DDR with no `IDMATE`/`DECERR`/TZC failure (`qemu:U456` not
+triggered, section 4.5).
 
 **BootAPIContext from the pinned BL2 binary.** The 160-byte layout
 (D74/G2) is read by pinned BL2 at only four places:
@@ -792,8 +799,8 @@ wave `qemu:W67`):**
 | S2 | I2C4 `stm32-i2c-v2` in place of its stub (keep id and DECPROT 5 gate), `i2c-bus` BusNode, `stpmic1` at 0x33, IRQ on SPI 95 (D8); DK2 passes it; `tests/pyqemu/test_stm32mp157c_dk2.py` plan digests, new built-machine I2C test | `pyqemu-stm32mp157c-dk2-arm`, `stm32-i2c-test`; BL2 log "PMIC version = 0x21", "Using SDMMC / Instance 1" |
 | S3 | BL2 through SD (GPT, FWU metadata, FIP), DDR init (D74 ready values, alias size check), TZC setup; fix model gaps found (SD short FIFO reads — ACMD51 8-byte SCR and CMD6 64-byte reads, not shown covered by `fifo-idma` at `tests/qtest/stm32-sdmmc-test.c:501`; DDR polls) | "BL2: Booting BL32"; `stm32-sdmmc-test` gains a short-DLEN read case |
 | S4 | OP-TEE: pager in SYSRAM, pageable in secure DDR, ETZPC/TZMA1 (OP-TEE semantics), GIC, CPU1 wake via BKP4/BKP5 + SGI 8, RNG/HASH/CRYP stubs, SCMI server; revisit D5(a) reset-reloaded `Machine.load` | OP-TEE "I/TC: OP-TEE version", "Primary CPU switching to normal world boot"; CPU1 leaves the stub |
-| S5 | U-Boot: IDMA into non-secure DDR (`qemu:U458` gate; `qemu:U456` only if it fails), SCMI via OP-TEE, env, extlinux from bootfs | "U-Boot 2026.04-stm32mp-r1", reaches the kernel; `U458` recorded |
-| S6 | Linux to login: D83 USART FIFO (landed in `qemu:U450`), card detect PB7 (`qemu:U455`), remaining devices | kernel log and login prompt on UART4 |
+| S5 | U-Boot: IDMA into non-secure DDR (`qemu:U458` gate; `qemu:U456` only if it fails), SCMI via OP-TEE, env, extlinux from bootfs | "U-Boot 2026.04-stm32mp-r1", reaches the kernel; `U458` recorded (closed 2026-12-31 from `/tmp/opencode/u481-boot.log`) |
+| S6 | Linux to login: D83 USART FIFO (landed in `qemu:U450`), card detect PB7 (`qemu:U455`), remaining devices | kernel log and login prompt on UART4 (reached at ~319 s guest time, U481; gated login-stall assertion test is debt `qemu:U483`) |
 
 **S1-S3 landed results (2026-12-29/30, `qemu:U460`, `U461`, `U463`,
 `U469`; `qemu:U468`/`U469` closed).**
@@ -892,11 +899,12 @@ loop that did not reset the machine.
   `qemu:U472`; not yet verified here.
 
 **S4/S5 results after D88 and D89, and the D90 GPIOZ diagnosis
-(2026-12-30, `qemu:U472` staged on `qemu/u472`, D89/D90, `qemu:U480`
-docs).** All items below, the D90 B1 correction included, are staged
-in worktree `qemu-wt-u472` (33-file diff, branch `qemu/u472`, rebased
-on `cfc67c7318`; 24 files and base `e81da71c56` before B1); `qemu:U468`/`U469` are closed, `qemu:U470` is the
-OP-TEE/GPIOZ finding.
+(2026-12-30, `qemu:U472` staged on `qemu/u472`, landed as `62eb9f4b7f`,
+D89/D90, `qemu:U480` docs; U481 `d1d790a1e5`).** All items below, the
+D90 B1 correction included, were staged in worktree `qemu-wt-u472`
+(33-file diff, branch `qemu/u472`, rebased on `cfc67c7318`; 24 files
+and base `e81da71c56` before B1) and landed as `62eb9f4b7f`;
+`qemu:U468`/`U469` are closed, `qemu:U470` is the OP-TEE/GPIOZ finding.
 
 - **TZC-400 narrow reads (fixed, staged).** Aligned 1/2-byte reads of a
   TZC-400 register return the correct byte lanes; narrower writes log
@@ -962,7 +970,7 @@ OP-TEE/GPIOZ finding.
   `SECCFGR`); C open DECPROT 6 (index 6 is reserved in RM0436).
   The 81-gate descriptions elsewhere in this note are historical and
   are corrected to 80 by B1.
-- **D90 B1 outcome (staged on `qemu/u472`).** `stm32mp15_etzpc.DECPROT`
+- **D90 B1 outcome (landed in `62eb9f4b7f`).** `stm32mp15_etzpc.DECPROT`
   has 80 indices (6 reserved, provenance RM0436 Table 94), 12
   `RESET_SECURE`; DK2 74 gates + 6 RAM ports (synthetic SVD 13 + 6).
   `stm32mp1-gpio` gained `secure-pins` and `seccfgr-reset`
@@ -985,13 +993,28 @@ OP-TEE/GPIOZ finding.
   happen", "possible timer handling issue on cpu=1"); no login in 270 s
   host wait.  Other probe failures on the way (vrefbuf/ADC, USB PHY,
   ETH MDIO, IWDG IRQ trigger, DSI, Bluetooth) are modelling gaps, not
-  stops.
-- **Store state.** D90 B1 is implemented; `qemu:U472` is in review
-  with a staged 33-file diff in `qemu-wt-u472` (rebased on
-  `cfc67c7318`); its next S5 blocker is the CPU1 RCU stall above; `qemu:U474` is deferred docs after U472 lands;
-  debts `qemu:U475` (runtime button press), `qemu:U476` (timer
-  callbacks reset request), `qemu:U477` (TIM PSC/ARR preload/UEV);
-  `qemu:U480` is this docs pass.
+  stops.  After U481 (`d1d790a1e5`, LPTIM4 broadcast clockevent model):
+  the same opt-in full-chain boot reaches the serial login prompt
+  (`stm32mp1unknown login: root (automatic login)`) at ~319 s guest
+  time with 0 `rcu_preempt` stall lines (was 23), log
+  `/tmp/opencode/u481-boot.log`.
+- **U458 gate closed (2026-12-31).** `qemu:U458` is closed satisfied
+  from `/tmp/opencode/u481-boot.log`: U-Boot IDMA (`boot.scr.uimg`
+  4237 bytes read, uImage 9744896 B to DDR `0xc2000040`, "Verifying
+  Checksum ... OK"; env saves "Writing to MMC(0)... OK") and Linux
+  `mmci-pl18x` mmc0 IDMA (ext4 r/w, resize2fs, p8/p9/p11 mounts) reach
+  DDR through TF-A's TZC with unspecified attributes (non-secure
+  NSAID 0), with no `IDMATE`/`DECERR`/TZC failure.  `qemu:U456` is not
+  triggered; it stays open only for the residual TZMA1
+  secure-vs-unspecified gap and NSAID != 0 masters.  `qemu:U472`
+  landed as `62eb9f4b7f` and U481 as `d1d790a1e5`; `qemu:U375` closes
+  once `qemu:U474` lands.
+- **Store state.** `qemu:U472`/`U481` are landed; open debts
+  `qemu:U475` (runtime button press), `qemu:U476` (timer callbacks
+  reset request), `qemu:U477` (TIM PSC/ARR preload/UEV), `qemu:U482`
+  (LPTIM fidelity), `qemu:U483` (gated login assertion test) and
+  `qemu:U457` (UART/FDCAN clocks); `qemu:U480` was the D89/D90 docs
+  pass and `qemu:U474` is this docs pass.
 
 Related open nodes: `qemu:U467` (BL2 prints
 `CPU: STM32MP157CAC Rev.?` / "Cannot get CPU version" / "debug
@@ -1695,18 +1718,20 @@ tests/pyqemu/meson.build):
 Startup runs `Machine.local` in a fresh child per run (SVD import,
 pure-Python `machine_ir`/`prepare`, then QEMU `qemu_init` through the
 construction hook and realize to ready).  The gate-less control removes
-only the 81 DECPROT gate overrides from `secure_overrides()` (493
+only the 80 DECPROT firewall overrides from `secure_overrides()` (487
+since D90: 80 `<id>-bus` view adds, 80 gate/port device adds, 87
+moved target mappings, 240 ETZPC IRQ links; the U401 run had 493
 overrides: 81 `<id>-bus` view adds, 81 `<id>-gate` device adds, 88
-moved target mappings, 243 ETZPC IRQ links; the U401 run dropped 492
-with 87 moves, before `qemu:U402` added the `memory.fdcan_mram` move,
-counted from the current IR, not re-run; since D90 the control drops
-487: 80 views, 80 firewalls, 87 moves, 240 links, re-run 2026-12-30
-on the non-sanitizer `qemu-wt-u472-build-fast` with one run per
-variant, topology only, no timing figures recorded); the boot-ROM secure-only
+moved target mappings, 243 ETZPC IRQ links, and dropped 492 with 87
+moves before `qemu:U402` added the `memory.fdcan_mram` move, counted
+from the current IR, not re-run; the 487 were re-run 2026-12-30 on the
+non-sanitizer `qemu-wt-u472-build-fast` with one run per variant,
+topology only, no timing figures recorded); the boot-ROM secure-only
 override, the TZMA1 `sysram-bus` view and the ETZPC override are kept,
-so the difference isolates the 81 gates.  The child checks the gate
-counts (81/0), `dropped_overrides` (0/493; 0/492 in the U401 run)
-and that ROM stays in
+so the difference isolates the 80 firewalls.  The child checks the
+firewall counts (`gates`: 74 gates + 6 ports; `memgates`: 80 gates +
+0 ports; `nogates`: none; 81 gates in the U401 run), `dropped_overrides`
+(0/487; 0/492 in the U401 run) and that ROM stays in
 `secure` and SYSRAM in `sysram-bus`.  Remap is one topology commit:
 `Region.unmap()` of a machine-owned 4 KiB RAM region added at
 `0x80000000` in the hook, on a ready machine
@@ -1755,8 +1780,9 @@ number.
 `pyqemu-attrs-iommu` ports (75 gates, 6 ports, 81 `<id>-bus` views;
 74/6/80 since D90).
 The bench gained a `memgates` variant (the pre-U395 topology: the child
-sets `dk2.PORT_MEMORY = ()` before `machine_ir()`, so all 81 firewalls
-are gates) and an `exec` mode: a small machine of its own (one
+sets `dk2.PORT_MEMORY = ()` before `machine_ir()`, so all 80 firewalls
+are gates; 81 in the U395 run) and an `exec` mode: a small machine of
+its own (one
 cortex-a15 with EL3, 64 KiB boot RAM at 0, a 128 KiB SRAM at
 `0x30000000` driven by an ETZPC's DECPROT 80 lines) where a secure CPU
 runs from the SRAM 100000 iterations of a five-instruction loop (`ldr`,
@@ -2023,47 +2049,64 @@ W5 risks to verify against the pinned image/firmware: `auth_status`
 signed-image checksum tolerance (closed strict, D1); TZMA1 `R0SIZE`
 (deferred, `qemu:U406`); RCC reset-domain/LSI confirmations (open);
 `qemu:U458` NSAID-0 expectation from the pinned fw-config (bit 0 of
-`nsaid_permissions` 0x87FB87FB set; gate stays open until the S5 boot
-log); I2C4 ERR SPI 96 unwired debt `qemu:U465`; EXTI line 24 / runtime
+`nsaid_permissions` 0x87FB87FB set; closed satisfied 2026-12-31 from
+`/tmp/opencode/u481-boot.log`: U-Boot and Linux mmc0 IDMA reach DDR
+with no `IDMATE`/`DECERR`/TZC failure); I2C4 ERR SPI 96 unwired debt
+`qemu:U465`; EXTI line 24 / runtime
 GIC delivery S6 risk `qemu:U466`; ROM signature
 verification debt `qemu:U464`; `qemu:U467` (BL2 `Rev.?`/BSEC);
 `qemu:U470` S4 segment: the OP-TEE `0x33806ff0` abort is fixed (TZC-400
 narrow-read fix staged in `qemu:U472`); active work is TIM15 clock
 calibration and guest reset under D88 (`qemu:U472`), with the next S4
 stop point after D88 still open.  The W5 ordered stages S1-S6 and their
-verification are in section 4.5.  Update (2026-12-30, D89/D90): the
-D88 work, reset-reloaded firmware and DK2 USER button are staged; boot
-reaches Linux `pinctrl@50002000` and stops on the false ETZPC DECPROT 6
-GPIOZ gate, which D90/B1 removes (81 -> 80 gates; GPIOZ is SECCFGR
-pin-security) before continuing U472 to Linux.  B1 is now implemented
-and staged (33 files on `cfc67c7318`); Linux runs `/init` and then
-stalls in RCU on CPU1 (section 4.5).
+verification are in section 4.5.  Update (2026-12-30/31, D89/D90,
+U472/U481): the D88 work, reset-reloaded firmware and DK2 USER button
+landed in `62eb9f4b7f`, with D90 B1 (80 gates; GPIOZ is SECCFGR
+pin-security): Linux registers the GPIOZ bank and runs `/init`.  U481
+(`d1d790a1e5`) adds the LPTIM4 broadcast clockevent model (Python
+`Lptim`, RCC `lptim1_k`..`lptim5_k`, DK2 SoC IR wiring), and the
+opt-in full-chain boot reaches the serial login prompt
+(`stm32mp1unknown login:`) at ~319 s guest time with 0 `rcu_preempt`
+stalls (was 23; section 4.5).
 
-W5 status update (2026-12-30, `qemu:U472` staged on `qemu/u472`, D89,
-D90, `qemu:U480` docs pass): D88's RCC `hsi_ck`/`csi_ck`/`tim15_k` and
-TIM15 `Tim` capture, the generic guest reset request (RCC `MPSYSRST`),
-reset-reloaded `Machine.load_data` ROM blobs (D87 D5(b) revised by D89)
-and the DK2 `USER_BUTTON` (PA14, `BoardInputs`) are implemented and
-staged.  The boot reaches U-Boot autoboot (no download mode), env and
-extlinux, then Linux 6.18.37 initializes `pinctrl@50002000` and oopses
-in `stm32_pmx_get_mode` reading GPIOZ+0x20 at VA `0xdea4d020`; the
-cause is the false ETZPC DECPROT 6 gate from the OP-TEE header
-(`STM32MP1_ETZPC_GPIOZ_ID=6`), which RM0436 Table 94 marks reserved
-(GPIOZ is pin-security in Table 87, `GPIOZ_SECCFGR` at `0x54004030`;
-pinned OP-TEE `st,decprot` omits id 6).  D90 signed the B1 correction:
-remove the false gate (81 -> 80 gates, `RESET_SECURE` without index 6),
-model GPIOZ as C `stm32mp1-gpio` with `SECCFGR`, update the
-G11/U380/U383 docs and tests, then continue to Linux.  B1 is
-implemented and staged in `qemu:U472` (33 files on `cfc67c7318`);
-Linux now runs `/init`, then stalls in RCU on CPU1 (section 4.5).
-New debts: `qemu:U475` (runtime button press reaches the pin only at
-the next device callback), `qemu:U476` (timer callbacks cannot request
-reset yet), `qemu:U477` (TIM PSC/ARR preload and UEV not modelled).
-`qemu:U474` is deferred docs after `qemu:U472` lands; this pass is
-`qemu:U480`.  The boot test uses test-only icount `shift=4` and
-single-thread TCG and asserts up to U-Boot `DRAM: 512 MiB`, no download
-mode and 0 QMP RESET events; an ASan+icount Linux boot takes tens of
-minutes, so long Linux exploration needs a non-sanitizer build.
+W5 status update (2026-12-30/31, `qemu:U472` landed as `62eb9f4b7f`,
+`qemu:U481` as `d1d790a1e5`, D89, D90, `qemu:U480` docs pass): D88's
+RCC `hsi_ck`/`csi_ck`/`tim15_k` and TIM15 `Tim` capture, the generic
+guest reset request (RCC `MPSYSRST`), reset-reloaded
+`Machine.load_data` ROM blobs (D87 D5(b) revised by D89) and the DK2
+`USER_BUTTON` (PA14, `BoardInputs`) landed.  The boot reaches U-Boot
+autoboot (no download mode), env and extlinux, then Linux 6.18.37; the
+false ETZPC DECPROT 6 gate from the OP-TEE header
+(`STM32MP1_ETZPC_GPIOZ_ID=6`, reserved in RM0436 Table 94; GPIOZ is
+pin-security in Table 87, `GPIOZ_SECCFGR` at `0x54004030`) that made
+`stm32_pmx_get_mode` oops on GPIOZ+0x20 is removed by D90 B1 (80
+gates, `RESET_SECURE` without index 6; GPIOZ the C `stm32mp1-gpio`
+with `SECCFGR`; G11/U380/U383 docs and tests updated).  Linux now
+registers the GPIOZ bank and runs `/init`.  U481 adds the Python
+`Lptim` model (internally clocked up-counter, prescaler, ARR/CMP
+matches, ARRM/CMPM flags, level IRQ, RM0436 write rules), RCC
+`lptim1_k`..`lptim5_k` clocks and the DK2 SoC IR wiring of LPTIM1-5;
+the opt-in full-chain boot reaches the serial login prompt
+(`stm32mp1unknown login:`) at ~319 s guest time with 0 `rcu_preempt`
+stalls (was 23; log `/tmp/opencode/u481-boot.log`).  `qemu:U458` is
+closed satisfied from that log: U-Boot IDMA (`boot.scr.uimg` 4237
+bytes read, uImage 9744896 B to DDR `0xc2000040`, "Verifying Checksum
+... OK"; env saves "Writing to MMC(0)... OK") and Linux `mmci-pl18x`
+mmc0 IDMA (ext4 r/w mounts, resize2fs, p8/p9/p11 mounts) reach DDR
+through TF-A's TZC with unspecified attributes (non-secure NSAID 0),
+with no `IDMATE`/`DECERR`/TZC failure; `qemu:U456` is not triggered and
+stays open only for the residual TZMA1 secure-vs-unspecified gap and
+NSAID != 0 masters.  Open debts: `qemu:U475` (runtime button press
+reaches the pin only at the next device callback), `qemu:U476` (timer
+callbacks cannot request reset yet), `qemu:U477` (TIM PSC/ARR preload
+and UEV not modelled), `qemu:U482` (LPTIM fidelity), `qemu:U483`
+(gated login assertion test) and `qemu:U457` (UART/FDCAN clocks).
+`qemu:U480` was the D89/D90 docs pass and `qemu:U474` is this docs
+pass; `qemu:U375` closes once `qemu:U474` lands.  The boot test uses
+test-only icount `shift=4` and single-thread TCG and asserts up to
+U-Boot `DRAM: 512 MiB`, no download mode and 0 QMP RESET events; an
+ASan+icount Linux boot takes tens of minutes, so long Linux exploration
+needs a non-sanitizer build.
 
 ## 9. Resolved decisions (DX1-DX12)
 
@@ -2351,9 +2394,10 @@ Risk outcomes (history kept in section 8 and item 15 above):
 `auth_status` resolved D3; signed checksum tolerance closed D1; D68 view
 loader replaced by D79/D87/D6 `MaskRomTarget`; `handoff_boot` RCC
 program downgraded D10; TZMA1 sp_min `R0SIZE` deferred `qemu:U406`; RCC
-reset-domain/LSI confirmations remain open; `qemu:U458` gate remains
-open until the S5 boot log.  Work order in wave `qemu:W67`: S1
-`qemu:U460` (stub default, SD context, `MaskRomTarget`, boot script), S2
+reset-domain/LSI confirmations remain open; `qemu:U458` gate closed
+satisfied 2026-12-31 from `/tmp/opencode/u481-boot.log`.  Work order
+in wave `qemu:W67`: S1 `qemu:U460` (stub default, SD context,
+`MaskRomTarget`, boot script), S2
 `qemu:U461` (I2C4/STPMIC1), S3-S6 as in section 4.5; `qemu:U462` is the
 documentation update; `qemu:U463` pins the debug catalogue members;
 `qemu:U464` is the signature-verify debt; `qemu:U465` is the I2C4 ERR
@@ -2479,9 +2523,10 @@ enables `RCC_MP_AHB5ENSETR` bit 0.  Rejected alternatives: B2 quick
 unblock (defer `SECCFGR`); C open DECPROT 6 (index 6 is reserved in
 RM0436).
 
-S4/S5 results staged in `qemu-wt-u472` (24-file diff, branch
-`qemu/u472`, base `e81da71c56` at sign-off; with D90 B1 now 33 files
-rebased on `cfc67c7318`; details in section 4.5):
+S4/S5 results landed as `62eb9f4b7f` (staged in `qemu-wt-u472`:
+24-file diff, branch `qemu/u472`, base `e81da71c56` at sign-off; with
+D90 B1 33 files rebased on `cfc67c7318`; details in section 4.5; U481
+`d1d790a1e5` follows):
 
 - TZC-400 aligned 1/2-byte reads fixed; narrower writes log and return
   `DECODE_ERROR`; a misaligned halfword read is split into two byte
@@ -2511,15 +2556,34 @@ rebased on `cfc67c7318`; details in section 4.5):
   `stm32_gpio_get_direction`/`gpiochip_add_data_with_key`/
   `stm32_gpiolib_register_bank`/`stm32_pctl_probe`), GPIOZ base
   `0x54004000`; cause is the false ETZPC DECPROT 6 gate (D90).
+- U481 (`d1d790a1e5`, 2026-12-30): Python `Lptim` peripheral, RCC
+  `lptim1_k`..`lptim5_k` outputs (`RCC_LPTIM_GATES`, `LPTIMnEN` gating
+  the LSE or LSI `LPTIMxSRC` selects) and DK2 SoC IR wiring of LPTIM1-5;
+  the opt-in full-chain boot log `/tmp/opencode/u481-boot.log` reaches
+  the serial login prompt (`stm32mp1unknown login: root (automatic
+  login)`) at ~319 s guest time with 0 `rcu_preempt` stall lines (was
+  23).
+- `qemu:U458` closed satisfied 2026-12-31 from the same log: U-Boot
+  IDMA (boot.scr 4237 bytes, uImage 9744896 B to DDR `0xc2000040`,
+  "Verifying Checksum ... OK"; env saves "Writing to MMC(0)... OK")
+  and Linux `mmci-pl18x` mmc0 IDMA (ext4 r/w mounts, resize2fs,
+  p8/p9/p11 mounts) reach DDR through TF-A's TZC with unspecified
+  attributes (non-secure NSAID 0), with no `IDMATE`/`DECERR`/TZC
+  failure.  `qemu:U456` is not triggered; it stays open only for the
+  residual TZMA1 secure-vs-unspecified gap and NSAID != 0 masters.
 - Boot test: test-only icount `shift=4` and single-thread TCG; asserts
   up to U-Boot `DRAM: 512 MiB`, no download mode, 0 QMP RESET events.
   ASan+icount Linux boot takes tens of minutes; long Linux exploration
   needs a non-sanitizer build.
-- Store state (at D90 sign-off; B1 since implemented and staged, see
-  section 4.5): `qemu:U472` blocked on D90; `qemu:U468`/`U469` closed;
-  `qemu:U470` is the OP-TEE/GPIOZ finding; debts `qemu:U475`/`U476`/
-  `U477`; `qemu:U474` deferred docs after U472 lands; `qemu:U480` this
-  pass.
+- Store state: `qemu:U472` landed as `62eb9f4b7f`, U481 as
+  `d1d790a1e5`; `qemu:U375` closes once `qemu:U474` lands; `qemu:U468`/
+  `U469` closed; `qemu:U470` is the OP-TEE/GPIOZ finding; open debts
+  `qemu:U475`/`U476`/`U477`/`U482`/`U483`/`U457`; `qemu:U480` was the
+  D89/D90 docs pass and `qemu:U474` is this docs pass.
+- Next stop: close `qemu:U474` (this docs pass); then the remaining
+  open debts `qemu:U482` (LPTIM fidelity), `qemu:U483` (gated login
+  assertion test), `qemu:U457` (UART/FDCAN clocks), `qemu:U475`,
+  `qemu:U476` and `qemu:U477`.
 
 ### W5 boot image pin (2026-12-28, user)
 
@@ -2686,7 +2750,11 @@ of the test is a test value, not a firmware one.  Whether the IDMA's
 unspecified attributes (non-secure NSAID 0 at the TZC, secure at the
 TZMA1 port) match what a real firmware's region setup expects is open:
 ``qemu:U456`` (a per-master ``MemTxAttrs``, requester id/secure, would
-be a public device/IR API question for the user).
+be a public device/IR API question for the user).  ``qemu:U458`` is
+closed satisfied 2026-12-31 from ``/tmp/opencode/u481-boot.log``
+(U-Boot and Linux mmc0 IDMA reach DDR with no ``IDMATE``/``DECERR``/TZC
+failure); ``qemu:U456`` is not triggered and stays open only for the
+residual TZMA1 secure-vs-unspecified gap and NSAID != 0 masters.
 
 W5 layering and loading (``qemu:U446``, D79, 2026-12-29): the SoC is
 `pyqemu/machines/stm32mp157.py` (`soc_ir`), the DK2 board
