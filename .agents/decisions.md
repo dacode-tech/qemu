@@ -5,13 +5,13 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. 87 dossiers are signed and 1 is superseded: all 41
+Open decisions: none. 89 dossiers are signed and 1 is superseded: all 41
 earlier dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47,
 D48-D50 on 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23,
 D65-D76 on 2026-12-24, D77 on 2026-12-28, D78-D84, D86 and D87 on
-2026-12-29, and D88 on 2026-12-30; D85 is superseded by D86 (its
-qemu-img-based options were rejected in favour of the in-house qcow
-API); the signed record follows.
+2026-12-29, and D88, D89 and D90 on 2026-12-30; D85 is superseded by
+D86 (its qemu-img-based options were rejected in favour of the in-house
+qcow API); the signed record follows.
 
 ---
 
@@ -2287,6 +2287,51 @@ already staged) with the TIM15 clock + input-capture peripheral and the
 generic guest reset request + RCC wiring; qemu:U473 records this
 decision and the U472 S4 diagnosis in
 `.agents/knowledge/patterns/stm32mp1-bringup.md` (sections 4.5, 8, 9).
+
+## D89 — U375 W5: DK2 USER button, reset-reloaded firmware and TISEL selection
+Store: qemu:D89
+Signed: 2026-12-30, user
+Resolution: Button option A — add generic board GPIO input/button
+support and model the DK2 USER/STM32Programmer button on GPIOA pin 14
+(pinned U-Boot DTS `button-user { gpios = <GPIOA 14 0x11>; }`,
+active-low pull-up) as released high by default, with a way to assert
+it; U-Boot then skips download mode and autoboots.  Firmware reload
+option A — reset-reloaded firmware through `Machine.load_data` ROM
+blobs (`pyqemu_board_load_data`) for the ROM stub, FSBL image and
+BootAPIContext, reloaded at every reset (revisits D87 D5(b)); the boot
+test must detect and prove the guest reset.  TISEL 7/8 accepted from
+the pinned OP-TEE DT/PRESCAL evidence (HSI 7 -> `hsi_ck`/1024,
+CSI 8 -> `csi_ck`/128), with the caveat that RM0436 was not checked
+for these encodings.
+On sign-off: qemu:U472 continues S4/S5 (worktree `qemu-wt-u472`,
+staged, blocked on D90 B1 for the next fresh session); qemu:U474 and
+qemu:U480 are the documentation passes over the U472 work.
+
+## D90 — ETZPC DECPROT index 6 is reserved: remove the false GPIOZ gate (B1)
+Store: qemu:D90
+Signed: 2026-12-30, user (scheduled for the next fresh session)
+Resolution: GPIOZ secure-map correction, option B1.  RM0436 Table 94
+(§15.6) says ETZPC DECPROT index 6 is **reserved** (not GPIOZ); Table
+87 lists GPIOZ as TrustZone-aware with pin-level security
+(`GPIOZ_SECCFGR` at `0x54004030`).  The machine's `gpioz-gate` came
+from the OP-TEE header's `STM32MP1_ETZPC_GPIOZ_ID=6` and contradicts the
+manual; the pinned OP-TEE `st,decprot` omits id 6, so the non-secure
+Linux GPIOZ read hits the bogus gate and gets an external abort.  B1
+work order for the next fresh session: remove the false GPIOZ ETZPC
+DECPROT 6 / `gpioz-gate` (81 -> 80 gates; `RESET_SECURE` without index
+6), model GPIOZ as C `stm32mp1-gpio` with `SECCFGR` (0x30) per-pin
+security per RM0436 section 13, update `stm32mp15_etzpc.py`/machine
+`GATED`, tests, and the G11/U380/U383 signed-map docs and bring-up
+notes; then continue U472 to Linux.  Examples: a failed ETZPC access is
+normally a bus error while a GPIOZ security denial fails silently; ST
+U-Boot `security_init` writes `ETZPC_DECPROT0 = GENMASK(25,0)` then
+`GPIOZ_SECCFGR = 0` and enables `RCC_MP_AHB5ENSETR` bit 0.  Alternatives
+rejected: B2 quick unblock (defer `SECCFGR`); C open DECPROT 6 (index 6
+is reserved in RM0436).
+On sign-off: the next fresh session implements B1 in `qemu:U472`'s
+worktree, updates the docs it names, and then continues `qemu:U472` to
+Linux; `qemu:U480` records D89/D90 and the S4 GPIOZ diagnosis in
+`.agents/knowledge/patterns/stm32mp1-bringup.md`.
 
 Format for a signed decision:
 

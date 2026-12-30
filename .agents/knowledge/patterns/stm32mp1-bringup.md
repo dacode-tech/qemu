@@ -1,7 +1,7 @@
 # STM32MP1 bring-up: multi-CPU, TrustZone views, shared memory, boot, DTS/DTB, devices
 
 Store: qemu:U342/U344/U459 · Epic: E11 · Decisions: D18-D22, D1, D4, D5,
-D20, D27, D44, D59-D64, D65-D76, D78-D84, D86, D87, D88 · Status: design
+D20, D27, D44, D59-D64, D65-D76, D78-D84, D86, D87, D88, D89, D90 · Status: design
 analysis from heavy-explorer report, user-reviewed 2026-12-24; DX1-DX12
 signed as qemu:D65-D76; W4 landed 2026-12-25 (sections 4.4, 6.2, 8); W4
 follow-up U383 (all 81 DECPROT gates) landed 2026-12-27 (section 6.2);
@@ -19,7 +19,14 @@ is not acted on. D88 signed (qemu:D88, section 9): RCC tim15 kernel
 clock output plus a TIM15 input-capture peripheral, and a generic pyqemu
 guest reset-request path; `qemu:U472` implements them. S4+ stays open in
 wave qemu:W67; this docs pass is `qemu:U473` (U471 was S1-S3); section
-4.5 has the S1-S3 results and the S4 stop point.
+4.5 has the S1-S3 results and the S4 stop point. W5 S4/S5 work staged
+2026-12-30 on `qemu/u472`: D88 TIM15/RCC/TIM, generic guest reset
+request, reset-reloaded `Machine.load_data` ROM blobs and DK2 USER
+button implemented; boot reaches U-Boot autoboot and Linux 6.18.37
+`pinctrl@50002000`, then Linux oopses reading GPIOZ, diagnosed as the
+false ETZPC DECPROT 6 gate (D90). D89 and D90 signed 2026-12-30
+(section 9), recorded by `qemu:U480` (this pass); `qemu:U472` is
+blocked on D90 B1, the next step for the next fresh session.
 
 This note is written from the read-only heavy-explorer report
 `qemu:U342` (produced against canonical `pyqemu` at `ca8680919f`). It
@@ -878,6 +885,82 @@ loop that did not reset the machine.
   write to it; tested that a guest RCC write resets the machine.
 - **Open:** the next S4 stop point after D88 is being explored by
   `qemu:U472`; not yet verified here.
+
+**S4/S5 results after D88 and D89, and the D90 GPIOZ diagnosis
+(2026-12-30, `qemu:U472` staged on `qemu/u472`, D89/D90, `qemu:U480`
+docs).** All items below except the D90 B1 correction are staged in
+worktree `qemu-wt-u472` (24-file diff, branch `qemu/u472`, base
+`e81da71c56`); `qemu:U468`/`U469` are closed, `qemu:U470` is the
+OP-TEE/GPIOZ finding.
+
+- **TZC-400 narrow reads (fixed, staged).** Aligned 1/2-byte reads of a
+  TZC-400 register return the correct byte lanes; narrower writes log
+  and return `DECODE_ERROR`; a misaligned halfword read is split into
+  two byte reads by the core.
+- **D88 TIM15/RCC/TIM implementation (staged).** The RCC exposes
+  `hsi_ck`, `csi_ck` and `tim15_k` outputs (PLL3/MCUDIV/APB2DIV/
+  TIMG2PRE path, `TIM15EN` gate). The TIM15 Python `Tim` peripheral
+  implements TI1 input capture: TISEL 7 selects `hsi_ck`/1024 and 8
+  selects `csi_ck`/128 (D89: accepted from the pinned OP-TEE DT/PRESCAL
+  evidence, RM0436 not checked caveat), exact rational capture rates
+  (3342/6684 -> 64 MHz/4 MHz), DIER reset fallback `0x67E7`.  PSC/ARR
+  preload and UEV are not modelled (debt `qemu:U477`).
+- **Generic guest reset request (staged).** `PeripheralHandle.request_system_reset()`/
+  `system_reset_pending` and `_peripheral_bind(reset_request=...)`
+  commit `qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET)` under
+  the BQL, only after a normal read/write callback (not from reset,
+  unrealize or a raised callback; timer callbacks are debt
+  `qemu:U476`).  The RCC `MPSYSRST` write requests a reset, reads back
+  0 and sets `MPSYSRSTF`.
+- **Reset-reloaded firmware (staged).** New C helper
+  `pyqemu_board_load_data` and `Machine.load_data` (`pyqemu/board.py`,
+  `pyqemu/qemu/pyqemu-board.c`); the `rom` `MaskRomTarget` loads only
+  inside the construction hook and reloads the ROM stub, FSBL image and
+  BootAPIContext at every system reset (D87 D5(b) revised by D89);
+  `Loaded` semantics are unchanged.
+- **Board inputs and DK2 USER button (staged).** Generic `BoardInputs`
+  (`pyqemu/machines/inputs.py`) and DK2 `USER_BUTTON` on GPIOA pin 14,
+  active-low, released high (`BOARD_INPUTS`); U-Boot skips download
+  mode and autoboots.  A runtime press reaches the pin only at the next
+  device callback (debt `qemu:U475`).
+- **Boot progress (staged).** U-Boot reaches autoboot (no download
+  mode), loads env and extlinux, then Linux 6.18.37.  Linux initializes
+  `pinctrl@50002000` (GPIOA..GPIOI banks) and then oopses in
+  `stm32_pmx_get_mode` reading GPIOZ+0x20 at VA `0xdea4d020` (external
+  abort `0x1008`, "external abort on non-linchfetch"; stack
+  `stm32_gpio_get_direction`/`gpiochip_add_data_with_key`/
+  `stm32_gpiolib_register_bank`/`stm32_pctl_probe`); GPIOZ base
+  `0x54004000`.  Cause: the false ETZPC DECPROT 6 gate (D90).
+- **Boot test timebase.** The earlier boot test uses test-only
+  `icount='shift=4'` and single-thread TCG and asserts up to U-Boot
+  `DRAM: 512 MiB`, no download mode and 0 QMP RESET events.  An
+  ASan+icount Linux boot takes tens of minutes, so long Linux
+  exploration needs a non-sanitizer build.
+- **D90 GPIOZ secure-map correction (pending, next fresh session).**
+  RM0436 §15.6 Table 94 makes ETZPC DECPROT index 6 **reserved** (not
+  GPIOZ); Table 87 lists GPIOZ as TrustZone-aware with pin-level
+  security (`GPIOZ_SECCFGR` at `0x54004030`).  The machine's
+  `gpioz-gate` came from the OP-TEE header's
+  `STM32MP1_ETZPC_GPIOZ_ID=6` and contradicts the manual; the pinned
+  OP-TEE `st,decprot` omits id 6, so the non-secure Linux GPIOZ read
+  hits the bogus gate and external-aborts.  B1 work order: remove the
+  false GPIOZ ETZPC DECPROT 6 / `gpioz-gate` (81 -> 80 gates;
+  `RESET_SECURE` without index 6), model GPIOZ as C `stm32mp1-gpio`
+  with `SECCFGR` (0x30) per-pin security per RM0436 section 13, update
+  `stm32mp15_etzpc.py`/machine `GATED`, tests, and the G11/U380/U383
+  signed-map docs and this bring-up note; then continue `qemu:U472` to
+  Linux.  A failed ETZPC access is normally a bus error, while a GPIOZ
+  security denial fails silently; ST U-Boot `security_init` writes
+  `ETZPC_DECPROT0 = GENMASK(25,0)` then `GPIOZ_SECCFGR = 0` and enables
+  `RCC_MP_AHB5ENSETR` bit 0.  Rejected: B2 quick unblock (defer
+  `SECCFGR`); C open DECPROT 6 (index 6 is reserved in RM0436).
+  The 81-gate descriptions elsewhere in this note are historical and
+  are corrected to 80 by B1.
+- **Store state.** `qemu:U472` is blocked on D90; staged 24-file diff
+  in `qemu-wt-u472`; `qemu:U474` is deferred docs after U472 lands;
+  debts `qemu:U475` (runtime button press), `qemu:U476` (timer
+  callbacks reset request), `qemu:U477` (TIM PSC/ARR preload/UEV);
+  `qemu:U480` is this docs pass.
 
 Related open nodes: `qemu:U467` (BL2 prints
 `CPU: STM32MP157CAC Rev.?` / "Cannot get CPU version" / "debug
@@ -1907,7 +1990,37 @@ verification debt `qemu:U464`; `qemu:U467` (BL2 `Rev.?`/BSEC);
 narrow-read fix staged in `qemu:U472`); active work is TIM15 clock
 calibration and guest reset under D88 (`qemu:U472`), with the next S4
 stop point after D88 still open.  The W5 ordered stages S1-S6 and their
-verification are in section 4.5.
+verification are in section 4.5.  Update (2026-12-30, D89/D90): the
+D88 work, reset-reloaded firmware and DK2 USER button are staged; boot
+reaches Linux `pinctrl@50002000` and stops on the false ETZPC DECPROT 6
+GPIOZ gate, which D90/B1 removes (81 -> 80 gates; GPIOZ is SECCFGR
+pin-security) before continuing U472 to Linux.  Next step: B1 in the
+next fresh session.
+
+W5 status update (2026-12-30, `qemu:U472` staged on `qemu/u472`, D89,
+D90, `qemu:U480` docs pass): D88's RCC `hsi_ck`/`csi_ck`/`tim15_k` and
+TIM15 `Tim` capture, the generic guest reset request (RCC `MPSYSRST`),
+reset-reloaded `Machine.load_data` ROM blobs (D87 D5(b) revised by D89)
+and the DK2 `USER_BUTTON` (PA14, `BoardInputs`) are implemented and
+staged.  The boot reaches U-Boot autoboot (no download mode), env and
+extlinux, then Linux 6.18.37 initializes `pinctrl@50002000` and oopses
+in `stm32_pmx_get_mode` reading GPIOZ+0x20 at VA `0xdea4d020`; the
+cause is the false ETZPC DECPROT 6 gate from the OP-TEE header
+(`STM32MP1_ETZPC_GPIOZ_ID=6`), which RM0436 Table 94 marks reserved
+(GPIOZ is pin-security in Table 87, `GPIOZ_SECCFGR` at `0x54004030`;
+pinned OP-TEE `st,decprot` omits id 6).  D90 signed the B1 correction:
+remove the false gate (81 -> 80 gates, `RESET_SECURE` without index 6),
+model GPIOZ as C `stm32mp1-gpio` with `SECCFGR`, update the
+G11/U380/U383 docs and tests, then continue to Linux.  `qemu:U472` is
+blocked on D90 B1, which is the next step for the next fresh session.
+New debts: `qemu:U475` (runtime button press reaches the pin only at
+the next device callback), `qemu:U476` (timer callbacks cannot request
+reset yet), `qemu:U477` (TIM PSC/ARR preload and UEV not modelled).
+`qemu:U474` is deferred docs after `qemu:U472` lands; this pass is
+`qemu:U480`.  The boot test uses test-only icount `shift=4` and
+single-thread TCG and asserts up to U-Boot `DRAM: 512 MiB`, no download
+mode and 0 QMP RESET events; an ASan+icount Linux boot takes tens of
+minutes, so long Linux exploration needs a non-sanitizer build.
 
 ## 9. Resolved decisions (DX1-DX12)
 
@@ -2278,6 +2391,86 @@ S4 diagnosis from `qemu:U472` (2026-12-30):
 - **Open.** The next S4 stop point after D88 is being explored by
   `qemu:U472`; not yet verified in this documentation pass.
 
+### W5 S4/S5 results and D89/D90 decisions (2026-12-30, `qemu:U472`, D89, D90, `qemu:U480`)
+
+User sign-off D89 (`qemu:D89`, recorded in `.agents/decisions.md`):
+
+- **Button: option A.** Generic board GPIO input/button support; model
+  the DK2 USER/STM32Programmer button on GPIOA pin 14 (pinned U-Boot
+  DTS `button-user { gpios = <GPIOA 14 0x11>; }`, active-low pull-up)
+  released high by default, with a way to assert it; U-Boot skips
+  download mode and autoboots.
+- **Firmware reload: option A.** Reset-reloaded firmware via
+  `Machine.load_data` ROM blobs (`pyqemu_board_load_data`) for the ROM
+  stub, FSBL image and BootAPIContext, reloaded at every reset (revisits
+  D87 D5(b)); the boot test must detect and prove the guest reset.
+- **TISEL.** 7/8 accepted from the pinned OP-TEE DT/PRESCAL evidence
+  (HSI 7 -> `hsi_ck`/1024, CSI 8 -> `csi_ck`/128), with the caveat that
+  RM0436 was not checked.
+- **Work order.** `qemu:U472` continues S4/S5 (worktree `qemu-wt-u472`,
+  staged, blocked on D90 B1 for the next fresh session); `qemu:U474`
+  and `qemu:U480` are the docs passes.
+
+User sign-off D90 (`qemu:D90`, recorded in `.agents/decisions.md`):
+GPIOZ secure-map correction, option B1.  RM0436 §15.6 Table 94 says
+ETZPC DECPROT index 6 is **reserved** (not GPIOZ); Table 87 lists GPIOZ
+as TrustZone-aware with pin-level security (`GPIOZ_SECCFGR` at
+`0x54004030`).  The machine's `gpioz-gate` came from the OP-TEE
+header's `STM32MP1_ETZPC_GPIOZ_ID=6` and contradicts the manual; pinned
+OP-TEE `st,decprot` omits id 6, so the non-secure Linux GPIOZ read hits
+the bogus gate and external-aborts.  B1 work order (next fresh
+session): remove the false GPIOZ ETZPC DECPROT 6 / `gpioz-gate` (81 ->
+80 gates; `RESET_SECURE` without index 6), model GPIOZ as C
+`stm32mp1-gpio` with `SECCFGR` (0x30) per-pin security per RM0436
+section 13, update `stm32mp15_etzpc.py`/machine `GATED`, tests, and the
+G11/U380/U383 signed-map docs and bring-up notes; then continue
+`qemu:U472` to Linux.  Failed ETZPC access is normally a bus error,
+while GPIOZ security denial fails silently; ST U-Boot `security_init`
+writes `ETZPC_DECPROT0 = GENMASK(25,0)` then `GPIOZ_SECCFGR = 0` and
+enables `RCC_MP_AHB5ENSETR` bit 0.  Rejected alternatives: B2 quick
+unblock (defer `SECCFGR`); C open DECPROT 6 (index 6 is reserved in
+RM0436).
+
+S4/S5 results staged in `qemu-wt-u472` (24-file diff, branch
+`qemu/u472`, base `e81da71c56`; details in section 4.5):
+
+- TZC-400 aligned 1/2-byte reads fixed; narrower writes log and return
+  `DECODE_ERROR`; a misaligned halfword read is split into two byte
+  reads by the core.
+- D88 implemented: RCC `hsi_ck`/`csi_ck`/`tim15_k` outputs (PLL3/MCUDIV/
+  APB2DIV/TIMG2PRE, `TIM15EN`) and TIM15 Python `Tim` with TI1 capture
+  (TISEL 7/8, exact rational capture; 3342/6684 -> 64 MHz/4 MHz), DIER
+  fallback `0x67E7`; PSC/ARR preload/UEV not modelled (`qemu:U477`).
+- Generic `PeripheralHandle.request_system_reset()`/
+  `system_reset_pending` and `_peripheral_bind(reset_request=...)`
+  commit `qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET)` under
+  the BQL only after a normal read/write callback (not reset/unrealize/
+  raised; timer callbacks `qemu:U476`); RCC `MPSYSRST` requests reset,
+  reads 0 and sets `MPSYSRSTF`.
+- Reset-reloaded loading: new `pyqemu_board_load_data` C helper and
+  `Machine.load_data`; `rom` `MaskRomTarget` loads inside the
+  construction hook only and reloads stub/FSBL/BootAPIContext at every
+  reset; `Loaded` semantics unchanged.
+- Generic `BoardInputs` (`pyqemu/machines/inputs.py`) and DK2
+  `USER_BUTTON` PA14 active-low released-high (`BOARD_INPUTS`); runtime
+  press reaches the pin only at the next device callback
+  (`qemu:U475`).
+- Boot progress: U-Boot autoboots (no download mode), loads env and
+  extlinux, then Linux 6.18.37; Linux initializes `pinctrl@50002000`
+  (GPIOA..GPIOI) and oopses in `stm32_pmx_get_mode` reading GPIOZ+0x20
+  at VA `0xdea4d020` (external abort `0x1008`; stack
+  `stm32_gpio_get_direction`/`gpiochip_add_data_with_key`/
+  `stm32_gpiolib_register_bank`/`stm32_pctl_probe`), GPIOZ base
+  `0x54004000`; cause is the false ETZPC DECPROT 6 gate (D90).
+- Boot test: test-only icount `shift=4` and single-thread TCG; asserts
+  up to U-Boot `DRAM: 512 MiB`, no download mode, 0 QMP RESET events.
+  ASan+icount Linux boot takes tens of minutes; long Linux exploration
+  needs a non-sanitizer build.
+- Store state: `qemu:U472` blocked on D90; `qemu:U468`/`U469` closed;
+  `qemu:U470` is the OP-TEE/GPIOZ finding; debts `qemu:U475`/`U476`/
+  `U477`; `qemu:U474` deferred docs after U472 lands; `qemu:U480` this
+  pass.
+
 ### W5 boot image pin (2026-12-28, user)
 
 User choice A for `qemu:U375` (implemented by `qemu:U398`; D22 and D74
@@ -2484,7 +2677,7 @@ section 4.5).
   W4/W5 review notes and the 2026-12-25 W4 final-pass notes on D5,
   D44, D61, D62, D65, D72, D74 and D76, plus the 2026-12-27 W55 note
   on D65 (`qemu:U383`, `bbfbd607b0`), D77-D84, D86 and D87 (signed
-  2026-12-28 and 2026-12-29), and D88 (signed 2026-12-30)
+  2026-12-28 and 2026-12-29), and D88, D89 and D90 (signed 2026-12-30)
 - [`pyqemu-adoption-plan.md`](pyqemu-adoption-plan.md) — layering
   (lines 208-263), signed D18-D22, risk register
 - [`machine-definition-schema.md`](machine-definition-schema.md) — IR
