@@ -30,10 +30,20 @@ preamble and closing summaries. Reference code as `path:line`.
 ## Running shell commands
 
 - Put an explicit upper bound on every potentially long command:
-  `timeout <seconds> <command>` (or the tool's timeout parameter). Never
-  start a build, test, firmware/Linux boot, archive/network operation or
-  interactive command without one. Report a timeout as `skipped` or a
-  failure, never as success.
+  `timeout [--kill-after=5s] <seconds> <command>` (or the tool's
+  timeout parameter). Never start a build, test, firmware/Linux boot,
+  archive/network operation or interactive command without one. Report
+  a timeout as `skipped` or a failure, never as success.
+- Size the bound to the check, not to a pessimistic maximum: a quick
+  boot or test milestone should be expected within tens of seconds to
+  a minute in emulation. Do not default to multi-minute or hour-long
+  timeouts (`timeout 2400`, `--wait 2200`) for a fast boot check; use a
+  short wait and stop early on the first milestone or stall.
+- Watch the log, not just the clock: check the log file's mtime/size
+  and the guest timestamps in it. If the last kernel timestamp or the
+  file stops advancing, stop and inspect the state instead of waiting
+  out a long timeout. For long firmware/Linux exploration prefer a
+  non-sanitizer build; keep sanitizer runs to bounded narrow milestones.
 - Never use an interactive pager or full-screen program in a shell
   command (`less`, `more`, the `man` pager, `top`, `git log` without
   `--no-pager`, ...). Redirect to a file or pipe through `head`/`tail`/
@@ -52,6 +62,9 @@ preamble and closing summaries. Reference code as `path:line`.
   and keep sanitizer tests to bounded narrow milestones.
 - Stop and clean up background processes before ending a task; never
   leave orphaned `timeout`, `qemu-system-*`, `ninja` or test processes.
+  When aborting a boot/test run, kill the process group (`timeout
+  --kill-after=5s` or `kill` the test and its QEMU child) and check
+  with `pgrep -af <worktree>` that no child remains.
 
 ## AI policy is layered
 

@@ -140,13 +140,23 @@ Every long command runs under an explicit timeout, and no shell command
 opens a pager or an unbounded wait:
 
 ```bash
-timeout 600 ninja -C <build> 2>&1 | tail -40
-timeout 300 ./run meson test --no-rebuild <target> 2>&1 | tail -40
-timeout 120 <build>/pyvenv/bin/python3 tests/pyqemu/<boot-test>.py \
-    --pkgdir <build>/pyqemu --module qemu._qemu_arm \
-    --wait 90 --until '<milestone regex>' --log /tmp/opencode/boot.log
+timeout 300 ninja -C <build> 2>&1 | tail -40
+timeout 120 ./run meson test --no-rebuild <target> 2>&1 | tail -40
+timeout --kill-after=5s 120 <build>/pyvenv/bin/python3 \
+    tests/pyqemu/<boot-test>.py --pkgdir <build>/pyqemu \
+    --module qemu._qemu_arm --wait 60 --until '<milestone regex>' \
+    --log /tmp/opencode/boot.log
 ```
 
+- Size the timeout to the check. A quick boot or test milestone should
+  be expected within tens of seconds to about a minute in emulation; do
+  not start a fast boot check with `timeout 2400` or `--wait 2200`.
+  When a check needs longer, use a non-sanitizer build or a proven
+  faster icount timebase rather than stretching the wait.
+- Watch the log: check `stat -c '%y %s' <log>` and the guest timestamps
+  in it. If the last kernel timestamp or the file stops advancing, stop
+  and inspect the machine/log instead of waiting out the timeout. A
+  kernel oops is not a panic, and a stalled milestone is not progress.
 - `less`, `more`, the `man` pager and `top` are never used in a shell
   command; read logs with `sed -n 'A,Bp'`, `tail`, `head` or `grep`.
   Write `git --no-pager ...` when output may be paged.
@@ -155,15 +165,15 @@ timeout 120 <build>/pyvenv/bin/python3 tests/pyqemu/<boot-test>.py \
   loop's own command line, so it never exits. Use the command's own
   completion or a bounded loop with a deadline.
 - A boot firmware test waits for a specific milestone line with a
-  bounded `--wait`, not for one condition that may never match (a kernel
-  oops is not a panic; the kernel may keep running or hang).
+  bounded `--wait`, not for one condition that may never match.
 - Do not start several long boots or test runs concurrently: they
   compete for CPU and stretch each other's wall time. For long Linux
-  exploration use a non-sanitizer build or a proven faster icount
-  timebase; keep the sanitizer test to bounded narrow milestones.
-- Kill and clean up background test/QEMU processes (`timeout`, `ninja`,
-  `qemu-system-*`) before ending a task. The `timeout` command returns
-  124 on expiry — report that as a failure/timeout, not as a pass.
+  exploration use a non-sanitizer build; keep the sanitizer test to
+  bounded narrow milestones.
+- Kill and clean up background test/QEMU processes before ending a
+  task; aborting a wrapper must not leave a `qemu-system-*`/child
+  process behind. The `timeout` command returns 124 on expiry — report
+  that as a failure/timeout, not as a pass.
 
 ## Output discipline
 
