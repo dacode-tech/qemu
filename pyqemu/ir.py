@@ -837,8 +837,8 @@ class CanBusNode(_Frozen):
 #: (``pyqemu.link.uplink.HOST_BACKENDS``, D93), not offered here.
 #: The option sets are a hand copy of the QAPI ``Netdev*Options``
 #: members of ``qapi/net.json`` (checked against it 2026-12-31, U492);
-#: a QAPI change needs the same change here (follow-up debt: derive or
-#: test them against the schema).
+#: a QAPI change needs the same change here, and ``TestNetdevQapi`` in
+#: ``tests/pyqemu/test_ir.py`` (U499) ties them to the in-tree schema.
 NETDEV_OPTIONS = FrozenMap({
     'tap': frozenset({
         'ifname', 'fd', 'fds', 'script', 'downscript', 'br', 'helper',

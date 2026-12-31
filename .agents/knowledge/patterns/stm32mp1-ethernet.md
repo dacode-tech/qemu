@@ -15,6 +15,9 @@ A3 (`qemu:U493`) landed 2026-12-31; section 10 is its record (opt-in
 mock network stage passing; EXTI event-70 fix; T1 tap manual).
 B (`qemu:U494`) landed at `4b9ec7e15b`; section 11 is its record (E3 in
 a pyqemu child, the T2 chain, the manual T1/T2 host commands).
+U492 follow-ups (`qemu:U499`) landed 2026-12-31; section 12 is their
+record (qapi drift test, clock/gate and IRQ decisions, overrides
+deferral, no-peer NIC).
 
 Sections 2-5 are still written as the proposal. Where section 2 offers
 options, section 6 says which one was chosen. Related
@@ -649,8 +652,9 @@ uplink).
     This is **I**: the rate observed is the DK2 *AXI* clock; that the
     ETHMAC/`stmmaceth` clock equals it (the MAC on the AXI/AHB6 bus
     clock) is inferred, not observed - U-Boot prints AXI, not ETHMAC.
-    Verify it in A3 (`qemu:U493`, e.g. Linux
-    `/sys/kernel/debug/clk/ethmac/clk_rate`).  The AXI rate itself:
+    A3 (`qemu:U493`) measured Linux's `ethmac` rate at 266.5 MHz
+    (`ETH-CLK=266500000`, section 10.2; still **I** for silicon,
+    section 12).  The AXI rate itself:
     **O, from a run log only** - the
     pinned U-Boot (catalogue `stm32mp1-openstlinux`, full chain of
     `tests/pyqemu/test_stm32mp1_ostl_boot.py`) printed
@@ -1222,8 +1226,10 @@ which this host lacks. The 2.8 time-base caveat applies to T2 as to T1
 
 ### 11.5 Debt and choices left for the user
 
-- The NIC-starts-link-up finding (11.1), options (a)/(b)/(c); tracked
-  as a store finding (orchestrator).
+- The NIC-starts-link-up finding (11.1) is settled by D94 (signed
+  2026-12-31): option (b), the net-core rule that a NIC peered with a
+  link-down backend starts down, implemented by `qemu:U500` (not in
+  this task); section 12.
 - Auth and API limits of E3 in a pyqemu child: only `auth=none` over
   the private server chardev works. Missing: a client chardev
   (`add_chardev` makes servers only), a `secret` object for
@@ -1238,6 +1244,142 @@ which this host lacks. The 2.8 time-base caveat applies to T2 as to T1
 - A pyqemu-child E3 test under ASan/UBSan (none was run; no C changed).
 - `pyqemu-link-netdev-child-*` on aarch64 (needs an aarch64
   `--enable-pyqemu-link` tree; registered for arm-softmmu only).
+
+## 12. U492 follow-up record (`qemu:U499`, 2026-12-31)
+
+Base `2369e731cf` (A3 landed). No signed decision is reopened and no
+new public name or C change is added; the D92 follow-up of 2026-12-31
+and D94 are applied as recorded.
+
+### 12.1 qapi drift test (item 1; D92 Q7)
+
+`NETDEV_OPTIONS`/`NETDEV_REQUIRED` (`pyqemu/ir.py:842`, `:863`) stay
+hand-written: `pyqemu.ir` must import without the QAPI generator or
+build tree.  `tests/pyqemu/test_ir.py:557` (`TestNetdevQapi`,
+`test_options_match_qapi`) now ties them to the in-tree schema:
+it parses `qapi/net.json` with QEMU's own `QAPISchemaParser`
+(`scripts/qapi/parser.py`) and checks every `NETDEV_KINDS` member:
+the kind is in the `Netdev` union, `NETDEV_OPTIONS[kind]` equals the
+members of its `Netdev*Options` struct (the union's `id`/`type` base
+fields are not options), and `NETDEV_REQUIRED[kind]` equals its
+non-`'*'` (required) members.  A QAPI rename, added required member or
+removed optional member that `pyqemu.ir` does not mirror fails
+`pyqemu-ir`.  The test also pins `NETDEV_KINDS` to the signed D92 Q7
+selection (tap, bridge, stream, dgram, socket, hubport, x-pyqemu-link,
+user), checks `tuple(NETDEV_OPTIONS) == NETDEV_KINDS`, required is a
+subset of options and every key of `NETDEV_REQUIRED` is a known kind,
+so an extra kind with matching QAPI members fails too.  Other union
+variants (`vmnet-*`, `passt`, `vde`, ...) are not offered by design
+(D92 follow-up: `vmnet-*` is the U328 uplink's).
+
+### 12.2 Fixed `eth_hclk`, no RCC gate, SYSCFG ETH_SEL (item 2; D92 Q11)
+
+- Decision kept: `eth_hclk` is a fixed source at `ETH_CLOCK_HZ`
+  (266.5 MHz, `pyqemu/machines/stm32mp157.py:682`, used at `:1276`);
+  there is no RCC `eth_k` output or ETHMACEN gate.  Verified in the
+  code: `RCC_KERNEL_GATES` (`pyqemu/machines/stm32mp1.py:250`) has
+  only sdmmc1/2, and the SVD's ETHCKEN/ETHTXEN/ETHRXEN/ETHMACEN belong
+  to `RCC_MP_AHB6ENSETR`/`ENCLRR` with `ETHMACRST` in
+  `RCC_AHB6RSTSETR`, none of which the `Rcc` model gates a clock
+  output on.
+- **U493 evidence**: run 8 (mock, section 10.2) read
+  `ETH-CLK=266500000` from Linux's `/sys/kernel/debug/clk/ethmac/
+  clk_rate`, i.e. the fixed source reaches Linux's `ethmac` at the
+  intended 266.5 MHz (**O** for the QEMU clock tree's value), and
+  U-Boot re-printed `AXI : 266.500 MHz` (**O**).  That the silicon's
+  ETHMAC/`stmmaceth` clock *equals* the AXI clock remains **I**:
+  there is no RM0436/hardware measurement, only the DK2's bus
+  topology and U-Boot's AXI line.  The decision stands with that
+  status; no gate is added.
+- SYSCFG `ETH_SEL`/`ETH_CLK_SEL`/`ETH_REF_CLK_SEL`/`ETH_SELMII` stay
+  unmodelled: SYSCFG is an SVD stub whose only override is CMPCR's
+  ready preset (`pyqemu/machines/stm32mp157.py:1817`), so
+  `SYSCFG_PMCSETR` reads and writes as plain stub bits, and the C
+  model (`hw/net/dwc_eqos.c`,
+  `hw/net/stm32mp1_eth.c`) has one `hclk` input, never reads SYSCFG
+  and does not implement the RGMII clock mux.  The DK2 DTB has no
+  `st,ext-phyclk`/`st,eth-clk-sel`, so Linux's `dwmac-stm32` does not
+  rate-check `eth-ck` (section 1.4); Linux's `ETH_SEL` write lands in
+  the stub and has no effect on the model.  **I**: harmless for the
+  current model.
+- What an RCC gate would need (not done): an RCC `eth_k` clock output
+  gated by `ETHMACEN` (and the TX/RX enables), added to
+  `RCC_KERNEL_GATES` and wired from `eth_node`'s `hclk` like
+  `sdmmc1_k`.
+
+### 12.3 `ETH1_WKUP` and `ETH1_LPI` (item 3; D92 Q3)
+
+Both stay unmodelled and unwired; no signed decision covers S3, so no
+IRQ is invented.  The SVD lists ETH1 61, ETH1_WKUP 62 and ETH1_LPI
+142; `eth_node` (`pyqemu/machines/stm32mp157.py:1518`) wires sysbus
+IRQ 0 to GIC SPI 61 only and `tests/pyqemu/test_stm32mp157c_dk2.py:984`
+asserts SPIs 62 and 142 are not linked.
+
+- `ETH1_WKUP` (SPI 62, DTB `eth_wake_irq` via EXTI event 70): the
+  MAC model has no PMT/wakeup block and no wake IRQ output (D92 Q3
+  puts PMT wake in S3), and EXTI is not modelled (an SVD stub with no
+  IRQ output; `stm32mp157.py:208,246`).  U493's `_exti_overrides`
+  (`:1837`) only makes the DTB's `<&exti 70 ...>` trigger type
+  accepted by Linux's `irq-stm32mp-exti`; it does not deliver an
+  interrupt.  Wiring needs S3 PMT wake in `dwc_eqos`, a wake IRQ
+  output on `stm32mp1-eth`, an EXTI model (event 70 -> GIC SPI 62)
+  and the `eth_node` link; the EXTI HWCFGR4 value is still inferred
+  (`qemu:U503`).
+- `ETH1_LPI` (SPI 142): needs EEE/LPI support in `dwc_eqos` (D92 Q3,
+  S3: LPI entry/exit and TX/RX LPI interrupts) and an LPI IRQ output
+  wired to SPI 142.  Today LPI-related registers are RAZ/WI stubs and
+  no interrupt is generated.
+
+### 12.4 `netdev_overrides` deferred (item 4; D92 follow-up)
+
+No generic `netdev_overrides` helper like `can_overrides`
+(`pyqemu/overrides.py:1818`) is added; deferred until a second NIC
+board appears.  `can_overrides` exists because a CAN controller joins
+a bus through a QOM link (`LinkRef(can_bus=...)`) and the spawn `can=`
+option maps controllers to buses.  A NIC's `netdev` is a qdev `str`
+property (not a QOM link), and its backend is a `NetdevSpec` in
+`MachineIR.netdevs`; the DK2 wires its one NIC directly in `eth_node`
+from `soc_ir`'s `eth_netdev` (`eth=`), with `netdev_problem`
+validation and the `build` descriptor refusal (`ETH_FD_OPTIONS`).
+A generic helper would be a new public name (D92 follow-up) and a
+second board/NIC is the case that would settle its shape (device id
+target, netdev id or add_netdev kwargs, descriptor policy); not
+invented here.
+
+### 12.5 Default no-peer NIC (item 5; D92 follow-up, D94)
+
+- D92 follow-up (2026-12-31) kept the default: without `eth=` the NIC
+  has no peer, QEMU warns `nic stm32mp1-eth.0 has no peer` once per
+  build, sent frames are dropped, and the PHY still reports link up
+  (QEMU's NIC link state is up without a peer; there is no cable
+  model).  The alternative - start an unconnected NIC with its link
+  down so the PHY reports no link, as an unplugged CN8 would - is
+  documented and was not chosen.
+- The separate case of a NIC peered with a backend that starts
+  link-down (an idle `x-pyqemu-link` or `stream` at realize, finding
+  11.1) is D94 (signed 2026-12-31): a net-core rule that a NIC peered
+  with a link-down backend starts down.  It is implemented separately
+  by `qemu:U500` (W74) and not preempted here.  `dwc_eqos` still
+  follows the peer's `link_down` on a later change, and the default
+  no-peer NIC is unaffected.
+
+### 12.6 Verification (2026-12-31)
+
+```bash
+python3 tests/pyqemu/test_ir.py
+../qemu-wt-u499-build/run meson test --no-rebuild \
+    pyqemu-ir pyqemu-construct pyqemu-overrides
+```
+
+Results: `test_ir.py` 28 tests OK, including `TestNetdevQapi`; meson
+3/3 OK (`pyqemu-ir`, `pyqemu-construct`, `pyqemu-overrides`).  The
+test was checked to fail when `stream`'s `reconnect-ms` option or its
+required `addr` is dropped from `NETDEV_OPTIONS`/`NETDEV_REQUIRED`
+(monkeypatched in-process).  This is a Python/docs change only: no C
+build and no guest run are needed; no ASan/UBSan tree is relevant, and
+the extension-dependent pyqemu tests need `pyqemu-arm-softmmu`
+(not built; the change adds no C and the full suite is left to the
+orchestrator's integration gate).
 
 ## Commands run (2026-12-31, read-only)
 

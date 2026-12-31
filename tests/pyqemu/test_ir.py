@@ -8,7 +8,9 @@
 # and its typed errors (section 2.7).  This test checks that every type
 # exists, that representative values construct, that they are immutable
 # (frozen dataclasses, mappings that are private read-only copies) and
-# the error hierarchy.  Pure Python: no QEMU, no extension, no network.
+# the error hierarchy.  TestNetdevQapi ties `NETDEV_OPTIONS` and
+# `NETDEV_REQUIRED` to qapi/net.json (D92 Q7, U499).  Pure Python: no
+# QEMU, no extension, no network.
 #
 # Usage: test_ir.py [unittest args]
 # Importing pyqemu imports qemu.qmp; the vendored wheel under
@@ -27,12 +29,14 @@ import unittest
 sys.dont_write_bytecode = True
 SRCDIR = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.realpath(__file__))))
-sys.path[:0] = [SRCDIR, os.path.join(SRCDIR, 'python'),
+sys.path[:0] = [SRCDIR, os.path.join(SRCDIR, 'scripts'),
+                os.path.join(SRCDIR, 'python'),
                 os.path.join(SRCDIR, 'python', 'wheels',
                              'qemu_qmp-0.0.6-py3-none-any.whl')]
 
 # pylint: disable=wrong-import-position,missing-function-docstring
 from pyqemu import ir  # noqa: E402
+from qapi.parser import QAPISchemaParser  # noqa: E402
 
 VALUE_TYPES = (
     'Provenance', 'SourceRef', 'FirmwareImage', 'DirectBoot', 'BootSpec',
@@ -536,6 +540,50 @@ class TestImmutability(unittest.TestCase):
             ir.DeviceNode('d', props=[('a', 1)])  # type: ignore
         with self.assertRaises(ir.SchemaError):
             ir.FrozenMap([('a', 1)])  # type: ignore[arg-type]
+
+
+class TestNetdevQapi(unittest.TestCase):
+    """`NETDEV_OPTIONS`/`NETDEV_REQUIRED` mirror qapi/net.json (D92 Q7).
+
+    The netdev kinds are the signed D92 Q7 selection of the QAPI
+    `Netdev` union (pinned here so an extra kind cannot slip in), and
+    each kind's option and required sets are the member names of its
+    `Netdev*Options` struct (the union's `id`/`type` base fields are
+    not options).  Reading the in-tree schema with QEMU's own QAPI
+    parser (U499) makes a QAPI change that is not mirrored in
+    `pyqemu.ir` fail here instead of drifting silently.
+    """
+
+    def test_options_match_qapi(self):
+        self.assertEqual(
+            ir.NETDEV_KINDS,
+            ('tap', 'bridge', 'stream', 'dgram', 'socket', 'hubport',
+             'x-pyqemu-link', 'user'))
+        self.assertEqual(ir.NETDEV_KINDS, tuple(ir.NETDEV_OPTIONS))
+        schema = QAPISchemaParser(
+            os.path.join(SRCDIR, 'qapi', 'net.json'))
+        structs = {e['struct']: e['data'] for e in schema.exprs
+                   if 'struct' in e}
+        union = next(e for e in schema.exprs
+                     if e.get('union') == 'Netdev')
+        self.assertEqual(set(union['base']), {'id', 'type'})
+        self.assertEqual(union['discriminator'], 'type')
+        base = set(union['base'])
+        for kind in ir.NETDEV_KINDS:
+            self.assertIn(kind, union['data'])
+            spec = union['data'][kind]
+            name = spec if isinstance(spec, str) else spec['type']
+            data = structs[name]
+            options = {k[1:] if k.startswith('*') else k for k in data}
+            required = {k for k in data if not k.startswith('*')}
+            self.assertEqual(set(ir.NETDEV_OPTIONS[kind]), options, kind)
+            self.assertFalse(base & options, kind)
+            self.assertEqual(
+                set(ir.NETDEV_REQUIRED.get(kind, ())), required, kind)
+        for kind, required in ir.NETDEV_REQUIRED.items():
+            self.assertIn(kind, ir.NETDEV_OPTIONS)
+            self.assertTrue(
+                required <= set(ir.NETDEV_OPTIONS[kind]), kind)
 
 
 if __name__ == '__main__':
