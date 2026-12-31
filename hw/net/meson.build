@@ -71,5 +71,7 @@ if have_hmp
 endif
 
 system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2838_genet.c'))
+system_ss.add(when: 'CONFIG_DWC_EQOS', if_true: files('dwc_eqos.c', 'rtl8211f_phy.c'))
+system_ss.add(when: 'CONFIG_STM32MP1_ETH', if_true: files('stm32mp1_eth.c'))
 
 subdir('can')

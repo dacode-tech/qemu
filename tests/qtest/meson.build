@@ -285,6 +285,9 @@ qtests_arm = \
    ['stm32-fdcan-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_USART_TEST') ? \
    ['stm32-usart-test'] : []) + \
+  (host_os != 'windows' and \
+   config_all_devices.has_key('CONFIG_STM32MP1_ETH_TEST') ? \
+   ['stm32-eth-test'] : []) + \
   (host_os == 'linux' and \
    config_all_devices.has_key('CONFIG_CAN_BUS') and \
    config_all_devices.has_key('CONFIG_ARM_VIRT') ? \
@@ -321,6 +324,9 @@ qtests_aarch64 = \
    ['stm32-fdcan-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STM32MP1_USART_TEST') ? \
    ['stm32-usart-test'] : []) + \
+  (host_os != 'windows' and \
+   config_all_devices.has_key('CONFIG_STM32MP1_ETH_TEST') ? \
+   ['stm32-eth-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',

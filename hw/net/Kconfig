@@ -174,3 +174,14 @@ config STM32MP1_FDCAN
     default y
     depends on ARM
     select CAN_M_CAN
+
+config DWC_EQOS
+    bool
+
+# Default y like STM32MP1_FDCAN: boards that instantiate the device at
+# run time need it built in.
+config STM32MP1_ETH
+    bool
+    default y
+    depends on ARM
+    select DWC_EQOS

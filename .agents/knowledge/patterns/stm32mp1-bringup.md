@@ -1426,9 +1426,21 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   semantics with ICR clearing flags; `tests/qtest/stm32-sdmmc-test.c`.
   Machine wiring is W5; in the landed W5 work the DK2 microSD is SDMMC1
   (D84; wired by `qemu:U444`/`U446`), while SDMMC2 is the Wi-Fi SDIO
-  and stays an SVD stub (D84).  ETH DWMAC4, SPI v2, DMA/MDMA remain future C
+  and stays an SVD stub (D84).  SPI v2, DMA/MDMA remain future C
   qdev (hot path). C devices go in upstreamable `hw/`, not fork-local
   `pyqemu/qemu/` (G5).
+- ETH1 C qdev (D92, `qemu:U491` A1, staged on branch `qemu/u491`, not
+  yet integrated): `hw/net/dwc_eqos.c` is the DWC EQoS 4.x core
+  (abstract `dwc-eqos`).  `hw/net/stm32mp1_eth.c` is the `stm32mp1-eth`
+  subtype, with MACVR 0x4042, HWF1/HWF2 from the SVD, model HWF0
+  0x000c0027 (no COE/TSSEL, D92 Q4), 2 TX / 1 RX channels and a
+  0x2000 window.  `hw/net/rtl8211f_phy.c` is the embedded RTL8211F PHY
+  (`phy-addr`, default 0).  The device has an `hclk` clock input, a
+  `dma-memory` link, sysbus IRQ 0 and the NIC properties.  Tests:
+  `hw/arm/stm32mp1-eth-test.c` and `tests/qtest/stm32-eth-test.c`
+  (`-nic socket,fd=` socketpair).  DK2 wiring (the three ETH SVD stubs
+  and the ETH gate to the C node, the OTP MAC, the netdev API) is
+  `qemu:U492`.  Details are in `stm32mp1-ethernet.md` section 8.
 - eMMC (D74, G3; user decision 2026-12-25, U369): per-partition raw
   `file(+offset)` backing landed in `hw/sd/sd.c` (`f15cf84a18`),
   documented in `docs/system/devices/emmc.rst`: boot1, boot2, user,

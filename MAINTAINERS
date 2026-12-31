@@ -1132,6 +1132,14 @@ F: hw/misc/tzc400.c
 F: include/hw/misc/tzc400.h
 F: hw/net/can/stm32mp1_fdcan.c
 F: include/hw/net/stm32mp1_fdcan.h
+F: hw/net/dwc_eqos.c
+F: include/hw/net/dwc_eqos.h
+F: hw/net/rtl8211f_phy.c
+F: include/hw/net/rtl8211f_phy.h
+F: hw/net/stm32mp1_eth.c
+F: include/hw/net/stm32mp1_eth.h
+F: hw/arm/stm32mp1-eth-test.c
+F: tests/qtest/stm32-eth-test.c
 F: tests/pyqemu/test_stm32mp157c_dk2.py
 F: tests/pyqemu/test_stm32mp157c_direct.py
 F: tests/pyqemu/test_can.py

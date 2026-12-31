@@ -800,3 +800,9 @@ config STM32MP1_USART_TEST
     default y if TEST_DEVICES
     depends on TCG && ARM
     select STM32L4X5_USART
+
+config STM32MP1_ETH_TEST
+    bool
+    default y if TEST_DEVICES
+    depends on TCG && ARM
+    select STM32MP1_ETH

@@ -9,6 +9,9 @@ for Q1-Q12. Work order:
 - `qemu:U493` (A3, Linux and U-Boot tests)
 - `qemu:U494` (B, T2 via E3/EthSegment/U328)
 
+A1 (`qemu:U491`) is staged on branch `qemu/u491` and not yet
+integrated; section 8 is its record.
+
 Sections 2-5 are still written as the proposal. Where section 2 offers
 options, section 6 says which one was chosen. Related
 signed decisions: D47 (vSwitch and uplink), D49/D51-D56 (E3
@@ -514,6 +517,99 @@ name, so fix that name first.
   may change.
 - Risk: there is no unprivileged host network namespace here (AppArmor),
   so any real host-bridge evidence is a manual privileged run.
+
+## 8. A1 record (`qemu:U491`, staged on `qemu/u491`, 2026-12-31)
+
+Status: both reviews approved, with comments folded in.  Staged,
+uncommitted, not yet integrated into `pyqemu`.  The D92 choices are
+unchanged.
+
+### 8.1 What landed
+
+- `hw/net/dwc_eqos.c`, `include/hw/net/dwc_eqos.h`: abstract
+  `dwc-eqos` core (M1).  It has:
+  - channel 0 TX/RX rings, buffers 1 and 2, chained FD..LD, DSL in
+    bus-width units, ring length and tail pointer;
+  - the MAC filter, FCS append unless ACS/CST, giant/FEP;
+  - the RX watchdog: RWT x (256 << RWTU) hclk cycles on
+    `QEMU_CLOCK_VIRTUAL`;
+  - FBE with TEB/REB and halt, SWR, back-pressure through
+    `can_receive`, purge on reset, VMState.
+
+  PTP, EEE, PMT, TSO, COE, VLAN, L3/L4 and multi-queue are stubs
+  (S1).  DMA channel 1 stores its registers but does not transmit.
+- `hw/net/stm32mp1_eth.c`: QOM type `stm32mp1-eth` with MACVR 0x4042,
+  HWF1 0x11141945, HWF2 0x41040041, model HWF0 0x000c0027
+  (TXCOESEL = RXCOESEL = TSSEL = 0, D92 Q4) and HWF3 0, 2 TX / 1 RX
+  channels, 2 MTL queues and a 64-bit bus.
+- `hw/net/rtl8211f_phy.c`: embedded PHY (P1a).  It has:
+  - ID 0x001cc916, Realtek pages 0xa42, 0xa43, 0xd04, 0xd08, 0xd8a and
+    0xd8c;
+  - PHYSR at 0xa43/0x12, INSR read-clear;
+  - auto-negotiation resolved at once, 1000/full by default;
+  - link from the netdev `link_down`, BMSR latched low, no IRQ.
+- Device interface:
+  - `hclk` clock input;
+  - `dma-memory` link (system memory if unset);
+  - sysbus MMIO 0 (0x2000) and IRQ 0;
+  - NIC properties (`mac`, `netdev`);
+  - `phy-addr`.
+- Kconfig `DWC_EQOS` and `STM32MP1_ETH` (default y on ARM), and
+  `STM32MP1_ETH_TEST`.
+
+### 8.2 Model semantics decided in A1 (I)
+
+- RX suspends only when the DMA *advances* onto the tail.  An RX tail
+  write always resumes, even when it equals the current descriptor.
+  The reason: Linux `stmmac_rx_refill` writes tail == current after a
+  full refill (v6.18 `stmmac_main.c:4837`).  TX suspends whenever
+  current == tail, as RM0436 rev 5 p.3440 says.
+- MAC (MACISR) and MTL queue interrupt sources are not modelled: their
+  status stays 0, so only the DMA channels drive the line.
+- MTL_RxQ_DMA_Map0/1 (0xc30/0xc34) are in neither RM0436 rev 5 nor the
+  SVD.  They read as zero and ignore writes silently.  Linux accesses
+  Map0 on every open.
+- The DMA reset values follow RM0436 rev 5, not the SVD: 0, except
+  DMASBMR 0x01010000.
+- RM0436 rev 5 gives HWF0 0x0a0d73f5 and HWF3 0x20.  That evidence is
+  tracked separately (`qemu:U496`).  D92 Q4 still applies; the model
+  value is unchanged.
+
+### 8.3 Tests and verification
+
+The qtest has 24 subtests:
+
+- reset values, SWR, MDIO/PHY, link down;
+- TX, TX partial, RX, RX watchdog (RWTU, RWT=0, SR stop), filter;
+- RBU back-pressure, reset/SWR mid-DMA (watchdog armed, queue purged);
+- the Linux RX refill replay (tail == current);
+- DSL, two buffers, channel 1 no-transmit, ring length 1 and
+  tail == current;
+- DMA error (FBE/TEB/REB), RX bus error stopping the watchdog;
+- oversized and giant packets, the TX kick bound;
+- migration, and migration with the link down.
+
+Ring length 0 cannot be programmed (RLR holds the length minus one).
+
+Commands, all in the ASan/UBSan debug tree `qemu-wt-u491-build`
+(`--target-list=arm-softmmu --enable-debug --enable-asan --enable-ubsan`):
+
+```bash
+ninja -C ../qemu-wt-u491-build qemu-system-arm tests/qtest/stm32-eth-test
+../qemu-wt-u491-build/run meson test --no-rebuild \
+    qtest-arm/stm32-eth-test qtest-arm/stm32-fdcan-test
+scripts/checkpatch.pl --no-signoff <staged patch>
+```
+
+Results on 2026-12-31:
+
+- stm32-eth-test: OK, 24 subtests, 5.6 s;
+- stm32-fdcan-test: OK, 20 subtests;
+- 0 sanitizer reports;
+- checkpatch: 0 errors, 0 warnings.
+
+Not run: the Linux and U-Boot guests (A3, `qemu:U493`) and the DK2
+wiring (A2, `qemu:U492`).
 
 ## Commands run (2026-12-31, read-only)
 
