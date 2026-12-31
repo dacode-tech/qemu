@@ -2131,6 +2131,24 @@ All twelve are signed 2026-12-24 as qemu:D65-qemu:D76 and recorded in
    (D69, `qemu:D69`).  D78 (2026-12-29, user) later adds a DK2
    direct-boot machine variant on the same generic D69 lowering, with
    no new `DirectBoot` schema fields (`qemu:U417`).
+   U440 amendment note (2026-12-31, `qemu:U440`): the D69 lowering
+   (`Construction._direct_boot`) now also does what `-kernel`'s
+   `do_arm_linux_init()` does. It calls `ARMLinuxBootIf.arm_linux_init`
+   on every device of the machine's own QOM subtree, through the new
+   per-target hook `pyqemu_target_linux_init` in
+   `pyqemu/qemu/pyqemu-arm-boot.c` (a no-op in
+   `pyqemu-target-nofw.c`). The flag passed is the effective entry,
+   `target_el == 3`. The `security_extn && !secure_boot` gate is the
+   GIC's own; no board code decides it. A non-secure GIC timer IRQ is
+   now delivered (`test_direct_gic_timer_irq`). The pinned-kernel DK2
+   direct boot now gets past the old CPU1 stall to the expected rootfs
+   panic (`smp: Brought up 1 node, 2 CPUs` ... `VFS: Unable to mount
+   root fs`; printk ring from a DDR dump,
+   `/tmp/opencode/u440-printk.txt`). Residuals: UART4 never probes on
+   that path, so the console stays empty ("unable to open an initial
+   console"); devices that a caller's build hook adds after
+   `construct_from_ir` returns are not told, just as a `-device`
+   created after `arm_load_kernel()` is not.
 6. **DX6 — fd vs path handoff and the migration/exec policy for M1.**
    `fd|path` API (memfd now), migration/snapshot refused, execution only
    with an explicit `flush_code` at release (D70, `qemu:D70`).
