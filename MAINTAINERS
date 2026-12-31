@@ -1148,6 +1148,10 @@ F: tests/pyqemu/test_can.py
 F: tests/pyqemu/test_console.py
 F: tests/pyqemu/test_media.py
 F: tests/pyqemu/test_board_firmware.py
+F: tests/pyqemu/test_stm32mp1_ostl_boot.py
+F: tests/pyqemu/stm32mp1_eth_mock.py
+F: tests/pyqemu/test_stm32mp1_eth_mock.py
+F: tests/pyqemu/data/stm32mp1_eth_guest.sh
 F: hw/arm/stm32mp1-usart-test.c
 F: tests/qtest/stm32-usart-test.c
 

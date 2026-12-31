@@ -1008,9 +1008,32 @@ if have_stm32mp1_rom_stub
            env: pyqemu_test_env,
            suite: 'pyqemu',
            timeout: 1200)
+      # The network stage (D92 A3, qemu:U493): the same boot with the
+      # NIC on a mock peer (PYQEMU_ETH_TEST=mock, unprivileged) or the
+      # pre-created T1 tap (=tap, manual), a U-Boot ping and the guest
+      # snippet to the Linux markers.  Opt-in: it skips (77) unless
+      # PYQEMU_OSTL_TEST=1 and PYQEMU_ETH_TEST are set; the Linux login
+      # takes about half an hour of host time on a non-sanitizer build.
+      test('pyqemu-stm32mp1-ostl-eth-' + target, python,
+           args: [files('test_stm32mp1_ostl_boot.py'),
+                  '--pkgdir', meson.project_build_root() / 'pyqemu',
+                  '--module', info['module'], '--eth-stage'],
+           depends: [info['ext'], pyqemu_stm32mp1_rom_stub],
+           env: pyqemu_test_env,
+           suite: 'pyqemu',
+           timeout: 3600)
     endif
   endforeach
 endif
+
+# The DK2 network stage's helpers (D92 A3, qemu:U493): the
+# PYQEMU_ETH_TEST selection, the T1 tap check, the guest snippet and
+# markers, and the mock peer's ARP/ICMP/UDP echo over a Unix stream
+# socket.  Pure Python, no extension, no emulator and no privilege.
+test('pyqemu-stm32mp1-eth-mock', python,
+     args: [files('test_stm32mp1_eth_mock.py')],
+     suite: 'pyqemu',
+     timeout: 30)
 
 # The STM32MP15x BSEC, HSEM, IPCC, RNG, RTC and TAMP Python peripherals
 # (E11 W4, U373): the models' registers, reset, IRQs and events in pure

@@ -1208,7 +1208,7 @@ not forwarded; no `pyqemu.link.__all__` export yet (D93).
 
 U494 (2026-12-31, branch `qemu/u494` from `f5f33d05c4`, staged). No C,
 wire, schema or public API change; no new dependency. Full record:
-`stm32mp1-ethernet.md` section 10.
+`stm32mp1-ethernet.md` section 11.
 
 - **E3 in a pyqemu child:** a `--enable-pyqemu-link` build carries the
   netdev in the extension. The child's hook makes a Unix socket server
@@ -1230,12 +1230,12 @@ wire, schema or public API change; no new dependency. Full record:
   reach the guest; `repeatable` is False. A real slirp uplink
   (`user,restrict=on,ipv6=off`, `slirp=True`) has a test that skips
   without libslirp (this host). Real tap/bridge: manual
-  (`stm32mp1-ethernet.md` 10.4), not run.
+  (`stm32mp1-ethernet.md` 11.4), not run.
 - **Finding:** a NIC realized after the netdev starts with its link up
   while the session is idle (QEMU propagates a backend's link state to
   its NIC only on a change; `stream`/`passt` alike); frames sent then
   are dropped (`tx_drop`). Pre-existing; tracked as a store finding
-  (orchestrator), options for the user in `stm32mp1-ethernet.md` 10.1.
+  (orchestrator), options for the user in `stm32mp1-ethernet.md` 11.1.
 - **Test:** `pyqemu-link-netdev-child-<target>`
   (`tests/pyqemu/test_link_netdev_child.py`, `link_eth_build.py`).
 

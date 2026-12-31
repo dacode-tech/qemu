@@ -1446,7 +1446,20 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   NIC `mac`, and the N3 netdev API (`Machine.add_netdev`, `NetdevSpec`,
   DK2 `build(eth=...)`).  SYSCFG PMCSETR stays a stub; ETH1_WKUP (62,
   via EXTI) and ETH1_LPI (142) are unwired.  Details are in
-  `stm32mp1-ethernet.md` sections 8-9.
+  `stm32mp1-ethernet.md` sections 8-9.  A3 (`qemu:U493`): the EXTI
+  stub's `EXTI_HWCFGR4` reset is 0x212 (event 70 direct; inferred
+  from Linux v5.10, unconfirmed on silicon, `qemu:U503`), so Linux's
+  stmmac open gets its WoL IRQ; the opt-in network stage
+  (`PYQEMU_OSTL_TEST=1 PYQEMU_ETH_TEST=mock`) pings the mock peer from
+  U-Boot and from Linux `end0` (ARP/ICMP/UDP) under `-icount
+  shift=4,sleep=off`.  The full chain hangs intermittently in the
+  first-boot online rootfs resize (~153 s guest; 6 of 7 boots in U493,
+  also without a netdev but always with the U491 `eth` device; CPU1 in
+  OP-TEE PSCI standby, CPU0 with IRQs masked; not shown pre-existing -
+  a pre-U491 baseline rerun is needed) - debt `qemu:U502`; the
+  network stage boots from the U-Boot prompt without the resize
+  initrd.  Early RCU stalls (U481 class) were seen in 2 of 9 boots
+  under both time bases.  `stm32mp1-ethernet.md` section 10.
 - eMMC (D74, G3; user decision 2026-12-25, U369): per-partition raw
   `file(+offset)` backing landed in `hw/sd/sd.c` (`f15cf84a18`),
   documented in `docs/system/devices/emmc.rst`: boot1, boot2, user,

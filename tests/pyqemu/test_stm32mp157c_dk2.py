@@ -1041,8 +1041,23 @@ def check_plan(s, *, strict_gates=True):
         assert ('merge', path) in entries, path
     for path in ('tamp', 'bsec'):
         assert ('merge', path) not in entries, path
-    assert all(e.reason.startswith(('D74', 'G7', 'G11'))
+    assert all(e.reason.startswith(('D74', 'G7', 'G11', 'D92'))
                for e in plan.report.entries)
+    # U493 (D92 A3): EXTI event 70 (ETH1 wakeup) is a direct event, so
+    # the DT's level-high wake IRQ passes set_type (the pinned SVD has
+    # EXTI_HWCFGR4; the synthetic SVD has no EXTI and gets no override)
+    exti = {x.name: x for x in devs['exti'].registers.registers} \
+        if 'exti' in devs and devs['exti'].registers is not None else {}
+    if 'EXTI_HWCFGR4' in exti:
+        assert exti['EXTI_HWCFGR4'].reset == 0x212, exti['EXTI_HWCFGR4']
+        assert not exti['EXTI_HWCFGR4'].reset & (1 << (70 - 64))
+        assert ('merge', 'exti.registers.EXTI_HWCFGR4') in entries
+        prov = [e.provenance for e in plan.report.entries
+                if e.path == 'exti.registers.EXTI_HWCFGR4']
+        assert [p.location.endswith(':_exti_overrides') for p in prov] \
+            == [True], prov
+    else:
+        assert not any(p.startswith('exti.') for _op, p in entries)
 
     def r(dev, name):
         return next(x for x in devs[dev].registers.registers

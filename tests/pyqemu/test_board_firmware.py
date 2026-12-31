@@ -205,7 +205,11 @@ def ir_digest(machine):
 #: one C ``stm32mp1-eth`` node ``eth`` (GIC SPI 61, fixed ``eth_hclk``,
 #: the board MAC) behind the unchanged ETH gate and the BSEC ``otp``
 #: has the MAC in words 57-58; the synthetic SVD gained the ETH blocks
-#: (so its ETH gate too).
+#: (so its ETH gate too).  Recomputed again after U493 (D92 A3): over
+#: the pinned SVD the EXTI stub's ``EXTI_HWCFGR4`` reset is 0x212 (EXTI
+#: event 70 direct, `stm32mp157._exti_overrides`); without that
+#: override the pinned digests are the U492 ones (checked), and the
+#: synthetic SVD has no EXTI, so its digests are unchanged.
 U461_DIGESTS = {
     'synth/default':
         '1d24ebfeb4ce1736006aa072997aac8011110ee2ab828afc7a8c81f99d096bb2',
@@ -214,15 +218,15 @@ U461_DIGESTS = {
     'synth/direct':
         '3cc3ed8f584ae04a57509d222aea36c13fc68769e3b3d08a7e682db8a466bac3',
     'pinned/default':
-        '2c4f903a40aa8805a511a1dfc084d5c28bc6f5de40d8df9ad459e01a2c4a6738',
+        '5e8d146061a1d49189cdd5331662f7d7fd2123d7023aa05447550655216aea5e',
     'pinned/media':
-        '8f93e42db95c6ffa0aa134a48fb30b1dfe25d86b119f3d338ce8ba043fdfea5b',
+        '8151608550ae74a01e15a907ff2a1846d1f952d69aa64fede297cb476f18acae',
     'pinned/direct':
-        '7159d514807af48a4f3f8ea0a904338ecf697f7c39898eb16e3659f8c96cb7e5',
+        'be1467e39169662a8a713e4f080e5e50276670d08cd363ca97ecd32c15bd7714',
     'pinned/can':
-        '8448f1f1531ec6a62ab6d1d68875b48646061489405d76477c6bafd398da504a',
+        '388e090088843c88e6ef73e5948f5faa7eea25bfed9ad0a0d994d3c339e228a5',
     'pinned/direct_can':
-        '5834fb05827fa38daba42a0ef38828d6c56d7ecaf6bbfbf2de818568aaa33808',
+        '5901b789997fe9e6f23016f54abcc73a55e6b04c9ec855c4eb2be093169f520e',
 }
 #: the same plans with ``i2c={}``: the digests before U461
 U455_DIGESTS = {
@@ -233,15 +237,15 @@ U455_DIGESTS = {
     'synth/direct':
         '72ddff0f92aec7d060eff81488a53115bae7702da3d926415c3b9bc27c11c6bd',
     'pinned/default':
-        '2d0b678919eb6a74e9bdba0ece91c470a4fb0c130f8267be05d0c0c81540ff97',
+        'efb420cbcc641cd61451205ca6022e46162ffe61c577c20419286595048228b7',
     'pinned/media':
-        '37677e112517b6efeab7d19e4f01d1a9638476910d8d60a1320637807969be0c',
+        '2d0fe7184cce82403bed18930db37a34a3c47bd55e0c899edfa4ca21b69d98c8',
     'pinned/direct':
-        'efb44553c993252e07859b7c43dc353d98e49eec16c0505c58e0afcdea580046',
+        'bed919a83590cfec60e246cc974312c9c6b5b590580da13b71f81d44a906199e',
     'pinned/can':
-        '813173087208ae193d59344fa77620c3ddc9dfcad1a23f3b2e2b67b5eceee457',
+        '774a75053e7f02ea876735748b970b4aa5009382c1154a353705b5455f510a97',
     'pinned/direct_can':
-        '11b36ea83b65ee7b063ea7b7cd063f095b9df1452cb78791c93b388def090434',
+        'eb96d53127fb9bb5efac071d164f1fbc2caf2e15acb9e6a84683c00f788227df',
 }
 
 

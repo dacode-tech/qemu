@@ -59,12 +59,36 @@
 #
 # (on an ASan/UBSan build, with the environment of
 # tests/pyqemu/meson.build).
+#
+# Network stage (D92 A3, qemu:U493): test_eth_network, run only with
+# --eth-stage (meson pyqemu-stm32mp1-ostl-eth-arm-softmmu), skips (77)
+# unless PYQEMU_OSTL_TEST=1 and PYQEMU_ETH_TEST=mock|tap.  The console
+# is an interactive socket chardev (copied to the log); the NIC is on
+# a stream netdev to the in-process mock peer of stm32mp1_eth_mock.py
+# (mock: ARP, ICMP echo, UDP echo; no privilege) or on the pre-created
+# T1 tap PYQEMU_ETH_TAP (default tap-dk2, host 192.0.2.1/24; tap: the
+# host TCP/UDP echo on port 5555 and a host ping of the guest; it skips
+# with the one-time root commands when the tap is not usable).  The
+# test stops U-Boot's autoboot and pings the host from U-Boot (Q12),
+# boots on, logs in and types data/stm32mp1_eth_guest.sh, checking
+# its markers.  Timebase: `ETH_ICOUNT` (PYQEMU_ETH_ICOUNT overrides;
+# 'none' runs without icount); the Q10 measurement is in
+# .agents/knowledge/patterns/stm32mp1-ethernet.md section 10.
+# PYQEMU_ETH_LOG keeps the console log.  A manual run:
+#
+#   PYQEMU_OSTL_TEST=1 <build>/pyvenv/bin/python3 \
+#       tests/pyqemu/test_stm32mp1_ostl_boot.py --pkgdir <build>/pyqemu \
+#       --log eth.log --eth mock --wait 3000 [--icount shift=4,sleep=on]
 
 import argparse
 import os
 import re
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -81,6 +105,7 @@ sys.dont_write_bytecode = True
 
 # pylint: disable=wrong-import-position
 import test_media as tm  # noqa: E402
+import stm32mp1_eth_mock as eth  # noqa: E402
 from pyqemu import catalogue as cat  # noqa: E402
 from pyqemu.ir import ProvenanceError  # noqa: E402
 from pyqemu.machines import stm32mp1_media as stm  # noqa: E402
@@ -131,6 +156,38 @@ WAIT = 180
 #: seconds to wait for U-Boot's DRAM line (S4: OP-TEE's init and
 #: U-Boot's start take minutes more on an ASan/UBSan build)
 S4_WAIT = 600
+#: the network stage (D92 A3, qemu:U493; PYQEMU_ETH_TEST=mock|tap):
+#: U-Boot's autoboot line and prompt, the end of its ping
+UBOOT_AUTOBOOT_LINE = 'Hit any key to stop autoboot'
+UBOOT_PROMPT = 'STM32MP> '
+UBOOT_PING_END = r'is alive|is not alive|No ethernet found|Unknown command'
+#: the network stage's -icount (D92 Q10, measured in U493: the boot's
+#: own ``shift=4,sleep=off`` gets the U-Boot ping and the Linux ARP,
+#: ping and UDP echo against the in-process mock peer, round trips of
+#: 1-4 ms guest time; stm32mp1-ethernet.md section 10);
+#: PYQEMU_ETH_ICOUNT overrides it, 'none' runs without icount
+ETH_ICOUNT = ICOUNT
+#: seconds the whole network-stage boot may take (the non-sanitizer
+#: login takes about 25-30 minutes of host time)
+ETH_WAIT = 3000
+#: seconds one snippet line may take, and without console output
+ETH_LINE_WAIT = 300
+ETH_STALL = 600
+#: seconds from the first login prompt to a root shell (a getty restart
+#: after "Login timed out" included)
+ETH_LOGIN_WAIT = 900
+#: the network stage boots from the U-Boot prompt without the
+#: first-boot resize initrd (st-image-resize-initrd, which grows the
+#: card's partitions on every snapshot run; `no_resize_boot_cmd`).  In
+#: U493 the vendor chain hung in the online ext4 resize of the rootfs
+#: (~153 s guest time; CPU1 in OP-TEE's PSCI standby, CPU0 in the
+#: kernel with IRQs masked) in 6 of 7 boots, also with the netdev
+#: removed (the stm32mp1-eth device was present in all of them, and
+#: there was no rerun of the pre-U491 tree): not shown to be
+#: pre-existing, a relation to U491/U492 or the resize path is open;
+#: store debt qemu:U502, stm32mp1-ethernet.md section 10
+#: the catalogue role of the pinned bootfs (the extlinux.conf source)
+BOOTFS_ROLE = 'bootfs'
 
 
 def fsbl_path():
@@ -157,7 +214,9 @@ def build_args(log, fsbl):
 def boot(pkgdir, log, *, until=MODEL_LINE, wait=WAIT, fsbl=None,
          target='arm', icount=None):
     """
-    Spawn the DK2 with the S1 boot (`build_args`), wait up to ``wait``
+    Spawn the DK2 with the S1 boot (`build_args`) under ``-icount
+    icount`` (default `ICOUNT`; ``'none'``: no icount,
+    `eth.icount_arg`), wait up to ``wait``
     seconds for ``until`` (a regular expression) on the console log
     ``log``, and close the machine.  Returns (found, console text,
     ``info registers`` when not found, the child's output, the ``data``
@@ -173,7 +232,7 @@ def boot(pkgdir, log, *, until=MODEL_LINE, wait=WAIT, fsbl=None,
     found = False
     regs = ''
     with Machine.spawn(target, 'pyqemu.machines.stm32mp157c_dk2:build',
-                       cpus=2, icount=icount or ICOUNT,
+                       cpus=2, icount=eth.icount_arg(icount, ICOUNT),
                        tcg_thread=TCG_THREAD,
                        pythonpath=[pkgdir, SRCROOT, TESTS],
                        build_args=build_args(log, fsbl),
@@ -196,6 +255,310 @@ def boot(pkgdir, log, *, until=MODEL_LINE, wait=WAIT, fsbl=None,
         with open(log, 'r', errors='replace') as fh:
             text = fh.read()
     return found, text, regs, p.output or '', resets
+
+
+class Console:
+    """
+    The interactive UART4 console of a network-stage boot: a client of
+    the board's ``socket`` console chardev at ``path`` whose output QEMU
+    also copies to ``log`` (``logfile``, written even before the client
+    connects).  A daemon thread drains the socket (an unread socket
+    would block the UART); the waits read ``log``.
+    """
+
+    def __init__(self, path, log):
+        self.log = log
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self._thread = threading.Thread(target=self._drain, daemon=True,
+                                        name='console-drain')
+        self._thread.start()
+
+    def _drain(self):
+        try:
+            while self.sock.recv(65536):
+                pass
+        except OSError:
+            pass
+
+    def text(self):
+        """The console output so far."""
+        if not os.path.isfile(self.log):
+            return ''
+        with open(self.log, 'r', errors='replace') as fh:
+            return fh.read()
+
+    def wait(self, pattern, timeout, start=0, stall=ETH_STALL):
+        """
+        Wait up to ``timeout`` seconds for ``pattern`` (a regular
+        expression) in the output from offset ``start``; returns the
+        match, or None on the timeout or when the log has not grown for
+        ``stall`` seconds (reported as such by the caller).
+        """
+        pat = re.compile(pattern, re.M)
+        deadline = time.monotonic() + timeout
+        last, grown = -1, time.monotonic()
+        while time.monotonic() < deadline:
+            text = self.text()
+            m = pat.search(text, start)
+            if m:
+                return m
+            if len(text) != last:
+                last, grown = len(text), time.monotonic()
+            elif time.monotonic() - grown > stall:
+                return None
+            time.sleep(0.5)
+        return None
+
+    def send(self, text):
+        """Type ``text`` (str) on the console."""
+        self.sock.sendall(text.encode())
+
+    def close(self):
+        """Disconnect."""
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+        self._thread.join(5)
+
+
+def no_resize_boot_cmd():
+    """
+    (the U-Boot command that boots the DK2 extlinux entry without its
+    resize initrd, its source): derived (`eth.parse_extlinux`,
+    `eth.uboot_boot_cmd`) from the cached pinned bootfs member's
+    `eth.EXTLINUX_PATH`, read with debugfs (e2fsprogs; no mount, no
+    privilege); else the copy `eth.UBOOT_BOOT_NO_RESIZE` (no debugfs,
+    or the member is not cached or unreadable), source 'fixed'.
+    """
+    debugfs = shutil.which('debugfs') or next(
+        (p for p in ('/sbin/debugfs', '/usr/sbin/debugfs')
+         if os.access(p, os.X_OK)), None)
+    if debugfs is not None:
+        try:
+            cache = cat.InputCache.user(allow_fetch=False)
+            image = str(cache.member(stm.CATALOGUE_ID, BOOTFS_ROLE).path)
+            out = subprocess.run([debugfs, '-R', f'cat {eth.EXTLINUX_PATH}',
+                                  image], check=True, capture_output=True,
+                                 text=True, timeout=60).stdout
+            entry = eth.parse_extlinux(out)
+            return eth.uboot_boot_cmd(entry, eth.EXTLINUX_DTB), 'bootfs'
+        except (ProvenanceError, OSError, ValueError,
+                subprocess.SubprocessError):
+            pass
+    return eth.UBOOT_BOOT_NO_RESIZE, 'fixed'
+
+
+def eth_icount():
+    """The -icount of the network-stage boot: PYQEMU_ETH_ICOUNT, else
+    `ETH_ICOUNT`; None for ``none`` (no icount, host-paced virtual
+    clock)."""
+    return eth.icount_arg(os.environ.get('PYQEMU_ETH_ICOUNT') or None,
+                          ETH_ICOUNT)
+
+
+def _stage(result, name, t0):
+    result['stages'].append((name, round(time.monotonic() - t0, 1)))
+
+
+def eth_boot(pkgdir, log, mode, *, icount=None, uboot=True,
+             wait=ETH_WAIT, tap=None, resize=False):
+    """
+    The network-stage boot (D92 A3): spawn the DK2 with the S1 boot,
+    the console on an interactive socket chardev (copied to ``log``) and
+    the NIC on the ``mode`` topology: 'mock', a stream netdev to an
+    `eth.StreamPeer` (ARP/ICMP/UDP echo) in this process; 'tap', the
+    pre-created T1 tap ``tap`` (`eth.TAP_DEFAULT`) with this process's
+    `eth.HostEcho` on 192.0.2.1 and a host ping of the guest.  With
+    ``uboot``, stop U-Boot's autoboot, ping the host from U-Boot (D92
+    Q12) and boot on (``resize``: U-Boot's ``boot``, the vendor chain
+    with its first-boot resize initrd; else `no_resize_boot_cmd`);
+    then log in as root at ``login:`` and type the
+    guest snippet (`eth.snippet_lines`).  ``icount`` None is the
+    `eth_icount` default; ``'none'`` runs without icount.  Returns a
+    dict: ``ok`` (every marker of the mode seen), ``markers``,
+    ``uboot`` (None not tried, else whether U-Boot printed "is alive"),
+    ``failed`` (the step that timed out, or None), ``stages`` ((name,
+    host seconds since the spawn)), ``peer`` (mock: the responder
+    counts), ``host_ping`` (tap: the host ping's exit status),
+    ``icount``, ``text`` and ``output``.
+    """
+    # pylint: disable=import-outside-toplevel,too-many-locals
+    # pylint: disable=too-many-branches,too-many-statements
+    from pyqemu.board import Machine
+    icount = eth_icount() if icount is None else \
+        eth.icount_arg(icount, ETH_ICOUNT)
+    result = {'ok': False, 'markers': set(), 'uboot': None,
+              'failed': None, 'stages': [], 'peer': None,
+              'host_ping': None, 'icount': icount or 'none',
+              'text': '', 'output': ''}
+    tmp = tempfile.mkdtemp(prefix='u493-')
+    csock = os.path.join(tmp, 'console.sock')
+    peer = host = None
+    if mode == 'mock':
+        esock = os.path.join(tmp, 'eth.sock')
+        peer = eth.StreamPeer(esock)
+        netdev = {'kind': 'stream',
+                  'addr': {'type': 'unix', 'path': esock}}
+    else:
+        tap = tap or eth.TAP_DEFAULT
+        host = eth.HostEcho()
+        netdev = {'kind': 'tap', 'ifname': tap, 'script': 'no',
+                  'downscript': 'no'}
+    args = build_args(log, fsbl_path())
+    args['console'] = {'kind': 'socket', 'path': csock,
+                       'logfile': os.path.abspath(log)}
+    args['eth'] = netdev
+    t0 = time.monotonic()
+    con = None
+    try:
+        with Machine.spawn('arm', 'pyqemu.machines.stm32mp157c_dk2:build',
+                           cpus=2, icount=icount, tcg_thread=TCG_THREAD,
+                           pythonpath=[pkgdir, SRCROOT, TESTS],
+                           build_args=args,
+                           launch_timeout=LAUNCH_TIMEOUT) as p:
+            con = Console(csock, log)
+            _eth_session(con, mode, result, t0, uboot, wait, resize)
+            result['output'] = p.output or ''
+            if result['failed']:
+                result['regs'] = p.qmp(
+                    'human-monitor-command',
+                    **{'command-line': 'info registers -a'})
+        result['output'] = p.output or result['output']
+    finally:
+        if con is not None:
+            con.close()
+        if peer is not None:
+            result['peer'] = peer.counts
+            peer.close()
+        if host is not None:
+            result['host_served'] = host.served
+            host.close()
+        try:
+            os.unlink(csock)
+        except OSError:
+            pass
+        try:
+            os.rmdir(tmp)
+        except OSError:
+            pass
+    result['text'] = con.text() if con is not None else ''
+    result['markers'] = eth.markers(result['text'])
+    result['ok'] = result['failed'] is None and \
+        set(eth.MODE_MARKERS[mode]) <= result['markers']
+    return result
+
+
+def _eth_session(con, mode, result, t0, uboot, wait, resize):
+    """The console steps of `eth_boot`; sets result['failed'] on a
+    timeout or stall."""
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    deadline = t0 + wait
+
+    def left():
+        return max(1.0, deadline - time.monotonic())
+
+    def step(name, pattern, start=0, timeout=None):
+        m = con.wait(pattern, min(timeout or left(), left()), start)
+        if m is None:
+            result['failed'] = name
+        else:
+            _stage(result, name, t0)
+        return m
+
+    pos = 0
+    if uboot:
+        m = step('uboot-autoboot', re.escape(UBOOT_AUTOBOOT_LINE))
+        if m is None:
+            return
+        con.send(' ')
+        m = step('uboot-prompt', re.escape(UBOOT_PROMPT), m.end(), 120)
+        if m is None:
+            return
+        con.send(f'setenv ipaddr {eth.GUEST_IP}; setenv netmask '
+                 f'255.255.255.0; ping {eth.HOST_IP}\r')
+        m = step('uboot-ping', UBOOT_PING_END, m.end(), 300)
+        if m is None:
+            return
+        result['uboot'] = m.group(0) == 'is alive'
+        result['uboot_line'] = m.group(0)
+        if resize:
+            con.send('boot\r')
+        else:
+            cmd, result['boot_cmd'] = no_resize_boot_cmd()
+            con.send(cmd + '\r')
+        pos = m.end()
+    m = step('login', r'login: ', pos)
+    if m is None:
+        return
+    m = _login(con, result, t0, m.start(), min(ETH_LOGIN_WAIT, left()))
+    if m is None:
+        return
+    con.send("PS1='ETH''SH> '\r")
+    m = step('ps1', r'^ETHSH> ', m.end(), 120)
+    if m is None:
+        return
+    for i, line in enumerate(eth.snippet_lines(mode)):
+        con.send(line + '\r')
+        m = step(f'line{i}', r'^ETHSH> ', m.end(), ETH_LINE_WAIT)
+        if m is None:
+            return
+        if mode == 'tap' and 'ETH-LINK=' in line:
+            # the host side pings the guest once its address is up
+            ping = subprocess.run(['ping', '-c', '3', '-W', '2',
+                                   eth.GUEST_IP], check=False,
+                                  capture_output=True, text=True,
+                                  timeout=60)
+            result['host_ping'] = ping.returncode
+            result['host_ping_out'] = ping.stdout
+            _stage(result, 'host-ping', t0)
+
+
+class _End:
+    # pylint: disable=too-few-public-methods
+    def __init__(self, end):
+        self._end = end
+
+    def end(self):
+        return self._end
+
+
+def _login(con, result, t0, start, timeout, stall=ETH_STALL):
+    """
+    Log in on the console from offset ``start`` (`eth.Login`: wait for
+    the automatic root login, through a getty restart after "Login
+    timed out"; type ``root`` at a bare prompt).  Returns an object whose
+    ``end()`` is the shell prompt's end, or None (result['failed'] =
+    'shell') on the timeout or a stall.
+    """
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    login = eth.Login(start)
+    deadline = time.monotonic() + timeout
+    last, grown = -1, time.monotonic()
+    while time.monotonic() < deadline:
+        text = con.text()
+        now = time.monotonic()
+        action, end = login.step(text, now)
+        if action == 'shell':
+            result['login'] = {'typed': len(login.typed),
+                               'timeouts': login.timeouts,
+                               'autologins': login.autologins}
+            _stage(result, 'shell', t0)
+            return _End(end)
+        if action == 'type':
+            con.send('root\r')
+        if len(text) != last:
+            last, grown = len(text), now
+        elif now - grown > stall:
+            break
+        time.sleep(0.5)
+    result['failed'] = 'shell'
+    result['login'] = {'typed': len(login.typed),
+                       'timeouts': login.timeouts,
+                       'autologins': login.autologins}
+    return None
 
 
 def _skip():
@@ -278,6 +641,68 @@ def test_bl2_boots_bl32():
     assert UBOOT_DOWNLOAD_LINE not in text, text
 
 
+def _skip_eth():
+    """Why the network stage does not run, or None (the mode is
+    `eth.eth_mode`'s)."""
+    mode = eth.eth_mode()
+    if mode is None:
+        return f'{eth.ETH_ENV}=mock|tap is not set'
+    reason = _skip()
+    if reason:
+        return reason
+    if mode == 'tap':
+        tap = os.environ.get(eth.TAP_ENV, eth.TAP_DEFAULT)
+        problem = eth.tap_problem(tap)
+        if problem:
+            return (f'the T1 tap is not usable ({problem}); manual, '
+                    f'once as root: ' + '; '.join(eth.tap_setup(tap)))
+    return None
+
+
+def report_eth(result):
+    """Print the network-stage record of `eth_boot`."""
+    print(f'ETH icount={result["icount"]} uboot={result["uboot"]} '
+          f'({result.get("uboot_line")}) failed={result["failed"]}')
+    print(f'ETH stages (host s since spawn): {result["stages"]}')
+    print(f'ETH boot command source: {result.get("boot_cmd")}; login: '
+          f'{result.get("login")}')
+    print(f'ETH markers: {sorted(result["markers"])}')
+    if result['peer'] is not None:
+        print(f'ETH mock peer: {result["peer"]}')
+    if result['host_ping'] is not None:
+        print(f'ETH host ping rc={result["host_ping"]}')
+    for line in result['text'].splitlines():
+        if re.match(r'(ETH-|.*stm32-dwmac|.*RTL8211F|.*Link is)', line):
+            print(f'ETH console: {line.rstrip()}')
+
+
+def test_eth_network():
+    """
+    D92 A3: the DK2 boots to Linux with its NIC on the selected
+    topology (PYQEMU_ETH_TEST=mock|tap), U-Boot pings the host (Q12),
+    and the guest snippet brings end0 up, pings the host and echoes
+    over UDP (and TCP on the tap); stmmac and the RTL8211F probe.
+    """
+    mode = eth.eth_mode()
+    with tempfile.TemporaryDirectory(prefix='u493-') as tmp:
+        log = os.environ.get('PYQEMU_ETH_LOG') or \
+            os.path.join(tmp, 'console.log')
+        result = eth_boot(PKGDIR, log, mode,
+                          tap=os.environ.get(eth.TAP_ENV))
+    report_eth(result)
+    text, output = result['text'], result['output']
+    assert not any(r in output for r in SANITIZER_REPORTS), output
+    assert result['failed'] is None, \
+        f'stopped at {result["failed"]}:\n{text}\n{result.get("regs")}'
+    assert 'Cannot register the MDIO bus' not in text, text
+    assert 'RTL8211F' in text, text
+    assert result['uboot'], result.get('uboot_line')
+    missing = set(eth.MODE_MARKERS[mode]) - result['markers']
+    assert not missing, (missing, text)
+    if mode == 'tap':
+        assert result['host_ping'] == 0, result.get('host_ping_out')
+
+
 def main():
     global PKGDIR, MODULE  # pylint: disable=global-statement
     parser = argparse.ArgumentParser()
@@ -289,13 +714,57 @@ def main():
     parser.add_argument('--wait', type=float, default=WAIT)
     parser.add_argument('--icount', default=None,
                         help=f'the -icount of a --log boot (default '
-                             f'{ICOUNT})')
+                             f'{ICOUNT}; with --eth {ETH_ICOUNT}; '
+                             f'"none": no icount)')
+    parser.add_argument('--eth-stage', action='store_true',
+                        help=f'run only the network stage '
+                             f'(test_eth_network; {eth.ETH_ENV})')
+    parser.add_argument('--eth', choices=eth.ETH_MODES, default=None,
+                        help='with --log: a network-stage boot of this '
+                             'topology, then report it')
+    parser.add_argument('--no-uboot', action='store_true',
+                        help='with --eth: skip the U-Boot ping (and boot '
+                             'the vendor chain with its resize initrd)')
+    parser.add_argument('--resize-initrd', action='store_true',
+                        help='with --eth: boot on with U-Boot\'s "boot" '
+                             '(the first-boot resize initrd)')
     args = parser.parse_args()
     PKGDIR, MODULE = args.pkgdir, args.module
+    try:
+        eth.icount_arg(args.icount, ICOUNT)
+    except ValueError as e:
+        parser.error(str(e))
+    if args.eth_stage:
+        try:
+            reason = _skip_eth()
+        except ValueError as e:
+            print(f'FAIL test_eth_network: {e}')
+            return 1
+        if reason:
+            print(f'SKIP test_eth_network: {reason}')
+            return 77
+        try:
+            test_eth_network()
+        except Exception:  # pylint: disable=broad-except
+            print('FAIL test_eth_network')
+            traceback.print_exc()
+            return 1
+        print('PASS test_eth_network')
+        return 0
     reason = _skip()
     if reason:
         print(f'SKIP test_bl2_model_line, test_bl2_boots_bl32: {reason}')
         return 77
+    if args.log and args.eth:
+        result = eth_boot(PKGDIR, args.log, args.eth, icount=args.icount,
+                          uboot=not args.no_uboot, wait=args.wait,
+                          tap=os.environ.get(eth.TAP_ENV),
+                          resize=args.resize_initrd)
+        report_eth(result)
+        if result['failed']:
+            print(result.get('regs', ''))
+        print(result['output'], file=sys.stderr)
+        return 0 if result['ok'] else 1
     if args.log:
         found, text, regs, output, _resets = boot(
             PKGDIR, args.log, until=args.until, wait=args.wait,

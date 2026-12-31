@@ -10,10 +10,11 @@ for Q1-Q12. Work order:
 - `qemu:U494` (B, T2 via E3/EthSegment/U328)
 
 A1 (`qemu:U491`) landed at `e47d41e3eb`; section 8 is its record.
-A2 (`qemu:U492`) is staged on branch `qemu/u492`; section 9 is its
-record. B (`qemu:U494`) is staged on branch `qemu/u494`; section 10 is
-its record (E3 in a pyqemu child, the T2 chain, the manual T1/T2 host
-commands).
+A2 (`qemu:U492`) landed at `f5f33d05c4`; section 9 is its record.
+A3 (`qemu:U493`) landed 2026-12-31; section 10 is its record (opt-in
+mock network stage passing; EXTI event-70 fix; T1 tap manual).
+B (`qemu:U494`) landed at `4b9ec7e15b`; section 11 is its record (E3 in
+a pyqemu child, the T2 chain, the manual T1/T2 host commands).
 
 Sections 2-5 are still written as the proposal. Where section 2 offers
 options, section 6 says which one was chosen. Related
@@ -243,8 +244,7 @@ qemu-devel was not searched exhaustively).
   - default-off `--enable-pyqemu-link` (D56)
   - advisory vtime only (D53/D55)
   - tested only from a stock `qemu-system-arm -M none`, not from a
-    pyqemu child (`pyqemu-vswitch.md` section 13); since U494 also in
-    a pyqemu child with a guest NIC (section 10)
+    pyqemu child (`pyqemu-vswitch.md` section 13)
 - EthSegment (D47/D50): P2 lockstep placement.
 - U328 (in flight, `qemu-wt-u328/pyqemu/link/uplink.py`): an
   `EthUplink` started by `EthSegment.attach_uplink`. It is a guest-less
@@ -768,7 +768,276 @@ host run (manual, privileged), a working `x-pyqemu-link` netdev (needs
 `--enable-pyqemu-link`, B `qemu:U494`; only its refusal is tested), the
 rest of the aarch64 pyqemu suite.
 
-## 10. B record (`qemu:U494`, staged on `qemu/u494`, 2026-12-31)
+## 10. A3 record (`qemu:U493`, staged on `qemu/u493`, 2026-12-31)
+
+Base `f5f33d05c4` (A1 and A2 landed).  The D92 Q8/Q9/Q10/Q12 choices
+are unchanged.
+
+### 10.1 What landed
+
+- `tests/pyqemu/stm32mp1_eth_mock.py` (stdlib only): the stage
+  selection `PYQEMU_ETH_TEST=mock|tap` (unset or empty: no stage; any
+  other value is an error, not a silent skip), the T1 tap check
+  (`PYQEMU_ETH_TAP`, default `tap-dk2`: exists, is a tun/tap of this
+  user or of nobody, `/dev/net/tun` usable, 192.0.2.1 bindable) with
+  the one-time root commands, the snippet loader and marker matcher,
+  and the mock peer: `Responder` (ARP for 192.0.2.1, ICMP echo, UDP
+  echo on port 5555; MAC `52:54:00:d2:00:fe`) behind `StreamPeer`, a
+  Unix stream server for QEMU's `-netdev stream` (4-byte big-endian
+  length framing; `close()` also handles a client accepted while it
+  closes); `HostEcho` is the T1 host's TCP+UDP echo on 192.0.2.1:5555
+  (unprivileged ports on both sides; `close()` ends both threads
+  cleanly - review fix: after `shutdown` `recvfrom` returns `(b'',
+  None)`, which made `sendto` raise in the thread).  Also `Login`, the
+  console login state machine (below), and `parse_extlinux`/
+  `uboot_boot_cmd` (the resize-free boot command, 10.2).
+- `tests/pyqemu/data/stm32mp1_eth_guest.sh`: the 2.7 snippet, typed
+  line by line after `ETH_MODE=mock|tap`: stop systemd-networkd (its
+  `80-wired` DHCP would reconfigure the link), `end0` (else `eth0`)
+  up with 192.0.2.2/24, wait for carrier, then `ETH-LINK=1`,
+  `ETH-PING-OK` (busybox `ping -c 3 -W 2`), `ETH-UDP-OK` (python3), and
+  `ETH-TCP-OK` (tap only).  Informational lines: `ETH-IF`, `ETH-CLK`
+  (debugfs `ethmac` rate), `ETH-UP0`/`ETH-UP1` (guest uptime), `ip -s
+  link`.  No marker is ever typed literally, so the console echo never
+  matches one; the matcher also wants the marker alone on its line.
+  Long lines continue with a trailing backslash (joined before typing;
+  the joined text is byte-identical to what runs 8 and 9 typed).
+- `tests/pyqemu/test_stm32mp1_ostl_boot.py`: `eth_boot`/
+  `test_eth_network`.  The console is a `socket` chardev with
+  `logfile` (output logged even while no client is attached; a drain
+  thread keeps the UART from blocking), the NIC `eth=` a `stream`
+  netdev to the in-process `StreamPeer` (mock) or `tap,ifname=...,
+  script=no,downscript=no` (tap; plus `HostEcho` and a host `ping -c3
+  192.0.2.2` after the link line).  Steps: U-Boot `Hit any key` ->
+  space -> `STM32MP> ` -> `setenv ipaddr 192.0.2.2; ...; ping
+  192.0.2.1` (Q12) -> boot on -> `login:` -> a root shell
+  (`eth.Login`: the image auto-logs in root on ttySTM0; in runs 8 and 9
+  the first automatic login hit `Login timed out after 60 seconds.` and
+  the restarted getty logged in again, so the harness waits through
+  that and types `root` only at a bare prompt that stayed bare for
+  10 s, once per prompt; runs 8/9 typed `root` unconditionally, the
+  replay of both logs through `Login` reaches the shell typing nothing)
+  -> `PS1='ETHSH> '` -> the snippet, one prompt per line.  Each wait is bounded (whole run `ETH_WAIT` 3000 s,
+  line 300 s) and stops when the log has not grown for 600 s; on a stop
+  it records `info registers -a`.  CLI: `--eth-stage` (only this test;
+  meson), `--log X --eth mock|tap [--icount ...] [--no-uboot]
+  [--resize-initrd]` (a manual run).  Env: `PYQEMU_ETH_ICOUNT`
+  (`none` = no icount), `PYQEMU_ETH_LOG` (keep the console log).
+- `tests/pyqemu/test_stm32mp1_eth_mock.py` + meson
+  `pyqemu-stm32mp1-eth-mock` (pure Python, 19 cases): mode selection,
+  tap check against a fake sysfs, snippet lines/markers/continuations
+  and `sh -n`, ARP/ICMP/UDP replies with checksums, the stream peer
+  over a real Unix socket with split framing and its close paths (no
+  client; a client accepted after close began), `HostEcho` TCP+UDP
+  echo and close on 127.0.0.1 (no thread exception), the `Login`
+  steps (autologin, login timeout + getty restart, bare prompt typed
+  once), and the extlinux parse against the pinned file's text.
+- meson `pyqemu-stm32mp1-ostl-eth-arm-softmmu` (`--eth-stage`,
+  timeout 3600): skips (77) unless `PYQEMU_OSTL_TEST=1` and
+  `PYQEMU_ETH_TEST` are set.  The existing
+  `pyqemu-stm32mp1-ostl-boot-*` entry is unchanged (it does not run
+  the network stage).
+- **Model/wiring fix** (`pyqemu/machines/stm32mp157.py`,
+  `_exti_overrides`): EXTI is an SVD stub, and Linux's
+  `irq-stm32mp-exti` chooses the direct or configurable chip of an
+  event from its TRG bit.  Bank 3 (events 64-95) is `EXTI_HWCFGR4`
+  (0x3E4), SVD reset 0x0001FFFF, so event 70 (ETH1 wakeup) was
+  "configurable" and the DT's `<&exti 70 IRQ_TYPE_LEVEL_HIGH>` failed
+  `set_type`: `genirq: Setting trigger mode 4 for irq 55 failed`,
+  `stmmac_request_irq_single: ERROR: allocating the WoL IRQ 55 (-22)`,
+  and `ip link set end0 up` -> `RTNETLINK answers: Invalid argument`
+  (O, first run).  The override sets 0x212 (65/68/73 configurable, the
+  rest direct) from Linux v5.10 `irq-stm32-exti.c` `stm32mp1_desc_irq`
+  (70 is `stm32_exti_h_chip_direct`) - **I**: the silicon value is not
+  observed (RM0436 not checked; `qemu:U503`).  Applied only when the
+  SVD has `EXTI`/`EXTI_HWCFGR4` (the synthetic SVD has no EXTI: its IR
+  and digests are unchanged); the override's provenance names
+  `_exti_overrides` (the IR digests exclude provenance).  Bank 2
+  (`EXTI_HWCFGR3`, SVD 0x0001FFFF; the v5.10 table has no configurable event in 32-63) is left alone: the
+  same failure hits IWDG (`request_irq(49)` -EINVAL, event 46) and
+  probably the USB events 43/44, which is debt (fixing it would change
+  those probes, e.g. start the IWDG).
+
+### 10.2 Runs (non-sanitizer `qemu-wt-u493-build`, 2026-12-31)
+
+Host: 16 threads, load average 23-41 from other work during all runs.
+
+| # | -icount | EXTI | boot | result | log |
+|---|---|---|---|---|---|
+| 1 | shift=4,sleep=on | SVD | vendor `boot` | U-Boot ping **alive** (18 s host); login 752 s; `end0` open failed (WoL IRQ, above) | `/tmp/opencode/u493-mock-sleepon.log` |
+| 2 | sleep=on | 0x212 | vendor | **hang** in the rootfs online resize (~153 s guest) | `u493-mock-sleepon2.log` |
+| 3 | sleep=on | 0x212 | vendor | hang, same place | `u493-mock-sleepon3.log` |
+| 4 | sleep=off | 0x212 | vendor | hang, same place | `u493-mock-sleepoff.log` |
+| 5 | sleep=off | 0x1FFBF (bit 6 only) | vendor | hang, same place | `u493-mock-b6off.log` |
+| 6 | sleep=off | SVD | vendor | hang, same place | `u493-mock-base.log` |
+| 7 | sleep=off | 0x212, **no NIC** (plain `--until`) | vendor, no U-Boot input | hang, same place | `u493-noeth.log` |
+| 8 | sleep=off | 0x212 | no resize (`UBOOT_BOOT_NO_RESIZE`) | **PASS**: alive; login 880 s host; `ETH-LINK=1`, `ETH-PING-OK` (3/3, rtt 1.2-3.9 ms), `ETH-UDP-OK` | `u493-mock-off-noresize.log` |
+| 9 | sleep=on | 0x212 | no resize, `--eth-stage` (`PYQEMU_ETH_TEST=mock PYQEMU_ETH_ICOUNT=shift=4,sleep=on`) | **PASS** `test_eth_network`: alive; login 899 s host; all three markers (rtt 2.0-12.4 ms) | `u493-stage-sleepon.log` |
+
+Run 8 details: `RTL8211F Gigabit Ethernet` bound (irq=POLL), `Link is
+Up - 1Gbps/Full` at 237 s guest (networkd), `ETH-CLK=266500000` (the
+U492 inferred `eth_hclk` 266.5 MHz is what Linux reads for `ethmac`:
+**O** for the Linux clock value, still I that silicon ETHMAC = AXI),
+U-Boot `AXI : 266.500 MHz` re-observed (**O**), snippet 340.9-355.3 s
+guest (14.5 s guest, ~23 s host); end0 RX 5 / TX 51 packets; mock peer
+counts arp 2, icmp 4 (U-Boot 1 + Linux 3), udp 1, other 46 (IPv6/ND,
+DHCP, mDNS from the guest), replies 7.
+
+The resize hang (runs 2-7) is **not shown to be pre-existing**.  It
+happened with every EXTI value (runs 4-6) and with the netdev removed
+(run 7), but the U491/U492 `stm32mp1-eth` device (and its stmmac probe
+at ~25-30 s guest) was present in all seven runs, and the tree before
+U491 was not rerun here; U481 (bring-up 4.5) passed the same point on
+the pre-U491 tree once, and run 1 here passed it once.  So a relation
+to U491/U492, to the EXTI override or to the resize path itself is
+open (U).  `info registers -a` (run 3): CPU1 secure, PC `0x2ffc4efe` =
+OP-TEE `stm32_cpu_standby` (`read_isr` loop) under `psci_cpu_suspend`;
+CPU0 non-secure SVC with IRQs masked at `0xc0be9ea8` (run 7:
+`0xc0be92d4`).  Hypothesis (I): CPU0 spins with IRQs off - possibly
+the mmci PIO path during the heavy resize writes - while CPU1 waits in
+PSCI standby for a broadcast tick or IPI that CPU0 cannot send; the
+RCU stalls of 10.3 (a CPU0 timer wakeup that did not happen) point at
+the same idle/timer area.  Needed: a baseline rerun of the vendor
+chain on the pre-U491 tree (`d1d790a1e5`-era, U481) and on this tree
+without the `eth` node, several runs each, to tell a pre-existing
+intermittent defect from a regression (store debt `qemu:U502`).  The network stage therefore boots from the
+U-Boot prompt it already has, without the resize initrd
+(`no_resize_boot_cmd`: `load mmc 0:8` the extlinux KERNEL and the
+FDTDIR's `stm32mp157c-dk2.dtb`, `setenv bootargs` its APPEND, `bootm`,
+derived with `debugfs` from the cached pinned bootfs member's
+`/mmc0_extlinux/stm32mp157c-dk2_extlinux.conf`, label OpenSTLinux;
+the checked-in copy `UBOOT_BOOT_NO_RESIZE` is the fallback without
+debugfs, and a unit case checks the two agree; the derived command
+equals the copy and is what runs 8 and 9 typed); `--resize-initrd`
+keeps the vendor `boot`.
+
+### 10.3 Time base (Q10)
+
+- **O**: under `shift=4,sleep=off` (the boot's own icount) the U-Boot
+  ping and the Linux ARP, ICMP and UDP echo against the in-process
+  mock peer all work, rtt 1-4 ms guest time (run 8).  The feared
+  warp-ahead (2.8) did not show for this peer: the peer answers within
+  the stream socket's host latency, before the next guest timer.  This
+  is the default (`ETH_ICOUNT = ICOUNT`).
+- **O**: under `sleep=on` U-Boot's ping works (runs 1, 9) and so does
+  the Linux side (run 9: rtt 2.0-12.4 ms guest, the first one the
+  slowest; snippet 352.4-367.6 s guest, ~20 s host; login at 899 s host
+  vs 880 s under sleep=off).  Both reached the markers, **but** run 9's
+  boot logged a full RCU stall at 93.1 s guest (`rcu_preempt
+  self-detected stall on CPU` on CPU1, `rcu_preempt kthread timer
+  wakeup didn't happen for 4959 jiffies`, `Possible timer handling
+  issue on cpu=0`, `kthread starved`, NMI backtrace of CPU0 in
+  `pm_runtime_work`; `/tmp/opencode/u493-stage-sleepon.log` l.520 on),
+  after which the boot continued; run 8 (sleep=off) has none.  The
+  stall is not sleep=on-only: run 6 (sleep=off, vendor chain) logged
+  `rcu_preempt detected stalls on CPUs/tasks` / `kthread starved` at
+  98.6 s (`u493-mock-base.log` l.526).  Count over the kept U493 logs:
+  1 of 4 sleep=on boots, 1 of 5 sleep=off boots (none in run 8).  It
+  is the U481 class (a CPU0 timer wakeup lost around the idle state)
+  and bears on the resize-hang hypothesis (10.2).  Choice: sleep=off
+  stays the default - it is the boot's own icount, its passing run had
+  no stall, it was as fast, and the mock peer needs no real-time
+  pacing; sleep=on is no fix for the stalls.  Neither run proves the
+  stage stall-free: a stall before login delays it but the markers
+  still decide pass/fail.
+- U: no-icount (`PYQEMU_ETH_ICOUNT=none`) was not run: BL2's SDMMC
+  timeout under the host clock (bring-up 4.5) makes it a separate
+  question, and sleep=off already works.
+- U: a tap/bridge peer (T1/T2) answers through the host stack; TCP SYN
+  retransmits under sleep=off are not measured (T1 not run).
+
+### 10.4 T1 tap (manual, not run)
+
+This host has no `tap-dk2` (`/sys/class/net`: eno1, docker0, cni0,
+flannel.1, veths), and creating one needs root, so the tap stage
+**skips** here: `SKIP test_eth_network: the T1 tap is not usable (no
+interface tap-dk2); manual, once as root: ...` (O).  Manual procedure:
+
+```bash
+sudo ip tuntap add dev tap-dk2 mode tap user $USER
+sudo ip addr add 192.0.2.1/24 dev tap-dk2
+sudo ip link set tap-dk2 up
+PYQEMU_OSTL_TEST=1 PYQEMU_ETH_TEST=tap [PYQEMU_ETH_TAP=tap-dk2] \
+    PYQEMU_ETH_LOG=/tmp/opencode/u493-tap.log \
+    timeout --kill-after=10s 3000 <build>/pyvenv/bin/python3 \
+    tests/pyqemu/test_stm32mp1_ostl_boot.py --pkgdir <build>/pyqemu \
+    --module qemu._qemu_arm --eth-stage
+sudo ip link del tap-dk2        # afterwards
+```
+
+QEMU itself runs unprivileged (`/dev/net/tun` is 0666 here); the host
+side is `HostEcho` on 192.0.2.1:5555 (TCP+UDP) and `ping -c3 -W2
+192.0.2.2`; the guest additionally prints `ETH-TCP-OK`.  Host exposure
+equals the tap's (`docs/system/security.rst`; TCG-only board, no
+vulnerability classified).
+
+### 10.5 Verification
+
+```bash
+../qemu-wt-u493-build/run meson test --no-rebuild --suite pyqemu
+timeout 60 python3 tests/pyqemu/test_stm32mp1_eth_mock.py -v
+PYQEMU_OSTL_TEST=1 timeout --kill-after=10s 3000 \
+    ../qemu-wt-u493-build/pyvenv/bin/python3 \
+    tests/pyqemu/test_stm32mp1_ostl_boot.py \
+    --pkgdir ../qemu-wt-u493-build/pyqemu --module qemu._qemu_arm \
+    --log /tmp/opencode/u493-mock-off-noresize.log --eth mock \
+    --icount shift=4,sleep=off --wait 2900          # run 8, rc 0
+```
+
+Results (first round): the pyqemu suite 55 OK, 0 fail, 13 skipped
+(the link tests without a protobuf runtime, lockstep/performance, the
+opt-in OSTL boot, the new opt-in OSTL network stage and the HSEM sync);
+`test_board_firmware.py`'s pinned digests recomputed for the EXTI
+reset only (with the override monkeypatched away the old U461/U455
+pinned digests match exactly; `/tmp/opencode/u493-digest.py`); the
+gate: no env, only `PYQEMU_OSTL_TEST=1`, or only
+`PYQEMU_ETH_TEST=mock` -> 77; an invalid `PYQEMU_ETH_TEST` -> FAIL (1);
+tap without `tap-dk2` -> 77 with the root commands; runs 8 and 9 rc 0.
+
+Review round (2026-12-31; harness and helper changes, no full boot
+rerun - runs 8 and 9 stand for the markers, see below): `Login` (no
+blind `root`), the extlinux-derived boot command (equal to the copy
+runs 8/9 typed, checked against the cached bootfs with debugfs),
+`HostEcho`/`StreamPeer` close fixes, `tap_problem` now requires
+192.0.2.1 on the tap itself (`ip -o -4 addr show dev`), `icount_arg`
+(`--icount none` works for `boot()` too: a no-icount S1 run reached
+BL2's Model line, `/tmp/opencode/u493-icount-none.log`; an empty
+`--icount` is an argparse error), the EXTI override's provenance
+(`_exti_overrides`) and its reason (inferred, unconfirmed, U503).
+`pyqemu-stm32mp1-eth-mock` OK (21 cases, stable over 20 repeats);
+`pyqemu-stm32mp157c-dk2[-arm-softmmu]` and
+`pyqemu-board-firmware[-arm-softmmu]` OK (digests unchanged: the IR
+digest excludes provenance and override reasons); checkpatch and
+`git diff --cached --check` clean.  The full boot was not rerun after
+the login/boot-command changes: the replay of the run 8 and run 9
+console logs through `Login` reaches the shell typing nothing, and the
+derived boot command is byte-identical to the one those runs typed;
+the next opt-in run is the live check.
+
+The change is not test-only: it includes the SoC model override (the
+EXTI stub's `EXTI_HWCFGR4` reset in `pyqemu/machines/stm32mp157.py`),
+besides Python test helpers, docs and meson entries; no C.  Not run:
+the ASan/UBSan pyqemu suite (no sanitizer tree for this worktree; the
+override changes only a reset value read by the guest, and the new
+boot entry skips there as here); the T1 tap (manual, privileged:
+10.4); a no-icount *network-stage* run (manual/unverified: only the S1
+milestone was booted without icount).
+
+### 10.6 Debt
+
+- `qemu:U502`: the first-boot online resize hang (10.2; the `eth`
+  device was present in every run, not shown pre-existing; needs
+  baseline reruns on the pre-U491 tree and without the `eth` node) and
+  the early `rcu_preempt` stalls (10.3; both time bases, U481 class).
+  Until resolved, the network stage skips the resize initrd.
+- `qemu:U503`: the EXTI `EXTI_HWCFGR4` value 0x212 is inferred from
+  Linux v5.10, not confirmed on silicon (RM0436 / a hardware dump), and
+  bank 2 `EXTI_HWCFGR3` (IWDG event 46, USB 43/44 fail `set_type` as
+  ETH did).
+- Manual/unverified: the T1 tap run (privileged) and T2 (`qemu:U494`);
+  a no-icount network-stage run.
+
+## 11. B record (`qemu:U494`, landed at `4b9ec7e15b`, 2026-12-31)
 
 Base `f5f33d05c4` (A1, A2, U328 landed on `pyqemu`). D92 Q7/Q8
 unchanged. **No C change, no new public name, no new dependency, no
@@ -780,7 +1049,7 @@ stm32mp157c_dk2.py`); this note, `pyqemu-vswitch.md` section 16,
 `interconnect-protocol.md` (U329 record), `high-level-api.md`,
 `machine-definition-schema.md`.
 
-### 10.1 E3 in a pyqemu child: how the chardev gets there (O)
+### 11.1 E3 in a pyqemu child: how the chardev gets there (O)
 
 - The netdev is in `system_ss`, so a `--enable-pyqemu-link` build
   carries it in the pyqemu extension (`libpyqemu-core`); nothing in the
@@ -808,7 +1077,7 @@ stm32mp157c_dk2.py`); this note, `pyqemu-vswitch.md` section 16,
   `-chardev socket,...` on a stock binary), `auth=token` (needs a QOM
   `secret` object; there is no `Machine.add_object`), `auth=tls`
   (`add_chardev` has no `tls-creds`). All three are follow-up API
-  choices for the user (10.4).
+  choices for the user (11.4).
 - DK2: `build(eth=...)` cannot use `x-pyqemu-link` (it makes no
   chardev; QEMU fails the construction with `chardev "..." not found`).
   A hook does it: `m.add_chardev(...)` then `stm32mp157c_dk2.construct(
@@ -831,7 +1100,7 @@ stm32mp157c_dk2.py`); this note, `pyqemu-vswitch.md` section 16,
   behaviour, confirmed by the U494 review); the orchestrator tracks it
   as a store finding with options (a)/(b)/(c). No C change here.
 
-### 10.2 Tests (`pyqemu-link-netdev-child-arm-softmmu`)
+### 11.2 Tests (`pyqemu-link-netdev-child-arm-softmmu`)
 
 `tests/pyqemu/test_link_netdev_child.py`, registered only with
 `--enable-pyqemu-link` (inside the `pyqemu_protoc` block) and for
@@ -840,7 +1109,7 @@ registered there (debt). `--binary` qemu-system-arm is passed for the
 slirp case. Exit 77 only when no scenario ran; no SO_PEERCRED on the
 host is a skip. `test_dk2_segment` takes the SVD from the user cache
 or `PYQEMU_STM32MP157_SVD` (passed to the child hook as `svd_local`).
-The tests do not depend on the link-up-while-idle finding (10.1): the
+The tests do not depend on the link-up-while-idle finding (11.1): the
 guest sends only after a first received frame, which needs the
 session.
 
@@ -857,7 +1126,7 @@ bits clear, MDIO poll); the build hook writes the frames, the
 descriptors and the table into RAM. No interrupt (polled), no host
 network, no privilege.
 
-### 10.3 Verification (2026-12-31)
+### 11.3 Verification (2026-12-31)
 
 Tree `qemu-wt-u494-build`: `CYTHON=<pxdgen-venv>/bin/cython configure
 --target-list=arm-softmmu --enable-python-bindings --enable-pxdgen
@@ -886,7 +1155,7 @@ pyqemu machine`).
 Secondary-review round (same day): `test_dk2_segment` passed with the
 SVD from the cache and with only `PYQEMU_STM32MP157_SVD` set (an empty
 `XDG_STATE_HOME`), and skipped (exit 77) with neither. Option (a) of
-10.1 simulated by a temporary `dwc_eqos_realize` change (the NIC
+11.1 simulated by a temporary `dwc_eqos_realize` change (the NIC
 mirrors its peer's `link_down`; rebuilt, then reverted and rebuilt):
 the guest stays in the MDIO link poll (step 14) until the coordinator
 attaches, and `test_nic_segment_stub` and `test_t2_mock_host` pass.
@@ -895,7 +1164,7 @@ Not run: the ASan/UBSan tree (no C change), a real tap or
 bridge (manual, below), slirp (not in this build), a Linux/U-Boot
 guest on E3 (U493 owns the boot tests).
 
-### 10.4 Manual host runs (privileged; never in automation)
+### 11.4 Manual host runs (privileged; never in automation)
 
 The one-time root step creates a tap owned by the user; QEMU then
 opens it unprivileged (`/dev/net/tun` 0666 here, 1.6). Remove it with
@@ -915,7 +1184,7 @@ python3 -c 'import socket;s=socket.socket();s.setsockopt(1,2,1);s.bind(("192.0.2
 192.0.2.2`.
 
 **T2 (E3 + EthSegment + U328 uplink):** the same boot, but the
-board's hook makes the chardev and names it (10.1), and the coordinator
+board's hook makes the chardev and names it (11.1), and the coordinator
 owns the tap through the uplink child:
 
 ```python
@@ -951,9 +1220,9 @@ bridge uplink (`bridge,br=br0`) needs the setuid `qemu-bridge-helper`,
 which this host lacks. The 2.8 time-base caveat applies to T2 as to T1
 (E3 is advisory, D55; run performance mode).
 
-### 10.5 Debt and choices left for the user
+### 11.5 Debt and choices left for the user
 
-- The NIC-starts-link-up finding (10.1), options (a)/(b)/(c); tracked
+- The NIC-starts-link-up finding (11.1), options (a)/(b)/(c); tracked
   as a store finding (orchestrator).
 - Auth and API limits of E3 in a pyqemu child: only `auth=none` over
   the private server chardev works. Missing: a client chardev
@@ -964,7 +1233,7 @@ which this host lacks. The 2.8 time-base caveat applies to T2 as to T1
 - `build(eth=x-pyqemu-link)` for `Machine.spawn` (e.g. an
   `eth_chardev=` argument that makes the chardev): new public API, not
   added; the hook recipe stands in.
-- The T2 run with a real tap and a booted Linux (10.4) and slirp
+- The T2 run with a real tap and a booted Linux (11.4) and slirp
   (`test_t2_slirp`) on a host that has libslirp.
 - A pyqemu-child E3 test under ASan/UBSan (none was run; no C changed).
 - `pyqemu-link-netdev-child-*` on aarch64 (needs an aarch64

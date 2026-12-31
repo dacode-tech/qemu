@@ -1363,8 +1363,8 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                       IRQRef('gic', 'spi_tzc'), provenance=_IR),)
     # the strict DECPROT check (secure_overrides) first, then the board's
     # names: a subset SVD fails on its gates as before U446
-    overrides = ready_overrides() + secure_overrides(devices,
-                                                     strict=strict_gates)
+    overrides = ready_overrides() + _exti_overrides(svd) + \
+        secure_overrides(devices, strict=strict_gates)
     if strict_gates:
         # D90: a TrustZone-aware port absent (or renamed) or without its
         # SECCFGR fails closed, as a missing GATED target does
@@ -1789,9 +1789,9 @@ def gpio_node(periph) -> DeviceNode:
         provenance=periph.provenance)
 
 
-def _reset(target: str, value: int, why: str) -> Override:
-    return Override(target, 'merge', {'reset': value}, why,
-                    _l3('ready_overrides'))
+def _reset(target: str, value: int, why: str,
+           where: str = 'ready_overrides') -> Override:
+    return Override(target, 'merge', {'reset': value}, why, _l3(where))
 
 
 def _mirror(device: str, reg: str, pairs: str, why: str) -> Override:
@@ -1823,6 +1823,43 @@ def ready_overrides() -> tuple:
         _mirror('pwr', 'PWR_CR3', '24:26,28:29,30:31',
                 'G7: USB33/REG18/REG11 ready follow enable'),
     )
+
+
+#: (register, value, reason) of `_exti_overrides`
+_EXTI_TRG_RESETS = (
+    ('EXTI_HWCFGR4', 0x0000_0212,
+     'D92 (U493): EXTI events 64-95 trigger type (TRG3) inferred from '
+     'Linux v5.10 irq-stm32-exti (65/68/73 configurable, 70 ETH1 '
+     'wakeup direct); unconfirmed on silicon (RM0436), see qemu:U503'),
+)
+
+
+def _exti_overrides(svd) -> tuple:
+    """
+    The EXTI (an SVD stub) hardware-configuration reset values that
+    Linux reads (U493, D92 A3): ``irq-stm32mp-exti`` picks the direct
+    or the configurable chip of an event by its TRG bit (bank 3, events
+    64-95: ``EXTI_HWCFGR4`` at 0x3E4).  The SVD reset 0x0001FFFF makes
+    event 70 (ETH1 wakeup) configurable, so the DK2 DT's ``<&exti 70
+    IRQ_TYPE_LEVEL_HIGH>`` fails ``set_type`` (-EINVAL) and the stmmac
+    open fails on its WoL IRQ.  0x212 marks events 65, 68 and 73
+    configurable and the rest direct, as the STM32MP1 event table of
+    Linux v5.10 ``irq-stm32-exti.c`` (``stm32mp1_desc_irq``: 70
+    ``stm32_exti_h_chip_direct``) - the silicon value is not
+    observed (RM0436 not checked).  Bank 2 (``EXTI_HWCFGR3``, SVD
+    0x0001FFFF; that table has no configurable event in 32-63) is left
+    alone: it would also change the USB/IWDG probes (debt, with the
+    silicon value: qemu:U503).  Only when
+    the SVD has an ``EXTI`` block with the register (a subset SVD
+    without it gets none).
+    """
+    blocks = {p.name: p for p in svd.peripherals}
+    exti = blocks.get('EXTI')
+    if exti is None:
+        return ()
+    names = {r.name for r in exti.registers.registers}
+    return tuple(_reset(f'exti.{reg}', value, why, '_exti_overrides')
+                 for reg, value, why in _EXTI_TRG_RESETS if reg in names)
 
 
 def _bus(node: str) -> str:
