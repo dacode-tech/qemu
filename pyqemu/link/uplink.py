@@ -596,8 +596,10 @@ class EthUplink:
             self.state = 'closed'
             self.reason = reason
         self._stop.set()
-        LOG.warning('%s: closed: %s%s', self.name, reason, self._tail_text())
+        # tear the child down before waiting for its stderr tail: a
+        # child that still holds stderr open must not delay its kill
         self._teardown()
+        LOG.warning('%s: closed: %s%s', self.name, reason, self._tail_text())
         self._notify_closed()
 
     def _notify_closed(self) -> None:
@@ -664,8 +666,8 @@ class EthUplink:
         """``kind`` (the netdev type), ``netdev``, ``state`` (``new``,
         ``starting``, ``up``, ``closed``), ``reason`` (why it closed), ``pid``,
         ``returncode`` and the ``counters`` (``rx``, ``rx_bytes``,
-        ``tx``, ``tx_bytes``, ``tx_dropped``: queue full, ``tx_down``:
-        not up)."""
+        ``tx``, ``tx_bytes``, ``tx_dropped``: empty, over ``max_frame``
+        or queue full, ``tx_down``: not up)."""
         with self._lock:
             proc = self._proc
             out = {'kind': self.kind, 'netdev': self.netdev,

@@ -85,7 +85,7 @@ public API (D93): `attach_uplink` and the ``repeatable`` status key on
 the exported `EthSegment`, and `EthUplink`, `check_netdev`,
 `split_options`, `netdev_type` and `HOST_BACKENDS` in
 ``pyqemu.link.uplink``, which are kept out of this package's
-``__all__`` for now.
+``__all__`` (D93; export deferred by the user, 2026-12-31).
 
 CAN segments (U426, D77 O2 stage B): `Coordinator.add_can_segment`
 makes a `CanSegment`, a broadcast CAN medium

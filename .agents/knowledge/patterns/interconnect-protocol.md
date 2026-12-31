@@ -1704,7 +1704,9 @@ host-network uplink of an `EthSegment`; the full record is
   vulnerability is classified here.
 - Adapter shape and names approved by D93 (`qemu:D93`, 2026-12-31).
   A frame toward the host is capped at QEMU's `NET_BUFSIZE` (69632;
-  the child's `stream` netdev closes on a longer one).
+  the child's `stream` netdev closes on a longer one). The D93 names
+  stay out of `pyqemu.link.__all__`; the export is deferred by the
+  user (2026-12-31) and documented in `pyqemu/link/__init__.py`.
 
 ## U329 record (E3 eth netdev, D49 and D51-D56)
 

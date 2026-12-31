@@ -1166,21 +1166,24 @@ exported `EthSegment`):** `EthSegment.attach_uplink(netdev,
 `peer`/`port` None for host MACs.
 
 **Tests** (`tests/pyqemu/test_vswitch_uplink.py`, meson
-`pyqemu-vswitch-uplink`, 30 cases): validation (4, always: backends,
+`pyqemu-vswitch-uplink`, 32 cases): validation (4, always: backends,
 later `type=`/`notype`/`noid`/JSON refused, `netdev_type`, argv,
 options incl. `max_frame` over `NET_BUFSIZE`); the adapter over a fake
-launcher (13, always: traffic both ways with framing and counters,
+launcher (14, always: traffic both ways with framing and counters,
 `on_closed` once also for `close`, send bounds, start from a
 short-lived thread (the owner thread forks and outlives it), close
 while starting (before and after the QMP answer), a child that
 outlives SIGKILL (close logs, never raises), concurrent close and
 loss (one SIGTERM), exit at start with stderr, start timeout, launch
-error, oversize length, child gone, queue full); the segment with
-stub peers and a fake child (9: off by default,
+error, oversize length, an oversize length kills a child holding
+stderr open without waiting a second, child gone, queue full); the
+segment with stub peers and a fake child (10: off by default,
 forwarding/learning/invalid, one per segment, failed start, child gone
 and re-attach on the same index, `Coordinator.close` and
 `EthUplink.close` take the port down, a child dying while attaching
-raises and adds no port, a frame over `NET_BUFSIZE` dropped for the
+raises and adds no port, attach during the teardown window (child
+closed, `on_closed` not yet run) raises `already has an uplink` and
+succeeds once it has run, a frame over `NET_BUFSIZE` dropped for the
 uplink only); one lockstep case (a host frame held to the barrier:
 participant gets `5000 + Q` before grant 2, the non-participant `Q`);
 with `qemu-system-arm` (3): `user,restrict=on` answers an ARP request
@@ -1195,14 +1198,21 @@ the caller's thread fails the real-QEMU
 start state re-check fails `test_close_while_starting_answered`; no
 port-down at close fails `test_close`, `test_user_close`; no
 went-away check fails `test_died_while_attaching`; an uncaught
-SIGKILL timeout fails `test_kill_timeout`.
+SIGKILL timeout fails `test_kill_timeout`; `_tail_text` before teardown
+in `_lost` fails `test_oversize_kills_before_stderr_tail`.
 
-**Not verified:** a real `tap`, `bridge` or vmnet uplink (privileged;
-manual), macOS, throughput. **Debt:** no pcap; `time_status` does not
-report non-repeatability (only the segment's `status`); a frame the
-child sends in the microseconds between `start` returning and the
+**Not verified:** a real `tap`, `bridge` or vmnet uplink is manual and
+unverified (privileged host resources); macOS is untested; throughput
+and latency are not measured (no throughput test exists).
+**Debt / follow-ups (documented, U495):** no pcap capture;
+`time_status` does not report
+non-repeatability (only `EthSegment.status()['repeatable']`); a frame
+the child sends in the microseconds between `start` returning and the
 segment registering the uplink is counted by the uplink (`rx`) but
-not forwarded; no `pyqemu.link.__all__` export yet (D93).
+not forwarded; `extra_args` are trusted caller input, passed
+unchecked; P1 `SwitchPeer` has no uplink (section 15 Placement); the
+`pyqemu.link.__all__` export of the D93 names is deferred by the user
+(2026-12-31), the names stay out of `__all__`.
 
 ## 16. U494 record: the first guest NIC on E3 and an EthSegment (D92 Q8 T2)
 
@@ -1238,6 +1248,42 @@ wire, schema or public API change; no new dependency. Full record:
   (orchestrator), options for the user in `stm32mp1-ethernet.md` 11.1.
 - **Test:** `pyqemu-link-netdev-child-<target>`
   (`tests/pyqemu/test_link_netdev_child.py`, `link_eth_build.py`).
+
+## 17. U495 record: U328 review lows and follow-up decisions
+
+U495 (2026-12-31). No new public API; the changes are the `_lost`
+teardown ordering and the `status()` docstring, plus tests and docs.
+
+- **`status()` docstring:** `EthUplink.status()` now says `tx_dropped`
+  counts empty, over-`max_frame` and queue-full drops (as `send()`
+  does), not only a full queue.
+- **`_lost` teardown order:** `_lost` now tears the child down before
+  `_tail_text()` joins the stderr thread (up to 1 s), so a bad frame
+  length no longer keeps the child alive for about a second; the
+  stderr tail is read after the child is killed.
+  `test_oversize_kills_before_stderr_tail` covers it deterministically
+  with a child holding stderr open: when `_tail_text` runs, the child
+  is already killed.
+- **Teardown-window attach:** an uplink whose state is already
+  `closed` but whose `on_closed` has not yet run is still the
+  segment's uplink; `attach_uplink` raises `ValueError` (`already has
+  an uplink`) during that brief window and succeeds once the port is
+  down. Documented here and covered deterministically by
+  `test_attach_during_teardown_window`.
+- **Decisions:** the user (2026-12-31) accepted the recommendations:
+  fix the low docstring/test items, keep the D93 names out of
+  `pyqemu.link.__all__` (export explicitly deferred; recorded in
+  `pyqemu/link/__init__.py`), and record real tap/bridge/vmnet runs
+  as manual and unverified. `time_status` non-repeatability, pcap
+  capture and a P1 `SwitchPeer` uplink are not implemented; they stay
+  documented as follow-ups/debt in section 15.
+
+**Verification:** `python3 -m py_compile pyqemu/link/uplink.py
+tests/pyqemu/test_vswitch_uplink.py`; `./run meson test --no-rebuild
+--suite pyqemu pyqemu-vswitch-uplink --print-errorlogs` (32 tests OK,
+2 skipped: no slirp in the test binary); `git diff --cached --check`;
+`scripts/checkpatch.pl` on the staged diff. Real tap/bridge/vmnet and
+macOS remain manual and unverified; throughput is not measured.
 
 ## Commands run
 

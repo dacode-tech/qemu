@@ -170,6 +170,10 @@ class FakeProc:
     def exit(self, code):
         if self.returncode is None:
             self.returncode = code
+        write = getattr(self, 'stderr_write', None)
+        if write is not None:
+            self.stderr_write = None
+            os.close(write)
         self.child.close()
         self.killed.set()
 
@@ -183,11 +187,13 @@ class FakeChild:
     the segment, `frames` are those the segment sent to the host.
     """
 
-    def __init__(self, qmp='ok', stderr=b'', stubborn=False):
+    def __init__(self, qmp='ok', stderr=b'', stubborn=False,
+                 stderr_held=False):
         self.mode = qmp
         self.stubborn = stubborn
         self.launch_thread = None
         self.stderr_bytes = stderr
+        self.stderr_held = stderr_held
         self.argv = None
         self.data = self.qmp = None
         self.got = []
@@ -211,7 +217,12 @@ class FakeChild:
         if self.stderr_bytes:
             r, w = os.pipe()
             os.write(w, self.stderr_bytes)
-            os.close(w)
+            if self.stderr_held:
+                # stays open until the process exits: the drain thread
+                # blocks, as on a live child that has not closed stderr
+                self.proc.stderr_write = w
+            else:
+                os.close(w)
             self.proc.stderr = os.fdopen(r, 'rb')
         if self.mode == 'ok':
             self.qmp.sendall(b'{"QMP": {"version": {}, '
@@ -537,6 +548,24 @@ class FakeUplinkTest(unittest.TestCase):
         self.assertTrue(child.proc.killed.is_set())
         self.assertEqual(self.got, [])
 
+    def test_oversize_kills_before_stderr_tail(self):
+        # a live child holds stderr open: _lost must tear it down
+        # before _tail_text joins the stderr thread
+        child = FakeChild(stderr=b'bad frame\n', stderr_held=True)
+        up = self.make(child, max_frame=100).start()
+        killed_at_tail = []
+        real_tail = up._tail_text  # pylint: disable=protected-access
+
+        def tail():
+            killed_at_tail.append(child.proc.killed.is_set())
+            return real_tail()
+        with mock.patch.object(up, '_tail_text', tail):
+            child.data.sendall(struct.pack('>I', 101) + bytes(101))
+            self.assertTrue(wait_for(lambda: self.closed == [1]))
+        self.assertEqual(killed_at_tail, [True])
+        self.assertIn('length 101', up.status()['reason'])
+        self.assertIn('bad frame', up.stderr_tail())
+
     def test_child_gone(self):
         child = FakeChild()
         up = self.make(child).start()
@@ -713,6 +742,35 @@ class SegmentUplinkTest(unittest.TestCase):
         st = self.seg.status()
         self.assertEqual(len(st['ports']), 2)
         self.assertTrue(st['repeatable'])
+        self.attach()
+        self.assertEqual(len(self.seg.status()['ports']), 3)
+
+    def test_attach_during_teardown_window(self):
+        # until on_closed runs, a closed uplink is still the segment's
+        # uplink: attach_uplink raises ValueError right up to that point
+        child, up = self.attach()
+        entered = threading.Event()
+        release = threading.Event()
+        gone = self.seg._uplink_gone  # pylint: disable=protected-access
+
+        def slow_gone(uplink):
+            entered.set()
+            self.assertTrue(release.wait(WAIT))
+            gone(uplink)
+        try:
+            with mock.patch.object(self.seg, '_uplink_gone', slow_gone):
+                child.proc.exit(1)
+                self.assertTrue(entered.wait(WAIT))
+                self.assertEqual(up.status()['state'], 'closed')
+                with self.assertRaisesRegex(ValueError,
+                                            'already has an uplink'):
+                    self.attach()
+                release.set()
+                self.assertTrue(wait_for(lambda: not self.seg.status()
+                                         ['ports'][2]['up']))
+        finally:
+            release.set()
+        # once on_closed has run, a replacement attaches on the same index
         self.attach()
         self.assertEqual(len(self.seg.status()['ports']), 3)
 
