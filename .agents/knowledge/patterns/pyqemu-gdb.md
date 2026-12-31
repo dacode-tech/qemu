@@ -7,8 +7,9 @@ qemu:U488 (M0 + UART link to DK2), D1, D23, D80, D82 · Base:
 `1c0f0bf0ce` · Date: 2026-12-31.
 
 Status: **signed 2026-12-31, user (qemu:D91)**: GD1-GD8 in section 4
-are resolved as recorded there; no code exists yet; qemu:U490
-implements gdb endpoints and CPU clusters (section 8).  Generic,
+are resolved as recorded there; **implemented by qemu:U490** (section
+11 records what landed, the deviations and the answered Qs; the P
+names of section 4 exist now).  Generic,
 cross-board: any pyqemu machine, with the STM32MP1-DK2 as worked
 example.  Markers: **O** read in this tree at note time, **P** a name or
 behaviour approved by D91 but not yet landed, **Q** open/unverified.
@@ -249,7 +250,7 @@ No real gdb is required for the automated tests (O31): add a small
 |---|---|
 | T1 option unit tests (no QEMU) | spellings → argv; loopback default; refusals (`stdio`, raw `-gdb`, `tcp::P`, remote without `allow_remote`, bad path); `server=on,wait=off` appended for unix; launcher default honoured, explicit `gdb=` wins |
 | T2 local machine, `cpus=2`, port 0 | `Machine.gdb.tcp` has the bound port; `qfThreadInfo` = `p1.1,p1.2`; `p` of the PC number equals `CPU.register` (O26) |
-| T3 start-stopped (spawn) | `query-status` paused before connect; no instructions retired; `vCont;c` (or QMP `cont`) starts it |
+| T3 start-stopped (spawn) | `query-status` not running (`prelaunch`, section 11) before connect; no instructions retired; `vCont;c` (or QMP `cont`) starts it |
 | T4 breakpoint | tiny loop blob via `Machine.load`; `Z0` then continue → `T05thread:p1.0N;` |
 | T5 multi-thread | `\x03` stops all CPUs (all-stop); `vCont;s:p1.2` steps one; continue resumes both |
 | T6 two instances | two spawns, port 0 each: distinct endpoints; stopping A leaves B `running` |
@@ -306,3 +307,110 @@ mapping the endpoint tests assert.
 | GD6 | clusters in one instance planned from the beginning: `add_cluster()`/`cluster=`, first in U490 |
 | GD7 | no cross-instance stop coordination now |
 | GD8 | stub VA breakpoint + static marker test program for tests; in-guest gdbserver optional |
+
+## 11. U490 implementation (2026-12-31)
+
+User sign-off (D91 follow-up, 2026-12-31): the new public names below
+(`--gdb tcp|unix`, `--gdb-wait`, `PYQEMU_GDB`/`PYQEMU_GDB_WAIT`,
+`GdbEndpoint(chardev=)`/`allow_remote=`, `Cluster`/`Cluster.realize()`/
+`MAX_CLUSTERS`, `Machine.clusters`, `CPU.cluster_index`, `gdb_endpoint`,
+`gdb_default`/`GDB_ENV`, new `__all__` exports), the post-construction
+`gdbserver_start()` mechanism instead of `-gdb`, and the `add_chardev`
+GD5 refusal for a chardev named as a gdb endpoint are approved.
+
+Landed (staged in `qemu-wt-u490`, branch `qemu/u490`; recipe
+[`workflows/pyqemu-gdb.md`](../workflows/pyqemu-gdb.md)):
+
+- **Clusters (GD6):** `Machine.add_cluster(cluster_id=None)` → `Cluster`
+  (`/machine/cluster[<id>]`, `.id`, `.cpus`, `.realized`, `.realize()`),
+  `Machine.add_cpu(type, cluster=c)` (parented as `<cluster>/cpu[k]`
+  through `_Construction._add_child(..., parent=)`, realize deferred),
+  `Machine.clusters`, `CPU.cluster_index`, `MAX_CLUSTERS`.  Trigger
+  (U490's to propose): explicit `Cluster.realize()`, else every
+  unrealized cluster is realized when `build` returns (inside the hook,
+  before the smp count check).  C: `pyqemu_board_cpu_cluster_index()`.
+- **Endpoint (GD1, GD2, GD5):** `gdb=` in `_LOCAL_OPTS`, `GdbEndpoint`
+  (`tcp=`, `unix=` incl. `unix=True`, `chardev=`, `wait`,
+  `allow_remote`), `gdb_default()`.  Launcher spelling (U490's to
+  propose): `pyqemu --gdb tcp|unix [--gdb-wait]` → `PYQEMU_GDB`,
+  `PYQEMU_GDB_WAIT`.  `GdbEndpoint(chardev=)` was added beside the
+  `'chardev:NAME'` string so that a chardev endpoint can take `wait`.
+- **Deviation from GD1's "emitted by `_validate_local`":** the endpoint
+  is not an argv `-gdb`.  QEMU starts `-gdb` with
+  `foreach_device_config_or_exit()` (`system/vl.c:2829`), which exits
+  the process on a busy port, contrary to GD5's QEMUError/LaunchError.
+  `Machine._start_gdb()` calls `pyqemu_board_gdb_start()` →
+  `gdbserver_start()` right after the construction (machine-ready, VM
+  not started: the same point as O2).  A spawned child starts it after
+  `Machine._local` and reports a failure in phase `setup`
+  (`LaunchError`).  `pyqemu_board_gdb_start()` also checks a
+  `chardev:` device (exists, socket, no frontend) because
+  `gdbserver_start()` attaches with `&error_abort`.
+- **GD3:** `_run_main_loop(start=False)`; QMP `cont` and gdb `c` start
+  the VM; lockstep attach unchanged (T8b below).
+- **GD4:** `Machine.gdb`, `SpawnedMachine.gdb` (`ChardevInfo`, live over
+  `query-chardev`, else the ready report's snapshot),
+  `.gdb_endpoint`; the ready report carries `{'label', 'filename'}`.
+  Q answered: `SpawnedMachine.chardevs()` keeps `gdb` and hides QEMU's
+  generated `#...` ids (the stub's HMP chardev is in `/chardevs`).
+- **Review fixes (2026-12-31):** `chardev:` endpoints get the GD5 rules
+  (loopback TCP, 0700 Unix directory) in `add_chardev` and again before
+  the stub starts, unless `allow_remote=True`; `GdbEndpoint` is
+  immutable; a Unix path with `,`/`=`/NUL is refused; the `unix=True`
+  directory is removed on every early failure path (`Machine._local`
+  import/construction setup, `Machine.spawn` setup and launch); a
+  machine without a CPU and an endpoint is a clear `ValueError` (with
+  `--gdb`, a CPU-less helper such as the U328 uplink child needs
+  `gdb=False`).  Second review: `PYQEMU_GDB_WAIT` is read only with `PYQEMU_GDB`
+  set; `gdb='unix:'` is a clear ValueError; the `unix=True` directory
+  falls back silently to the temporary directory when
+  `PYQEMU_STATE_DIR` is unset or not a directory (documented).  checkpatch on the full patch: 0 errors, 2 expected
+  warnings (no SPDX line in the new `.md`, the MAINTAINERS reminder for
+  new files); on the C diff: 0/0.
+- **Unix sockets:** an explicit path must be in a directory owned by the
+  user with no group/other bits, and must not exist unless it is a
+  socket (QEMU unlinks before bind).  `unix=True` and the `unix`
+  launcher default make a `mkdtemp` (0700) directory under
+  `PYQEMU_STATE_DIR` (else the temp directory), removed by
+  `Machine.close` / when the child is reaped.
+
+Facts confirmed or corrected while implementing:
+
+- O9 correction: with more than one process `ThreadExtraInfo` gives the
+  type and the **QOM path component** (`cortex-a7-arm-cpu cpu[0]
+  [running]`), not the full path (`test_cluster_inferiors`).
+- §5 Q answered: a client that connects before `Machine.run()` is served
+  once the main loop runs (`test_local`).  The client must not use the
+  wrappers meanwhile (BQL held by the main loop).
+- §3 Q answered: a gdb-stopped lockstep peer stalls the barrier;
+  `run_until(timeout)` raises `TimeoutError`, the run stays usable, and
+  gdb `continue` lets the next `run_until` complete (`test_lockstep_stall`;
+  a `wait=True` peer likewise until QMP `cont`, `test_lockstep_wait`).
+- The stub's `?` reply right after connect is `T05...`; gdb `k` stops
+  a local machine's `run()` with status 0.
+- T3 wording correction: a `wait=True` spawned machine reports QMP
+  `query-status` `{"status": "prelaunch", "running": false}` before a
+  debugger connects (pyqemu's `-S` construction never started it); the
+  stub's connect then pauses it (`paused`/`debug`), and QMP `cont` or
+  gdb `continue` starts it (`test_wait_start` pins `prelaunch`).
+- Loose CPUs on a machine with clusters are QEMU's default process at
+  the highest cluster pid + 1, not pid 1 (`gdbstub/gdbstub.c:2499-2520`).
+- `cortex-a7` and `cortex-r5f` in two clusters of one instance both
+  execute (`test_cluster_run`).
+
+Tests (`tests/pyqemu/test_gdb.py` with `tests/pyqemu/gdb_rsp.py`):
+T1 `test_options`, `test_launcher_flags`; T2 `test_local`; T3
+`test_wait_start`; T4/T5 `test_breakpoint_and_threads`; T6
+`test_two_instances`; T7 `test_debug_attrs`; T8 `test_lockstep_stall`,
+`test_lockstep_wait` (need protobuf; SKIP otherwise); T9
+`test_teardown`; T10 `test_failures`, `test_local_port_busy`,
+`test_local_no_cpu`, `test_gdb_dir_cleanup`, `test_check_gdb_chardev`,
+`test_chardev_guards` (the C guards: no chardev, not a socket, already
+in use),
+`test_unix_default_and_chardev` (incl. the chardev GD5 refusals and
+`allow_remote`); T12 `test_cluster_api`,
+`test_cluster_run`, `test_cluster_empty`; T13 `test_cluster_inferiors`.
+**Not done:** T11 (GICD read) waits for qemu:U407; the manual real-gdb
+checks of section 7 were not run (no Arm gdb / gdb-multiarch on this
+host, O31).  U488 has no note in this tree yet; its gdb use is recorded
+here (section 6) and in `stm32mp1-bringup.md` section 6.4.

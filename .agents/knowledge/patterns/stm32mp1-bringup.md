@@ -1640,6 +1640,17 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   a TB flush on release (**I**).
 - The M4 second instance starts after A7 boot, not in the W4/W5 first
   boot (G9).
+- Debugging (D91, U490; `pyqemu-gdb.md` section 6): the DK2 instance
+  takes `gdb=` on `Machine.spawn`/`Machine.local` (or the launcher's
+  `--gdb tcp|unix`); its endpoint shows the two A7s as threads `p1.1`,
+  `p1.2` (one inferior; an explicit `add_cluster()` for the A7s keeps
+  one inferior with an explicit id).  The M4 instance (G9), or the M0
+  instance of `qemu:U488`, is a second spawn with its own `gdb=`: its
+  own endpoint, stopped independently (in lockstep the DK2 waits at the
+  barrier while it is stopped).  Reading the GIC distributor from gdb
+  on the 2-CPU DK2 dereferences `current_cpu == NULL` in
+  `hw/intc/arm_gic.c` until `qemu:U407` lands: do not `x` the GICD
+  range from gdb before then.  Recipe: `workflows/pyqemu-gdb.md`.
 
 ### 6.5 Risks
 

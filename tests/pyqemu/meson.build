@@ -784,6 +784,35 @@ foreach target, info : pyqemu_import_tests
   endif
 endforeach
 
+# gdb endpoints and CPU clusters (D91, U490): the gdb= spellings,
+# refusals and launcher default without QEMU; with the extension,
+# add_cluster()/add_cpu(cluster=), and over the RSP client gdb_rsp.py a
+# local 2-CPU machine, start stopped, breakpoints, all-stop and one-
+# thread step, two instances, a Python peripheral's attrs.debug, Unix
+# and chardev endpoints, failures, teardown and cluster inferiors; the
+# lockstep cases need the protobuf runtime (skipped without it).
+test('pyqemu-gdb', python,
+     args: [files('test_gdb.py')],
+     suite: 'pyqemu',
+     timeout: 60)
+foreach target, info : pyqemu_import_tests
+  if target in pyqemu_highlevel_cpus
+    gdb_depends = [info['ext']]
+    if pyqemu_protoc.found()
+      gdb_depends += [pyqemu_link_schema]
+    endif
+    test('pyqemu-gdb-' + target, python,
+         args: [files('test_gdb.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--gendir', meson.project_build_root(),
+                '--module', info['module']],
+         depends: gdb_depends,
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 600)
+  endif
+endforeach
+
 # Generated SD/eMMC boot media (U444; D81, D84, D86): pyqemu.media's GPT,
 # layout validation, manifest key and reuse check and the ST
 # FlashLayout rules of pyqemu.machines.stm32mp1_media over a synthetic

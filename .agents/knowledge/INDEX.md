@@ -70,7 +70,7 @@
 | [`synchronization-measurements`](patterns/synchronization-measurements.md) | U49 synchronization accuracy/overhead measurements: environment, quantization/pacing sweep, RTC, invariants, default recommendation; raw data in `measurements/u49-raw.json` |
 | [`stm32mp1-bringup`](patterns/stm32mp1-bringup.md) | U342/U344 STM32MP1 bring-up: layering rule, 2×A7 multi-CPU, TrustZone NS/S views, shared memory M1/M2, boot schema, DTS importer/cached DTB, peripheral inventory, waves W1-W5, DX1-DX12 signed (D65-D76), W4/W5 review outcomes |
 | [`pyqemu-can`](patterns/pyqemu-can.md) | U418 CAN design proposal for U409/D77: M_CAN/FDCAN C core, cross-process CanSegment + can-host-pyqemu-link, SocketCAN bridge, API, tests, open O1-O12 |
-| [`pyqemu-gdb`](patterns/pyqemu-gdb.md) | U410 gdb endpoints, signed D91 (impl U490): QEMU gdbstub facts, one endpoint per instance, CPU/cluster → thread/inferior mapping, signed GD1-GD8 incl. single-instance CPU clusters, lifetime/U407 and security, DK2 + M4/M0 example, RSP-client test plan, U490 work order |
+| [`pyqemu-gdb`](patterns/pyqemu-gdb.md) | U410 gdb endpoints, signed D91, implemented by U490 (section 11): QEMU gdbstub facts, one endpoint per instance, CPU/cluster → thread/inferior mapping, signed GD1-GD8 incl. single-instance CPU clusters, lifetime/U407 and security, DK2 + M4/M0 example, RSP-client test plan, U490 work order |
 | [`stm32mp1-ethernet`](patterns/stm32mp1-ethernet.md) | U489 DK2 Ethernet design, D92 signed 2026-12-31: DTB/SVD/RCC/ETZPC/BSEC wiring, Linux stmmac/RTL8211F needs, `dwc_eqos` + `stm32mp1-eth` C model with an embedded RTL8211F, the `Machine.add_netdev` API, host-bridge topologies (mock, tap, E3+EthSegment+U328 uplink), test plan, Q1-Q12 resolutions, work order U491-U494 |
 
 ## Workflows
@@ -79,6 +79,7 @@
 |---|---|
 | [`qemu-build-and-test`](workflows/qemu-build-and-test.md) | Find the build tree, checkpatch, scoped tests, sanitizers |
 | [`high-level-api`](workflows/high-level-api.md) | Build, inspect and close a machine with `pyqemu.board`; runnable example and recorded output |
+| [`pyqemu-gdb`](workflows/pyqemu-gdb.md) | U490 gdb endpoints: `gdb=` spellings, launcher `--gdb`, `wait=True`, clusters as inferiors, gdb-multiarch recipe, `tests/pyqemu/gdb_rsp.py` client |
 | [`pxdgen`](workflows/pxdgen.md) | Configure and run `ninja pxdgen`, generated trees, manifests, deviation policy, verification |
 | [`parallel-worktrees`](workflows/parallel-worktrees.md) | Per-task git worktrees for QEMU and fork waves, integration, cleanup |
 | [`task-tracking`](workflows/task-tracking.md) | Store nodes, verify/evidence, sweep, handover recording, local commit |

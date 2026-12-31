@@ -31,6 +31,7 @@
 #include "qobject/qjson.h"
 #include "qobject/qobject.h"
 #include "chardev/char.h"
+#include "qemu/cutils.h"
 #include "qemu/id.h"
 #include "qemu/main-loop.h"
 #include "qom/object.h"
@@ -1178,6 +1179,12 @@ bool pyqemu_board_cpu_get_register(CPUState *cpu, int reg, uint64_t *value,
     return true;
 }
 
+int pyqemu_board_cpu_cluster_index(CPUState *cpu)
+{
+    assert(bql_locked());
+    return cpu->cluster_index;
+}
+
 /*
  * One CPU's direct-boot reset state (D69), owned by the machine's
  * cpu_boot array; registered as a reset handler of its own.
@@ -1987,6 +1994,44 @@ char *pyqemu_board_chardev_filename(Object *obj)
 
     assert(bql_locked());
     return chr ? qemu_chr_get_filename(chr) : NULL;
+}
+
+char *pyqemu_board_chardev_label_filename(const char *label)
+{
+    Chardev *chr;
+
+    assert(bql_locked());
+    chr = qemu_chr_find(label);
+    return chr ? qemu_chr_get_filename(chr) : NULL;
+}
+
+bool pyqemu_board_gdb_start(const char *device, Error **errp)
+{
+    const char *name;
+    Chardev *chr;
+
+    assert(bql_locked());
+    /*
+     * gdbserver_start() attaches its frontend to a "chardev:" device with
+     * &error_abort (gdbstub/system.c): a chardev that already has a
+     * frontend, such as a UART's, is refused here instead.
+     */
+    if (strstart(device, "chardev:", &name)) {
+        chr = qemu_chr_find(name);
+        if (!chr) {
+            error_setg(errp, "gdb: no chardev '%s'", name);
+            return false;
+        }
+        if (!object_dynamic_cast(OBJECT(chr), TYPE_CHARDEV_SOCKET)) {
+            error_setg(errp, "gdb: chardev '%s' is not a socket", name);
+            return false;
+        }
+        if (chr->fe) {
+            error_setg(errp, "gdb: chardev '%s' is already in use", name);
+            return false;
+        }
+    }
+    return gdbserver_start(device, errp);
 }
 
 bool pyqemu_board_blockdev_add(const char *options_json, Error **errp)

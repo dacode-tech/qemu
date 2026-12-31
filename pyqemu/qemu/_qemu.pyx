@@ -454,6 +454,8 @@ cdef extern from "pyqemu-board.h":
     c_bool pyqemu_board_cpu_get_register(cpu.CPUState *cpu, int reg,
                                          uint64_t *value,
                                          unsigned int *width, Error **errp)
+    # D91: CPU clusters and the gdb stub
+    int pyqemu_board_cpu_cluster_index(cpu.CPUState *cpu)
     ctypedef void (*PyqemuBoardFirmwareReset)(cpu.CPUState *cpu,
                                               int level) noexcept nogil
     c_bool pyqemu_board_set_cpu_boot(MachineState *ms, cpu.CPUState *cpu,
@@ -488,6 +490,8 @@ cdef extern from "pyqemu-board.h":
                                          const char *backend_json,
                                          Error **errp)
     char *pyqemu_board_chardev_filename(qom.Object *obj)
+    char *pyqemu_board_chardev_label_filename(const char *label)
+    c_bool pyqemu_board_gdb_start(const char *device, Error **errp)
     # D81: boot media, QEMU's blockdev-add path and block backends
     c_bool pyqemu_board_blockdev_add(const char *options_json, Error **errp)
     int64_t pyqemu_board_block_length(const char *node_name, Error **errp)
@@ -1436,6 +1440,39 @@ def _chardev_filename(ObjectHandle chr not None):
         g_free(name)
 
 
+def _chardev_label_filename(str label):
+    """
+    The description (QMP query-chardev's "filename") of the chardev of
+    id label, or None if there is none: the gdb stub's chardev (D91),
+    which no Chardev wrapper holds.  Needs the BQL.
+    """
+    cdef char *name
+    _check_bql('_chardev_label_filename()')
+    name = pyqemu_board_chardev_label_filename(label.encode())
+    if name == NULL:
+        return None
+    try:
+        return name.decode(errors='replace')
+    finally:
+        g_free(name)
+
+
+def _gdb_start(str device):
+    """
+    Start this process's gdb stub on device (pyqemu_board_gdb_start(),
+    D91): once, on a constructed machine that has not run.  QEMUError
+    when the stub or its chardev cannot be created (a TCP port in use, a
+    chardev that is not a free socket).  pyqemu.board builds device
+    from a validated endpoint only.
+    """
+    cdef Error *err = NULL
+    _check_ready('_gdb_start()')
+    if runstate.runstate_is_running():
+        raise RuntimeError('_gdb_start(): the VM is running')
+    if not pyqemu_board_gdb_start(device.encode(), &err):
+        _raise_error(err)
+
+
 def _blockdev_add(str options_json):
     """
     Open a block node from options_json, the QAPI BlockdevOptions in
@@ -2297,6 +2334,15 @@ def cpu_index(ObjectHandle obj not None):
     return c.cpu_index
 
 
+def _cpu_cluster_index(ObjectHandle obj not None):
+    """
+    The CPU's cluster index (pyqemu_board_cpu_cluster_index(), D91): the
+    cluster-id of its cpu-cluster, or -1 for a CPU in no cluster.
+    """
+    _check_bql('_cpu_cluster_index()')
+    return pyqemu_board_cpu_cluster_index(_get_cpu(obj))
+
+
 def cpu_get_pc(ObjectHandle obj not None):
     """The CPU's program counter (CPUClass get_pc); the VM is stopped."""
     cdef cpu.CPUState *c = _get_realized_cpu(obj, 'cpu_get_pc()')
@@ -2523,7 +2569,7 @@ def qemu_system_reset_request():
         <runstate.ShutdownCause>SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET)
 
 
-def _run_main_loop():
+def _run_main_loop(bint start=True):
     """
     P7: start the VM and run the main loop until a shutdown request,
     then stop the VM (run state "shutdown") and return the main loop's
@@ -2537,7 +2583,10 @@ def _run_main_loop():
     arguments, U261) is not started: the main loop runs the incoming
     migration (migrate-incoming over QMP), which resumes the VM or
     leaves it paused when it completes, as QEMU's own main loop does;
-    a VM that is not running at the end keeps its run state.
+    a VM that is not running at the end keeps its run state.  With
+    start false (a gdb endpoint with wait=True, D91 GD3) the VM is not
+    started either: the main loop serves the gdb stub (and a spawned
+    child's QMP), whose continue (or QMP cont) starts it.
     """
     cdef int status
     cdef PyThreadState *ts
@@ -2565,7 +2614,7 @@ def _run_main_loop():
     incoming = runstate.runstate_check(
         <runstate.RunState>RUN_STATE_INMIGRATE)
     ts = PyEval_SaveThread()
-    if not incoming:
+    if start and not incoming:
         runstate.vm_start()
     status = qemu_main_loop()
     runstate.vm_stop(<runstate.RunState>RUN_STATE_SHUTDOWN)
@@ -5578,18 +5627,35 @@ cdef class _Construction:
         _cleaned_up = True
         qemu_cleanup(0)
 
-    def _add_child(self, str name, ObjectHandle dev not None):
+    def _add_child(self, str name, ObjectHandle dev not None,
+                   ObjectHandle parent=None):
         """
         Parent the unrealized device dev under the machine as name,
         inside the hook only.  The construction takes its own reference;
         if the hook fails, dev is unparented again unless realized.
+        With parent (D91: a CPU under its cpu-cluster), dev is parented
+        under parent instead, which must be an unrealized device this
+        construction parented itself, so the failure path reaches both.
         """
         cdef qom.Error *err = NULL
         cdef qom.Object *child
+        cdef qom.Object *owner = <qom.Object *>self._ms
         cdef ObjectHandle h
         if self._state != _HOOK:
             raise RuntimeError('_add_child() runs inside the construction '
                                'hook only')
+        if parent is not None:
+            owner = <qom.Object *>_get_device(parent)
+            if (<qdev.DeviceState *>owner).realized:
+                raise ValueError(f'{object_get_typename(parent)} is '
+                                 f'realized')
+            for entry in self._parented:
+                h = entry[1]
+                if h._obj == owner:
+                    break
+            else:
+                raise ValueError(f'{object_get_typename(parent)} was not '
+                                 f'parented by this construction')
         child = <qom.Object *>_get_device(dev)
         if child.parent != NULL:
             raise ValueError(f'{object_get_typename(dev)} already has a '
@@ -5602,7 +5668,7 @@ cdef class _Construction:
         h = _acquire(child)
         entry = (name, h)
         self._parented.append(entry)
-        if qom.object_property_try_add_child(<qom.Object *>self._ms, bname,
+        if qom.object_property_try_add_child(owner, bname,
                                              child, &err) == NULL:
             self._parented.remove(entry)
             object_unref(h)

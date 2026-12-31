@@ -490,6 +490,20 @@ class MMIORegion:
   attrs)`; a read returns an integer masked to `size` bytes, a write
   receives an integer masked to `size` bytes. No exception leaves the
   shim; errors become `MemTxResult` bits (`include/exec/memattrs.h:82-91`).
+- **Debugger accesses (D91, U490):** a gdb endpoint (`gdb=`,
+  `pyqemu-gdb.md`) reads and writes guest memory through
+  `cpu_memory_rw_debug()` → `address_space_rw()`, so its `m`/`M`
+  packets reach a peripheral's `read`/`write` on the main-loop thread,
+  under the BQL, with `current_cpu == NULL` and, on Arm,
+  `attrs.debug == True` (`target/arm/ptw.c` debug translation).  A
+  register with a read side effect (a FIFO pop, clear-on-read status,
+  an interrupt acknowledge) must check `attrs.debug` and only peek,
+  and a write with `attrs.debug` should be treated as an inspection
+  tool's: either apply it plainly or ignore it, never trigger guest
+  protocol state (DMA, doorbells).  `tests/pyqemu/test_gdb.py`
+  (`test_debug_attrs`, class `Peek`) proves an RSP read arrives with
+  `attrs.debug` set and a guest read without it.  A host-side
+  `Memory.read`/`View.read` with `Attrs(debug=True)` is the same case.
 
 ### Unrealize, destroy, close, second instance
 

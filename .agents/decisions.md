@@ -2366,6 +2366,13 @@ Resolution: The user chose GD1-GD8 as proposed:
   static marker test program; in-guest gdbserver optional.
 On sign-off: qemu:U490; the design note is
 `.agents/knowledge/patterns/pyqemu-gdb.md`.
+Follow-up (2026-12-31, user): approved the U490 public names
+(`--gdb tcp|unix`, `--gdb-wait`, `PYQEMU_GDB`/`PYQEMU_GDB_WAIT`,
+`GdbEndpoint(chardev=)`/`allow_remote=`, `Cluster`, `Cluster.realize()`,
+`MAX_CLUSTERS`, `Machine.clusters`, `CPU.cluster_index`, `gdb_endpoint`,
+`gdb_default`/`GDB_ENV`, new `__all__` exports), the post-construction
+`gdbserver_start()` mechanism instead of QEMU `-gdb`, and the
+`add_chardev` GD5 refusal for a chardev named as a gdb endpoint.
 
 ## D92 — STM32MP157C-DK2 Ethernet model and host bridge (U489 Q1-Q12)
 Store: qemu:D92

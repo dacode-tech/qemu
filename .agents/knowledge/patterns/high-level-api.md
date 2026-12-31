@@ -56,9 +56,15 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   path) and `Machine.spawn(target, build, **opts)` (child process, the
   multi-machine path). Both return a context manager with `close()`.
   Local: `.handle`, `.props`, `.cpus`, `.memory`, `.ram`, `.sysbus`,
-  `.clock()`, `.attach()`, `.reset()`, `.run()`, `.rtc`. Spawned
-  (`SpawnedMachine`): `.qmp()`, `.events`, `.pid`, `.peer_id`, `.rtc`,
-  `.rtc_time()`.
+  `.clock()`, `.attach()`, `.reset()`, `.run()`, `.rtc`, `.clusters`,
+  `.gdb`, `.gdb_endpoint`. Spawned (`SpawnedMachine`): `.qmp()`,
+  `.events`, `.pid`, `.peer_id`, `.rtc`, `.rtc_time()`, `.chardevs()`,
+  `.gdb`, `.gdb_endpoint`.
+- **Options** (both, checked before QEMU): `datadir`, `ram_size`,
+  `props`, `rtc`, `icount`, `cpus`, `tcg_thread`, `gdb` (D91, see
+  "gdb endpoint" below); `local` also `shared_memory`; `spawn` also
+  `build_args`, `pythonpath`, `launch_timeout`, `shutdown_timeout`,
+  `sync`, `link`, `peer_id`, `shared_memory`.
 - **Construction:** `build(m)` runs only inside the hook (section 5);
   `Machine.local` validates `opts` in Python before `qemu_init` (R8).
 - **Properties:** `m.props[name]` reads any machine QOM property.
@@ -115,6 +121,78 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   failure (D26, section 9): `RealizeError` at the call, the
   construction poisoned, `ConstructionError` from
   `Machine.local`; the CPU is unparented but not unreferenced.
+- **Clusters (D91 GD6, U490):** `m.add_cluster(cluster_id=None) ->
+  Cluster` (hook only) makes an unrealized `cpu-cluster` at
+  `/machine/cluster[<id>]`; id in `[0, MAX_CLUSTERS)` = `[0, 255)`,
+  unique, default the lowest free. `m.add_cpu(type, cluster=c, **props)`
+  parents the CPU as `<cluster>/cpu[k]` through
+  `_Construction._add_child(name, dev, parent=)` and does **not**
+  realize it. `c.realize()` (or the end of `build`, `Machine._hook`
+  after `build(m)` returns) realizes the cluster, which writes its id
+  into every CPU below it, then the CPUs in add order (their
+  `cpu_index`). The order is QEMU's (`hw/arm/xlnx-zynqmp.c`): TCG copies
+  `cluster_index` into the CPU's cflags when the vCPU thread starts at
+  CPU realize (`accel/tcg/tcg-accel-ops.c:66`), so a CPU realized before
+  its cluster stays unassigned. Refused before QEMU: a bad/duplicate id,
+  an empty cluster (`ValueError`; QEMU asserts), adding to a realized
+  cluster, a second `realize`. A clustered CPU counts towards the smp
+  limit when added. Work that needs a realized CPU
+  (`set_reset_registers`, `.index`, GPIO lines, a GIC realize that
+  looks CPUs up) comes after `c.realize()`. `CPU.cluster_index` reads
+  `CPUState.cluster_index` (`pyqemu_board_cpu_cluster_index()`; None for
+  a loose CPU). Loose CPUs are unchanged (QEMU's implicit cluster; they
+  must be identical). Each cluster is a gdb inferior (pid = id + 1).
+
+### gdb endpoint (D91, U490)
+
+- **Option:** `gdb=` on `Machine.local`/`Machine.spawn`, off by default:
+  `True` (TCP `127.0.0.1`, port 0), `'tcp:HOST:PORT'`, `'unix:PATH'`,
+  `'chardev:NAME'` (a `socket` chardev of the build), or
+  `GdbEndpoint(tcp=(h, p) | unix=path | unix=True | chardev=name,
+  wait=False, allow_remote=False)`. Refused before QEMU: `stdio`,
+  `tcp::PORT`, `none`, a comma option tail, a bare port, a non-loopback
+  host without `allow_remote`, a Unix path whose directory is not this
+  user's mode-0700 directory or that exists as a non-socket.
+- **Launcher default (GD1):** `pyqemu --gdb tcp|unix [--gdb-wait]` sets
+  `PYQEMU_GDB`/`PYQEMU_GDB_WAIT`; `pyqemu.board.gdb_default()` turns
+  them into a per-machine endpoint (port 0, or `unix=True`: a fresh
+  socket in a new 0700 `mkdtemp` directory under `PYQEMU_STATE_DIR`,
+  removed when the machine closes / the child is reaped). An explicit
+  `gdb=` (including `False`) wins; a spawned child is always given the
+  coordinator's resolved endpoint, never the default again.
+- **Start:** not `-gdb` on the argv: QEMU's `-gdb` start is
+  `foreach_device_config_or_exit()` (`system/vl.c`), which exits the
+  process on a port in use. `Machine._start_gdb()` calls
+  `pyqemu_board_gdb_start()` → `gdbserver_start()` once the construction
+  finished (machine-ready, VM not running: where `-gdb` starts it),
+  with a QEMUError (local) / `LaunchError` (spawn, phase `setup`) on
+  failure. A `chardev:` device is checked first (exists, socket, no
+  frontend: `gdbserver_start` attaches with `&error_abort`). While a
+  `tcp`/`unix` endpoint is set, `add_chardev('gdb')` is refused (the
+  stub's chardev id). GD5 also binds a `chardev:` endpoint: its
+  `add_chardev` is refused (before QEMU) on a non-loopback host or a
+  path outside the user's 0700 directory, and `_check_gdb_chardev()`
+  re-checks the made chardev (QEMU's TCP description, the Unix path)
+  before the stub starts; `allow_remote=True` lifts both. A machine
+  without a CPU and an endpoint is a `ValueError` ("pass gdb=False"):
+  with the launcher's `--gdb` every machine gets one, so a CPU-less
+  helper instance must pass `gdb=False`. `GdbEndpoint` is immutable;
+  a Unix path with `,`/`=`/NUL is refused.
+- **Stop at start (GD3):** `wait=True` makes `run()` skip `vm_start()`
+  (`_run_main_loop(start=False)`); gdb `continue` or QMP `cont` starts
+  it. Lockstep attaches the virtual-clock hook as before, so the
+  barrier waits for the stopped peer.
+- **Reporting (GD4):** `Machine.gdb`/`SpawnedMachine.gdb` → `ChardevInfo`
+  of `gdb` (or the `chardev=` one): `.tcp` with the bound port, `.unix`,
+  `.connected`; the child's ready report carries it. `.gdb_endpoint` is
+  the resolved `GdbEndpoint`. `SpawnedMachine.chardevs()` lists `gdb`
+  and hides QEMU's generated `#...` ids (the stub's HMP chardev).
+  `Machine.gdb` needs the BQL: not from a thread while `run()` runs.
+- **Behaviour:** one stub per process, so one endpoint per instance;
+  stops are all-stop per instance, independent across instances (GD7);
+  memory reads run on the main loop with `current_cpu == NULL` and
+  `attrs.debug` (a 2-CPU `arm_gic` read needs qemu:U407). Security
+  framing in `pyqemu-gdb.md` GD5. Recipe: `workflows/pyqemu-gdb.md`.
 
 ### Memory
 
@@ -444,7 +522,9 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   filename)` parses `pty`, `unix`, `tcp` and `connected` from QEMU's
   description. A spawned machine reports its chardevs through
   `SpawnedMachine.chardevs()` (from `query-chardev`, without the child's
-  own `pyqemu-qmp`). A device's `chardev` property takes a `Chardev` (its
+  own `pyqemu-qmp` and without QEMU's generated `#...` ids, such as the
+  gdb stub's internal HMP chardev; a gdb endpoint's `gdb` chardev is
+  listed, D91). A device's `chardev` property takes a `Chardev` (its
   id is set) or the id str; QEMU refuses a second frontend.
 - **Console pattern:** build creates the chardev, then the UART with
   `chardev=chr`. The script or user attaches a terminal: `screen
@@ -1012,9 +1092,10 @@ come first in initial library list"). No install step or generated
 point needs a configure/meson packaging hook (a build-tree wrapper or a
 pyvenv entry point under `<build>/pyvenv/bin`), recorded as a follow-up.
 
-Launcher options precede the script (`--build`, `--target`, `-h/--help`,
-`--` ends them); everything from the target path on is passed to the
-script unchanged. The build tree is found from `--build`,
+Launcher options precede the script (`--build`, `--target`, `--gdb
+tcp|unix`, `--gdb-wait`, `-h/--help`, `--` ends them; the gdb flags set
+`PYQEMU_GDB`/`PYQEMU_GDB_WAIT`, the default gdb endpoint of D91 GD1);
+everything from the target path on is passed to the script unchanged. The build tree is found from `--build`,
 `PYQEMU_BUILD`, `PYQEMU_PKGDIR`'s parent, the build pyvenv
 (`sys.prefix`), `MESON_BUILD_ROOT`, or the working directory and its
 parents (whichever has `meson-info`). The target is `--target`,

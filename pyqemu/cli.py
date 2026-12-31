@@ -20,8 +20,22 @@ wrapper supplies the venv::
     <build>/pyvenv/bin/python3 -m pyqemu [--build DIR] <target.py> [args...]
 
 Launcher options come before the script and are ``--build DIR``,
-``--target TARGET`` and ``--help`` (``--`` ends them); everything from
-``<target.py>`` on is passed to the script unchanged.
+``--target TARGET``, ``--gdb TRANSPORT``, ``--gdb-wait`` and ``--help``
+(``--`` ends them); everything from ``<target.py>`` on is passed to the
+script unchanged.
+
+``--gdb tcp`` or ``--gdb unix`` sets the default gdb transport (D91 GD1)
+of every machine the script makes without its own ``gdb=`` option:
+``tcp`` a TCP endpoint on 127.0.0.1 with a kernel-chosen port, ``unix`` a
+Unix socket in a new 0700 directory under ``PYQEMU_STATE_DIR``; each
+machine gets its own, reported by ``Machine.gdb`` /
+``SpawnedMachine.gdb``.  ``--gdb-wait`` also keeps those machines
+stopped until a debugger continues them.  A ``gdb=`` given to
+``Machine.local``/``Machine.spawn`` (``gdb=False`` included) wins.  The
+endpoint is unauthenticated and equivalent to the QEMU monitor; see
+``pyqemu.board.GdbEndpoint``.  QEMU refuses a gdb stub on a machine
+without a CPU, so a CPU-less helper machine of such a script must pass
+``gdb=False``.
 
 Environment
 -----------
@@ -44,7 +58,11 @@ the coordinator's spawned children:
   (`pyqemu.catalogue.user_state_root`: ``$XDG_STATE_HOME/qemu`` when
   absolute, else ``~/.local/state/qemu``), created if missing;
 - ``PYQEMU_LINK_GENDIR``: the build tree, where the generated link
-  schema lives (D33).
+  schema lives (D33);
+- with ``--gdb``/``--gdb-wait``: ``PYQEMU_GDB`` (``tcp`` or ``unix``)
+  and ``PYQEMU_GDB_WAIT`` (``1``), the default gdb endpoint that
+  ``pyqemu.board`` reads (``pyqemu.board.gdb_default``); without the
+  flags an inherited value is kept.
 
 ``PYQEMU_LOG_LEVEL`` (DEBUG, INFO, WARNING, ERROR or CRITICAL) configures
 the root logger to stderr before the script runs; unset leaves logging
@@ -101,12 +119,19 @@ MODULE_ENV = 'PYQEMU_MODULE'
 STATE_ENV = 'PYQEMU_STATE_DIR'
 GENDIR_ENV = 'PYQEMU_LINK_GENDIR'
 LOG_LEVEL_ENV = 'PYQEMU_LOG_LEVEL'
+# D91 GD1: the default gdb transport (pyqemu.board.gdb_default reads
+# them; the names are repeated there so that pyqemu.board does not
+# import the launcher)
+GDB_ENV = 'PYQEMU_GDB'
+GDB_WAIT_ENV = 'PYQEMU_GDB_WAIT'
+GDB_TRANSPORTS = ('tcp', 'unix')
 
 _TARGET_RE = re.compile(r'[a-z0-9_]+')
 _LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
 
 SHORT_USAGE = \
-    'usage: pyqemu [--build DIR] [--target TARGET] <target.py> [args...]'
+    'usage: pyqemu [--build DIR] [--target TARGET] [--gdb {tcp,unix}] ' \
+    '[--gdb-wait] <target.py> [args...]'
 
 USAGE = f"""\
 {SHORT_USAGE}
@@ -119,6 +144,12 @@ options:
                   MESON_BUILD_ROOT)
   --target NAME   the extension target, e.g. arm (default: {TARGET_ENV},
                   or the only qemu._qemu_<target> extension built)
+  --gdb TRANSPORT give every machine without gdb= a gdb endpoint of its
+                  own: tcp (127.0.0.1, a free port) or unix (a socket
+                  in a 0700 directory); sets {GDB_ENV}.  Unauthenticated:
+                  equivalent to the QEMU monitor
+  --gdb-wait      with --gdb: keep those machines stopped until the
+                  debugger continues them; sets {GDB_WAIT_ENV}=1
   -h, --help      show this help and exit
 
 Arguments from <target.py> on are passed to the script unchanged.
@@ -226,13 +257,21 @@ def resolve_target(build: Path | str, requested: str | None = None,
 
 
 def launcher_env(build: Path | str, target: str,
-                 env: Mapping[str, str] | None = None) -> dict[str, str]:
+                 env: Mapping[str, str] | None = None, *,
+                 gdb: str | None = None,
+                 gdb_wait: bool = False) -> dict[str, str]:
     """
     Return the environment for a target script: a copy of ``env`` with
     the extension and source tree prepended to PYTHONPATH and the
     launcher's ``PYQEMU_*`` variables set (module doc).  ``PYQEMU_STATE_DIR``
-    is the catalogue's `user_state_root` for ``env``.
+    is the catalogue's `user_state_root` for ``env``.  ``gdb`` (``tcp``
+    or ``unix``) and ``gdb_wait`` set ``PYQEMU_GDB`` and
+    ``PYQEMU_GDB_WAIT``, the default gdb endpoint (D91 GD1); None and
+    False keep what ``env`` has.
     """
+    if gdb is not None and gdb not in GDB_TRANSPORTS:
+        raise LauncherError(f'--gdb {gdb!r}: expected one of '
+                            f'{", ".join(GDB_TRANSPORTS)}')
     resolved = Path(build).expanduser().resolve()
     base = dict(os.environ if env is None else env)
     pkgdir = str(resolved / 'pyqemu')
@@ -248,6 +287,10 @@ def launcher_env(build: Path | str, target: str,
     base[MODULE_ENV] = f'qemu._qemu_{target}'
     base[GENDIR_ENV] = str(resolved)
     base[STATE_ENV] = str(user_state_root(base))
+    if gdb is not None:
+        base[GDB_ENV] = gdb
+    if gdb_wait:
+        base[GDB_WAIT_ENV] = '1'
     return base
 
 
@@ -278,8 +321,9 @@ def _check_script(script: str) -> Path:
     return target
 
 
-def _apply_environment(build: Path, target: str) -> None:
-    new_env = launcher_env(build, target)
+def _apply_environment(build: Path, target: str, gdb: str | None = None,
+                       gdb_wait: bool = False) -> None:
+    new_env = launcher_env(build, target, gdb=gdb, gdb_wait=gdb_wait)
     state = Path(new_env[STATE_ENV])
     try:
         state.mkdir(parents=True, exist_ok=True)
@@ -334,14 +378,17 @@ def run_script(script: str, args: Sequence[str] = ()) -> int:
 
 
 def _parse_args(argv: Sequence[str]) -> \
-        tuple[str, list[str], str | None, str | None] | None:
+        tuple[str, list[str], str | None, str | None, str | None,
+              bool] | None:
     """
     Parse the launcher options up to the target script.  Returns None
-    for ``--help``; everything after the script path is returned as the
-    script's arguments unchanged.
+    for ``--help``; else (script, script args, --build, --target,
+    --gdb, --gdb-wait).  Everything after the script path is returned as
+    the script's arguments unchanged.
     """
     rest = list(argv)
-    build = target = None
+    build = target = gdb = None
+    gdb_wait = False
     while rest:
         arg = rest[0]
         if arg in ('-h', '--help'):
@@ -349,8 +396,12 @@ def _parse_args(argv: Sequence[str]) -> \
         if arg == '--':
             rest = rest[1:]
             break
-        if arg in ('--build', '--target') or \
-                arg.startswith(('--build=', '--target=')):
+        if arg == '--gdb-wait':
+            gdb_wait = True
+            rest = rest[1:]
+            continue
+        if arg in ('--build', '--target', '--gdb') or \
+                arg.startswith(('--build=', '--target=', '--gdb=')):
             if '=' in arg:
                 name, value = arg.split('=', 1)
                 rest = rest[1:]
@@ -363,6 +414,12 @@ def _parse_args(argv: Sequence[str]) -> \
                 raise LauncherError(f'{name} requires a value')
             if name == '--build':
                 build = value
+            elif name == '--gdb':
+                if value not in GDB_TRANSPORTS:
+                    raise LauncherError(
+                        f'--gdb {value!r}: expected one of '
+                        f'{", ".join(GDB_TRANSPORTS)}')
+                gdb = value
             else:
                 target = value
             continue
@@ -373,7 +430,9 @@ def _parse_args(argv: Sequence[str]) -> \
         break
     if not rest:
         raise LauncherError('missing target script\n' + SHORT_USAGE)
-    return rest[0], rest[1:], build, target
+    if gdb_wait and gdb is None:
+        raise LauncherError('--gdb-wait needs --gdb tcp or --gdb unix')
+    return rest[0], rest[1:], build, target, gdb, gdb_wait
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -388,14 +447,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if parsed is None:
             sys.stdout.write(USAGE)
             return 0
-        script, script_args, build_opt, target_opt = parsed
+        script, script_args, build_opt, target_opt, gdb, gdb_wait = parsed
         _check_script(script)
         if build_opt is not None:
             build = _configured_build(build_opt, '--build')
         else:
             build = find_build()
         target = resolve_target(build, target_opt)
-        _apply_environment(build, target)
+        _apply_environment(build, target, gdb, gdb_wait)
         return run_script(script, script_args)
     except LauncherError as exc:
         print(f'pyqemu: error: {exc}', file=sys.stderr)

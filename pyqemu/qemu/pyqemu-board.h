@@ -317,6 +317,15 @@ bool pyqemu_board_cpu_get_register(CPUState *cpu, int reg, uint64_t *value,
                                    unsigned *width, Error **errp);
 
 /*
+ * The cluster index of @cpu (CPUState.cluster_index): the cluster-id of
+ * the cpu-cluster it was a child of when that cluster realized, or -1
+ * (UNASSIGNED_CLUSTER_INDEX) for a CPU in no cluster.  TCG copies it
+ * into the CPU's cflags when its vCPU thread starts, so a CPU must be
+ * realized after its cluster.  Needs the BQL.
+ */
+int pyqemu_board_cpu_cluster_index(CPUState *cpu);
+
+/*
  * A target's emulation of the boot firmware's reset work on a CPU (D69
  * amendment 1A: on Arm, arm_emulate_firmware_reset() dropping a CPU with
  * EL3 to a non-secure EL), called with a freshly reset @cpu and the
@@ -473,6 +482,27 @@ Object *pyqemu_board_chardev_add(const char *id, const char *backend_json,
  * Needs the BQL.
  */
 char *pyqemu_board_chardev_filename(Object *obj);
+
+/*
+ * The same description for the chardev of id @label (qemu_chr_find()),
+ * newly allocated, or NULL if there is none: the gdb stub's chardev
+ * "gdb", which is created by gdbserver_start() and not through
+ * pyqemu_board_chardev_add().  Needs the BQL.
+ */
+char *pyqemu_board_chardev_label_filename(const char *label);
+
+/*
+ * Start the gdb stub of this process on @device (D91), the string
+ * gdbserver_start() takes: "tcp:HOST:PORT" (the stub appends
+ * server=on,wait=off,nodelay=on), "unix:PATH,server=on,wait=off" or
+ * "chardev:ID".  A "chardev:" device must name a socket chardev that
+ * has no frontend yet (gdbserver_start() attaches with &error_abort).
+ * Called once, after the machine is created and before it runs; false
+ * with @errp set when the stub or its chardev cannot be created (a TCP
+ * port in use, say), where QEMU's own -gdb option would exit the
+ * process.  Needs the BQL.
+ */
+bool pyqemu_board_gdb_start(const char *device, Error **errp);
 
 /*
  * Boot media and the in-house image API (D81, D86): open the block

@@ -66,6 +66,34 @@ report, whether before the coordinator's QMP connect or while a later
 QMP command is running as it shuts down (a guest that shuts the machine
 down immediately), is reaped and reported as ``pyqemu.MachineExited``.
 
+CPU clusters (D91 GD6, U490), inside ``build``: `Machine.add_cluster`
+makes a QEMU ``cpu-cluster`` (`Cluster`, ``/machine/cluster[<id>]``)
+and ``m.add_cpu(typename, cluster=c)`` parents a CPU under it,
+unrealized; `Cluster.realize` (or the end of build) realizes the
+cluster, then its CPUs.  A cluster groups identical CPUs with one view
+of memory: TCG keys translated code on it, so CPUs of different types
+(heterogeneous cores in one instance) go into different clusters, and
+each cluster is its own inferior on the machine's gdb endpoint.  CPUs
+in no cluster keep working as before (one default group).
+
+Debugging (D91, U490): ``gdb=`` on `Machine.local` and `Machine.spawn`
+gives the machine a gdb endpoint (QEMU's gdb stub; off by default):
+``True`` (TCP on 127.0.0.1, a free port), ``'tcp:HOST:PORT'``,
+``'unix:PATH'`` (in a 0700 directory), ``'chardev:NAME'`` (a socket
+chardev of the build) or a `GdbEndpoint` (also ``wait=True``: the VM
+stays stopped until the debugger continues it, or QMP ``cont``).
+Without ``gdb=`` the launcher default applies (``pyqemu --gdb
+tcp|unix [--gdb-wait]``, i.e. ``PYQEMU_GDB``/``PYQEMU_GDB_WAIT``;
+`gdb_default`), one endpoint per machine.  `Machine.gdb` and
+`SpawnedMachine.gdb` report it as a `ChardevInfo`.  One instance is one
+endpoint (one stub per process); a gdb stop stops that instance only,
+all its CPUs (all-stop), and in lockstep its peers wait at the barrier.
+The endpoint is unauthenticated and equivalent to the monitor; under
+TCG it gives code execution in the QEMU process: it binds loopback
+unless ``allow_remote=True``.  Gdb memory reads reach device models on
+the main loop with ``attrs.debug`` set (a Python peripheral should not
+pop a FIFO on one).
+
 Machine properties are read freely; only the `WRITABLE_PROPS`
 allowlist is written, through ``props=`` before the hook (D27).
 
@@ -189,12 +217,15 @@ not running; `pyqemu.media` generates boot media with them.
 import datetime
 import importlib
 import importlib.util
+import ipaddress
 import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -262,7 +293,9 @@ from .shared import PAGE_SIZE, SharedMemory, SharedWindow
 from .sync import SyncPolicy, check_icount, icount_pacing
 
 __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'CanBus', 'CanHost', 'Chardev',
-           'ChardevInfo', 'Clock', 'ConstructionError',
+           'ChardevInfo', 'Clock', 'Cluster', 'ConstructionError',
+           'GDB_ENV', 'GDB_WAIT_ENV', 'GdbEndpoint', 'MAX_CLUSTERS',
+           'gdb_default',
            'Device', 'Drive', 'Image', 'IRQOut', 'LoadedImage', 'Machine',
            'Memory', 'Region',
            'RTCPolicy', 'SharedMemory', 'SharedWindow', 'SpawnedMachine',
@@ -299,9 +332,14 @@ _UINT64_MAX = (1 << 64) - 1
 _IMAGE_PREFIX = 'pyqemu-image.'
 _IMAGE_NODE = _IMAGE_PREFIX + '{}'
 _CAN_BUS_TYPE = 'can-bus'
+# D91 GD6: QEMU's CPU cluster (hw/cpu/cluster.h) and its id limit
+# (MAX_CLUSTERS: TCG keeps the id in an 8-bit cflags field, all-ones
+# meaning "no cluster")
+_CLUSTER_TYPE = 'cpu-cluster'
+MAX_CLUSTERS = 255
 _BUILD_REF = re.compile(r'[A-Za-z_][\w.]*:[A-Za-z_]\w*$')
 _LOCAL_OPTS = ('datadir', 'ram_size', 'props', 'rtc', 'icount', 'cpus',
-               'tcg_thread')
+               'tcg_thread', 'gdb')
 _SPAWN_OPTS = _LOCAL_OPTS + ('build_args', 'pythonpath', 'launch_timeout',
                              'shutdown_timeout', 'sync', 'link', 'peer_id',
                              'shared_memory')
@@ -457,8 +495,15 @@ def _validate_local(module: str, opts: Dict[str, Any],
             raise ValueError("tcg_thread='multi' (MTTCG) cannot be used "
                              'with icount (icount disables MTTCG)')
         args += ['-accel', f'tcg,thread={tcg_thread}']
+    # D91: the gdb endpoint is not an argv option: QEMU's -gdb exits the
+    # process when the stub cannot start (a port in use), so the
+    # machine starts it after its construction (Machine._start_gdb)
+    gdb = _gdb_endpoint(opts.get('gdb'), 'gdb' in opts)
+    if gdb is not None:
+        gdb._check_host()  # pylint: disable=protected-access
     return {'datadir': datadir, 'args': args, 'props': props, 'rtc': rtc,
-            'icount': icount, 'cpus': cpus, 'tcg_thread': tcg_thread}
+            'icount': icount, 'cpus': cpus, 'tcg_thread': tcg_thread,
+            'gdb': gdb}
 
 
 def _check_can_ifname(ifname: Any) -> str:
@@ -636,6 +681,16 @@ class CPU(_Wrapper):
         return self._machine._ext.cpu_index(self.handle)
 
     @property
+    def cluster_index(self) -> Optional[int]:
+        """
+        The id of the `Cluster` the CPU was in when that cluster
+        realized (QEMU's ``CPUState.cluster_index``, which TCG keys its
+        code on), or None for a CPU in no cluster (D91 GD6).
+        """
+        index = self._machine._ext._cpu_cluster_index(self.handle)
+        return None if index < 0 else index
+
+    @property
     def pc(self) -> int:
         """The program counter; the VM must be stopped."""
         return self._machine._ext.cpu_get_pc(self.handle)
@@ -756,6 +811,80 @@ class CPU(_Wrapper):
         if self.closed:
             return '<CPU closed>'
         return f'<CPU {self.index} {self.type}>'
+
+
+class Cluster(_Wrapper):
+    """
+    A QEMU ``cpu-cluster`` of this machine (D91 GD6), made by
+    `Machine.add_cluster` inside the construction hook as
+    ``/machine/cluster[<id>]``.  `Machine.add_cpu` with ``cluster=``
+    parents CPUs under it, unrealized; `realize` (or the end of build)
+    realizes the cluster, which assigns its id to every CPU below it,
+    then the CPUs in the order they were added (their ``cpu_index``).
+    A cluster lives as long as the machine; the wrapper holds one
+    reference.
+    """
+
+    def __init__(self, machine: 'Machine', handle: Any, cluster_id: int):
+        self._id = cluster_id
+        self._realized = False
+        # (CPU, link property names) in add order, realized by realize()
+        self._cpus: List[Any] = []
+        super().__init__(machine, handle)
+
+    @property
+    def id(self) -> int:
+        """The cluster-id: its gdb process is pid id + 1."""
+        return self._id
+
+    @property
+    def path(self) -> Optional[str]:
+        return self._machine._ext.object_get_canonical_path(self.handle)
+
+    @property
+    def realized(self) -> bool:
+        return self._realized
+
+    @property
+    def cpus(self) -> List[CPU]:
+        """The CPUs added to this cluster, in add order."""
+        return [cpu for cpu, _ in self._cpus]
+
+    def realize(self) -> None:
+        """
+        Realize the cluster, then each of its CPUs; inside the
+        construction hook only, once.  ValueError, before QEMU is
+        called, for a cluster without CPUs (QEMU asserts on one).  A
+        CPU that fails to realize raises its RealizeError and poisons
+        the construction (D26), as in `Machine.add_cpu`.  CPU work that
+        needs a realized CPU (`CPU.set_reset_registers`, its index, GPIO
+        lines, a device that looks the CPU up at its own realize, such
+        as a GIC's ``num-cpu``) comes after this call.
+        """
+        m = self._machine
+        m._check_thread('Cluster.realize()')
+        m._check_hook('Cluster.realize()')
+        if self._realized:
+            raise RuntimeError(f'cluster {self._id} is already realized')
+        if not self._cpus:
+            raise ValueError(f'cluster {self._id} has no CPU; add one with '
+                             f'add_cpu(..., cluster=c) before realize')
+        ext = m._ext
+        handle = self.handle
+        try:
+            ext.qdev_realize(handle)
+        except BaseException as exc:
+            m._construction._poison(exc)
+            raise
+        self._realized = True
+        for cpu, links in self._cpus:
+            m._realize_cpu(cpu.handle, links)
+
+    def __repr__(self) -> str:
+        if self.closed:
+            return '<Cluster closed>'
+        state = 'realized' if self._realized else 'unrealized'
+        return f'<Cluster {self._id} {len(self._cpus)} CPUs {state}>'
 
 
 class Region(_Wrapper):
@@ -2090,6 +2219,352 @@ class ChardevInfo:
         return f'<ChardevInfo {self.name} {self.filename!r}>'
 
 
+# D91: the gdb endpoint.  The stub's chardev id (gdbstub/system.c), the
+# launcher's default-transport environment (pyqemu.cli --gdb,
+# --gdb-wait), the AF_UNIX path limit (sun_path minus its NUL) and the
+# accepted string grammar.
+_GDB_CHARDEV = 'gdb'
+GDB_ENV = 'PYQEMU_GDB'
+GDB_WAIT_ENV = 'PYQEMU_GDB_WAIT'
+GDB_TRANSPORTS = ('tcp', 'unix')
+_UNIX_PATH_MAX = 107
+_GDB_TCP = re.compile(r'tcp:(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+):([0-9]+)\Z')
+_TRUE_WORDS = ('1', 'on', 'yes', 'true')
+_FALSE_WORDS = ('', '0', 'off', 'no', 'false')
+
+
+def _is_loopback(host: str) -> bool:
+    """Whether host names the loopback interface (no DNS lookup)."""
+    if host == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_private_dir(path: str) -> None:
+    """
+    D91 GD5: the directory of a gdb Unix socket exists, belongs to this
+    user and is not accessible to its group or others (0700).
+    """
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise ValueError(f'gdb: the socket directory {path!r} does not '
+                         f'exist') from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f'gdb: {path!r} is not a directory')
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError(f'gdb: the socket directory {path!r} must belong '
+                         f'to this user with mode 0700 (it is '
+                         f'{stat.S_IMODE(st.st_mode):o}): the socket gives '
+                         f'control of the machine')
+
+
+class GdbEndpoint:
+    """
+    Where a machine's gdb stub listens (D91 GD2, GD5): exactly one of
+
+    - ``tcp=(host, port)``: a TCP server; port 0 lets the kernel pick
+      one (`Machine.gdb` reports it).  host must be a loopback address
+      (``127.0.0.1``, ``::1``, ``localhost``) unless ``allow_remote``;
+    - ``unix=path``: a Unix socket server; the directory must exist,
+      belong to this user and have mode 0700, and path must not exist
+      unless it is a socket (QEMU replaces it).  ``unix=True`` is a
+      fresh path in a new 0700 directory under ``PYQEMU_STATE_DIR`` (or,
+      when that is unset or not a directory, the temporary directory),
+      removed when the machine closes;
+    - ``chardev=name``: a ``socket`` chardev the build made with
+      `Machine.add_chardev`, with no other frontend.  The same rules
+      apply to it, checked once the build made it: a TCP chardev must
+      listen on a loopback address, a Unix one must sit in this user's
+      0700 directory, unless ``allow_remote``.
+
+    ``wait=True`` keeps the VM stopped until a debugger continues it
+    (gdb ``continue``) or, for a spawned machine, QMP ``cont`` (GD3).
+    The endpoint is unauthenticated and is equivalent to the monitor:
+    it can read and write guest memory and registers and run monitor
+    commands, and under TCG it gives code execution in the QEMU process,
+    so expose it only to trusted local users (GD5).  ``allow_remote``
+    lifts the loopback and 0700-directory rules; it is a deliberate
+    exposure.
+
+    An endpoint is immutable once checked (AttributeError on
+    assignment): a field changed after the checks would bypass them.
+    """
+
+    __slots__ = ('tcp', 'unix', 'chardev', 'wait', 'allow_remote', '_auto',
+                 '_frozen')
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, '_frozen', False):
+            raise AttributeError(f'GdbEndpoint is immutable: cannot set '
+                                 f'{name}')
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f'GdbEndpoint is immutable: cannot delete '
+                             f'{name}')
+
+    def __init__(self, *, tcp: Optional[tuple] = None,
+                 unix: Any = None, chardev: Optional[str] = None,
+                 wait: bool = False, allow_remote: bool = False):
+        given = [k for k, v in (('tcp', tcp), ('unix', unix),
+                                ('chardev', chardev)) if v is not None]
+        if len(given) != 1:
+            raise ValueError('GdbEndpoint takes exactly one of tcp=, unix= '
+                             'and chardev=')
+        for name, flag in (('wait', wait), ('allow_remote', allow_remote)):
+            if not isinstance(flag, bool):
+                raise TypeError(f'GdbEndpoint {name} must be a bool')
+        self.tcp: Optional[tuple] = None
+        self.unix: Optional[str] = None
+        self.chardev: Optional[str] = None
+        self.wait = wait
+        self.allow_remote = allow_remote
+        self._auto = False
+        if tcp is not None:
+            if not isinstance(tcp, tuple) or len(tcp) != 2:
+                raise TypeError('GdbEndpoint tcp must be (host, port)')
+            host, port = tcp
+            if not isinstance(host, str) or \
+                    not re.fullmatch(r'[A-Za-z0-9_.:-]+', host):
+                raise ValueError(f'gdb: invalid TCP host {host!r} (an '
+                                 f'empty host would listen on every '
+                                 f'interface)')
+            if isinstance(port, bool) or not isinstance(port, int):
+                raise TypeError('GdbEndpoint port must be an int')
+            if not 0 <= port <= 65535:
+                raise ValueError(f'gdb: TCP port {port} is out of range')
+            if not allow_remote and not _is_loopback(host):
+                raise ValueError(f'gdb: {host!r} is not a loopback address; '
+                                 f'the endpoint is unauthenticated and '
+                                 f'equivalent to the monitor, pass '
+                                 f'allow_remote=True to expose it')
+            self.tcp = (host, port)
+        elif unix is not None:
+            if unix is True:
+                self._auto = True
+            else:
+                if not isinstance(unix, (str, os.PathLike)):
+                    raise TypeError('GdbEndpoint unix must be a path or True')
+                path = os.fspath(unix)
+                if not isinstance(path, str):
+                    raise TypeError('GdbEndpoint unix must be a str path')
+                path = os.path.abspath(path)
+                # QEMU parses the device as "unix:PATH,server=on,..."
+                # (a QemuOpts string): a comma or "=" in the path would
+                # be parsed as an option, a NUL ends it
+                bad = [c for c in (',', '=', '\0') if c in path]
+                if bad:
+                    raise ValueError(f'gdb: a Unix socket path with '
+                                     f'{bad[0]!r} is refused (QEMU parses '
+                                     f'it as an option): {path!r}')
+                if len(path.encode()) > _UNIX_PATH_MAX:
+                    raise ValueError(f'gdb: the Unix socket path is longer '
+                                     f'than {_UNIX_PATH_MAX} bytes: '
+                                     f'{path!r}')
+                self.unix = path
+        else:
+            if not isinstance(chardev, str) or not _OBJECT_ID.match(chardev):
+                raise ValueError(f'gdb: invalid chardev name {chardev!r}')
+            if chardev == _QMP_CHARDEV:
+                raise ValueError(f'gdb: the chardev {chardev!r} is the '
+                                 f'machine\'s QMP monitor')
+            self.chardev = chardev
+        self._frozen = True
+
+    def _check_host(self) -> None:
+        """The host-side checks of a Unix path, before QEMU runs."""
+        if self.unix is None:
+            return
+        _check_private_dir(os.path.dirname(self.unix))
+        try:
+            st = os.lstat(self.unix)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(st.st_mode):
+            raise ValueError(f'gdb: {self.unix!r} exists and is not a '
+                             f'socket')
+
+    def _resolve(self) -> tuple:
+        """
+        ``(endpoint, rundir)``: for ``unix=True`` a new endpoint with a
+        fresh path in a new 0700 directory rundir (the caller removes it
+        when the machine is gone), so one default endpoint never gives
+        two machines one path; else (self, None).
+        """
+        if not self._auto:
+            return self, None
+        # PYQEMU_STATE_DIR (the launcher's per-user state root); when it
+        # is unset or not an existing directory, silently the temporary
+        # directory (tempfile.gettempdir()): the 0700 directory is what
+        # protects the socket either way
+        base = os.environ.get('PYQEMU_STATE_DIR') or tempfile.gettempdir()
+        if not os.path.isdir(base):
+            base = tempfile.gettempdir()
+        # mkdtemp() creates the directory with mode 0700
+        rundir = tempfile.mkdtemp(prefix='pyqemu-gdb-', dir=base)
+        path = os.path.join(rundir, 'gdb.sock')
+        if len(path.encode()) > _UNIX_PATH_MAX:
+            os.rmdir(rundir)
+            rundir = tempfile.mkdtemp(prefix='pyqemu-gdb-')
+            path = os.path.join(rundir, 'gdb.sock')
+        return (GdbEndpoint(unix=path, wait=self.wait,
+                            allow_remote=self.allow_remote), rundir)
+
+    @property
+    def device(self) -> str:
+        """The device string of QEMU's gdbserver_start() (-gdb)."""
+        if self.tcp is not None:
+            host, port = self.tcp
+            if ':' in host:
+                host = f'[{host}]'
+            return f'tcp:{host}:{port}'
+        if self.unix is not None:
+            return f'unix:{self.unix},server=on,wait=off'
+        if self.chardev is not None:
+            return f'chardev:{self.chardev}'
+        raise ValueError('gdb: the endpoint has no path yet')
+
+    @property
+    def label(self) -> str:
+        """The id of the stub's chardev: ``gdb``, or the chardev name."""
+        return self.chardev if self.chardev is not None else _GDB_CHARDEV
+
+    def _config(self) -> Dict[str, Any]:
+        """JSON for a spawned child (its unix=True already resolved)."""
+        return {'tcp': None if self.tcp is None else list(self.tcp),
+                'unix': self.unix, 'chardev': self.chardev,
+                'wait': self.wait, 'allow_remote': self.allow_remote}
+
+    @classmethod
+    def _from_config(cls, config: Dict[str, Any]) -> 'GdbEndpoint':
+        tcp = config.get('tcp')
+        return cls(tcp=None if tcp is None else tuple(tcp),
+                   unix=config.get('unix'), chardev=config.get('chardev'),
+                   wait=config['wait'], allow_remote=config['allow_remote'])
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, GdbEndpoint):
+            return NotImplemented
+        return self._config() == other._config() and \
+            self._auto == other._auto
+
+    def __hash__(self) -> int:
+        return hash((self.tcp, self.unix, self.chardev, self.wait,
+                     self.allow_remote, self._auto))
+
+    def __repr__(self) -> str:
+        where = (f'tcp={self.tcp!r}' if self.tcp is not None else
+                 f'chardev={self.chardev!r}' if self.chardev is not None else
+                 'unix=True' if self._auto else f'unix={self.unix!r}')
+        return (f'GdbEndpoint({where}, wait={self.wait}, '
+                f'allow_remote={self.allow_remote})')
+
+
+def _check_gdb_chardev(chr_: 'Chardev') -> None:
+    """
+    D91 GD5 for a ``chardev:`` endpoint: the socket chardev listens on a
+    loopback address (TCP, as QEMU describes it) or is a Unix socket in
+    this user's 0700 directory (the path add_chardev was given).
+    ValueError otherwise, and for one whose address cannot be verified;
+    ``allow_remote=True`` skips the check.
+    """
+    hint = ('; the endpoint is unauthenticated and equivalent to the '
+            'monitor, use GdbEndpoint(chardev=..., allow_remote=True) to '
+            'expose it')
+    if chr_.host_path is not None:
+        try:
+            _check_private_dir(os.path.dirname(
+                os.path.abspath(chr_.host_path)))
+        except ValueError as exc:
+            raise ValueError(f'gdb: chardev:{chr_.name}: {exc}{hint}') \
+                from exc
+        return
+    tcp = chr_.info().tcp
+    if tcp is None:
+        raise ValueError(f'gdb: chardev:{chr_.name}: cannot verify where '
+                         f'it listens ({chr_.filename!r}){hint}')
+    if not _is_loopback(tcp[0]):
+        raise ValueError(f'gdb: chardev:{chr_.name} listens on {tcp[0]!r}, '
+                         f'not a loopback address{hint}')
+
+
+def gdb_default(env: Optional[Dict[str, str]] = None
+                ) -> Optional[GdbEndpoint]:
+    """
+    The default gdb endpoint of a machine without ``gdb=`` (D91 GD1):
+    from the launcher's ``PYQEMU_GDB`` (``tcp``: loopback port 0;
+    ``unix``: a fresh socket in a new 0700 directory; unset or empty:
+    none) and ``PYQEMU_GDB_WAIT`` (1/on/yes/true: ``wait=True``; read
+    only when ``PYQEMU_GDB`` is set, so a stray inherited value alone
+    changes nothing).  Each machine gets its own endpoint, never a fixed
+    port or path.  ValueError for another value.
+    """
+    env = os.environ if env is None else env
+    transport = env.get(GDB_ENV, '')
+    if transport == '':
+        return None
+    wait_word = env.get(GDB_WAIT_ENV, '').lower()
+    if wait_word not in _TRUE_WORDS + _FALSE_WORDS:
+        raise ValueError(f'{GDB_WAIT_ENV}={env.get(GDB_WAIT_ENV)!r} is not '
+                         f'a boolean')
+    wait = wait_word in _TRUE_WORDS
+    if transport == 'tcp':
+        return GdbEndpoint(tcp=('127.0.0.1', 0), wait=wait)
+    if transport == 'unix':
+        return GdbEndpoint(unix=True, wait=wait)
+    raise ValueError(f'{GDB_ENV}={transport!r}: expected one of '
+                     f'{", ".join(GDB_TRANSPORTS)} (or unset)')
+
+
+def _gdb_endpoint(value: Any, given: bool) -> Optional[GdbEndpoint]:
+    """
+    D91 GD2: the gdb= option as a `GdbEndpoint`, or None for no
+    endpoint; checked before QEMU.  Without the option (given False) the
+    launcher default (`gdb_default`); an explicit value wins, False and
+    None included.  True is TCP 127.0.0.1 port 0; a str is
+    ``tcp:HOST:PORT``, ``unix:PATH`` or ``chardev:NAME``.  QEMU's own
+    -gdb spellings (``stdio``, ``tcp::PORT``, ``none``, options after a
+    comma, a bare port) are refused.
+    """
+    if not given:
+        return gdb_default()
+    if value is None or value is False:
+        return None
+    if value is True:
+        return GdbEndpoint(tcp=('127.0.0.1', 0))
+    if isinstance(value, GdbEndpoint):
+        return value
+    if not isinstance(value, str):
+        raise TypeError(f'gdb must be True, False, a str or a GdbEndpoint, '
+                        f'not {type(value).__name__}')
+    if value == 'stdio':
+        raise ValueError("gdb='stdio' is refused: a spawned machine's stdio "
+                         "is its captured output and QEMU's stdio stub "
+                         "takes SIGINT; use a TCP or Unix socket")
+    if value.startswith('tcp::'):
+        raise ValueError(f'gdb={value!r} is refused: an empty host listens '
+                         f'on every interface; use tcp:127.0.0.1:PORT')
+    if value.startswith('unix:'):
+        if value == 'unix:':
+            raise ValueError("gdb='unix:' has no path; use unix:PATH or "
+                             "GdbEndpoint(unix=True)")
+        return GdbEndpoint(unix=value[len('unix:'):])
+    if value.startswith('chardev:'):
+        return GdbEndpoint(chardev=value[len('chardev:'):])
+    match = _GDB_TCP.match(value)
+    if match:
+        host = match.group(1)
+        if host.startswith('['):
+            host = host[1:-1]
+        return GdbEndpoint(tcp=(host, int(match.group(2))))
+    raise ValueError(f'gdb={value!r} is not tcp:HOST:PORT, unix:PATH or '
+                     f'chardev:NAME (raw -gdb strings are refused)')
+
+
 class Chardev(_Wrapper):
     """
     A QEMU character device of this machine (D80, console option A),
@@ -2508,6 +2983,14 @@ class Machine:
         # and the counter that names them; per instance
         self._images: Dict[str, 'Image'] = {}
         self._image_seq = 0
+        # D91 GD6: the cpu-clusters add_cluster() made, by cluster id
+        self._clusters: Dict[int, 'Cluster'] = {}
+        # D91: the gdb endpoint (None: none), whether its stub runs, and
+        # the 0700 directory made for a unix=True endpoint (removed at
+        # close)
+        self._gdb: Optional[GdbEndpoint] = None
+        self._gdb_started = False
+        self._gdb_dir: Optional[str] = None
 
     @property
     def _ext(self) -> Any:
@@ -2571,6 +3054,15 @@ class Machine:
           ``-accel tcg,thread=`` (D67); None leaves QEMU's auto default
           (MTTCG on for Arm when icount is off, RR with icount).  An
           explicit ``'multi'`` with icount is refused
+        - gdb: a gdb endpoint (D91; module docstring): ``True``,
+          ``'tcp:HOST:PORT'``, ``'unix:PATH'``, ``'chardev:NAME'`` or a
+          `GdbEndpoint`; ``False``/``None`` for none.  Without it, the
+          launcher default (`gdb_default`).  Checked before QEMU
+          (``stdio``, raw ``-gdb`` strings, ``tcp::PORT`` and a
+          non-loopback host without ``allow_remote`` are ValueError);
+          the stub starts once the construction finished, and a stub
+          QEMU cannot start (a port in use) is a QEMUError after the
+          machine was closed.  `gdb` reports it
         - shared_memory: `pyqemu.shared.SharedMemory` objects or
           `SharedWindow` windows of them (D70), `shared_memory` inside build;
           their fds stay the caller's (the RAM regions map duplicates).
@@ -2591,25 +3083,37 @@ class Machine:
     @classmethod
     def _local(cls, target: str, build: Callable[['Machine'], None],
                opts: Dict[str, Any], extra_args: Sequence[str],
-               shared: Optional[Dict[str, SharedWindow]] = None
-               ) -> 'Machine':
+               shared: Optional[Dict[str, SharedWindow]] = None,
+               start_gdb: bool = True) -> 'Machine':
         # P1, before the extension is imported
         module = _module_name(target)
         if not callable(build):
             raise TypeError('build must be callable')
         _check_opts(opts, _LOCAL_OPTS)
         checked = _validate_local(module, opts)
-        # P0: the lazy extension import
         m = cls(_LOCAL_TOKEN)
         m._shared = dict(shared or {})
         m._rtc = checked['rtc']
         m._smp_cpus = (checked['cpus'] if checked['cpus'] is not None
                        else _SMP_DEFAULT_CPUS)
-        m._ext = importlib.import_module(module)
-        m._construction = m._ext._Construction(
-            m._hook, checked['datadir'],
-            args=checked['args'] + list(extra_args),
-            preconfig=lambda c: m._preconfig(c, checked['props']))
+        gdb = checked['gdb']
+        try:
+            if gdb is not None:
+                # a unix=True endpoint gets its 0700 directory here; any
+                # failure until the construction owns the teardown
+                # removes it again
+                # pylint: disable-next=protected-access
+                gdb, m._gdb_dir = gdb._resolve()
+                m._gdb = gdb
+            # P0: the lazy extension import
+            m._ext = importlib.import_module(module)
+            m._construction = m._ext._Construction(
+                m._hook, checked['datadir'],
+                args=checked['args'] + list(extra_args),
+                preconfig=lambda c: m._preconfig(c, checked['props']))
+        except BaseException:
+            m._remove_gdb_dir()
+            raise
         m._build = build
         try:
             # P2-P5
@@ -2620,7 +3124,82 @@ class Machine:
             m._teardown()
             raise
         m._phase = 'ready'
+        if start_gdb and gdb is not None:
+            try:
+                m._start_gdb()
+            except BaseException:
+                m._phase = 'failed'
+                m._teardown()
+                raise
         return m
+
+    def _remove_gdb_dir(self) -> None:
+        """Remove the 0700 directory of a unix=True endpoint, once."""
+        gdb_dir, self._gdb_dir = self._gdb_dir, None
+        if gdb_dir is not None:
+            shutil.rmtree(gdb_dir, ignore_errors=True)
+
+    def _start_gdb(self) -> None:
+        """
+        D91: start the gdb stub on the machine's endpoint, once, on the
+        constructed machine before it runs (where QEMU's -gdb starts it,
+        after the board's init).  Runs after the construction, so every
+        failure leaves a constructed machine that the caller closes:
+        ValueError for a machine without a CPU, a ``chardev=`` that the
+        build did not make as a socket or one that breaks the GD5 rules
+        (checked in Python before the stub is asked to start);
+        QEMUError when the stub or its chardev cannot be created (a TCP
+        port in use, a chardev that already has a frontend).  A spawned
+        child reports either as a ``setup`` failure, a LaunchError.
+        """
+        self._check_thread('gdb start')
+        self._check_ready('gdb start')
+        gdb = self._gdb
+        if gdb is None or self._gdb_started:
+            return
+        if self._ran:
+            raise RuntimeError('gdb: the stub starts before run()')
+        ext = self._ext
+        first_cpu = ext.qemu_get_cpu(0)
+        if first_cpu is None:
+            raise ValueError('gdb: the machine has no CPU, so it cannot have '
+                             'a gdb endpoint (QEMU refuses one); pass '
+                             'gdb=False, also to override the launcher\'s '
+                             '--gdb default')
+        # only a presence check: release the new reference at once
+        if not first_cpu.released:
+            ext.object_unref(first_cpu)
+        if gdb.chardev is not None:
+            chr_ = self._chardevs.get(gdb.chardev)
+            if chr_ is None or chr_.kind != 'socket':
+                raise ValueError(f'gdb: chardev:{gdb.chardev} is not a '
+                                 f'socket chardev made by add_chardev() '
+                                 f'in build')
+            if not gdb.allow_remote:
+                _check_gdb_chardev(chr_)
+        self._ext._gdb_start(gdb.device)
+        self._gdb_started = True
+
+    @property
+    def gdb(self) -> Optional['ChardevInfo']:
+        """
+        Where the machine's gdb stub listens (D91 GD4): the `ChardevInfo`
+        of its chardev (``gdb``, or the ``chardev=`` one) with the bound
+        TCP port or the Unix path and whether a debugger is connected,
+        or None without a gdb endpoint.  A snapshot.
+        """
+        if self._gdb is None or not self._gdb_started:
+            return None
+        filename = self._ext._chardev_label_filename(self._gdb.label)
+        if filename is None:
+            return None
+        return ChardevInfo(self._gdb.label, filename)
+
+    @property
+    def gdb_endpoint(self) -> Optional[GdbEndpoint]:
+        """The resolved gdb endpoint this machine was built with, or
+        None (a ``unix=True`` one carries its generated path)."""
+        return self._gdb
 
     def _preconfig(self, construction: Any, props: Dict[str, Any]) -> None:
         # P3, after qemu_init(), before the hook: -preconfig phase
@@ -2639,6 +3218,9 @@ class Machine:
         self._phase = 'hook'
         try:
             self._build(self)
+            # D91 GD6: the clusters build did not realize itself, each
+            # before its CPUs
+            self._realize_clusters()
         finally:
             self._phase = 'initializing'
 
@@ -2670,11 +3252,24 @@ class Machine:
 
     # Inside the hook
 
-    def add_cpu(self, typename: str, **props: Any) -> CPU:
+    def add_cpu(self, typename: str, cluster: Optional['Cluster'] = None,
+                **props: Any) -> CPU:
         """
         Create, configure and realize a CPU of the QOM type typename,
         parented as /machine/cpu[n] and registered with the system
-        reset.  KeyError for an unknown type, UnknownPropertyError (a
+        reset.
+
+        With cluster (a `Cluster` of this machine, `add_cluster`; D91
+        GD6) the CPU is parented as ``<cluster>/cpu[k]`` instead and its
+        realize is deferred: the cluster must realize first, with all
+        its CPUs as children, or TCG keeps the CPU out of the cluster
+        (``cluster_index`` is read when the vCPU starts).  The CPU is
+        realized by `Cluster.realize`, or when build returns; until then
+        it has no index, registers or GPIO lines, and its realize errors
+        surface there.  A clustered CPU counts towards the smp limit
+        when it is added.
+
+        KeyError for an unknown type, UnknownPropertyError (a
         KeyError) for an unknown property, TypeError for a type that is
         not a CPU, and RuntimeError once the machine's configured smp
         max_cpus CPUs are realized (``cpus=N``, i.e. ``-smp
@@ -2702,6 +3297,16 @@ class Machine:
         """
         self._check_thread('add_cpu()')
         self._check_hook('add_cpu()')
+        if cluster is not None:
+            if not isinstance(cluster, Cluster):
+                raise TypeError(f'cluster must be a Cluster, not '
+                                f'{type(cluster).__name__}')
+            if cluster._machine is not self or cluster.closed:
+                raise ValueError('cluster is not an open cluster of this '
+                                 'machine')
+            if cluster.realized:
+                raise ValueError(f'cluster {cluster.id} is realized; add '
+                                 f'its CPUs before Cluster.realize()')
         ext = self._ext
         cls = ext.object_class_by_name(typename)
         if cls is None:
@@ -2709,7 +3314,7 @@ class Machine:
         if ext.object_class_dynamic_cast(cls, 'cpu') is None:
             raise TypeError(f'{typename!r} is not a CPU type')
         max_cpus = ext._board_smp_max_cpus(self.handle)
-        if self._ncpus >= max_cpus:
+        if self._ncpus + self._pending_cpus() >= max_cpus:
             raise RuntimeError(f'add_cpu(): the pyqemu-board machine is '
                                f'configured for at most {max_cpus} CPUs '
                                f'(-smp maxcpus)')
@@ -2719,33 +3324,113 @@ class Machine:
             for name, value in props.items():
                 if _set_prop(ext, handle, name, value):
                     links.append(name)
+            if cluster is not None:
+                # GD6: a child of the unrealized cluster; realized after it
+                self._construction._add_child(
+                    f'cpu[{len(cluster._cpus)}]', handle,
+                    parent=cluster.handle)
+                cpu = CPU(self, handle)
+                cluster._cpus.append((cpu, links))
+                return cpu
             self._construction._add_child(f'cpu[{self._ncpus}]', handle)
-            try:
-                ext.qdev_realize(handle)
-            except BaseException as exc:
-                # D26: poison first, so that nothing below can skip it
-                self._construction._poison(exc)
-                ext.object_unparent(handle)
-                # D65: the leaked CPU, outside the QOM tree, must not
-                # keep a link into an object that goes later.  Not
-                # tested: a failed CPU realize poisons the construction
-                # (D26), so Machine.local raises and closes the machine
-                # before any later Device.destroy could be refused or
-                # allowed by this link; only the clearing itself runs.
-                for name in links:
-                    try:
-                        ext.object_property_set_link(handle, name, None)
-                    except Exception:  # pylint: disable=broad-except
-                        pass
-                ext._object_leak(handle)
-                raise
-            ext.qemu_register_resettable(handle)
+            self._realize_cpu(handle, links)
         except BaseException:
             if not handle.released:
                 ext.object_unref(handle)
             raise
-        self._ncpus += 1
         return CPU(self, handle)
+
+    def _pending_cpus(self) -> int:
+        """The CPUs added to clusters that are not realized yet."""
+        return sum(len(c._cpus) for c in self._clusters.values()
+                   if not c._realized)
+
+    def _realize_cpu(self, handle: Any, links: List[str]) -> None:
+        """
+        Realize the parented CPU handle and register it with the system
+        reset; a failure poisons the construction (D26) and leaks the
+        CPU (see add_cpu).  The caller keeps its reference.
+        """
+        ext = self._ext
+        try:
+            ext.qdev_realize(handle)
+        except BaseException as exc:
+            # D26: poison first, so that nothing below can skip it
+            self._construction._poison(exc)
+            ext.object_unparent(handle)
+            # D65: the leaked CPU, outside the QOM tree, must not
+            # keep a link into an object that goes later.  Not
+            # tested: a failed CPU realize poisons the construction
+            # (D26), so Machine.local raises and closes the machine
+            # before any later Device.destroy could be refused or
+            # allowed by this link; only the clearing itself runs.
+            for name in links:
+                try:
+                    ext.object_property_set_link(handle, name, None)
+                except Exception:  # pylint: disable=broad-except
+                    pass
+            ext._object_leak(handle)
+            raise
+        ext.qemu_register_resettable(handle)
+        self._ncpus += 1
+
+    def add_cluster(self, cluster_id: Optional[int] = None) -> 'Cluster':
+        """
+        Create an unrealized QEMU ``cpu-cluster`` (D91 GD6) as
+        ``/machine/cluster[<id>]`` and return its `Cluster`; inside the
+        construction hook only.  cluster_id is in [0, MAX_CLUSTERS) =
+        [0, 255) (TCG keeps it in 8 bits) and unique in the machine; by
+        default the lowest free one.  Add its CPUs with
+        ``add_cpu(typename, cluster=c)``, then `Cluster.realize` (or let
+        build return).  A cluster groups identical CPUs with the same
+        view of memory: TCG keys its translated code on the cluster, so
+        CPUs of different types or memory views belong to different
+        clusters, and each cluster is a separate inferior (GDB process,
+        pid = cluster id + 1) on the machine's gdb endpoint; CPUs in no
+        cluster form one more.  KeyError if the target has no
+        ``cpu-cluster`` type; ValueError/TypeError for a bad id, all
+        before QEMU is called.
+        """
+        self._check_thread('add_cluster()')
+        self._check_hook('add_cluster()')
+        if cluster_id is None:
+            cluster_id = next((i for i in range(MAX_CLUSTERS)
+                               if i not in self._clusters), None)
+            if cluster_id is None:
+                raise ValueError(f'add_cluster(): all {MAX_CLUSTERS} '
+                                 f'cluster ids are in use')
+        elif isinstance(cluster_id, bool) or not isinstance(cluster_id, int):
+            raise TypeError('cluster_id must be an int')
+        if not 0 <= cluster_id < MAX_CLUSTERS:
+            raise ValueError(f'cluster_id {cluster_id} is not in '
+                             f'[0, {MAX_CLUSTERS})')
+        if cluster_id in self._clusters:
+            raise ValueError(f'cluster id {cluster_id} is already used')
+        ext = self._ext
+        if ext.object_class_by_name(_CLUSTER_TYPE) is None:
+            raise KeyError(f'this target has no {_CLUSTER_TYPE!r} type')
+        handle = ext.object_new(_CLUSTER_TYPE)
+        try:
+            ext.object_property_set_uint(handle, 'cluster-id', cluster_id)
+            self._construction._add_child(f'cluster[{cluster_id}]', handle)
+        except BaseException:
+            ext.object_unref(handle)
+            raise
+        cluster = Cluster(self, handle, cluster_id)
+        self._clusters[cluster_id] = cluster
+        return cluster
+
+    @property
+    def clusters(self) -> List['Cluster']:
+        """The clusters `add_cluster` made, by id."""
+        return [self._clusters[i] for i in sorted(self._clusters)]
+
+    def _realize_clusters(self) -> None:
+        """When build returns: realize every cluster it left unrealized."""
+        for cluster_id in sorted(self._clusters):
+            cluster = self._clusters[cluster_id]
+            if not cluster._realized:
+                cluster.realize()
 
     def add_ram(self, name: str, base: int, size: int,
                 priority: Optional[int] = None,
@@ -3460,9 +4145,34 @@ class Machine:
                              f'then letters, digits, "-", "." or "_")')
         if name in self._chardevs or name == _QMP_CHARDEV:
             raise ValueError(f'the machine has a chardev {name!r} already')
+        if name == _GDB_CHARDEV and self._gdb is not None and \
+                self._gdb.chardev is None:
+            # D91: the gdb stub creates its chardev "gdb" after the hook
+            raise ValueError(f'the chardev name {name!r} is the gdb '
+                             f'endpoint\'s (gdb=)')
         if kind not in _CHARDEV_KINDS:
             raise ValueError(f'unknown chardev kind {kind!r} (one of '
                              f'{", ".join(_CHARDEV_KINDS)})')
+        gdb = self._gdb
+        if gdb is not None and gdb.chardev == name and not gdb.allow_remote:
+            # D91 GD5, before anything listens: the gdb endpoint's chardev
+            # binds loopback or sits in a 0700 directory
+            # (_check_gdb_chardev() checks the result again)
+            hint = (' for the gdb endpoint (unauthenticated, equivalent '
+                    'to the monitor); use GdbEndpoint(chardev=..., '
+                    'allow_remote=True) to expose it')
+            if kind != 'socket':
+                raise ValueError(f'chardev {name!r} must be a socket{hint}')
+            if path is not None and isinstance(path, str):
+                try:
+                    _check_private_dir(os.path.dirname(
+                        os.path.abspath(path)))
+                except ValueError as exc:
+                    raise ValueError(f'{exc}{hint}') from exc
+            elif host is not None and isinstance(host, str) and \
+                    not _is_loopback(host):
+                raise ValueError(f'chardev {name!r}: {host!r} is not a '
+                                 f'loopback address{hint}')
         for what, v in (('path', path), ('host', host),
                         ('logfile', logfile)):
             if v is None:
@@ -4298,13 +5008,18 @@ class Machine:
     def run(self) -> int:
         """
         Start the VM and run the main loop until a shutdown request (the
-        guest's, a signal's); return its exit status with the VM stopped
-        (run state "shutdown").  Once per machine (Q7: interactive
-        control is a spawned machine's QMP).  A machine that waits for
-        an incoming migration (``-incoming defer``, given only through
-        the private ``_local`` extra arguments; U261 tests) is not
-        started: the migration resumes it or leaves it paused, and a VM
-        that is not running at the end keeps its run state.
+        guest's, a signal's, a debugger's ``kill``); return its exit
+        status with the VM stopped (run state "shutdown").  With a gdb
+        endpoint of ``wait=True`` (D91 GD3) the VM is not started: the
+        debugger's continue starts it.  The gdb stub is served only
+        while this runs; a debugger thread must not use this module's
+        wrappers meanwhile (the main loop holds the BQL).  Once per
+        machine (Q7: interactive control is a spawned machine's QMP).  A
+        machine that waits for an incoming migration (``-incoming
+        defer``, given only through the private ``_local`` extra
+        arguments; U261 tests) is not started: the migration resumes it
+        or leaves it paused, and a VM that is not running at the end
+        keeps its run state.
         """
         self._check_callback()
         self._check_ready('run()')
@@ -4312,7 +5027,12 @@ class Machine:
         if self._ran:
             raise RuntimeError('run() runs once per machine')
         self._ran = True
-        return self._ext._run_main_loop()
+        # D91 GD3: a gdb endpoint with wait=True leaves the VM stopped;
+        # the debugger's continue (or a spawned child's QMP cont)
+        # starts it
+        wait = self._gdb is not None and self._gdb_started and \
+            self._gdb.wait
+        return self._ext._run_main_loop(not wait)
 
     # P8
 
@@ -4390,6 +5110,7 @@ class Machine:
         self._link_sources = []
         self._can = {}
         self._chardevs = {}
+        self._clusters = {}
         for drive in self._drives.values():
             drive.close()
         self._drives = {}
@@ -4401,8 +5122,11 @@ class Machine:
         if handle is not None and not handle.released:
             self._ext.object_unref(handle)
         self._phase = 'closed'
-        if self._construction is not None:
-            self._construction.close()
+        try:
+            if self._construction is not None:
+                self._construction.close()
+        finally:
+            self._remove_gdb_dir()
 
     def __enter__(self) -> 'Machine':
         return self
@@ -4432,6 +5156,15 @@ class Machine:
           the child connects as ``peer_id`` over a socketpair, after
           its construction and before the VM starts
         - peer_id: the child's peer id on the link (with link=)
+        - gdb: as for `local` (D91), resolved here (``unix=True`` and
+          the ``unix`` launcher default get a fresh path in a new 0700
+          directory, removed when the child is reaped); `gdb` reports
+          the endpoint, also in the child's ready report.  A stub the
+          child cannot start (a port in use, a ``chardev:`` that is not
+          the build's socket) is a ``pyqemu.LaunchError``.  With
+          ``wait=True`` the child stays stopped until gdb continues it
+          or QMP ``cont``; in lockstep its hook is attached all the
+          same, so the barrier waits for it
         - sync: a `pyqemu.sync.SyncPolicy`; default the coordinator's.
           ``clock_synchronized`` (lockstep) needs link= with a time
           master of the same policy and a declared peer_id; the child
@@ -4548,6 +5281,12 @@ class SpawnedMachine:
     # The QMP loop thread once connected, kept after it stops: qmp,
     # close, kill and _reap refuse to run on it (a QMP event listener)
     _qmp_thread: Optional[threading.Thread] = None
+    # D91: the resolved gdb endpoint, its 0700 directory (removed when
+    # the child is reaped) and the ready report's snapshot; class
+    # defaults so that a partly constructed instance reaps cleanly
+    _gdb: Optional[GdbEndpoint] = None
+    _gdb_dir: Optional[str] = None
+    _gdb_info: Optional[ChardevInfo] = None
 
     def __init__(self, target: str, build: str, opts: Dict[str, Any]):
         module = _module_name(target)
@@ -4563,6 +5302,12 @@ class SpawnedMachine:
         self._rtc: RTCPolicy = checked['rtc']
         self._icount: Optional[str] = checked['icount']
         local.pop('rtc', None)
+        # D91: the endpoint is resolved here (a unix=True one gets its
+        # 0700 directory now, removed when the child is reaped) and
+        # passed explicitly, so the child does not apply the launcher
+        # default again
+        local.pop('gdb', None)
+        self._gdb = checked['gdb']
         build_args = opts.get('build_args') or {}
         if not isinstance(build_args, dict):
             raise TypeError('build_args must be a dict')
@@ -4593,7 +5338,7 @@ class SpawnedMachine:
         # the child rebuilds the policy with this explicit epoch
         rtc_config = self._rtc._config()  # pylint: disable=protected-access
         config = {'target': target, 'build': build, 'build_args': build_args,
-                  'opts': local, 'rtc': rtc_config,
+                  'opts': local, 'rtc': rtc_config, 'gdb': None,
                   # D70: the child inherits each fd under its number
                   'shared_memory': [w._config() for w in shared]}
         link_socks = None
@@ -4611,6 +5356,14 @@ class SpawnedMachine:
                 'heartbeat_misses': link.heartbeat_misses,
                 'timeout': self._launch_timeout}
         try:
+            if self._gdb is not None:
+                # a unix=True endpoint gets its 0700 directory only now,
+                # after the checks; removed on any failure below and when
+                # the child is reaped
+                # pylint: disable-next=protected-access
+                self._gdb, self._gdb_dir = self._gdb._resolve()
+                # pylint: disable-next=protected-access
+                config['gdb'] = self._gdb._config()
             # JSON check now, not in the child
             config_json = json.dumps(config)
             if link_socks is not None:
@@ -4628,10 +5381,17 @@ class SpawnedMachine:
             if link_socks is not None:
                 link_socks[0].close()
                 link_socks[1].close()
+            self._remove_gdb_dir()
             raise
-        self._start(config_json, pythonpath,
-                    None if link_socks is None else link_socks[1],
-                    tuple(w.fd for w in shared))
+        try:
+            self._start(config_json, pythonpath,
+                        None if link_socks is None else link_socks[1],
+                        tuple(w.fd for w in shared))
+        except BaseException:
+            # a launch that failed before the child could be reaped
+            # (Popen itself) leaves the directory otherwise
+            self._remove_gdb_dir()
+            raise
 
     def _check_sync(self, opts: Dict[str, Any],
                     local: Dict[str, Any]) -> Any:
@@ -4810,6 +5570,22 @@ class SpawnedMachine:
                               f'{self._rtc.argument!r}; child killed',
                               self._exitcode, 'pyqemu.board child',
                               self._output)
+        # D91: the gdb stub's chardev as the child saw it once started
+        gdb_report = report.get('gdb')
+        if (self._gdb is None) != (gdb_report is None) or (
+                gdb_report is not None and (
+                    not isinstance(gdb_report, dict) or
+                    gdb_report.get('label') != self._gdb.label or
+                    not isinstance(gdb_report.get('filename'), str))):
+            parent_sock.close()
+            self.kill()
+            raise LaunchError(f'the machine child reported the gdb endpoint '
+                              f'{gdb_report!r} for {self._gdb!r}; child '
+                              f'killed', self._exitcode,
+                              'pyqemu.board child', self._output)
+        if gdb_report is not None:
+            self._gdb_info = ChardevInfo(gdb_report['label'],
+                                         gdb_report['filename'])
         # lockstep: the shift the attached hook read from QEMU (the
         # attach itself refused anything but fixed-shift icount with
         # sleep=off); the -icount text is only the child's argv
@@ -5044,11 +5820,45 @@ class SpawnedMachine:
         """
         The child's chardevs (D80; its build's `Machine.add_chardev`) by
         name, as `ChardevInfo`, from QMP ``query-chardev``; the child's
-        own QMP chardev is left out.  Errors as `qmp`.
+        own QMP chardev and the chardevs QEMU made with generated ids
+        (``#...``, such as the gdb stub's internal monitor) are left
+        out.  A gdb endpoint's ``gdb`` chardev is listed (D91 GD4).
+        Errors as `qmp`.
         """
         return {c['label']: ChardevInfo(c['label'], c['filename'])
                 for c in self.qmp('query-chardev')
-                if c['label'] != _QMP_CHARDEV}
+                if c['label'] != _QMP_CHARDEV and
+                not c['label'].startswith('#')}
+
+    @property
+    def gdb(self) -> Optional[ChardevInfo]:
+        """
+        Where the child's gdb stub listens (D91 GD4), as `ChardevInfo`
+        (the bound TCP port, the Unix path, whether a debugger is
+        connected), or None without a gdb endpoint: from QMP
+        ``query-chardev`` while the child runs, else the snapshot of its
+        ready report.
+        """
+        if self._gdb is None:
+            return None
+        if self._qmp is not None and self._proc is not None and \
+                self._proc.poll() is None:
+            try:
+                return self.chardevs().get(self._gdb.label, self._gdb_info)
+            except MachineError:
+                pass
+        return self._gdb_info
+
+    @property
+    def gdb_endpoint(self) -> Optional[GdbEndpoint]:
+        """The resolved gdb endpoint the child was launched with, or
+        None (a ``unix=True`` one carries its generated path)."""
+        return self._gdb
+
+    def _remove_gdb_dir(self) -> None:
+        gdb_dir, self._gdb_dir = self._gdb_dir, None
+        if gdb_dir is not None:
+            shutil.rmtree(gdb_dir, ignore_errors=True)
 
     def close(self) -> Optional[int]:
         """
@@ -5099,6 +5909,7 @@ class SpawnedMachine:
             clean = False
         self._proc = None
         self._exitcode = proc.returncode
+        self._remove_gdb_dir()
         self._close_qmp()
         if self._stderr is not None:
             self._stderr.seek(0)
@@ -5852,14 +6663,27 @@ def _child_main(argv: List[str]) -> int:
             # pylint: disable=protected-access
             opts = dict(config['opts'],
                         rtc=RTCPolicy._from_config(config['rtc']))
+            # D91: the coordinator's resolved endpoint, or explicitly
+            # none (not the launcher default again)
+            gdb_cfg = config.get('gdb')
+            opts['gdb'] = (False if gdb_cfg is None else
+                           GdbEndpoint._from_config(gdb_cfg))
             machine = Machine._local(  # pylint: disable=protected-access
-                config['target'], build, opts, args, shared)
+                config['target'], build, opts, args, shared,
+                start_gdb=False)
         except BaseException as exc:  # pylint: disable=broad-except
             return fail(exc, 'build' if called else 'setup')
         finally:
             for window in shared.values():
                 window._close_inherited()  # pylint: disable=W0212
             # an entry that failed to parse leaves its fd to the exit
+        # D91: the gdb stub is launch configuration, like the link: a
+        # failure (a TCP port in use) is "setup", a LaunchError
+        try:
+            machine._start_gdb()  # pylint: disable=protected-access
+        except BaseException as exc:  # pylint: disable=broad-except
+            machine.close()
+            return fail(exc, 'setup')
         if link_cfg is not None:
             # the link is launch configuration: a failure is "setup"
             try:
@@ -5879,9 +6703,13 @@ def _child_main(argv: List[str]) -> int:
         shift = None
         if child_link is not None and child_link.vclock is not None:
             shift = child_link.vclock.snapshot()['shift']
-        report.write(json.dumps({'status': 'ready',
-                                 'rtc': machine.rtc.argument,
-                                 'icount_shift': shift}) + '\n')
+        gdb_info = machine.gdb
+        report.write(json.dumps({
+            'status': 'ready', 'rtc': machine.rtc.argument,
+            'icount_shift': shift,
+            'gdb': None if gdb_info is None else {
+                'label': gdb_info.name, 'filename': gdb_info.filename},
+        }) + '\n')
     try:
         status = machine.run()
     finally:
