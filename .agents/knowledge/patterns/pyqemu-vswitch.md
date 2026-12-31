@@ -15,8 +15,10 @@ built by U326 (landed, `c8dd84f1c8`; section 10) and its spelling is
 exported as public API by U330 (D50; landed, `18912e00a8`); P1 and the
 D48 `stream_send` `vtime_ns` by U327 (landed, `1c13c3bdf7`; section
 11), with `SwitchPeer` exported from `pyqemu.link` by U333 (D58;
-section 11; P1 advisory only, D47 open item 2 still open). The uplink,
-V1/V2, pcap are not built. The first `eth` endpoint, E3 (D49,
+section 11; P1 advisory only, D47 open item 2 still open). The
+P2 uplink is built by U328 (section 15); its adapter shape (D47 open
+item 4) and public names are approved by D93 (`qemu:D93`, 2026-12-31,
+user). V1/V2 and pcap are not built. The first `eth` endpoint, E3 (D49,
 D51-D56, section 12), is implemented by U329 (landed, `6dff42eda5`;
 section 13). D57 (P1 partner DOWN/reconnect/RESET via the
 coordinator's per-port RESET notice) is implemented by U334
@@ -242,11 +244,14 @@ no switch (section 3).
   there is no STP.
 - passt is not the chosen default.
 
-How the adapter reaches the tap/bridge backend is an implementation
-choice and is still open (section 9). One option is a QEMU child with
-`-netdev tap`/`bridge` joined by `hubport` to a `-netdev stream` that
-faces the switch. Another is a coordinator-side adapter holding a
-passed TAP fd. Either way the privilege stays outside the switch, as
+How the adapter reaches the tap/bridge backend was left open by D47
+(section 9, item 4). One option is a QEMU child with `-netdev
+tap`/`bridge` joined by `hubport` to a `-netdev stream` that faces the
+switch. Another is a coordinator-side adapter holding a passed TAP
+fd. **D93** (signed 2026-12-31, user) chose the first: a guest-less
+QEMU child owning the host backend, the coordinator holding the
+switch end of its `stream` netdev; U328 builds it for P2 (section
+15). Either way the privilege stays outside the switch, as
 `docs/system/security.rst:263-270` asks: fd passing,
 `qemu-bridge-helper` (`qemu-bridge-helper.c:211-229`) or a vmnet
 entitlement.
@@ -542,6 +547,9 @@ context:
 4. **Uplink adapter shape:** a QEMU tap/bridge child joined by
    `hubport`/`stream`, or a coordinator adapter holding a passed TAP
    fd (section 2.6). Also the macOS vmnet entitlement/root handling.
+   **Resolved by D93** (signed 2026-12-31, user): the guest-less QEMU
+   child, built by U328 (section 15); the vmnet handling is the
+   child's (root or entitlement), untested here.
 
 **D47 items 1, 5 and 6, resolved later:**
 
@@ -564,8 +572,8 @@ context:
 
 The E3 design choices that were still open after D49 are settled by
 D51-D56 (section 12); they are not open items. Item 2 (P1 in
-clock-synchronized mode), V1/V2 and the uplink adapter remain open
-above.
+clock-synchronized mode) and V1/V2 remain open above; item 4 (the
+uplink adapter shape) is resolved by D93 and built by U328.
 
 The work order is the D47 "On sign-off" entry in
 `.agents/decisions.md`, plus D48 (U327), D49 (U329) and D50 (U330)
@@ -1047,6 +1055,153 @@ yet integrated). D57 (signed, option A1) is recorded in
   without the close guard `test_link.py`
   `PartnerNoticeTest.test_close_sends_none` fails; with all three
   source files reverted every new case fails (no `Port.reset`).
+
+## 15. U328 implementation record (the P2 host uplink, D47)
+
+U328 (2026-12-31, branch `qemu/u328` from `1c0f0bf0ce`, staged, not
+integrated). No wire or schema change, no `PeerLink` change, no C
+change, no new dependency, no module-level mutable state.
+
+**Adapter shape (D47 open item 4, resolved by D93):** the QEMU child
+of section 2.6, not a passed TAP fd held by Python. It is the only
+option that serves tap/bridge on Linux and vmnet on macOS with one
+code path, keeps all host-network code in QEMU, and needs no new
+Python dependency (Python cannot open vmnet). `pyqemu/link/uplink.py`
+`EthUplink` starts:
+
+    <binary> -M none -nodefaults -display none
+      -run-with exit-with-parent=on
+      -chardev socket,id=qmp,fd=<Q> -object monitor-qmp,id=qmp,chardev=qmp
+      -netdev <backend>,id=uplink
+      -netdev stream,id=switch,server=off,addr.type=fd,addr.str=<D>
+      -netdev hubport,id=h0,hubid=0,netdev=uplink
+      -netdev hubport,id=h1,hubid=0,netdev=switch  [extra_args]
+
+`<D>`/`<Q>` are inherited socketpair ends (no filesystem name). The
+data socket speaks QEMU `stream` framing (u32 BE length + frame,
+`net/stream_data.c:34`); the QMP socket is used once: the answer to
+`qmp_capabilities` means the command line, netdevs included, was
+processed, so `start` returns only for a child that is up and raises
+`OSError` with its stderr tail otherwise (a refused backend, missing
+privilege, timeout, or `close` while starting).
+
+`exit-with-parent` is `PR_SET_PDEATHSIG` on Linux, which follows the
+thread that forked, not the process. The child is therefore forked by
+the uplink's own owner thread, which then waits for (and reaps) the
+child and so lives exactly as long as it: the child dies with the
+coordinator process, never with a short-lived thread that called
+`attach_uplink` (review finding, U328). QEMU warns `hub 0 with no
+nics` (harmless). `-mon` is deprecated in this tree, hence `-object
+monitor-qmp`.
+
+**Rules (D47):**
+
+- Off by default: no uplink unless `attach_uplink` is called; the
+  backend is always named by the caller, no implicit default.
+- Backends: `tap`, `bridge` (Linux), `vmnet-host`/`vmnet-shared`/
+  `vmnet-bridged` (macOS); `user` (slirp) only with `slirp=True`;
+  every other type (`stream`, `dgram`, `socket`, `passt`, `vhost-*`,
+  ...) is `ValueError`. The type is the first option only: QEMU's
+  option parser keeps the last `type=`, so a later `type`/`notype`
+  key (`tap,type=socket,...`) is refused, as are `id`/`noid` and the
+  JSON form. QEMU refuses a backend the host or build lacks.
+  `extra_args` are passed as is (trusted caller input).
+- At most one active uplink per segment (`ValueError`; no STP); a
+  warning when another segment of the coordinator has one. The
+  segment has one uplink port index, made by the first successful
+  attach and reused by later uplinks (counters cumulative), so
+  re-attaching never adds ports or shrinks the per-port D-strict
+  buffer share. An uplink that closes (child exit, `EthUplink.close`,
+  `Coordinator.close`) takes that port down (entries flushed); a
+  child that exits before the segment registers it makes
+  `attach_uplink` raise `OSError` and adds nothing.
+- Host frames are untrusted: length 1..`max_frame` (else the uplink
+  closes), then the forwarding core's invalid/rate/table bounds.
+- Stamping: on receipt a new STREAM_DATA with `coord.clock()`; under
+  lockstep held with `_TimeMaster.stamp_host()` (the last barrier's
+  master time, as a non-participant) and forwarded at the barrier.
+  `EthSegment.status()['repeatable']` is False once an uplink was
+  attached; a lockstep attach logs a warning. `time_status` is
+  unchanged.
+- Toward the host: a bounded queue (`max_queue_frames`, 1024) and a
+  writer thread; full, not up, empty or over `max_frame` is dropped
+  and counted. `max_frame` is at most QEMU's `NET_BUFSIZE` (69632):
+  the child's `stream` netdev closes the connection on a longer frame
+  (`net_fill_rstate`, `net/net.c`), so a segment with a larger
+  `max_frame` loses only that copy (segment `dropped`/`dropped_flood`,
+  uplink `tx_dropped`). Teardown: `EthUplink.close`,
+  `EthSegment._close` (from `Coordinator.close`) terminate then kill
+  the child; teardown is serialised (close and a worker's loss
+  detection may race) and never raises (a child that outlives the
+  SIGKILL wait is logged).
+
+**Security boundary (framing only; `docs/system/security.rst`):** the
+switch and the adapter need no privilege. The host exposure and the
+privilege are exactly the backend's in the child: tap via a
+privileged parent's fd (`pass_fds` + `tap,fd=N`, `:263-270`) or a
+user-owned persistent tap, bridge via the setuid
+`qemu-bridge-helper` and its ACL, vmnet via root or an entitlement,
+slirp none. Hardening (`-sandbox on`, `-run-with user=`) goes in
+`extra_args`. `exit-with-parent` on Linux follows the thread that
+called `start`. No vulnerability is classified here.
+
+**Placement:** P2 only. P1 (`SwitchPeer`) gets no uplink: it is
+advisory and outside the barrier (D47 open item 2); a P1 composition
+can reach the host by linking a switch port to a P2 segment that has
+the uplink. Follow-up if wanted.
+
+**Public spelling (approved by D93; the `pyqemu.link.uplink` names are
+kept out of `pyqemu.link.__all__` for now, a D50-style export may
+follow; `attach_uplink` and `repeatable` are public surface of the
+exported `EthSegment`):** `EthSegment.attach_uplink(netdev,
+**options)`;
+`pyqemu.link.uplink` `EthUplink` (options `binary`, `slirp`,
+`pass_fds`, `extra_args`, `max_frame`, `max_queue_frames`,
+`start_timeout_s`, `launcher`, `name`; `start`, `send`, `close`,
+`status`, `stderr_tail`, `argv`), `check_netdev`, `split_options`,
+`netdev_type`, `HOST_BACKENDS`; `EthSegment.status()` key
+`repeatable`, uplink port entries with `peer`/`port` None and
+`uplink` (`EthUplink.status()`); `mac_table()` entries with
+`peer`/`port` None for host MACs.
+
+**Tests** (`tests/pyqemu/test_vswitch_uplink.py`, meson
+`pyqemu-vswitch-uplink`, 30 cases): validation (4, always: backends,
+later `type=`/`notype`/`noid`/JSON refused, `netdev_type`, argv,
+options incl. `max_frame` over `NET_BUFSIZE`); the adapter over a fake
+launcher (13, always: traffic both ways with framing and counters,
+`on_closed` once also for `close`, send bounds, start from a
+short-lived thread (the owner thread forks and outlives it), close
+while starting (before and after the QMP answer), a child that
+outlives SIGKILL (close logs, never raises), concurrent close and
+loss (one SIGTERM), exit at start with stderr, start timeout, launch
+error, oversize length, child gone, queue full); the segment with
+stub peers and a fake child (9: off by default,
+forwarding/learning/invalid, one per segment, failed start, child gone
+and re-attach on the same index, `Coordinator.close` and
+`EthUplink.close` take the port down, a child dying while attaching
+raises and adds no port, a frame over `NET_BUFSIZE` dropped for the
+uplink only); one lockstep case (a host frame held to the barrier:
+participant gets `5000 + Q` before grant 2, the non-participant `Q`);
+with `qemu-system-arm` (3): `user,restrict=on` answers an ARP request
+for 10.0.2.2 and the child is reaped at close (`os.kill(pid, 0)`),
+the same attached from a thread that exits first, and `bridge` with a
+missing helper fails with QEMU's `bridge helper failed` and attaches
+nothing. Fail-before (each change undone in the source, then
+restored and compared): no lockstep hold fails `test_held_to_barrier`;
+no one-per-segment check fails `test_one_per_segment`; forking from
+the caller's thread fails the real-QEMU
+`test_attach_from_short_thread` (the child dies with the thread); no
+start state re-check fails `test_close_while_starting_answered`; no
+port-down at close fails `test_close`, `test_user_close`; no
+went-away check fails `test_died_while_attaching`; an uncaught
+SIGKILL timeout fails `test_kill_timeout`.
+
+**Not verified:** a real `tap`, `bridge` or vmnet uplink (privileged;
+manual), macOS, throughput. **Debt:** no pcap; `time_status` does not
+report non-repeatability (only the segment's `status`); a frame the
+child sends in the microseconds between `start` returning and the
+segment registering the uplink is counted by the uplink (`rx`) but
+not forwarded; no `pyqemu.link.__all__` export yet (D93).
 
 ## Commands run
 

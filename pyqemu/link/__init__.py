@@ -78,6 +78,14 @@ wrapping the same `ForwardingCore`, each port linked point-to-point by
 `Coordinator.connect`; it is advisory-only (no ``time.lockstep``, no
 vclock; D47 open item 2 for P1 in clock-synchronized mode remains
 open).  `SwitchPeer` is exported from `pyqemu.link` (D58, U333).
+An `EthSegment` may have one host-network uplink (U328, D47):
+`EthSegment.attach_uplink` starts a guest-less QEMU child that owns
+the host backend (``pyqemu.link.uplink``, `EthUplink`).  The names are
+public API (D93): `attach_uplink` and the ``repeatable`` status key on
+the exported `EthSegment`, and `EthUplink`, `check_netdev`,
+`split_options`, `netdev_type` and `HOST_BACKENDS` in
+``pyqemu.link.uplink``, which are kept out of this package's
+``__all__`` for now.
 
 CAN segments (U426, D77 O2 stage B): `Coordinator.add_can_segment`
 makes a `CanSegment`, a broadcast CAN medium

@@ -218,6 +218,24 @@ point-to-point ``eth`` port, whose partner happens to be the segment.
 `EthSegment`, `Coordinator.add_segment` and `Coordinator.segment` are
 public API (U326, D50) and exported from `pyqemu.link`.
 
+Uplink (U328, D47; pyqemu-vswitch.md section 2.6): off by default, an
+Ethernet segment may get at most one host-network uplink
+(`EthSegment.attach_uplink`, `pyqemu.link.uplink`), a segment port
+whose far side is a guest-less QEMU child that owns the host backend
+(``tap``/``bridge`` on Linux, ``vmnet-*`` on macOS, ``user`` only on
+request) and joins it by a hub to a ``stream`` netdev facing the
+segment.  The switch needs no privilege; the host exposure and the
+privilege are the backend's.  Frames from the host go through the
+forwarding core like any port's and are stamped on arrival (under
+lockstep the master time of the last barrier, as for a peer that is not
+a participant); a copy for the uplink is queued to the child, dropped
+and counted when its queue is full.  A run with an uplink is not
+repeatable (`EthSegment.status` ``repeatable``).  `close` stops the
+child.  `EthSegment.attach_uplink` and the ``repeatable`` status key are
+public API on the exported `EthSegment` (U328, D93); the
+`pyqemu.link.uplink` names are public in that module and kept out of
+the package's ``__all__`` for now.
+
 CAN segments (U426, D77 O2 stage B; pyqemu-can.md, P2): the composition
 may attach several peers' ``can`` ports (PORT_CAN, ``port.stream``) to
 one `CanSegment` (`Coordinator.add_can_segment`), a broadcast medium in
@@ -255,6 +273,7 @@ from typing import (Any, Callable, Deque, Dict, List, NamedTuple, Optional,
 
 from . import can as canframe
 from . import schema, switch, wire
+from . import uplink as uplinkmod
 from .endpoint import (DEFAULT_DEADLINE_MS, DEFAULT_HEARTBEAT_MISSES,
                        DEFAULT_HEARTBEAT_MS, Endpoint, check_heartbeat,
                        monotonic_deadline)
@@ -2385,8 +2404,8 @@ class _Buffered(NamedTuple):
     stamp: int              # master-timeline ns (_TimeMaster.stamp)
     index: int              # ingress segment port
     seq: int                # arrival order in the segment
-    src: 'Session'
-    env: Any
+    src: Optional['Session']    # None: the uplink
+    env: Any                # the source's envelope, None for the uplink
     payload: bytes
 
 
@@ -2416,6 +2435,10 @@ class EthSegment:
     :param host_clock: the host clock in ns of performance mode (and of
         a coordinator without a policy); defaults to
         `time.monotonic_ns` (a test injects its own).
+
+    A segment may also have one host-network uplink
+    (`attach_uplink`, U328), a port whose far side is a QEMU host
+    backend (`pyqemu.link.uplink`).
     """
 
     # pylint: disable=too-many-instance-attributes
@@ -2452,7 +2475,16 @@ class EthSegment:
         # _flush_lock keeps two barriers' deliveries apart.
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
-        self._refs: List[PortRef] = []
+        # per index: (peer id, port name), or None for an uplink
+        self._refs: List[Optional[PortRef]] = []
+        # the active uplink by port index (at most one, D47)
+        self._uplinks: Dict[int, uplinkmod.EthUplink] = {}
+        self._uplink_starting = False
+        # the uplink's port index: made by the first attach, then reused
+        self._uplink_index: Optional[int] = None
+        # an uplink was attached: the run is not repeatable (D47)
+        self._uplinked = False
+        self._closed = False
         self._buffer: List[_Buffered] = []
         self._buffer_bytes = 0
         # what each port holds in the buffer: [frames, bytes]
@@ -2488,17 +2520,115 @@ class EthSegment:
             raise ValueError(f'port ({peer_id!r}, {port!r})')
         return self.coord._attach_segment(self, (peer_id, port))
 
+    def _new_index(self, ref: Optional[PortRef]) -> int:
+        """_lock held."""
+        index = len(self._refs)
+        self._refs.append(ref)
+        self._held.append([0, 0])
+        self._core.add_port(index)
+        return index
+
     def _add_port(self, ref: PortRef) -> int:
         """coord._lock held."""
         with self._lock:
-            index = len(self._refs)
-            self._refs.append(ref)
-            self._held.append([0, 0])
-            self._core.add_port(index)
-            return index
+            return self._new_index(ref)
+
+    def attach_uplink(self, netdev: str,
+                      **options: Any) -> uplinkmod.EthUplink:
+        """
+        Attach a host-network uplink (U328, D47; `pyqemu.link.uplink`
+        has the semantics): start a guest-less QEMU child whose
+        ``netdev`` backend (``tap``/``bridge`` on Linux, ``vmnet-*`` on
+        macOS, ``user`` only with ``slirp=True``) is joined to a new
+        port of this segment; return the `EthUplink` once the child is
+        initialised.  ``options`` are those of `EthUplink` (``binary``
+        is required).  Off by default; at most one active uplink per
+        segment (there is no STP; a second raises `ValueError`).  The
+        segment has one uplink port index, made by the first successful
+        attach: an uplink that went away (child exit, `close`) leaves it
+        down with its counters, and the next uplink reuses it.  The
+        child's failure to start, or its exit before it is attached,
+        raises `OSError` and attaches nothing.  Frames from the host are
+        stamped on arrival (under lockstep: the master time of the last
+        barrier), so a run with an uplink is not repeatable (`status`
+        ``repeatable``).  Public API (U328, D93).
+        """
+        for key in ('deliver', 'on_closed'):
+            if key in options:
+                raise TypeError(f'{key} is set by the segment')
+        options.setdefault('name', f'{self.name}/uplink')
+        holder: Dict[str, int] = {}
+        uplink: uplinkmod.EthUplink
+        uplink = uplinkmod.EthUplink(
+            netdev, deliver=lambda frame: self._uplink_ingress(
+                holder['index'], frame) if 'index' in holder else None,
+            on_closed=lambda: self._uplink_gone(uplink), **options)
+        with self._lock:
+            if self._closed:
+                raise ValueError(f'segment {self.name} is closed')
+            if self._uplinks or self._uplink_starting:
+                raise ValueError(f'segment {self.name} already has an '
+                                 'uplink (one per segment: no STP)')
+            self._uplink_starting = True
+        try:
+            with self.coord._lock:
+                others = [s.name for s in self.coord._segments.values()
+                          if s is not self and isinstance(s, EthSegment)
+                          and s._uplinks]
+            if others:
+                LOG.warning('%s: segment(s) %s also have an uplink: with '
+                            'no STP, a host path between them plus any '
+                            'other link between the segments is a loop',
+                            self.name, ', '.join(others))
+            if self.strict:
+                LOG.warning('%s: an uplink injects host-time traffic: '
+                            'this lockstep run is not repeatable',
+                            self.name)
+            uplink.start()
+            with self._lock:
+                if self._closed:
+                    raise ValueError(f'segment {self.name} closed while '
+                                     'the uplink started')
+                # _lost sets the state before on_closed, which takes
+                # _lock: either the child's exit is seen here, or
+                # _uplink_gone finds the uplink registered
+                if uplink.state != 'up':
+                    raise OSError(f'{uplink.name}: went away while '
+                                  f'attaching: {uplink.reason}')
+                index = self._uplink_index
+                if index is None:
+                    index = self._uplink_index = self._new_index(None)
+                self._core.set_port(index, True, True)
+                self._uplinks[index] = uplink
+                self._uplinked = True
+                holder['index'] = index
+        except BaseException:
+            uplink.close()
+            raise
+        finally:
+            with self._lock:
+                self._uplink_starting = False
+        return uplink
+
+    def _uplink_gone(self, uplink: uplinkmod.EthUplink) -> None:
+        """``uplink``'s child or stream went away, or it was closed (no
+        lock held): if it is attached, its port goes down (entries
+        flushed) and a new uplink may be attached."""
+        with self._lock:
+            for index, attached in list(self._uplinks.items()):
+                if attached is uplink:
+                    del self._uplinks[index]
+                    self._core.set_port(index, False, False)
 
     def _close(self) -> None:
-        """Coordinator.close: nothing to stop (no host side)."""
+        """Coordinator.close: stop the uplink and take its port down
+        (no lock held)."""
+        with self._lock:
+            self._closed = True
+            uplinks = list(self._uplinks.values())
+        for uplink in uplinks:
+            uplink.close()
+            self._uplink_gone(uplink)
 
     def _port_event(self, index: int, event: str, sink: bool) -> None:
         """coord._lock held (Coordinator._segment_event)."""
@@ -2516,40 +2646,61 @@ class EthSegment:
         reader thread, no lock held)."""
         master = self.coord._time
         if master is not None and master.lockstep:
-            stamp = master.stamp(src, env.vtime_ns)
-            size = len(payload)
-            with self._lock:
-                ports = len(self._refs)
-                share = max(1, self.max_buffer_frames // ports)
-                share_bytes = max(self.max_buffer_bytes // ports,
-                                  self._core.max_frame)
-                held = self._held[index]
-                full = len(self._buffer) >= self.max_buffer_frames or \
-                    self._buffer_bytes + size > self.max_buffer_bytes or \
-                    held[0] >= share or held[1] + size > share_bytes
-                if self._over:
-                    # the run failed or closed: never held again
-                    self.counters['discarded'] += 1
-                    full = True
-                elif full:
-                    self.counters['dropped_buffer'] += 1
-                    self._core.count(index, 'dropped_buffer')
-                else:
-                    self._seq += 1
-                    self._buffer.append(_Buffered(stamp, index, self._seq,
-                                                  src, env, payload))
-                    self._buffer_bytes += size
-                    held[0] += 1
-                    held[1] += size
-                    self.counters['buffered_max'] = max(
-                        self.counters['buffered_max'], len(self._buffer))
-            if full:
+            if not self._hold(master.stamp(src, env.vtime_ns), index, src,
+                              env, payload):
                 src.stats['dropped'] += 1
             return
         now = self._host_clock()
         with self._lock:
             verdict = self._core.process(index, payload, now)
         self._deliver(src, env, payload, verdict, None)
+
+    def _uplink_ingress(self, index: int, payload: bytes) -> None:
+        """A frame the uplink read from the host (its reader thread, no
+        lock held), stamped on arrival: under lockstep the master time
+        of the last barrier (as a peer that is not a participant), else
+        forwarded at once on the host clock."""
+        master = self.coord._time
+        if master is not None and master.lockstep:
+            self._hold(master.stamp_host(), index, None, None, payload)
+            return
+        now = self._host_clock()
+        with self._lock:
+            verdict = self._core.process(index, payload, now)
+        self._deliver(None, None, payload, verdict, None)
+
+    def _hold(self, stamp: int, index: int, src: Optional['Session'],
+              env: Any, payload: bytes) -> bool:
+        """D-strict: buffer a frame for the next barrier; False if it
+        was dropped (and counted)."""
+        # pylint: disable=too-many-arguments
+        size = len(payload)
+        with self._lock:
+            ports = len(self._refs)
+            share = max(1, self.max_buffer_frames // ports)
+            share_bytes = max(self.max_buffer_bytes // ports,
+                              self._core.max_frame)
+            held = self._held[index]
+            full = len(self._buffer) >= self.max_buffer_frames or \
+                self._buffer_bytes + size > self.max_buffer_bytes or \
+                held[0] >= share or held[1] + size > share_bytes
+            if self._over:
+                # the run failed or closed: never held again
+                self.counters['discarded'] += 1
+                return False
+            if full:
+                self.counters['dropped_buffer'] += 1
+                self._core.count(index, 'dropped_buffer')
+                return False
+            self._seq += 1
+            self._buffer.append(_Buffered(stamp, index, self._seq, src, env,
+                                          payload))
+            self._buffer_bytes += size
+            held[0] += 1
+            held[1] += size
+            self.counters['buffered_max'] = max(
+                self.counters['buffered_max'], len(self._buffer))
+            return True
 
     def _take(self) -> List[_Buffered]:
         """Empty the buffer (_lock held); return what it held."""
@@ -2590,7 +2741,7 @@ class EthSegment:
                 self._deliver(item.src, item.env, item.payload, verdict,
                               item.stamp)
 
-    def _deliver(self, src: 'Session', env: Any, payload: bytes,
+    def _deliver(self, src: Optional['Session'], env: Any, payload: bytes,
                  verdict: switch.Verdict, stamp: Optional[int]) -> None:
         """
         Send one copy per egress port, each checked like a relayed event
@@ -2600,19 +2751,32 @@ class EthSegment:
         participant is rebased onto its timeline (``base + stamp``), so
         its lateness is measured against the same quantum whatever the
         two peers' bases; a copy for a peer that is not a participant
-        (no base, no timeline) carries the master-timeline stamp.
+        (no base, no timeline) carries the master-timeline stamp.  A
+        frame from the uplink (``src`` and ``env`` None) gets a new
+        envelope stamped with the coordinator's clock on receipt; a copy
+        for the uplink is queued to the host.
         """
-        # pylint: disable=too-many-arguments,too-many-locals
+        # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
         if not verdict.egress:
             return
         master = self.coord._time
         coord = self.coord
         drop = 'dropped_flood' if verdict.flood else 'dropped'
         sends = []
+        hosts = []
         results: List[Tuple[int, str, int]] = []
         with coord._lock:
             for port in verdict.egress:
-                peer_id, port_name = self._refs[port]
+                ref = self._refs[port]
+                if ref is None:
+                    with self._lock:
+                        host = self._uplinks.get(port)
+                    if host is None:
+                        results.append((port, drop, 1))
+                    else:
+                        hosts.append((port, host))
+                    continue
+                peer_id, port_name = ref
                 dst = coord._peers.get(peer_id)
                 them = dst.decls.get(port_name) if dst is not None else None
                 if dst is None or not dst.up.is_set() or dst.is_down or \
@@ -2624,9 +2788,13 @@ class EthSegment:
                 else:
                     sends.append((port, dst, them.id))
         for port, dst, port_id in sends:
-            fwd = coord.pb.Envelope()
-            fwd.CopyFrom(env)
-            fwd.port = port_id
+            if env is not None:
+                fwd = coord.pb.Envelope()
+                fwd.CopyFrom(env)
+                fwd.port = port_id
+            else:
+                fwd = wire.make(coord.pb, 'MSG_STREAM_DATA', port=port_id,
+                                vtime_ns=coord.clock())
             if stamp is not None and master is not None:
                 base = master.base(dst)
                 fwd.vtime_ns = stamp if base is None else base + stamp
@@ -2638,7 +2806,14 @@ class EthSegment:
             else:
                 results.append((port, 'tx', 1))
                 results.append((port, 'tx_bytes', len(payload)))
-        if not verdict.flood and any(k == drop for _, k, _ in results):
+        for port, host in hosts:
+            if host.send(payload):
+                results.append((port, 'tx', 1))
+                results.append((port, 'tx_bytes', len(payload)))
+            else:
+                results.append((port, drop, 1))
+        if src is not None and not verdict.flood and \
+           any(k == drop for _, k, _ in results):
             src.stats['dropped'] += 1
         with self._lock:
             for port, key, n in results:
@@ -2655,21 +2830,26 @@ class EthSegment:
         barriers that forwarded at least one frame, ``buffered_max``,
         ``dropped_buffer``, ``discarded``: frames held at a failed or
         closed run plus those received after it,
-        ``learn_full``) and per segment port, by index,
-        ``peer``, ``port``, ``up`` and the counters of
+        ``learn_full``), ``repeatable`` (False once an uplink was
+        attached: host traffic makes the run non-repeatable, D47) and
+        per segment port, by index, ``peer``, ``port`` (both None for an
+        uplink port, which has ``uplink``: `EthUplink.status`, while it
+        is attached), ``up`` and the counters of
         `switch.PORT_COUNTERS`.
         """
         strict = self.strict
         with self._lock:
             ports = []
-            for index, (peer_id, port) in enumerate(self._refs):
+            uplinks = dict(self._uplinks)
+            for index, ref in enumerate(self._refs):
+                peer_id, port = ref if ref is not None else (None, None)
                 entry: Dict[str, Any] = {
                     'index': index, 'peer': peer_id, 'port': port,
                     'up': self._core.port_up(index)}
                 entry.update(self._core.port_counters(index))
                 ports.append(entry)
             counters = dict(self.counters, **self._core.counters)
-            return {
+            out = {
                 'name': self.name,
                 'mode': 'strict' if strict else 'receipt',
                 'clock': 'virtual' if strict else 'host',
@@ -2677,18 +2857,27 @@ class EthSegment:
                 'max_entries': self._core.max_entries,
                 'aging_ns': self._core.aging_ns,
                 'buffered': len(self._buffer),
+                'repeatable': not self._uplinked,
                 'counters': counters,
                 'ports': ports,
             }
+        for entry in ports:
+            host = uplinks.get(entry['index'])
+            if host is not None:
+                entry['uplink'] = host.status()
+        return out
 
     def mac_table(self) -> List[Dict[str, Any]]:
         """The learnt MACs, least recently seen first: ``mac``,
-        ``index``, ``peer``, ``port`` and ``last_seen_ns`` (the aging
-        clock)."""
+        ``index``, ``peer``, ``port`` (both None for MACs learnt on the
+        uplink) and ``last_seen_ns`` (the aging clock)."""
         with self._lock:
-            return [{'mac': mac, 'index': index, 'peer': self._refs[index][0],
-                     'port': self._refs[index][1], 'last_seen_ns': seen}
-                    for mac, index, seen in self._core.table()]
+            out = []
+            for mac, index, seen in self._core.table():
+                ref = self._refs[index] or (None, None)
+                out.append({'mac': mac, 'index': index, 'peer': ref[0],
+                            'port': ref[1], 'last_seen_ns': seen})
+            return out
 
 
 class _CanBuffered(NamedTuple):

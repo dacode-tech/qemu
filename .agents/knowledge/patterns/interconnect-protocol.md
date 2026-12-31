@@ -321,6 +321,11 @@ here.
   The wire is unchanged: each peer still binds one point-to-point
   `eth` port (`PORT_ETH`, `port.stream`, one frame per STREAM_DATA),
   and switching stays a composition concern, not a wire one.
+- Host uplink (U328, D47): a segment may have one host-network
+  uplink (`EthSegment.attach_uplink`, `pyqemu/link/uplink.py`). It is
+  not a session and not a peer: the coordinator talks QEMU's `stream`
+  framing to a guest-less QEMU child that owns the host backend. No
+  wire change; see the U328 record.
 
 ## 8. QEMU-side endpoint and the 1Q track
 
@@ -1671,6 +1676,35 @@ U326 (2026-12-22, branch `qemu/u326`, staged) adds the vSwitch core
   (`discarded`).
 - A segment port's MAC entries are flushed at DOWN, at a new session
   of the peer (reconnect) and at a RESET notice (section 10).
+
+## U328 record (vSwitch host uplink, D47)
+
+U328 (2026-12-31, branch `qemu/u328`, staged) adds the optional
+host-network uplink of an `EthSegment`; the full record is
+`pyqemu-vswitch.md` section 15. Effects on this contract:
+
+- No wire or schema change, no `PeerLink` change. The uplink is a
+  segment port with no session: its far side is a QEMU child
+  (`-M none`, a `tap`/`bridge`/`vmnet-*` netdev, `user` only with
+  `slirp=True`) joined by a hub to `-netdev stream` over an inherited
+  socketpair, so the coordinator speaks QEMU's `stream` framing
+  (u32 big-endian length + frame, `net/stream_data.c`), not D6.
+- A frame from the host has no originator stamp: on receipt it gets a
+  new STREAM_DATA stamped with the coordinator's clock; under lockstep
+  it is held like a non-participant's frame (the master time of the
+  last barrier) and forwarded at the barrier. A run with an uplink is
+  not repeatable (`EthSegment.status()['repeatable']`).
+- Section 10 backpressure: a copy for the host is queued to the
+  child's writer (bounded, `max_queue_frames`); full or not up, it is
+  dropped and counted (segment port `dropped`/`dropped_flood`; uplink
+  `tx_dropped`/`tx_down`). Never an ERROR.
+- Section 11: the switch and the coordinator need no privilege; the
+  host exposure and privilege are the child's backend's
+  (`docs/system/security.rst` least privilege and fd passing). No
+  vulnerability is classified here.
+- Adapter shape and names approved by D93 (`qemu:D93`, 2026-12-31).
+  A frame toward the host is capped at QEMU's `NET_BUFSIZE` (69632;
+  the child's `stream` netdev closes on a longer one).
 
 ## U329 record (E3 eth netdev, D49 and D51-D56)
 

@@ -581,6 +581,27 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # The vSwitch host-network uplink (U328, D47): backend validation,
+  # pyqemu.link.uplink.EthUplink over a fake child, EthSegment
+  # .attach_uplink with stub peers (receipt and lockstep), and with a
+  # qemu-system-arm child a slirp "user,restrict=on" uplink answering
+  # ARP and a bridge whose helper is missing.  Never a tap, bridge or
+  # vmnet, never sudo, no host network.  The validation and fake-child
+  # cases always run; the others skip like pyqemu-link, the QEMU cases
+  # also without qemu-system-arm or slirp.
+  pyqemu_uplink_args = [files('test_vswitch_uplink.py'),
+                        '--gendir', meson.project_build_root()]
+  pyqemu_uplink_deps = [pyqemu_link_schema]
+  if 'qemu-system-arm' in emulators
+    pyqemu_uplink_args += ['--binary',
+                           emulators['qemu-system-arm'].full_path()]
+    pyqemu_uplink_deps += [emulators['qemu-system-arm']]
+  endif
+  test('pyqemu-vswitch-uplink', python,
+       args: pyqemu_uplink_args,
+       depends: pyqemu_uplink_deps,
+       suite: 'pyqemu',
+       timeout: 60)
   # CAN on the link (U426, D77 O2 stage B, O3): the 72-byte PORT_CAN
   # frame codec (golden frames shared with the C unit test), the
   # coordinator SocketCAN bridge over a fake socket, the CanSegment with
