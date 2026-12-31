@@ -1757,7 +1757,13 @@ meson option `pyqemu_link`, default off; D56). Full record:
   discarded until it closes.
 - Tested: stock `qemu-system-arm -M none` only (`pyqemu-link-netdev-arm`,
   `test-pyqemu-link-codec`); not tested: `auth=tls`, pyqemu children,
-  a guest NIC.
+  a guest NIC. U494 (2026-12-31) added both: a spawned pyqemu child
+  whose guest drives an `stm32mp1-eth` on the netdev, on an
+  `EthSegment` with a stub peer and with a U328 uplink
+  (`pyqemu-link-netdev-child-*`; `pyqemu-vswitch.md` section 16). In a
+  child the chardev is a server made by `Machine.add_chardev` and the
+  coordinator side connects to it; `auth=token`/`tls` are not reachable
+  from a child yet.
 
 ## U334 record (partner lifecycle notice, D57)
 

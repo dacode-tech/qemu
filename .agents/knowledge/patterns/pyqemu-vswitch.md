@@ -991,7 +991,8 @@ No change to `link.proto` or `pyqemu/link/*.py`.
   rules, TX/RX backpressure, heartbeat, handshake timeout, teardown).
   Not covered: TLS chardev (`auth=tls`), a guest NIC, pyqemu children
   (the backend is in `system_ss`, so a pyqemu build with the gate on
-  would carry it; not built or tested here).
+  would carry it; not built or tested here). U494 (section 16) covers
+  the pyqemu child and the first guest NIC.
 - **Debt:** E3 duplicates the PeerLink session rules in C (kept in
   step by the conformance test, not by shared code); no trace events
   (`net/trace-events` was outside the file set); a backend whose NIC
@@ -1202,6 +1203,41 @@ report non-repeatability (only the segment's `status`); a frame the
 child sends in the microseconds between `start` returning and the
 segment registering the uplink is counted by the uplink (`rx`) but
 not forwarded; no `pyqemu.link.__all__` export yet (D93).
+
+## 16. U494 record: the first guest NIC on E3 and an EthSegment (D92 Q8 T2)
+
+U494 (2026-12-31, branch `qemu/u494` from `f5f33d05c4`, staged). No C,
+wire, schema or public API change; no new dependency. Full record:
+`stm32mp1-ethernet.md` section 10.
+
+- **E3 in a pyqemu child:** a `--enable-pyqemu-link` build carries the
+  netdev in the extension. The child's hook makes a Unix socket server
+  chardev (`Machine.add_chardev(kind='socket', path=...)` in a 0700
+  directory) and `Machine.add_netdev('n0', 'x-pyqemu-link',
+  chardev=..., auth='none', peer-id=...)`; the coordinator's process
+  connects once the child runs, checks the server uid and
+  `Coordinator.attach`es a private `SocketTransport`. The child's own
+  `Machine.spawn(link=)` socketpair is a separate peer (D55).
+- **First guest NIC on E3/EthSegment:** a polled A32 driver programs a
+  `stm32mp1-eth` (U491) in the child; its frames reach a stub
+  `PeerLink` through an `EthSegment` and the stub's reply comes back
+  through RX DMA, byte for byte, stamped with the child's virtual time.
+  The DK2 board's NIC joins a segment the same way
+  (`construct(eth=x-pyqemu-link)` in a hook; binding and session only).
+- **T2 record:** NIC -> E3 -> `EthSegment` -> U328 `EthUplink`
+  (`tap,ifname=tap-dk2,...`) with a `launcher=` mock host (ARP and ICMP
+  echo responder on the uplink's stream socket): ARP and ping replies
+  reach the guest; `repeatable` is False. A real slirp uplink
+  (`user,restrict=on,ipv6=off`, `slirp=True`) has a test that skips
+  without libslirp (this host). Real tap/bridge: manual
+  (`stm32mp1-ethernet.md` 10.4), not run.
+- **Finding:** a NIC realized after the netdev starts with its link up
+  while the session is idle (QEMU propagates a backend's link state to
+  its NIC only on a change; `stream`/`passt` alike); frames sent then
+  are dropped (`tx_drop`). Pre-existing; tracked as a store finding
+  (orchestrator), options for the user in `stm32mp1-ethernet.md` 10.1.
+- **Test:** `pyqemu-link-netdev-child-<target>`
+  (`tests/pyqemu/test_link_netdev_child.py`, `link_eth_build.py`).
 
 ## Commands run
 

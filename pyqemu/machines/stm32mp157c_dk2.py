@@ -53,7 +53,10 @@ imports it and adds what the DK2 board decides:
   'ifname': 'tap-dk2', 'script': 'no', 'downscript': 'no'}``,
   ``{'kind': 'user', 'slirp': True}``; a descriptor option such as
   ``fd`` only through `construct` in the caller's own process, never
-  through `build`, `ETH_FD_OPTIONS`), or leaves it without a peer.
+  through `build`, `ETH_FD_OPTIONS`; ``{'kind': 'x-pyqemu-link',
+  'chardev': <id>, 'peer-id': 'dk2', 'auth': 'none'}`` only through
+  `construct` in a hook that made the chardev ``<id>`` first, since
+  `build` makes none, ``qemu:U494``), or leaves it without a peer.
   Without ``eth=`` QEMU warns ``nic stm32mp1-eth.0 has no peer`` and
   the NIC drops what it sends, while its PHY still reports the link up
   (the QEMU NIC link state is up whether or not a peer exists; a guest

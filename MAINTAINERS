@@ -1141,6 +1141,8 @@ F: include/hw/net/stm32mp1_eth.h
 F: hw/arm/stm32mp1-eth-test.c
 F: tests/qtest/stm32-eth-test.c
 F: tests/pyqemu/test_stm32mp157c_dk2.py
+F: tests/pyqemu/link_eth_build.py
+F: tests/pyqemu/test_link_netdev_child.py
 F: tests/pyqemu/test_stm32mp157c_direct.py
 F: tests/pyqemu/test_can.py
 F: tests/pyqemu/test_console.py

@@ -609,6 +609,16 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   and the PHY still reports the link up (no cable model). The
   alternative, a link-down NIC when unconnected, is an open choice for
   the user.
+- **E3 (`x-pyqemu-link`, U494):** the netdev names a chardev the same
+  hook made first: `m.add_chardev('ethlink', 'socket', path=<0700
+  dir>/eth.sock)` (a server; `add_chardev` makes no client), then
+  `add_netdev(..., chardev='ethlink', auth='none', **{'peer-id': ...})`;
+  the coordinator's process connects to the path and
+  `Coordinator.attach`es a private `SocketTransport`. The DK2's
+  `build(eth=)` cannot (it makes no chardev): use `construct(eth=)` in
+  a hook (`tests/pyqemu/link_eth_build.py`). A NIC peered with it
+  reports its link up before the session is (`stm32mp1-ethernet.md`
+  10.1).
 - **Ownership:** a descriptor named in the options (`fd`, an `fd`
   socket address) is QEMU's from the call on, as with `-netdev`; the
   caller must not use or close it, even after a failure.

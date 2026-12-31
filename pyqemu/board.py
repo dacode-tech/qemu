@@ -4434,6 +4434,26 @@ class Machine:
         ``add_netdev('n0', 'tap', ifname='tap-dk2', script='no',
         downscript='no')``.  ``slirp`` is not passed to QEMU.
 
+        ``x-pyqemu-link`` (E3, D51-D56) puts the netdev on a
+        ``pyqemu.link`` coordinator through a chardev made first in the
+        same hook: ``chr = m.add_chardev('ethlink', 'socket',
+        path=<a 0700 directory>/eth.sock)`` (a server that does not
+        wait), then ``add_netdev('n0', 'x-pyqemu-link',
+        chardev=chr.name, auth='none', **{'peer-id': 'dk2'})``; the
+        coordinator's process connects to the path once the machine
+        runs and attaches the connection
+        (``coord.attach(pyqemu.link.SocketTransport(sock,
+        private=True))``, after checking the socket's owner) and the
+        netdev's session starts on that connection.  With
+        ``auth='none'`` the coordinator accepts only a transport marked
+        private; ``private=True`` is the caller's assertion, so check
+        first that only this user can reach the socket (the 0700
+        directory) and that its server is this user (``SO_PEERCRED``).
+        The netdev's link is down until the session is up, but a NIC
+        peered with it later still starts with its link up (as with
+        ``stream``); the netdev drops what it is given while its
+        session is not up (``tests/pyqemu/test_link_netdev_child.py``).
+
         A descriptor named in the options (``fd``, ``fds``,
         ``vhostfd``, ``vhostfds``, an ``fd`` socket address) is the
         caller's until QEMU is called: after a refusal raised before

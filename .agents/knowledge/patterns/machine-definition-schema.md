@@ -255,7 +255,10 @@ through QMP `netdev_add`'s own path (`pyqemu_board_netdev_add()`):
 - `options`: the kind's QAPI `Netdev` members as QMP `netdev_add` takes
   them (`NETDEV_OPTIONS`, from `qapi/net.json`; required ones in
   `NETDEV_REQUIRED`: stream `addr`, hubport `hubid`, x-pyqemu-link
-  `chardev`/`peer-id`/`auth`). Values are str (no NUL), int, bool or
+  `chardev`/`peer-id`/`auth`). The IR has no chardev spec: an
+  x-pyqemu-link netdev's `chardev` must already exist when the IR is
+  lowered (made by the hook before `construct_from_ir`, U494). Values
+  are str (no NUL), int, bool or
   mappings/lists of them (`fd` is a str; `addr`/`local`/`remote` are
   SocketAddress mappings). Python checks names and value shapes only;
   QAPI checks the types.

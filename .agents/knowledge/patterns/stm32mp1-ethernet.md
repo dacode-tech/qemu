@@ -11,7 +11,9 @@ for Q1-Q12. Work order:
 
 A1 (`qemu:U491`) landed at `e47d41e3eb`; section 8 is its record.
 A2 (`qemu:U492`) is staged on branch `qemu/u492`; section 9 is its
-record.
+record. B (`qemu:U494`) is staged on branch `qemu/u494`; section 10 is
+its record (E3 in a pyqemu child, the T2 chain, the manual T1/T2 host
+commands).
 
 Sections 2-5 are still written as the proposal. Where section 2 offers
 options, section 6 says which one was chosen. Related
@@ -241,7 +243,8 @@ qemu-devel was not searched exhaustively).
   - default-off `--enable-pyqemu-link` (D56)
   - advisory vtime only (D53/D55)
   - tested only from a stock `qemu-system-arm -M none`, not from a
-    pyqemu child (`pyqemu-vswitch.md` section 13)
+    pyqemu child (`pyqemu-vswitch.md` section 13); since U494 also in
+    a pyqemu child with a guest NIC (section 10)
 - EthSegment (D47/D50): P2 lockstep placement.
 - U328 (in flight, `qemu-wt-u328/pyqemu/link/uplink.py`): an
   `EthUplink` started by `EthSegment.attach_uplink`. It is a guest-less
@@ -764,6 +767,208 @@ Not run: a guest (U-Boot/Linux ping, A3 `qemu:U493`), a tap/bridge
 host run (manual, privileged), a working `x-pyqemu-link` netdev (needs
 `--enable-pyqemu-link`, B `qemu:U494`; only its refusal is tested), the
 rest of the aarch64 pyqemu suite.
+
+## 10. B record (`qemu:U494`, staged on `qemu/u494`, 2026-12-31)
+
+Base `f5f33d05c4` (A1, A2, U328 landed on `pyqemu`). D92 Q7/Q8
+unchanged. **No C change, no new public name, no new dependency, no
+wire change.** Files: `tests/pyqemu/link_eth_build.py`,
+`tests/pyqemu/test_link_netdev_child.py` (new),
+`tests/pyqemu/meson.build`; docstrings of `Machine.add_netdev`
+(`pyqemu/board.py`) and the DK2 module (`pyqemu/machines/
+stm32mp157c_dk2.py`); this note, `pyqemu-vswitch.md` section 16,
+`interconnect-protocol.md` (U329 record), `high-level-api.md`,
+`machine-definition-schema.md`.
+
+### 10.1 E3 in a pyqemu child: how the chardev gets there (O)
+
+- The netdev is in `system_ss`, so a `--enable-pyqemu-link` build
+  carries it in the pyqemu extension (`libpyqemu-core`); nothing in the
+  N3 API was missing: `NETDEV_OPTIONS['x-pyqemu-link']` already equals
+  the QAPI members (`chardev`, `peer-id`, `port`, `auth`,
+  `token-secret`, `heartbeat-ms`) and `NETDEV_REQUIRED` the three
+  required ones. QEMU checks the values (D51).
+- The chardev: `Machine.add_chardev(kind='socket')` makes only a
+  **server** that does not wait (`server: true, wait: false`). So the
+  child listens and the coordinator's process connects:
+  1. the build hook: `chr = m.add_chardev('ethlink', 'socket',
+     path=<0700 dir>/eth.sock)`, then `m.add_netdev('n0',
+     'x-pyqemu-link', chardev=chr.name, auth='none',
+     **{'peer-id': 'nic'})`;
+  2. once `Machine.spawn` returns (the VM runs), the parent connects,
+     checks the server's uid (`SO_PEERCRED`) and calls
+     `coord.attach(link.SocketTransport(sock, private=True))`; the
+     netdev's session starts on the chardev's OPENED. `auth=none` is
+     accepted because the transport is private (the 0700 directory).
+  No descriptor crosses the spawn (only the path, in `build_args`);
+  `Machine.spawn(link=...)`'s own socketpair is the child's
+  `PeerLink`, a different peer (E3 has its own peer id, D55).
+- Not available in a pyqemu child today: a *client* chardev (QEMU
+  connecting to a `UnixListener`, as `test_link_netdev.py` does with
+  `-chardev socket,...` on a stock binary), `auth=token` (needs a QOM
+  `secret` object; there is no `Machine.add_object`), `auth=tls`
+  (`add_chardev` has no `tls-creds`). All three are follow-up API
+  choices for the user (10.4).
+- DK2: `build(eth=...)` cannot use `x-pyqemu-link` (it makes no
+  chardev; QEMU fails the construction with `chardev "..." not found`).
+  A hook does it: `m.add_chardev(...)` then `stm32mp157c_dk2.construct(
+  m, eth={'kind': 'x-pyqemu-link', 'chardev': 'ethlink', 'peer-id':
+  'dk2', 'auth': 'none'})` (`link_eth_build.dk2`).
+- Finding (O, C behaviour, not changed): the netdev starts with
+  `nc->link_down = true` until WELCOME, but a NIC realized **after** it
+  (always, in a hook: netdev first, then the device) does not see
+  that: `net_client_set_link` propagates only on a later change, and
+  `dwc_eqos` reads its own queue's `link_down` at realize. So the
+  RTL8211F reports the link **up** while the session is idle, and
+  frames sent then are dropped by the netdev (`tx_drop`). QEMU's
+  `stream` and `passt` netdevs behave the same. Linux/U-Boot retry
+  (ARP, DHCP), so it is a fidelity gap, not a blocker; the test's guest
+  waits for a first received frame instead of the PHY link. Options
+  (user): (a) the NIC mirrors its peer's `link_down` at realize
+  (`dwc_eqos`, one line, NIC-specific); (b) a net-core rule that a NIC
+  peered with a link-down backend starts down (all NICs, upstream
+  semantics); (c) leave it (documented). Pre-existing (U329
+  behaviour, confirmed by the U494 review); the orchestrator tracks it
+  as a store finding with options (a)/(b)/(c). No C change here.
+
+### 10.2 Tests (`pyqemu-link-netdev-child-arm-softmmu`)
+
+`tests/pyqemu/test_link_netdev_child.py`, registered only with
+`--enable-pyqemu-link` (inside the `pyqemu_protoc` block) and for
+`arm-softmmu` only: aarch64 was never built with the gate, so it is not
+registered there (debt). `--binary` qemu-system-arm is passed for the
+slirp case. Exit 77 only when no scenario ran; no SO_PEERCRED on the
+host is a skip. `test_dk2_segment` takes the SVD from the user cache
+or `PYQEMU_STM32MP157_SVD` (passed to the child hook as `svd_local`).
+The tests do not depend on the link-up-while-idle finding (10.1): the
+guest sends only after a first received frame, which needs the
+session.
+
+| Test | Chain | What it checks |
+|---|---|---|
+| `test_nic_segment_stub` | guest -> `stm32mp1-eth` -> E3 (pyqemu child) -> `EthSegment` -> stub `PeerLink` | the netdev idle and nothing sent before the coordinator connects; PEER_QEMU, `port.stream` only, an inout PORT_ETH; GO from the stub through RX DMA; the guest's broadcast at the stub byte for byte with a non-zero vtime; the stub's unicast reply through RX DMA byte for byte; `info network` counters (tx 1, rx 2, no drops), the NIC peered with `n0` and its MAC; both segment ports up, the NIC MAC learnt on its port; BYE at child exit |
+| `test_t2_mock_host` | the same NIC -> E3 -> `EthSegment` -> U328 `EthUplink` (`tap,ifname=tap-dk2,script=no,downscript=no`) whose child is a `launcher=` mock: QMP handshake + an ARP/ICMP echo responder on the uplink's stream socket | the uplink argv carries the tap backend; the guest's ARP request for 192.0.2.1 and its ping reach the host side byte for byte; the ARP reply and the echo reply (checksums recomputed) come back into RX DMA; `repeatable` False; the uplink port counted the host frames; `Coordinator.close` takes the uplink down |
+| `test_t2_slirp` | the same with a real uplink child `user,restrict=on,ipv6=off`, `slirp=True` (explicit, D47) | slirp's ARP reply for 10.0.2.2 (52:55:0a:00:02:02) in RX DMA. **Skipped here**: this host has no libslirp (configure `slirp support: NO`) |
+| `test_dk2_segment` | the DK2 board (pinned ST SVD from the user cache) built by `construct(eth=x-pyqemu-link)` in a hook -> `EthSegment` + stub | the session up, `eth0` of type `x-pyqemu-link` peered with `stm32mp1-eth.0` and the board MAC, a stub broadcast reaching the netdev (no driver; `rx + rx_drop == 1`), session down at exit. Skips without the SVD |
+
+The guest (`link_eth_build.NIC_DRIVER`, 30 A32 words, llvm-mc +
+ld.lld, listing in the file) is a table interpreter (write, wait for
+bits clear, MDIO poll); the build hook writes the frames, the
+descriptors and the table into RAM. No interrupt (polled), no host
+network, no privilege.
+
+### 10.3 Verification (2026-12-31)
+
+Tree `qemu-wt-u494-build`: `CYTHON=<pxdgen-venv>/bin/cython configure
+--target-list=arm-softmmu --enable-python-bindings --enable-pxdgen
+--disable-docs --enable-pyqemu-link` (+ the pxdgen libclang/program
+options of 9.3); protobuf 7.37.0 installed into its `pyvenv` (`pip
+install protobuf==7.37.0`, the `[pyqemu]` group pin); `ninja
+pyqemu-arm-softmmu qemu-system-arm pyqemu-link-schema`.
+
+```bash
+B=../qemu-wt-u494-build
+$B/pyvenv/bin/python3 tests/pyqemu/test_link_netdev_child.py \
+    --pkgdir $B/pyqemu --gendir $B --binary $B/qemu-system-arm
+$B/run meson test --no-rebuild pyqemu-link-netdev-child-arm-softmmu \
+    pyqemu-link-netdev-arm
+$B/run meson test --no-rebuild --suite pyqemu
+```
+
+Results: the child test 3 PASS (`test_nic_segment_stub`,
+`test_t2_mock_host`, `test_dk2_segment`), 1 SKIP (`test_t2_slirp`: no
+slirp); both meson tests OK; the pyqemu suite 68 OK, 0 fail, 1 skipped
+(the opt-in OSTL boot); without the link build (`qemu-wt-u492-build`)
+the child test exits 77. checkpatch on the staged patch: 0 errors, 0
+warnings (the new test files are in the MAINTAINERS entry `STM32MP1
+pyqemu machine`).
+
+Secondary-review round (same day): `test_dk2_segment` passed with the
+SVD from the cache and with only `PYQEMU_STM32MP157_SVD` set (an empty
+`XDG_STATE_HOME`), and skipped (exit 77) with neither. Option (a) of
+10.1 simulated by a temporary `dwc_eqos_realize` change (the NIC
+mirrors its peer's `link_down`; rebuilt, then reverted and rebuilt):
+the guest stays in the MDIO link poll (step 14) until the coordinator
+attaches, and `test_nic_segment_stub` and `test_t2_mock_host` pass.
+
+Not run: the ASan/UBSan tree (no C change), a real tap or
+bridge (manual, below), slirp (not in this build), a Linux/U-Boot
+guest on E3 (U493 owns the boot tests).
+
+### 10.4 Manual host runs (privileged; never in automation)
+
+The one-time root step creates a tap owned by the user; QEMU then
+opens it unprivileged (`/dev/net/tun` 0666 here, 1.6). Remove it with
+`sudo ip link del tap-dk2`.
+
+```bash
+sudo ip tuntap add dev tap-dk2 mode tap user "$USER"
+sudo ip addr add 192.0.2.1/24 dev tap-dk2
+sudo ip link set tap-dk2 up
+python3 -c 'import socket;s=socket.socket();s.setsockopt(1,2,1);s.bind(("192.0.2.1",5555));s.listen();c,_=s.accept();c.sendall(c.recv(16))' &
+```
+
+**T1 (direct tap):** the DK2 boot of `test_stm32mp1_ostl_boot.py`
+(U493's opt-in, `PYQEMU_OSTL_TEST=1`) with `build_args['eth'] =
+{'kind': 'tap', 'ifname': 'tap-dk2', 'script': 'no', 'downscript':
+'no'}`; at the console run the 2.7 script, and from the host `ping -c3
+192.0.2.2`.
+
+**T2 (E3 + EthSegment + U328 uplink):** the same boot, but the
+board's hook makes the chardev and names it (10.1), and the coordinator
+owns the tap through the uplink child:
+
+```python
+import os, socket, tempfile
+import pyqemu.board as board, pyqemu.link as link
+from pyqemu.sync import SyncPolicy
+
+link.load_schema(BUILD)                       # <build>, for link_pb2
+coord = link.Coordinator(sync=SyncPolicy('performance'))
+seg = coord.add_segment('lan')
+seg.attach('dk2', 'eth')
+seg.attach_uplink('tap,ifname=tap-dk2,script=no,downscript=no',
+                  binary=f'{BUILD}/qemu-system-arm')
+d = tempfile.mkdtemp(); os.chmod(d, 0o700)
+path = os.path.join(d, 'eth.sock')
+# a hook module of yours: chardev 'ethlink' at path, then
+# stm32mp157c_dk2.construct(m, eth={'kind': 'x-pyqemu-link',
+#   'chardev': 'ethlink', 'peer-id': 'dk2', 'auth': 'none'},
+#   console=..., sdcard=..., firmware=...)
+p = board.Machine.spawn('arm', 'myhooks:dk2_t2', cpus=2,
+                        pythonpath=[f'{BUILD}/pyqemu', SRC, MYHOOKS],
+                        build_args={'path': path})
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(path)
+coord.attach(link.SocketTransport(s, private=True))
+coord.wait_peer('dk2', 10)
+# console: the 2.7 script (192.0.2.2/24, ping 192.0.2.1, TCP 5555);
+# host: ping -c3 192.0.2.2; seg.status() shows both ports
+```
+
+Status: **manual/skipped** (needs the root tap step; not run). A
+bridge uplink (`bridge,br=br0`) needs the setuid `qemu-bridge-helper`,
+which this host lacks. The 2.8 time-base caveat applies to T2 as to T1
+(E3 is advisory, D55; run performance mode).
+
+### 10.5 Debt and choices left for the user
+
+- The NIC-starts-link-up finding (10.1), options (a)/(b)/(c); tracked
+  as a store finding (orchestrator).
+- Auth and API limits of E3 in a pyqemu child: only `auth=none` over
+  the private server chardev works. Missing: a client chardev
+  (`add_chardev` makes servers only), a `secret` object for
+  `auth=token` (no `Machine.add_object`), chardev TLS for `auth=tls`
+  (no `tls-creds` in `add_chardev`). Each is new public API, not
+  added.
+- `build(eth=x-pyqemu-link)` for `Machine.spawn` (e.g. an
+  `eth_chardev=` argument that makes the chardev): new public API, not
+  added; the hook recipe stands in.
+- The T2 run with a real tap and a booted Linux (10.4) and slirp
+  (`test_t2_slirp`) on a host that has libslirp.
+- A pyqemu-child E3 test under ASan/UBSan (none was run; no C changed).
+- `pyqemu-link-netdev-child-*` on aarch64 (needs an aarch64
+  `--enable-pyqemu-link` tree; registered for arm-softmmu only).
 
 ## Commands run (2026-12-31, read-only)
 

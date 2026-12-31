@@ -464,6 +464,34 @@ if pyqemu_protoc.found()
            env: pyqemu_test_env,
            suite: 'pyqemu',
            timeout: 600)
+      # The E3 x-pyqemu-link netdev in a spawned pyqemu child (U494, D92
+      # Q8 T2): a guest-driven stm32mp1-eth NIC on an EthSegment with a
+      # stub peer, the T2 chain to a U328 uplink whose host side is a
+      # mock ARP/ICMP responder (and slirp, explicit, with a
+      # qemu-system-arm that has it), and the DK2 NIC's binding (pinned
+      # SVD only).  Only with --enable-pyqemu-link; same prerequisites
+      # and skip as pyqemu-lockstep.  Never a tap, bridge or sudo.
+      # arm-softmmu only: the scenarios were built and run there (U494);
+      # aarch64 was never built with --enable-pyqemu-link.
+      if get_option('pyqemu_link') and target == 'arm-softmmu'
+        pyqemu_eth_child_args = [files('test_link_netdev_child.py'),
+                                 '--pkgdir',
+                                 meson.project_build_root() / 'pyqemu',
+                                 '--gendir', meson.project_build_root(),
+                                 '--module', info['module']]
+        pyqemu_eth_child_deps = [info['ext'], pyqemu_link_schema]
+        if 'qemu-system-arm' in emulators
+          pyqemu_eth_child_args += [
+            '--binary', emulators['qemu-system-arm'].full_path()]
+          pyqemu_eth_child_deps += [emulators['qemu-system-arm']]
+        endif
+        test('pyqemu-link-netdev-child-' + target, python,
+             args: pyqemu_eth_child_args,
+             depends: pyqemu_eth_child_deps,
+             env: pyqemu_test_env,
+             suite: 'pyqemu',
+             timeout: 300)
+      endif
     endif
   endforeach
 endif
