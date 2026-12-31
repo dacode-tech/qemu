@@ -31,4 +31,16 @@ PyqemuBoardFirmwareReset pyqemu_target_firmware_reset(CPUState *cpu,
                                                       int level,
                                                       Error **errp);
 
+/*
+ * The device side of the same direct boot (qemu:U440): tell every
+ * device of @ms that implements the target's direct-Linux-boot
+ * interface (Arm: TYPE_ARM_LINUX_BOOT_IF, the GICs) that a Linux
+ * kernel is entered directly, Secure if @secure_boot, as
+ * hw/arm/boot.c's do_arm_linux_init() does it.  Called once, after
+ * the devices are built and before the first system reset, with the
+ * BQL held; returns the number of devices told (0 on a target without
+ * such an interface: pyqemu-target-nofw.c).
+ */
+unsigned pyqemu_target_linux_init(MachineState *ms, bool secure_boot);
+
 #endif /* PYQEMU_TARGET_H */

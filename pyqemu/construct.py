@@ -308,7 +308,17 @@ In this order, inside ``build(m)``:
    now and again at every system reset, as ``arm_load_kernel``'s ROM
    blobs are (D69 amendment 2B), and the entry CPU's reset state sets
    r0 = 0, r1 = 0xffffffff, r2 = the DTB address and the PC = the
-   kernel at every reset, after the CPU's own reset.
+   kernel at every reset, after the CPU's own reset.  Every device of
+   the machine built so far (the plan's, and any the caller's hook
+   attached before `construct_from_ir`) that implements the target's
+   direct-Linux-boot interface (Arm: ``arm-linux-boot-if``, the GICs) is
+   then told of the boot, as ``do_arm_linux_init()`` tells it for
+   ``-kernel`` (``qemu:U440``; ``Construction.linux_boot_devices``):
+   Secure only for a kernel entered at EL3.  A GIC with the security
+   extensions under a non-secure entry resets every interrupt as group
+   1, so the kernel can enable and take its interrupts.  A device the
+   caller's hook attaches after `construct_from_ir` returns is not told
+   (as a ``-device`` created after ``arm_load_kernel()`` is not).
 
 Construction hooks (``qemu:D43``)
 --------------------------------
@@ -2425,8 +2435,10 @@ class Construction:
     ``clock_outputs`` ((device id, local output name): `Clock`),
     ``loaders`` (the firmware loader devices),
     ``hook_results`` (hook id: what its ``construct(ctx)`` call
-    returned), ``diagnostics`` (the plan's warnings) and ``entry_el``
-    (the exception level a direct boot enters the kernel at, else None).
+    returned), ``diagnostics`` (the plan's warnings), ``entry_el``
+    (the exception level a direct boot enters the kernel at, else None)
+    and ``linux_boot_devices`` (how many devices of the machine built so
+    far a direct boot told of its Linux entry, U440; else None).
     """
 
     def __init__(self, machine: Any, plan: ConstructionPlan):
@@ -2442,6 +2454,7 @@ class Construction:
         self.loaders: list = []
         self.hook_results: dict = {}
         self.entry_el: int | None = None
+        self.linux_boot_devices: int | None = None
         self.diagnostics = plan.diagnostics
         self._nodes = {d.id: d for d in plan.machine.devices if d.enabled}
         self._mem = {n.id: n for n in plan.machine.memory}
@@ -2858,8 +2871,9 @@ class Construction:
         exception level and conduit rules on the realized entry CPU, the
         images as boot images (written now and at every reset, 2B), the
         firmware drop of every CPU to a non-secure EL when the kernel is
-        entered below EL3 on a CPU with EL3 (1A) and the entry CPU's
-        reset registers.
+        entered below EL3 on a CPU with EL3 (1A), the entry CPU's reset
+        registers, and the devices that emulate firmware for a direct
+        Linux boot told of it (U440).
         """
         b = self.plan.machine.boot
         d = b.direct
@@ -2900,6 +2914,19 @@ class Construction:
             elif drop is not None:
                 self.devices[n.id]._set_boot_state({}, None, drop)
         self.entry_el = target_el
+        # hw/arm/boot.c's do_arm_linux_init() for -kernel, after every
+        # device of the plan is built and before the first system reset
+        # (devices attached later are not told): each arm-linux-boot-if
+        # device (the GICs) is told whether the kernel is entered Secure;
+        # a GIC with the security extensions and a non-secure entry then
+        # resets every interrupt as group 1 (NonSecure), as the secure
+        # firmware would leave it.  The device decides (security_extn &&
+        # !secure_boot), not the board.  The flag is the effective entry,
+        # target_el == 3, not d.secure_boot: secure_boot on a CPU without
+        # EL3 enters the kernel non-secure (target_el 2 or 1 above), and
+        # hw/arm/linux-boot-if.h passes false for a CPU without TrustZone.
+        self.linux_boot_devices = self.machine._linux_boot_init(
+            target_el == 3)
 
 
 def construct_from_ir(m: Any, source: Any, aliases: Any = None, *,

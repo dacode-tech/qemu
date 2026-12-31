@@ -512,6 +512,9 @@ cdef extern from "pyqemu-target.h":
     PyqemuBoardFirmwareReset pyqemu_target_firmware_reset(cpu.CPUState *cpu,
                                                           int level,
                                                           Error **errp)
+    # U440: the direct boot's device side (do_arm_linux_init() on Arm)
+    unsigned int pyqemu_target_linux_init(MachineState *ms,
+                                          c_bool secure_boot)
 
 # The pyqemu-regblock device type (U257), from the shared core
 # (pyqemu-regblock.c): the generic SVD-backed register block.
@@ -2375,6 +2378,19 @@ def _board_set_cpu_boot(ObjectHandle machine not None,
         g_free(values)
     if not ok:
         _raise_error(err)
+
+
+def _board_linux_init(ObjectHandle machine not None, c_bool secure_boot):
+    """
+    Tell every device of the machine that implements the target's
+    direct-Linux-boot interface (Arm: arm-linux-boot-if, the GICs) that
+    a Linux kernel is entered directly, Secure if secure_boot, as
+    hw/arm/boot.c does for -kernel (pyqemu_target_linux_init(), U440);
+    returns how many were told.  Inside the construction hook only,
+    after the devices are built.
+    """
+    _check_machine('_board_linux_init()')
+    return pyqemu_target_linux_init(_get_board(machine), secure_boot)
 
 
 def _board_add_boot_image(ObjectHandle machine not None, uint64_t addr,

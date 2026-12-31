@@ -3022,6 +3022,27 @@ class Machine:
             raise ValueError('a boot image is not empty')
         self._ext._board_add_boot_image(self.handle, addr, data)
 
+    def _linux_boot_init(self, secure_boot: bool) -> int:
+        """
+        Direct boot (qemu:U440): tell every device of the machine that
+        implements the target's direct-Linux-boot interface (Arm: the
+        ``arm-linux-boot-if`` of the GICs) that a Linux kernel is
+        entered directly, Secure if secure_boot, as hw/arm/boot.c's
+        do_arm_linux_init() does for ``-kernel``; their reset is then
+        the state boot firmware would leave (a GIC with the security
+        extensions and a non-secure boot: every interrupt NonSecure,
+        group 1).  The devices built so far only, so after them; inside
+        the construction hook only, before the first system reset.
+        Returns how many devices were told (0 on a target without such
+        an interface).  Private: the direct-boot lowering's
+        (pyqemu.construct).
+        """
+        self._check_thread('_linux_boot_init()')
+        self._check_hook('_linux_boot_init()')
+        if not isinstance(secure_boot, bool):
+            raise TypeError('secure_boot must be a bool')
+        return self._ext._board_linux_init(self.handle, secure_boot)
+
     def load(self, view: Region, path: Any, *, format: str,
              address: Optional[int] = None, offset: int = 0,
              size: Optional[int] = None,

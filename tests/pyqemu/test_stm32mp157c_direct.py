@@ -831,6 +831,202 @@ test_direct_spawn.machine = True
 test_direct_spawn.skip = _skip_default_svd
 
 
+# The GIC side of the direct boot (qemu:U440): hw/arm/boot.c's
+# do_arm_linux_init() equivalent.  The DK2's GIC has the security
+# extensions (its CPUs have EL3); a non-secure boot makes every
+# interrupt group 1 at reset, so the non-secure kernel can enable and
+# take its timer interrupt; a secure boot leaves them group 0.
+
+GICD = dk2.GIC_BASE + 0x1000
+GICC = dk2.GIC_BASE + 0x2000
+GIC_MARK = DDR + 0x200
+GIC_DONE = 0x6100_0001
+TIMER_PPI = 30                   # the non-secure physical timer
+POLL = 0x40_0000
+
+
+def _b(cond, at, to):
+    """A32 B<cond> from word index ``at`` to word index ``to``."""
+    return cond << 28 | 0x0A00_0000 | (to - at - 2) & 0xFF_FFFF
+
+
+def gic_kernel_words():
+    """
+    The non-secure A32 test kernel (Hyp, IRQs masked): enables group 1
+    in GICD/GICC, PPI 30 in GICD_ISENABLER0 and the physical timer, then
+    polls ISR.I (bounded).  At GIC_MARK: [0] GICD_ISENABLER0 read back,
+    [1] ISR, [2] GICC_IAR, [3] the polls left (0: timed out),
+    [4] GIC_DONE; it ends the IRQ (timer off, EOIR) and powers off (PSCI
+    SYSTEM_OFF).
+    """
+    w = _mov32(5, GIC_MARK) + _mov32(6, GICD)
+    w += [0xe3a0_4001, 0xe586_4000]                     # GICD_CTLR = 1
+    w += _mov32(4, 1 << TIMER_PPI) + [0xe586_4100]      # ISENABLER0
+    w += [0xe596_4100, 0xe585_4000]                     # [0] = ISENABLER0
+    w += _mov32(6, GICC)
+    w += [0xe3a0_40ff, 0xe586_4004,                     # GICC_PMR = 0xff
+          0xe3a0_4001, 0xe586_4000]                     # GICC_CTLR = 1
+    w += [0xe3a0_4c01, 0xee0e_4f12,                     # CNTP_TVAL = 0x100
+          0xe3a0_4001, 0xee0e_4f32]                     # CNTP_CTL = ENABLE
+    w += _mov32(7, POLL)
+    loop = len(w)
+    w += [0xee1c_4f11,                                  # mrc ISR
+          0xe314_0080]                                  # tst r4, #0x80
+    w += [_b(0x1, len(w), len(w) + 4)]                  # bne got
+    w += [0xe257_7001]                                  # subs r7, r7, #1
+    w += [_b(0x1, len(w), loop)]                        # bne loop
+    w += [0xeaff_ffff]                                  # b got (next)
+    w += [0xe585_4004,                                  # got: [1] = ISR
+          0xe596_400c, 0xe585_4008,                     # [2] = GICC_IAR
+          0xe3a0_8000, 0xee0e_8f32,                     # CNTP_CTL = 0
+          0xe586_4010,                                  # GICC_EOIR
+          0xe585_700c]                                  # [3] = polls left
+    w += _mov32(4, GIC_DONE) + [0xe585_4010]            # [4] = GIC_DONE
+    w += _mov32(0, 0x8400_0008) + [0xe160_0070,         # SYSTEM_OFF
+                                   0xeaff_fffe]
+    return w
+
+
+def secure_gic_kernel_words():
+    """
+    The Secure A32 test kernel (SVC): [0] GICD_IGROUPR0, [1]
+    GICD_IGROUPR1 (Secure reads), [4] GIC_DONE; spins (no PSCI at EL3).
+    """
+    return (_mov32(5, GIC_MARK) + _mov32(6, GICD) +
+            [0xe596_4080, 0xe585_4000, 0xe596_4084, 0xe585_4004] +
+            _mov32(4, GIC_DONE) + [0xe585_4010, 0xeaff_fffe])
+
+
+def gic_plan(tmp, secure):
+    """The variant over the synthetic SVD with the GIC test kernel."""
+    words = secure_gic_kernel_words() if secure else gic_kernel_words()
+    kernel = os.path.join(tmp, 'gic-kernel.bin')
+    with open(kernel, 'wb') as fh:
+        fh.write(struct.pack(f'<{len(words)}I', *words))
+    d = dataclasses.replace(direct(tmp), kernel=kernel)
+    if secure:
+        d = dataclasses.replace(d, secure_boot=True, psci_conduit='disabled')
+    return dk2.prepare_machine(synth.svd(), strict_gates=False, direct=d)
+
+
+def gic_build(m, tmp, secure):
+    """
+    Machine.spawn build of the GIC scenario: the lowering's entry EL and
+    linux_boot_devices are written to ``tmp``/gic-build.json.
+    """
+    # pylint: disable=import-outside-toplevel
+    from pyqemu.construct import construct_from_ir
+    c = construct_from_ir(m, gic_plan(tmp, secure), warn=None)
+    with open(os.path.join(tmp, 'gic-build.json'), 'w',
+              encoding='utf-8') as fh:
+        json.dump({'entry_el': c.entry_el,
+                   'linux_init': getattr(c, 'linux_boot_devices', None)},
+                  fh)
+
+
+GIC_CHILD = r"""
+import json, sys
+from pyqemu.board import Machine
+from pyqemu.construct import construct_from_ir
+import test_stm32mp157c_direct as t
+
+plan = t.gic_plan(sys.argv[1], False)
+keep = {}
+
+
+def build(m):
+    keep['c'] = construct_from_ir(m, plan, warn=None)
+
+
+out = {}
+with Machine.local('arm', build, cpus=plan.cpus) as m:
+    c = keep['c']
+    out['entry_el'] = c.entry_el
+    out['linux_init'] = getattr(c, 'linux_boot_devices', None)
+    out['run'] = m.run()
+    out['mark'] = [int.from_bytes(m.memory.read(t.GIC_MARK + 4 * i, 4),
+                                  'little') for i in range(5)]
+print(json.dumps(out))
+"""
+
+
+def test_direct_gic_timer_irq():
+    """
+    A non-secure direct-boot kernel gets its GIC timer IRQ delivered
+    (U440): with IRQs masked it sees ISR.I and acknowledges PPI 30 at
+    GICC_IAR, which needs the PPI to reset as group 1.
+    """
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    with tempfile.TemporaryDirectory(prefix='pyqemu-dk2-direct-') as tmp:
+        proc = subprocess.run([sys.executable, '-c', GIC_CHILD, tmp],
+                              env=env, cwd=PKGDIR, check=False, text=True,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    assert 'Traceback' not in proc.stderr, proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    assert out['entry_el'] == 2 and out['run'] == 0, out
+    enabled, isr, iar, left, done = out['mark']
+    # PPI 30 is group 1, so the non-secure enable sticks; the CPU sees
+    # the pending IRQ (ISR.I) before the poll runs out and acknowledges
+    # it (GICC_IAR), IRQs masked throughout
+    assert done == GIC_DONE, out
+    assert enabled & 1 << TIMER_PPI, out
+    assert isr & 0x80 and left > 0, out
+    assert iar & 0x3ff == TIMER_PPI, out
+    # the one device told of the non-secure boot: a15mpcore_priv's GIC
+    assert out['linux_init'] == 1, out
+
+
+test_direct_gic_timer_irq.machine = True
+
+
+def test_direct_gic_secure():
+    """
+    A secure direct boot leaves the GIC's interrupts group 0 (U440).  The
+    Secure kernel has no PSCI SYSTEM_OFF, so a spawned machine runs it
+    and QMP polls its completion mark (bounded), then quits.
+    """
+    # pylint: disable=import-outside-toplevel
+    import re
+    import time
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    mark = None
+    with tempfile.TemporaryDirectory(prefix='pyqemu-dk2-direct-') as tmp:
+        with board.Machine.spawn(
+                target, 'test_stm32mp157c_direct:gic_build', cpus=2,
+                pythonpath=[PKGDIR, SRCROOT, TESTS],
+                build_args={'tmp': tmp, 'secure': True}) as p:
+            deadline = time.monotonic() + 60
+            while True:
+                out = p.qmp('human-monitor-command', **{
+                    'command-line': f'xp /5wx {GIC_MARK:#x}'})
+                mark = [int(x, 16)
+                        for x in re.findall(r'0x([0-9a-fA-F]{8})\b',
+                                            out.split(':', 1)[-1])]
+                assert len(mark) == 5, out
+                if mark[4] == GIC_DONE:
+                    break
+                assert time.monotonic() < deadline, ('no mark', out)
+                time.sleep(0.05)
+        with open(os.path.join(tmp, 'gic-build.json'),
+                  encoding='utf-8') as fh:
+            built = json.load(fh)
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    # told, as hw/arm/boot.c tells it, of a Secure entry: no change
+    assert built == {'entry_el': 3, 'linux_init': 1}, built
+    assert mark[:2] == [0, 0], mark
+
+
+test_direct_gic_secure.machine = True
+
+
 def main():
     global PKGDIR, MODULE  # pylint: disable=global-statement
     parser = argparse.ArgumentParser()
