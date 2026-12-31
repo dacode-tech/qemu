@@ -2402,6 +2402,18 @@ On sign-off: qemu:U491 (A1 C model), qemu:U492 (A2 pyqemu wiring/N3
 API), qemu:U493 (A3 Linux/U-Boot tests), qemu:U494 (B T2 vSwitch via
 E3/EthSegment/U328); the design note is
 `.agents/knowledge/patterns/stm32mp1-ethernet.md`.
+Follow-up (2026-12-31, user): approved the U492 public names beyond Q7's
+`Machine.add_netdev`/`NetdevSpec`/`build(eth=...)`: `Netdev`,
+`Machine`/`Construction`/`MachineIR.netdevs`, `NETDEV_KINDS`/`OPTIONS`/
+`REQUIRED`/`SLIRP`, `netdev_problem`, `netdev_json`, the overrides
+`netdevs` section, `soc_ir(eth_mac=, eth_netdev=)`, `eth_node`,
+`mac_otp`, the `ETH_*` constants, DK2 `ETH_MAC='52:54:00:d2:00:01'`,
+`ETH_NETDEV='eth0'`, `ETH_FD_OPTIONS`, `eth_netdev()`,
+`eth_fd_options()`, `machine_ir(mac=, eth=)`, `construct(eth=...)`, the
+`mac`/`slirp` keys of `eth=` and `NetdevSpec.slirp`.  Behaviours
+approved: default no-peer NIC warning kept (PHY link up; the link-down
+alternative is documented), fixed inferred 266.5 MHz `eth_hclk` with no
+RCC gate, and `vmnet-*` left to the U328 uplink.
 
 ## D93 — U328 vSwitch host-network uplink adapter shape and public names
 Store: qemu:D93

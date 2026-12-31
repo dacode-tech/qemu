@@ -198,7 +198,11 @@ _block_allocated() reach a node by its node name through a BlockBackend
 of their own (or the node, for the allocation), and _image_create()
 creates a qcow2/raw image, optionally over a backing file, with
 bdrv_img_create(): the in-house image API of D86.  No pointer to a
-block node crosses into Python: a node is its name.
+block node crosses into Python: a node is its name.  D92 Q7 (U492):
+_netdev_add() creates a network backend through QMP netdev_add's own
+path (qmp_netdev_add()), from its QAPI Netdev in JSON; the net layer
+owns it until qemu_cleanup() (net_cleanup()), and no NetClientState
+pointer crosses into Python: a netdev is its id.
 
 The virtual-clock hook (U216; .agents/knowledge/patterns/
 virtual-clock-hook.md), for the lockstep mode of U47: _vclock_attach()
@@ -494,6 +498,8 @@ cdef extern from "pyqemu-board.h":
     c_bool pyqemu_board_gdb_start(const char *device, Error **errp)
     # D81: boot media, QEMU's blockdev-add path and block backends
     c_bool pyqemu_board_blockdev_add(const char *options_json, Error **errp)
+    # D92 Q7 (N3): network backends, QEMU's netdev_add path
+    c_bool pyqemu_board_netdev_add(const char *netdev_json, Error **errp)
     int64_t pyqemu_board_block_length(const char *node_name, Error **errp)
     c_bool pyqemu_board_block_pread(const char *node_name, uint64_t offset,
                                     uint64_t size, void *buf, Error **errp)
@@ -1487,6 +1493,23 @@ def _blockdev_add(str options_json):
     cdef bytes opts = options_json.encode()
     _check_machine('_blockdev_add()')
     if not pyqemu_board_blockdev_add(opts, &err):
+        _raise_error(err)
+
+
+def _netdev_add(str netdev_json):
+    """
+    Create a network backend from netdev_json, the QAPI Netdev in JSON
+    that QMP netdev_add takes (pyqemu_board_netdev_add(), D92 Q7);
+    needs the BQL and a created machine.  The net layer owns it until
+    qemu_cleanup() (net_cleanup()); Python names it by its id only.
+    QEMUError for malformed JSON, options QAPI refuses (an unknown or
+    uncompiled type), an id that is malformed or taken, or a backend
+    that fails to open.
+    """
+    cdef Error *err = NULL
+    cdef bytes js = netdev_json.encode()
+    _check_machine('_netdev_add()')
+    if not pyqemu_board_netdev_add(js, &err):
         _raise_error(err)
 
 

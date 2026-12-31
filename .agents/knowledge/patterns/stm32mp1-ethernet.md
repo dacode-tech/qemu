@@ -9,8 +9,9 @@ for Q1-Q12. Work order:
 - `qemu:U493` (A3, Linux and U-Boot tests)
 - `qemu:U494` (B, T2 via E3/EthSegment/U328)
 
-A1 (`qemu:U491`) is staged on branch `qemu/u491` and not yet
-integrated; section 8 is its record.
+A1 (`qemu:U491`) landed at `e47d41e3eb`; section 8 is its record.
+A2 (`qemu:U492`) is staged on branch `qemu/u492`; section 9 is its
+record.
 
 Sections 2-5 are still written as the proposal. Where section 2 offers
 options, section 6 says which one was chosen. Related
@@ -610,6 +611,159 @@ Results on 2026-12-31:
 
 Not run: the Linux and U-Boot guests (A3, `qemu:U493`) and the DK2
 wiring (A2, `qemu:U492`).
+
+## 9. A2 record (`qemu:U492`, staged on `qemu/u492`, 2026-12-31)
+
+Base `e47d41e3eb` (A1 landed).  The D92 Q6/Q7/Q11 choices are
+unchanged.  D92 Q7 approved the spelling `Machine.add_netdev`,
+`NetdevSpec` and `build(eth=...)` only; the other new public names
+were **approved by the D92 follow-up of 2026-12-31** (user):
+`Netdev`, `Machine.netdevs`, `Construction.netdevs`,
+`MachineIR.netdevs`,
+`NETDEV_KINDS`/`NETDEV_OPTIONS`/`NETDEV_REQUIRED`/`NETDEV_SLIRP`,
+`netdev_problem`, `netdev_json`, the overrides section `netdevs`,
+`soc_ir(eth_mac=, eth_netdev=)`, `eth_node`, `mac_otp`, the `ETH_*`
+constants, DK2 `ETH_MAC`, `ETH_NETDEV`, `ETH_FD_OPTIONS`,
+`eth_netdev()`, `eth_fd_options()`, `machine_ir(mac=, eth=)`, the `mac`
+key of `eth=`, the `slirp=True` keyword of `add_netdev` and `eth=` and
+the field `NetdevSpec.slirp`, the board's `construct(eth=...)` (beside
+the approved `build(eth=...)`), and the approved behaviours default
+no-peer NIC (warning kept; the link-down alternative is documented) and
+fixed 266.5 MHz `hclk` (no RCC gate; `vmnet-*` left to the U328
+uplink).
+
+### 9.1 What landed
+
+- SoC (`pyqemu/machines/stm32mp157.py`): `eth_node` lowers
+  `ETH_MAC_MMC` as `stm32mp1-eth`, id `eth`, replacing all three
+  `ETH_SVD` blocks (`ETH_MTL`/`ETH_DMA` must lie in the window):
+  - MMIO 0 at `0x5800A000`, size `0x2000`; the ETH gate (DECPROT 94)
+    keeps its window, `GATE_MEMBERS['eth'] == ('eth',)`;
+  - sysbus IRQ 0 -> GIC SPI 61 (`ETH1`); `ETH1_WKUP` 62 and
+    `ETH1_LPI` 142 stay unwired (no EXTI, no EEE);
+  - `dma-memory` -> the `nonsecure` view (the SDMMC precedent);
+  - `hclk` from the fixed source `eth_hclk` at **266.5 MHz** (Q11).
+    This is **I**: the rate observed is the DK2 *AXI* clock; that the
+    ETHMAC/`stmmaceth` clock equals it (the MAC on the AXI/AHB6 bus
+    clock) is inferred, not observed - U-Boot prints AXI, not ETHMAC.
+    Verify it in A3 (`qemu:U493`, e.g. Linux
+    `/sys/kernel/debug/clk/ethmac/clk_rate`).  The AXI rate itself:
+    **O, from a run log only** - the
+    pinned U-Boot (catalogue `stm32mp1-openstlinux`, full chain of
+    `tests/pyqemu/test_stm32mp1_ostl_boot.py`) printed
+    `AXI : 266.500 MHz` in the U481 boot log (`/tmp/opencode/
+    u481-boot.log` l.92, a scratch file that is not kept).  The value
+    was **not** derived from the pinned TF-A/U-Boot device tree
+    (PLL2/AXIDIV) here: a scan of the pinned BL2 ELF and FIP for an
+    FDT with the RCC `st,pll`/`st,clkdiv` properties found none (U).
+    Re-observe it with the opt-in OSTL boot (U-Boot prints the clock
+    summary before autoboot).  stmmac times the RX watchdog by the
+    `stmmaceth` (AXI) clock rate (I), so this keeps RIWT in step with
+    what Linux programs.  No RCC `eth_k`/ETHMACEN gate yet;
+  - `soc_ir(eth_mac=, eth_netdev=)`; strict SVDs refuse either without
+    `ETH_MAC_MMC`.
+- MAC (Q6): `mac_otp(mac)` fuses the board MAC into BSEC OTP 57-58
+  (bytes 0-3 little-endian in word 57, 4-5 in word 58, the DTB nvmem
+  cell `mac@e4`), passed as the `Bsec` `otp` profile (`DK2_OTP` plus
+  the two words); the NIC `mac` property gets the same value.  The DK2
+  default is `ETH_MAC = 52:54:00:d2:00:01` (QEMU's locally administered
+  52:54:00 range); give each board on one segment its own.
+- N3 (Q7): `Machine.add_netdev(name, kind, **opts)` (QMP `netdev_add`
+  path, new C helper `pyqemu_board_netdev_add()` and Cython
+  `_netdev_add`), `pyqemu.board.Netdev`, `Machine.netdevs`;
+  IR `NetdevSpec`, `MachineIR.netdevs`, `netdev_problem`,
+  `NETDEV_KINDS`/`NETDEV_OPTIONS`/`NETDEV_REQUIRED`/`NETDEV_SLIRP`,
+  `netdev_json`; overrides section `netdevs`; validation pass
+  `check_netdevs`; lowering before the devices
+  (`Construction.netdevs`).  Kinds: tap, bridge, stream, dgram, socket,
+  hubport, x-pyqemu-link, and user only with `slirp=True`.
+- DK2 board: `build(m, eth=...)`/`construct(m, eth=...)`, the analogue
+  of `can=`: `add_netdev` kwargs with `kind`, optional `mac`
+  (`eth_netdev()`), netdev id `ETH_NETDEV = 'eth0'`;
+  `machine_ir(mac=ETH_MAC, eth=None)`.
+- `build` (the spawn hook) refuses a descriptor in `eth=`
+  (`ETH_FD_OPTIONS` `fd`/`fds`/`vhostfd`/`vhostfds`, or an `fd` socket
+  address; `eth_fd_options()`): a spawned child inherits none of the
+  caller's descriptors, and the number could name the child's own
+  control socket.  Descriptors go through `construct` in the owning
+  process.
+- `Machine.add_netdev` descriptor contract: the caller keeps a
+  descriptor after a Python-side refusal; once QEMU is called it is
+  QEMU's, and after a QEMUError the caller must not touch the number
+  (backend-dependent close).  A `tap` without `script=`/`downscript=`
+  runs QEMU's default `qemu-ifup`/`qemu-ifdown`.
+- `NETDEV_OPTIONS`/`NETDEV_REQUIRED` hand-mirror the QAPI
+  `Netdev*Options` of `qapi/net.json` (matching on 2026-12-31); debt:
+  derive them from, or test them against, the schema.
+- Kinds: the D92 Q7 list only.  The macOS `vmnet-host`/`-shared`/
+  `-bridged` backends (D47/D93) stay with the U328 uplink; adding them
+  to `NETDEV_KINDS` is a one-line change for the user to decide.
+- SYSCFG PMCSETR stays a stub.  Without `eth=` the NIC has no peer:
+  QEMU warns `nic stm32mp1-eth.0 has no peer` once per build, sent
+  frames are dropped, and the PHY still reports the link up (QEMU's NIC
+  link state is up without a peer; no cable model).  Alternative for
+  the user: start an unconnected NIC with its link down (the PHY then
+  reports no link, as an unplugged CN8 would).
+
+### 9.2 Tests
+
+- `tests/pyqemu/test_stm32mp157c_dk2.py`: `check_plan` (both SVDs)
+  checks the node, window and gate, SPI 61 only, the DMA view, the
+  fixed clock, the OTP words; `test_eth_netdev_spec` (spec/API
+  validation and refusal, MAC checks, IR netdevs, validation-pass
+  refusal); `test_machine_eth[_synthetic]` build the DK2 with the NIC
+  on a `socket` netdev over a socketpair (no host network, no
+  privilege) and read MACVR through the gate, the OTP shadows and the
+  NIC `netdev`/`mac` properties, plus `add_netdev` refusals in the hook.
+  `test_build_eth_spawn` spawns `stm32mp157c_dk2:build` with
+  `eth={'kind': 'hubport', 'hubid': 3, 'mac': ...}` and checks HMP
+  `info network` (hub 3, port `eth0` peered with `stm32mp1-eth.0`
+  and the MAC).  `test_add_netdev_failures` covers a refusal before
+  QEMU (descriptor still the caller's, construction intact) and the
+  QEMU-side failures (a non-socket descriptor; `x-pyqemu-link` in a
+  build without it) as QEMUError plus ConstructionError;
+  `test_build_eth_refuses_fd` covers the `build` descriptor refusal,
+  directly and through `Machine.spawn`.
+- The synthetic SVD gained the three ETH blocks (its gate count pin is
+  14 now); `test_stm32mp157c_secure.py`, `test_can.py`, `test_ir.py`
+  and the `test_board_firmware.py` digests were updated (an IR diff
+  against the base showed only the ETH node, its IRQ link, the
+  `eth_hclk` clock and the BSEC `otp` change).
+- `tests/pyqemu/meson.build`: the machine-class counts are arm 102
+  and aarch64 116 (the `stm32mp1-eth-test` machine from A1; both
+  failed at the base).  aarch64 was verified in its own tree
+  `qemu-wt-u492-build-a64` (`pyqemu-qom-init-aarch64-softmmu`: 116
+  before the pin change, OK after).
+
+### 9.3 Verification (2026-12-31)
+
+Trees: `qemu-wt-u492-build` (arm-softmmu, python bindings, pxdgen,
+`CYTHON=<pxdgen-venv>/bin/cython`), `qemu-wt-u492-build-asan` (the
+same plus `--enable-asan --enable-ubsan`) and `qemu-wt-u492-build-a64`
+(the plain options with `--target-list=aarch64-softmmu`, for the
+aarch64 machine-class pin).
+
+```bash
+ninja -C ../qemu-wt-u492-build pyqemu-arm-softmmu pyqemu-stm32mp1-rom-stub
+../qemu-wt-u492-build/run meson test --no-rebuild --suite pyqemu
+../qemu-wt-u492-build-asan/run meson test --no-rebuild \
+    pyqemu-stm32mp157c-dk2-arm-softmmu pyqemu-can-arm-softmmu \
+    pyqemu-stm32mp157c-secure-arm-softmmu pyqemu-board-firmware-arm-softmmu
+scripts/checkpatch.pl --no-signoff <pyqemu-board.[ch] patch>
+git diff --cached --check
+```
+
+Results after the review round: suite 52 OK, 0 fail, 12 skipped (no
+protobuf runtime in the venv for the link tests; the opt-in OSTL boot
+and HSEM sync); `test_stm32mp157c_dk2.py` 22 PASS; ASan/UBSan 4/4 OK
+with the six ETH tests run, 0 sanitizer reports; aarch64
+`pyqemu-qom-init-aarch64-softmmu` OK (116); checkpatch on the whole
+staged patch 0 errors, 0 warnings (2282 lines, with the final doc
+fixes); diff check clean.
+Not run: a guest (U-Boot/Linux ping, A3 `qemu:U493`), a tap/bridge
+host run (manual, privileged), a working `x-pyqemu-link` netdev (needs
+`--enable-pyqemu-link`, B `qemu:U494`; only its refusal is tested), the
+rest of the aarch64 pyqemu suite.
 
 ## Commands run (2026-12-31, read-only)
 

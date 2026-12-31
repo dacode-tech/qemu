@@ -49,11 +49,13 @@ A machine-level element is ``SECTION.ID``: ``SECTION`` is the
 `MachineIR` tuple that holds it - ``memory`` (`MemoryNode`),
 ``views`` (`ViewNode`), ``shared_memory`` (`SharedRAM`), ``buses``
 (`BusNode`), ``clocks`` (`ClockNode`), ``controllers``
-(`InterruptController`), ``irq_links`` (`IRQLink`) or ``can_buses``
-(`CanBusNode`, D77 O12) - and ``ID`` its
+(`InterruptController`), ``irq_links`` (`IRQLink`), ``can_buses``
+(`CanBusNode`, D77 O12) or ``netdevs`` (`NetdevSpec`, D92 Q7) - and
+``ID`` its
 whole ``id`` (which may contain dots); that is also its report path and
 the report ``kind`` is ``memory``, ``view``, ``shared_ram``, ``bus``,
-``clock``, ``controller``, ``irq_link`` or ``can_bus``.  The ``boot`` singleton
+``clock``, ``controller``, ``irq_link``, ``can_bus`` or ``netdev``.
+The ``boot`` singleton
 target is written ``boot``: ``add`` creates it when absent, and its
 report path and kind are ``boot`` (D69).  An IRQ link whose ``id`` is
 None is anonymous: no target names it, and an ``add`` or ``replace``
@@ -367,7 +369,8 @@ from .ir import (
     DirectBoot, DuplicateNameError, Field, FirmwareImage, FrozenMap,
     FrozenValue, Hook, ImportMismatchError, InterruptController, IRQInput,
     IRQLink, IRQOutput, IRQRef, LINK_KINDS, LinkRef, MachineIR, MemoryNode,
-    MMIOMapping, CanBusNode, CanHostSpec, valid_can_ifname,
+    MMIOMapping, CanBusNode, CanHostSpec, NetdevSpec, netdev_problem,
+    valid_can_ifname,
     Override, OverrideError, Provenance, ReadAction, Register, RegisterBlock,
     RegisterConflictError, SchemaError, SharedRAM, SourceMismatch,
     SourceRef, SourceSelection, UnknownReferenceError, UnsupportedHookError,
@@ -412,6 +415,7 @@ _MERGE_KEYS = FrozenMap({
     'controller': frozenset({'device', 'num_lines', 'line_names'}),
     'irq_link': frozenset({'source', 'target'}),
     'can_bus': frozenset({'host'}),
+    'netdev': frozenset({'kind', 'options', 'slirp'}),
 })
 _IDENTITY = FrozenMap({
     'device': frozenset({'id'}),
@@ -426,6 +430,7 @@ _IDENTITY = FrozenMap({
     'controller': frozenset({'id'}),
     'irq_link': frozenset({'id'}),
     'can_bus': frozenset({'id'}),
+    'netdev': frozenset({'id'}),
 })
 # (MachineIR tuple = path section, merge-report kind, element type), in
 # MachineIR field order (qemu:D38 option B, D66)
@@ -438,6 +443,7 @@ _SECTIONS = (
     ('controllers', 'controller', InterruptController),
     ('irq_links', 'irq_link', IRQLink),
     ('can_buses', 'can_bus', CanBusNode),
+    ('netdevs', 'netdev', NetdevSpec),
 )
 _UINT64 = (1 << 64) - 1
 _UINT32 = (1 << 32) - 1
@@ -882,6 +888,9 @@ def _check_element(kind: str, e: Any, at: str) -> None:
     elif kind == 'can_bus':
         problem = can_bus_problem(e)
         _schema(problem is None, kind, i, problem or '', at)
+    elif kind == 'netdev':
+        problem = netdev_problem(e.id, e.kind, e.options, e.slirp)
+        _schema(problem is None, kind, i, problem or '', at)
     else:
         _check_irq_ref(e.source, 'source', i, at)
         _check_irq_ref(e.target, 'target', i, at)
@@ -1047,7 +1056,7 @@ def _check_refs(secs: Mapping, devices: list, touched: Mapping,
                     ref(e.alias_of in mem or e.alias_of in devs or
                         e.alias_of in shared, kind, e.id, 'alias_of',
                         e.alias_of, at)
-            elif kind in ('view', 'shared_ram', 'can_bus'):
+            elif kind in ('view', 'shared_ram', 'can_bus', 'netdev'):
                 continue
             elif kind == 'clock':
                 if e.source is not None:

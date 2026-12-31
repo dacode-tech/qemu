@@ -58,6 +58,7 @@ high-level API's ``ConstructionError`` (section 2.7).
 
 import dataclasses
 import enum
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -79,6 +80,8 @@ __all__ = (
     'ViewNode', 'SharedRAM', 'MemoryNode', 'LinkRef', 'BusNode',
     'MMIOMapping', 'DeviceNode', 'CanHostSpec', 'CanBusNode',
     'valid_can_ifname', 'LINK_KINDS',
+    'NetdevSpec', 'NETDEV_KINDS', 'NETDEV_OPTIONS', 'NETDEV_REQUIRED',
+    'NETDEV_SLIRP', 'netdev_problem', 'netdev_json',
     # 2.3
     'ClockNode', 'ClockRef', 'InterruptController', 'IRQRef', 'IRQLink',
     'IRQOutput', 'IRQInput', 'PortDecl',
@@ -823,6 +826,148 @@ class CanBusNode(_Frozen):
     provenance: Provenance | None = None
 
 
+#: the network backend kinds a `NetdevSpec` (and
+#: ``pyqemu.board.Machine.add_netdev``) takes (D92 Q7, N3), each with
+#: the QAPI ``Netdev`` members of that type (``qapi/net.json``) it may
+#: set; a member QAPI requires is in `NETDEV_REQUIRED`.  ``user``
+#: (slirp) only with ``slirp=True``, an explicit request (D47, D93);
+#: ``x-pyqemu-link`` (E3) only in a ``--enable-pyqemu-link`` build
+#: (QEMU refuses it otherwise).  These are the kinds D92 Q7 names; the
+#: macOS ``vmnet-*`` host backends are reached through the U328 uplink
+#: (``pyqemu.link.uplink.HOST_BACKENDS``, D93), not offered here.
+#: The option sets are a hand copy of the QAPI ``Netdev*Options``
+#: members of ``qapi/net.json`` (checked against it 2026-12-31, U492);
+#: a QAPI change needs the same change here (follow-up debt: derive or
+#: test them against the schema).
+NETDEV_OPTIONS = FrozenMap({
+    'tap': frozenset({
+        'ifname', 'fd', 'fds', 'script', 'downscript', 'br', 'helper',
+        'sndbuf', 'vnet_hdr', 'vhost', 'vhostfd', 'vhostfds',
+        'vhostforce', 'queues', 'poll-us', 'x-permit-local-migration'}),
+    'bridge': frozenset({'br', 'helper'}),
+    'stream': frozenset({'addr', 'server', 'reconnect-ms'}),
+    'dgram': frozenset({'local', 'remote'}),
+    'socket': frozenset({'fd', 'listen', 'connect', 'mcast', 'localaddr',
+                         'udp'}),
+    'hubport': frozenset({'hubid', 'netdev'}),
+    'x-pyqemu-link': frozenset({'chardev', 'peer-id', 'port', 'auth',
+                                'token-secret', 'heartbeat-ms'}),
+    'user': frozenset({
+        'hostname', 'restrict', 'ipv4', 'ipv6', 'ip', 'net', 'host',
+        'tftp', 'bootfile', 'dhcpstart', 'dns', 'dnssearch', 'domainname',
+        'ipv6-prefix', 'ipv6-prefixlen', 'ipv6-host', 'ipv6-dns', 'smb',
+        'smbserver', 'hostfwd', 'guestfwd', 'tftp-server-name'}),
+})
+NETDEV_KINDS = tuple(NETDEV_OPTIONS)
+#: kind -> the QAPI members it must set
+NETDEV_REQUIRED = FrozenMap({
+    'stream': frozenset({'addr'}), 'hubport': frozenset({'hubid'}),
+    'x-pyqemu-link': frozenset({'chardev', 'peer-id', 'auth'}),
+})
+#: the kind only an explicit request (``slirp=True``) may use
+NETDEV_SLIRP = 'user'
+_NETDEV_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*\Z')
+
+
+def _netdev_value_problem(value: Any, where: str) -> str | None:
+    if isinstance(value, (bool, int)):
+        return None
+    if isinstance(value, str):
+        return None if '\0' not in value else f'{where}: a str with NUL'
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not isinstance(k, str) or not k:
+                return f'{where}: keys must be non-empty str'
+            problem = _netdev_value_problem(v, f'{where}.{k}')
+            if problem:
+                return problem
+        return None
+    if isinstance(value, (list, tuple)):
+        for n, v in enumerate(value):
+            problem = _netdev_value_problem(v, f'{where}[{n}]')
+            if problem:
+                return problem
+        return None
+    return (f'{where}: {type(value).__name__} is not a QAPI value (str, '
+            'int, bool, or a mapping or list of them)')
+
+
+def netdev_problem(name: Any, kind: Any, options: Any,
+                   slirp: Any = False) -> str | None:
+    """
+    What is wrong with the network backend ``name`` of ``kind`` with
+    ``options`` (D92 Q7, N3), or None: ``name`` a QEMU id (a letter,
+    then letters, digits, ``-``, ``.`` or ``_``); ``kind`` one of
+    `NETDEV_KINDS`, `NETDEV_SLIRP` only with ``slirp`` true and
+    ``slirp`` only with it; ``options`` a mapping of the kind's QAPI
+    members (`NETDEV_OPTIONS`, with every `NETDEV_REQUIRED` one) to
+    QAPI values (str without NUL, int, bool, or mappings and lists of
+    them, as QMP ``netdev_add`` takes them: ``fd`` is a str).  The
+    values' QAPI types are QEMU's to check.  Shared by `NetdevSpec`
+    validation and ``Machine.add_netdev``.  Pure Python.
+    """
+    if not isinstance(name, str) or not _NETDEV_ID.match(name):
+        return (f'netdev id {name!r} is not a QEMU id (a letter, then '
+                'letters, digits, "-", "." or "_")')
+    if not isinstance(slirp, bool):
+        return 'slirp must be a bool'
+    if not isinstance(kind, str) or kind not in NETDEV_OPTIONS:
+        return (f'unknown netdev kind {kind!r} (one of '
+                f'{", ".join(NETDEV_KINDS)})')
+    if kind == NETDEV_SLIRP and not slirp:
+        return (f'netdev {name!r}: the {NETDEV_SLIRP} (slirp) backend '
+                'needs an explicit slirp=True')
+    if slirp and kind != NETDEV_SLIRP:
+        return (f'netdev {name!r}: slirp=True is for the '
+                f'{NETDEV_SLIRP} kind only')
+    if not isinstance(options, Mapping):
+        return f'netdev {name!r}: options must be a mapping'
+    allowed = NETDEV_OPTIONS[kind]
+    for k, v in options.items():
+        if not isinstance(k, str) or k not in allowed:
+            return (f'netdev {name!r}: {k!r} is not an option of a '
+                    f'{kind} netdev (one of {", ".join(sorted(allowed))})')
+        problem = _netdev_value_problem(v, f'netdev {name!r}: {k}')
+        if problem:
+            return problem
+    missing = sorted(NETDEV_REQUIRED.get(kind, frozenset()) - set(options))
+    if missing:
+        return (f'netdev {name!r}: a {kind} netdev needs '
+                f'{", ".join(missing)}')
+    return None
+
+
+def netdev_json(name: str, kind: str, options: Mapping) -> dict:
+    """The QMP ``netdev_add`` arguments of a checked netdev (mutable)."""
+    def thaw(v):
+        if isinstance(v, Mapping):
+            return {k: thaw(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [thaw(x) for x in v]
+        return v
+    return {'id': name, 'type': kind,
+            **{k: thaw(v) for k, v in options.items()}}
+
+
+@dataclass(frozen=True)
+class NetdevSpec(_Frozen):
+    """
+    A network backend of the machine (D92 Q7, N3), lowered to a QEMU
+    netdev (``Machine.add_netdev(id, kind, slirp=slirp, **options)``,
+    QMP ``netdev_add``'s path) before the devices; a NIC joins it with
+    its ``netdev`` string property set to ``id`` (a NIC's ``netdev``
+    is a qdev ``str``, not a QOM link).  ``kind`` and ``options`` as
+    `netdev_problem` checks them; ``slirp`` is the explicit request the
+    ``user`` kind needs.
+    """
+
+    id: str
+    kind: str
+    options: Mapping[str, Any] = _map()
+    slirp: bool = False
+    provenance: Provenance | None = None
+
+
 def _link_ref(value: Any) -> Any:
     """Normalize a `LinkRef` or the ``"view:<id>"`` sugar; else unchanged."""
     if isinstance(value, str) and value.startswith('view:'):
@@ -923,6 +1068,7 @@ class MachineIR(_Frozen):
     hooks: tuple[Hook, ...] = ()
     ports: tuple[PortDecl, ...] = ()
     can_buses: tuple[CanBusNode, ...] = ()
+    netdevs: tuple[NetdevSpec, ...] = ()
 
 
 # 2.6 Alias table

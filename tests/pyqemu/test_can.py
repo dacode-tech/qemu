@@ -561,10 +561,12 @@ def fdcan_nodes(plan):
 
 
 def test_dk2_ir_synthetic():
-    """No FDCAN blocks in the synthetic SVD: no controller, no fdcan_k."""
+    """No FDCAN blocks in the synthetic SVD: no controller, no fdcan_k
+    (the ETH node's eth_hclk only, U492)."""
     plan = dk2.prepare_machine(synth.svd(), strict_gates=False)
     assert not fdcan_nodes(plan), fdcan_nodes(plan)
-    assert plan.machine.clocks == () and plan.machine.can_buses == ()
+    assert [c.id for c in plan.machine.clocks] == [dk2.ETH_CLOCK]
+    assert plan.machine.can_buses == ()
 
 
 def test_dk2_ir():
@@ -596,10 +598,12 @@ def test_dk2_ir():
     mram = {n.id: n for n in plan.machine.memory}['fdcan_mram']
     assert (mram.base, mram.size, mram.container) == \
         (0x3000, 0x2800, 'tt_fdcan-bus'), mram
-    # U443: the console UART's kernel clock beside it (test_console.py)
+    # U443: the console UART's kernel clock beside it (test_console.py),
+    # U492: and the ETH node's hclk
     assert [(c.id, c.kind, c.hz) for c in plan.machine.clocks] == \
         [('fdcan_k', 'source', 24_000_000),
-         (dk2.UART_CLOCK, 'source', dk2.UART_CLOCK_HZ)]
+         (dk2.UART_CLOCK, 'source', dk2.UART_CLOCK_HZ),
+         (dk2.ETH_CLOCK, 'source', dk2.ETH_CLOCK_HZ)]
     assert plan.machine.can_buses == ()
     # the spawn override: both controllers on one internal bus
     plan = dk2.prepare_machine(svd(), can={'fdcan1': {'bus': 'can0'},

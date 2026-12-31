@@ -1429,8 +1429,8 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   and stays an SVD stub (D84).  SPI v2, DMA/MDMA remain future C
   qdev (hot path). C devices go in upstreamable `hw/`, not fork-local
   `pyqemu/qemu/` (G5).
-- ETH1 C qdev (D92, `qemu:U491` A1, staged on branch `qemu/u491`, not
-  yet integrated): `hw/net/dwc_eqos.c` is the DWC EQoS 4.x core
+- ETH1 C qdev (D92, `qemu:U491` A1, landed `e47d41e3eb`):
+  `hw/net/dwc_eqos.c` is the DWC EQoS 4.x core
   (abstract `dwc-eqos`).  `hw/net/stm32mp1_eth.c` is the `stm32mp1-eth`
   subtype, with MACVR 0x4042, HWF1/HWF2 from the SVD, model HWF0
   0x000c0027 (no COE/TSSEL, D92 Q4), 2 TX / 1 RX channels and a
@@ -1438,9 +1438,15 @@ per-CPU lines (W5), clock index cells, `chosen`/`/aliases` boot use
   (`phy-addr`, default 0).  The device has an `hclk` clock input, a
   `dma-memory` link, sysbus IRQ 0 and the NIC properties.  Tests:
   `hw/arm/stm32mp1-eth-test.c` and `tests/qtest/stm32-eth-test.c`
-  (`-nic socket,fd=` socketpair).  DK2 wiring (the three ETH SVD stubs
-  and the ETH gate to the C node, the OTP MAC, the netdev API) is
-  `qemu:U492`.  Details are in `stm32mp1-ethernet.md` section 8.
+  (`-nic socket,fd=` socketpair).  DK2 wiring (`qemu:U492` A2): the
+  three ETH SVD stubs are one `stm32mp1-eth` node `eth` (`eth_node`,
+  0x5800A000+0x2000 behind the unchanged DECPROT 94 gate, GIC SPI 61,
+  `dma-memory` the nonsecure view, `hclk` fixed 266.5 MHz), the board
+  MAC (`ETH_MAC` 52:54:00:d2:00:01 by default) in BSEC OTP 57-58 and the
+  NIC `mac`, and the N3 netdev API (`Machine.add_netdev`, `NetdevSpec`,
+  DK2 `build(eth=...)`).  SYSCFG PMCSETR stays a stub; ETH1_WKUP (62,
+  via EXTI) and ETH1_LPI (142) are unwired.  Details are in
+  `stm32mp1-ethernet.md` sections 8-9.
 - eMMC (D74, G3; user decision 2026-12-25, U369): per-partition raw
   `file(+offset)` backing landed in `hw/sd/sd.c` (`f15cf84a18`),
   documented in `docs/system/devices/emmc.rst`: boot1, boot2, user,

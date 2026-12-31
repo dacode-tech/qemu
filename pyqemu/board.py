@@ -198,6 +198,16 @@ script where; a spawned machine's are `SpawnedMachine.chardevs`, from
 These are primitives: a terminal UI (tmux, an own TUI, a GUI) is a
 later layer over them (D80).
 
+Network backends (D92 Q7, N3; U492), inside ``build``:
+`Machine.add_netdev` makes a QEMU netdev (`Netdev`) through QMP
+``netdev_add``'s own path: ``tap``, ``bridge``, ``stream``, ``dgram``,
+``socket``, ``hubport``, ``x-pyqemu-link`` (a ``--enable-pyqemu-link``
+build) and, only with ``slirp=True``, ``user``.  A NIC's ``netdev``
+property takes it.  The net layer keeps it until `Machine.close`
+(``qemu_cleanup()``); a NIC built without one has no peer (QEMU warns
+``nic ... has no peer``) and drops what it sends.  Host exposure is
+the backend's own (``docs/system/security.rst``).
+
 Boot media (D81, D86; U444), inside ``build``: `Machine.add_drive`
 opens a qcow2 or raw image as a block node (`Drive`) through QMP
 ``blockdev-add``'s own path; a device's ``drive`` property takes it
@@ -284,7 +294,7 @@ from .process import (
     _refuse_on_loop_thread,
     _Timeout,
 )
-from .ir import valid_can_ifname
+from .ir import netdev_json, netdev_problem, valid_can_ifname
 from .regblock import RegBlockDescriptor
 from .regblock import RegisterHooks as _RegisterHooks
 from .regblock import descriptor as _regblock_descriptor
@@ -297,6 +307,7 @@ __all__ = ('CPU', 'IRQ', 'MMIO', 'Bus', 'CanBus', 'CanHost', 'Chardev',
            'GDB_ENV', 'GDB_WAIT_ENV', 'GdbEndpoint', 'MAX_CLUSTERS',
            'gdb_default',
            'Device', 'Drive', 'Image', 'IRQOut', 'LoadedImage', 'Machine',
+           'Netdev',
            'Memory', 'Region',
            'RTCPolicy', 'SharedMemory', 'SharedWindow', 'SpawnedMachine',
            'SyncPolicy', 'View',
@@ -564,14 +575,16 @@ def _set_prop(ext: Any, handle: Any, name: str, value: Any) -> bool:
     object_property_set_link() through its canonical path, or a QOM
     path str.  A `Chardev` (D80) sets a string property (a device's
     ``chardev``) to its id, a `Drive` (D81) one (a device's ``drive``)
-    to its block node name.  Whether the property is a link:
+    to its block node name, a `Netdev` (D92 Q7) one (a NIC's
+    ``netdev``) to its id.  Whether the property is a link:
     the caller records a source outside the QOM tree for
     `Device.destroy`, which finds the links in QEMU itself.
     """
     ptype = ext.object_property_get_type(handle, name)
-    if isinstance(value, (Chardev, Drive)):
+    if isinstance(value, (Chardev, Drive, Netdev)):
         # D80: a chardev property (qdev "str") names the chardev by id;
-        # D81: a drive property (qdev "str") names the block node
+        # D81: a drive property (qdev "str") names the block node;
+        # D92 Q7: a NIC's netdev property (qdev "str") names the netdev
         what = type(value).__name__
         if value.closed:
             raise ValueError(f'{name}: the {what.lower()} is closed')
@@ -1292,7 +1305,8 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
     O12; QEMU checks the link type) or a QOM path
     string, and a wrapper value on a property that is not a link is a
     TypeError; a string property also takes a `Chardev` (D80, a
-    device's ``chardev``) or a `Drive` (D81, a device's ``drive``);
+    device's ``chardev``), a `Drive` (D81, a device's ``drive``) or a
+    `Netdev` (D92 Q7, a NIC's ``netdev``);
     properties of other types (enumerations,
     ...) take a string; QEMU checks its value.  Array ("list")
     properties are not
@@ -1317,9 +1331,10 @@ def _check_prop_value(ext: Any, handle: Any, name: str, value: Any) -> None:
             raise TypeError(f'property {name} ({ptype}) is not a link; a '
                             f'{type(value).__name__} is a link value')
         _link_path(ext, name, value)
-    elif isinstance(value, (Chardev, Drive)):
+    elif isinstance(value, (Chardev, Drive, Netdev)):
         # D80: a device's chardev property (qdev "str") takes its id;
-        # D81: a drive property (qdev "str") its block node name
+        # D81: a drive property (qdev "str") its block node name;
+        # D92 Q7: a NIC's netdev property (qdev "str") its netdev id
         what = type(value).__name__
         if ptype not in _STR_TYPES:
             raise TypeError(f'property {name} ({ptype}) does not take a '
@@ -2641,6 +2656,53 @@ class Chardev(_Wrapper):
         return f'<Chardev {self._name} {self._kind}>'
 
 
+class Netdev:
+    """
+    A network backend of this machine (D92 Q7, N3), made by
+    `Machine.add_netdev` through QMP ``netdev_add``'s own path and named
+    by its id only (no pointer to it crosses into Python).  A NIC's
+    ``netdev`` property takes it (``Device('stm32mp1-eth', netdev=nd)``,
+    or its id).  The net layer owns it until the machine closes
+    (``qemu_cleanup()``, ``net_cleanup()``); there is no removal
+    before.  `close` (or `Machine.close`) only marks the wrapper closed.
+    """
+
+    def __init__(self, machine: 'Machine', name: str, kind: str,
+                 options: Dict[str, Any]):
+        self._machine: Optional['Machine'] = machine
+        self._name = name
+        self._kind = kind
+        self._options = options
+
+    @property
+    def closed(self) -> bool:
+        return self._machine is None or self._machine._phase == 'closed'
+
+    @property
+    def name(self) -> str:
+        """The netdev id."""
+        return self._name
+
+    @property
+    def kind(self) -> str:
+        """The netdev type (``'socket'``, ``'tap'``, ...)."""
+        return self._kind
+
+    @property
+    def options(self) -> Dict[str, Any]:
+        """The QAPI options it was made with, but ``id`` and ``type``
+        (a copy)."""
+        return json.loads(json.dumps(self._options))
+
+    def close(self) -> None:
+        """Mark the wrapper closed; the netdev stays.  Idempotent."""
+        self._machine = None
+
+    def __repr__(self) -> str:
+        state = ' closed' if self.closed else ''
+        return f'<Netdev {self._name} {self._kind}{state}>'
+
+
 class _BlockNode:
     """
     A block node of this machine, named by its node name only (no
@@ -2979,6 +3041,9 @@ class Machine:
         # D81: the block nodes this machine opened (add_drive), by node
         # name; per instance
         self._drives: Dict[str, 'Drive'] = {}
+        # D92 Q7: the netdevs this machine made (add_netdev), by id; per
+        # instance
+        self._netdevs: Dict[str, 'Netdev'] = {}
         # D86: the images open_image opened and not closed, by node name,
         # and the counter that names them; per instance
         self._images: Dict[str, 'Image'] = {}
@@ -4351,6 +4416,91 @@ class Machine:
         """The drives `add_drive` opened, by name (a copy)."""
         return dict(self._drives)
 
+    def add_netdev(self, name: str, kind: str, **opts: Any) -> 'Netdev':
+        """
+        A network backend of this machine (D92 Q7, N3), inside the hook
+        only, through QMP ``netdev_add``'s own path: a `Netdev` for a
+        NIC's ``netdev`` property (``Device('stm32mp1-eth', netdev=nd)``).
+        ``kind`` is one of `pyqemu.ir.NETDEV_KINDS`: ``tap``,
+        ``bridge``, ``stream``, ``dgram``, ``socket``, ``hubport``,
+        ``x-pyqemu-link`` (E3; a ``--enable-pyqemu-link`` build) or
+        ``user`` (slirp), which needs ``slirp=True``, an explicit request
+        (D47, D93).  ``opts`` are the kind's QAPI ``Netdev`` members as
+        QMP ``netdev_add`` takes them (`pyqemu.ir.NETDEV_OPTIONS`; a
+        member with a ``-`` is passed as ``**{'poll-us': 10}``; ``fd``
+        is a str; ``addr``/``local``/``remote`` are mappings): e.g.
+        ``add_netdev('n0', 'socket', fd='5')``, ``add_netdev('n0',
+        'stream', addr={'type': 'unix', 'path': '/tmp/s'})``,
+        ``add_netdev('n0', 'tap', ifname='tap-dk2', script='no',
+        downscript='no')``.  ``slirp`` is not passed to QEMU.
+
+        A descriptor named in the options (``fd``, ``fds``,
+        ``vhostfd``, ``vhostfds``, an ``fd`` socket address) is the
+        caller's until QEMU is called: after a refusal raised before
+        QEMU (the TypeError/ValueError below) it is untouched and the
+        caller still owns (and closes) it.  Once QEMU is called it is
+        QEMU's, as with ``-netdev``: on success the netdev closes it at
+        ``qemu_cleanup()``; after a QEMU failure (QEMUError) whether
+        QEMU already closed it depends on the backend (``socket`` leaves
+        it open, ``tap`` closes it on some paths), so the caller must not
+        use or close the number again (it may name a reused descriptor);
+        it lives at worst until this machine's process exits.
+
+        A ``tap`` without ``script``/``downscript`` runs QEMU's default
+        ``<sysconfdir>/qemu-ifup``/``qemu-ifdown`` scripts (upstream
+        behaviour); pass ``script='no', downscript='no'`` for a
+        pre-created tap.  A ``bridge`` (and a ``tap`` with ``br``) runs
+        the setuid ``qemu-bridge-helper`` (``helper`` overrides it).
+        Host exposure is the backend's own (``docs/system/security.rst``):
+        a ``tap``/``bridge`` reaches the host network the interface is on,
+        ``user`` the host's sockets.  ``vmnet-host``/``vmnet-shared``/
+        ``vmnet-bridged`` (macOS) are not offered here: D92 Q7 lists the
+        kinds above; the macOS host backends are the U328 uplink's
+        (``pyqemu.link.uplink``, D93).
+
+        ``name`` is a QEMU id (a letter, then letters, digits, ``-``,
+        ``.``, ``_``), unique in the process.  Checked before QEMU is
+        called (`pyqemu.ir.netdev_problem`): TypeError for a ``slirp``
+        that is not a bool; ValueError for a malformed name, a name this
+        machine's `add_netdev` already used, an unknown kind, ``user``
+        without ``slirp=True`` (or ``slirp`` with another kind), an
+        option the kind does not have, a missing required one or a value
+        that is not a QAPI value.  QEMU's failure is the extension's
+        QEMUError and fails the construction (D26): a name QEMU already
+        has, a type this build lacks, an option value QAPI refuses, a
+        backend that cannot open (no such tap, a bad descriptor).  There
+        is no removal: the net layer keeps it until `close`
+        (``qemu_cleanup()``); `Netdev.close` only drops the wrapper.
+        """
+        self._check_thread('add_netdev()')
+        self._check_hook('add_netdev()')
+        slirp = opts.pop('slirp', False)
+        if not isinstance(slirp, bool):
+            raise TypeError('slirp must be a bool')
+        problem = netdev_problem(name, kind, opts, slirp)
+        if problem is not None:
+            if not isinstance(name, str) or not isinstance(kind, str):
+                raise TypeError(problem)
+            raise ValueError(problem)
+        if name in self._netdevs:
+            raise ValueError(f'the machine has a netdev {name!r} already')
+        args = netdev_json(name, kind, opts)
+        ext = self._ext
+        try:
+            ext._netdev_add(json.dumps(args))
+        except ext.QEMUError as exc:
+            self._construction._poison(exc)
+            raise
+        del args['id'], args['type']
+        nd = Netdev(self, name, kind, args)
+        self._netdevs[name] = nd
+        return nd
+
+    @property
+    def netdevs(self) -> Dict[str, 'Netdev']:
+        """The netdevs `add_netdev` made, by id (a copy)."""
+        return dict(self._netdevs)
+
     def _image_args(self, what: str, path: Any, fmt: Any) -> str:
         self._check_thread(what)
         if self._phase not in ('hook', 'ready'):
@@ -5111,6 +5261,9 @@ class Machine:
         self._can = {}
         self._chardevs = {}
         self._clusters = {}
+        for nd in self._netdevs.values():
+            nd.close()
+        self._netdevs = {}
         for drive in self._drives.values():
             drive.close()
         self._drives = {}

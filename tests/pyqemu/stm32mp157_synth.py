@@ -9,7 +9,8 @@ values the tests check.  Written for these tests from the register
 names and addresses alone; it is not derived from the ST SVD file.
 `INTERRUPTS` gives I2C4 its two interrupts at their RM0436 positions
 (I2C4 event 95, error 96), so the DK2's I2C4 controller (U461) is
-wired over this SVD too.
+wired over this SVD too; the Ethernet blocks (U492) have ETH1 61,
+ETH1_WKUP 62 and ETH1_LPI 142, so the DK2's ETH node is too.
 `svd()` returns it parsed with `pyqemu.svd.parse_svd`, pinned by its
 own sha256.
 """
@@ -91,6 +92,13 @@ PERIPHERALS = (
     ]),
     ('USART2', 0x4000_E000, 0x400, [('USART_CR1', 0x0, 0, RW, [])]),
     ('GICD', 0xA002_1000, 0x1000, [('GICD_CTLR', 0x0, 0, RW, [])]),
+    # U492: the Ethernet MAC's three blocks (RM0436 memory map, the
+    # DK2 DTB's ethernet@5800a000 reg 0x2000), which the SoC makes one
+    # C stm32mp1-eth node behind the ETH gate (DECPROT 94)
+    ('ETH_MAC_MMC', 0x5800_A000, 0xBD4,
+     [('ETH_MACVR', 0x110, 0x4042, RO, [])]),
+    ('ETH_MTL', 0x5800_AC00, 0x400, [('ETH_MTLOMR', 0x0, 0, RW, [])]),
+    ('ETH_DMA', 0x5800_B000, 0x400, [('ETH_DMAMR', 0x0, 0, RW, [])]),
     # the peripherals the ETZPC makes secure at reset (U380), one plain
     # register each
     *((name, base, size, [(f'{name}_R0', 0x0, 0, RW, [])])
@@ -103,7 +111,9 @@ PERIPHERALS = (
 )
 
 #: peripheral name -> ((interrupt name, GIC SPI), ...)
-INTERRUPTS = {'I2C4': (('I2C4_EVT', 95), ('I2C4_ERR', 96))}
+INTERRUPTS = {'I2C4': (('I2C4_EVT', 95), ('I2C4_ERR', 96)),
+              'ETH_MAC_MMC': (('ETH1', 61), ('ETH1_WKUP', 62),
+                              ('ETH1_LPI', 142))}
 
 
 def text() -> str:

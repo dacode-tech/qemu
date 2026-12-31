@@ -201,42 +201,47 @@ def ir_digest(machine):
 #: GIC links and ``ker_ck`` from the RCC's new lptim1_k..lptim5_k clock
 #: outputs; the RCC init has the ``lptims`` record (empty for the
 #: synthetic SVD, which has no LPTIM: that is its only change).
+#: Recomputed again after U492 (D92): the three ETH SVD stubs are the
+#: one C ``stm32mp1-eth`` node ``eth`` (GIC SPI 61, fixed ``eth_hclk``,
+#: the board MAC) behind the unchanged ETH gate and the BSEC ``otp``
+#: has the MAC in words 57-58; the synthetic SVD gained the ETH blocks
+#: (so its ETH gate too).
 U461_DIGESTS = {
     'synth/default':
-        '3f75cd46d8ccf5680c20f80cac0ce6bb748aed8cb62c73034c609b7a9a6247e2',
+        '1d24ebfeb4ce1736006aa072997aac8011110ee2ab828afc7a8c81f99d096bb2',
     'synth/media':
-        '3f75cd46d8ccf5680c20f80cac0ce6bb748aed8cb62c73034c609b7a9a6247e2',
+        '1d24ebfeb4ce1736006aa072997aac8011110ee2ab828afc7a8c81f99d096bb2',
     'synth/direct':
-        '4622316300a247135aee5fe5c62d882a25dbe7b151f1d1555750ccaea01400bc',
+        '3cc3ed8f584ae04a57509d222aea36c13fc68769e3b3d08a7e682db8a466bac3',
     'pinned/default':
-        'ba6964b38d98ac306b165b6cebd5e62015483742a6dd9c24afc4a4fde122cec5',
+        '2c4f903a40aa8805a511a1dfc084d5c28bc6f5de40d8df9ad459e01a2c4a6738',
     'pinned/media':
-        'b03bad10cbd0da771b74b0368cb32bebb5fba4bf0296461682fde5eb190e539c',
+        '8f93e42db95c6ffa0aa134a48fb30b1dfe25d86b119f3d338ce8ba043fdfea5b',
     'pinned/direct':
-        '51b14f294b91fc7e2b31b9aad6d9f5a14a31aa11e978934db2db82ed52e40547',
+        '7159d514807af48a4f3f8ea0a904338ecf697f7c39898eb16e3659f8c96cb7e5',
     'pinned/can':
-        'bb8a39654e09126934fe13e50b9f0ee5706946b2c407624ae151d4ac325d2a02',
+        '8448f1f1531ec6a62ab6d1d68875b48646061489405d76477c6bafd398da504a',
     'pinned/direct_can':
-        'f7985b494d67a322a1ca5f871a3b8380b641ddac05571f60c5d51272b09e4907',
+        '5834fb05827fa38daba42a0ef38828d6c56d7ecaf6bbfbf2de818568aaa33808',
 }
 #: the same plans with ``i2c={}``: the digests before U461
 U455_DIGESTS = {
     'synth/default':
-        '61d00f7159c8e4ed8a347768b2ac017aaab29e890c8dedc5d13f6451dd6a5058',
+        '99ff86669d30ba7d036de70889f7939d10cf93db139de4e445b23b0bf2574ffa',
     'synth/media':
-        '61d00f7159c8e4ed8a347768b2ac017aaab29e890c8dedc5d13f6451dd6a5058',
+        '99ff86669d30ba7d036de70889f7939d10cf93db139de4e445b23b0bf2574ffa',
     'synth/direct':
-        '8e494820d37f7b206272dd05ef8d56809691ed9cc7d7918d12eba998dfd9bc10',
+        '72ddff0f92aec7d060eff81488a53115bae7702da3d926415c3b9bc27c11c6bd',
     'pinned/default':
-        '6c8ddd4e2c917bb199aebe47cf4cd3c8bf3d91deaed5efc6f2ada35c04c12800',
+        '2d0b678919eb6a74e9bdba0ece91c470a4fb0c130f8267be05d0c0c81540ff97',
     'pinned/media':
-        '4c6694e4d6f51fc4a853615640d0f5594930b6e3c07654507136e7dd57467f9d',
+        '37677e112517b6efeab7d19e4f01d1a9638476910d8d60a1320637807969be0c',
     'pinned/direct':
-        'c70773b959729a1f36e7aa9fad10ed457d8a8a06a25311297ccd398ac78eb278',
+        'efb44553c993252e07859b7c43dc353d98e49eec16c0505c58e0afcdea580046',
     'pinned/can':
-        'e3508b2bb965cceb794424ca381b178de16502837ed206a3744153e67139556d',
+        '813173087208ae193d59344fa77620c3ddc9dfcad1a23f3b2e2b67b5eceee457',
     'pinned/direct_can':
-        '18a5447641616ea4a800f8131f517b4aec3ebd8abbcedee3e4f742a2e0a4e3bd',
+        '11b36ea83b65ee7b063ea7b7cd063f095b9df1452cb78791c93b388def090434',
 }
 
 
@@ -300,7 +305,8 @@ def test_board_is_soc():
                                                    active_low=True)},
                 i2c={'I2C4': (soc.I2cDevice('stpmic1', 0x33),)},
                 inputs={'user': soc.GpioPin('GPIOA', 14,
-                                            active_low=True)})
+                                            active_low=True)},
+                eth_mac='52:54:00:d2:00:01')
             assert _strip(board) == _strip(chip)
             assert board.name == 'stm32mp157c-dk2', board.name
             assert board.compatible == ('st,stm32mp157c-dk2',

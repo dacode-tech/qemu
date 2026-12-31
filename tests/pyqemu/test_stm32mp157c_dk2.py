@@ -29,6 +29,7 @@
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 import re
@@ -54,8 +55,9 @@ sys.dont_write_bytecode = True
 from pyqemu.catalogue import InputCache  # noqa: E402
 from pyqemu.construct import IRBuilder  # noqa: E402
 from pyqemu.ir import (  # noqa: E402
-    Access, DeviceNode, Field, Hook, IRQRef, MachineIR, ProvenanceError,
-    Register, RegisterBlock, SchemaError,
+    NETDEV_KINDS, Access, DeviceNode, Field, Hook, IRQRef, MachineIR,
+    NetdevSpec, Override, Provenance, ProvenanceError, Register,
+    RegisterBlock, SchemaError, netdev_problem,
 )
 from pyqemu.machines import stm32mp157c_dk2 as dk2  # noqa: E402
 from pyqemu.machines.stm32mp1 import (  # noqa: E402
@@ -64,8 +66,11 @@ from pyqemu.machines.stm32mp1 import (  # noqa: E402
     mirror_ready, rcc_init,
 )
 from pyqemu.machines.stm32mp1_peripherals import PERIPHERALS  # noqa: E402
-from pyqemu.overrides import RegisterDispatcher  # noqa: E402
+from pyqemu.overrides import (  # noqa: E402
+    RegisterDispatcher, apply_overrides,
+)
 from pyqemu.peripheral import Attrs  # noqa: E402
+from pyqemu.svd import parse_svd  # noqa: E402
 import stm32mp157_synth as synth  # noqa: E402
 
 SANITIZER_REPORTS = ('ERROR: AddressSanitizer', 'ERROR: LeakSanitizer',
@@ -81,7 +86,8 @@ _SVD = []
 # memories with a DECPROT index of their own (BKPSRAM, SRAM1..4, RETRAM)
 # sit behind IOMMU ports since U395 (PORT_COUNT), not gates.  D90
 # removed the false GPIOZ gate (DECPROT 6 is reserved in RM0436).
-SYNTH_GATE_COUNT = 13
+# U492 added the ETH blocks to the synthetic SVD, so its ETH gate.
+SYNTH_GATE_COUNT = 14
 ST_GATE_COUNT = 74
 PORT_COUNT = 6
 
@@ -779,6 +785,41 @@ def check_plan(s, *, strict_gates=True):
         ({'fdcan1', 'fdcan2'} & svd_ids)
     assert all(devs[i].qom_type == dk2.FDCAN_TYPE
                for i in c_ids if i.startswith('fdcan'))
+    # U492 (D92 Q1/Q6/Q11): the three ETH SVD blocks (in both SVDs) are
+    # one C stm32mp1-eth: its 0x2000 window at the MAC block's base
+    # behind the ETH gate (DECPROT 94), sysbus IRQ 0 on GIC SPI 61
+    # (ETH1; ETH1_WKUP 62 / ETH1_LPI 142 unwired), dma-memory the
+    # nonsecure view, hclk the fixed 266.5 MHz eth_hclk, the board MAC
+    # as its mac and in BSEC OTP 57-58; no netdev without eth=
+    eth_blocks = {n.lower() for n in dk2.ETH_SVD}
+    assert eth_blocks <= svd_ids and not eth_blocks & set(devs)
+    svd_ids -= eth_blocks
+    c_ids |= {dk2.ETH_ID}
+    eth = devs[dk2.ETH_ID]
+    assert (eth.impl, eth.qom_type, eth.registers, dict(eth.props)) == \
+        ('qom', 'stm32mp1-eth', None, {'mac': dk2.ETH_MAC}), eth
+    assert [(x.region, x.base, x.size, x.container) for x in eth.mmio] \
+        == [(0, 0, 0x2000, 'eth-bus')], eth.mmio
+    assert [(x.name, x.line) for x in eth.irq_out] == [('irq', 0)]
+    assert {k: v.view for k, v in eth.links.items()} == \
+        {'dma-memory': 'nonsecure'}
+    assert {k: v.clock for k, v in eth.clock_in.items()} == \
+        {'hclk': 'eth_hclk'}
+    (eth_clk,) = [c for c in m.clocks if c.id == 'eth_hclk']
+    assert (eth_clk.kind, eth_clk.hz) == ('source', 266_500_000)
+    assert (94, 'eth') in dk2.GATED and dk2.GATE_MEMBERS['eth'] == ('eth',)
+    eth_gate = devs['eth-gate']
+    assert (eth_gate.qom_type, eth_gate.mmio[0].base,
+            eth_gate.mmio[0].size, eth_gate.links['downstream'].view) == \
+        (dk2.GATE_TYPE, 0x5800_A000, 0x2000, 'eth-bus'), eth_gate
+    eth_svd = next(p for p in s.peripherals if p.name == 'ETH_MAC_MMC')
+    assert eth_svd.base == 0x5800_A000
+    assert {i.name: i.value for i in eth_svd.interrupts} == \
+        {'ETH1': 61, 'ETH1_WKUP': 62, 'ETH1_LPI': 142}
+    assert not m.netdevs
+    otp = dict(tuple(int(x, 16) for x in r.split(':'))
+               for r in devs['bsec'].python.init['otp'].split(','))
+    assert (otp[57], otp[58]) == (0xD200_5452, 0x0100), otp
     # U443/U450: the console UART4 (SVD USART4) is the C stm32mp1-usart
     # (test_console.py)
     c_ids |= {dk2.CONSOLE_UART.lower()} & svd_ids
@@ -938,9 +979,15 @@ def check_plan(s, *, strict_gates=True):
     # U472: and the board inputs' USER button link
     in_links = [x for x in m.irq_links if x.source.device == 'inputs']
     assert len(in_links) == len({'gpioa'} & c_ids)
+    # U492: and the ETH node's one, on ETH1 (SPI 61) only
+    eth_links = [x for x in m.irq_links if x.source.device == 'eth']
+    assert [(x.id, x.source, x.target) for x in eth_links] == \
+        [('eth_irq', IRQRef('eth', 'irq'), IRQRef('gic', 61))], eth_links
+    assert not [x for x in m.irq_links
+                if x.target in (IRQRef('gic', 62), IRQRef('gic', 142))]
     assert len(m.irq_links) == 9 + 3 * (len(gates) + len(ports)) + \
         len(py_links) + len(can_links) + len(uart_links) + \
-        len(sdmmc_links) + len(i2c_links) + len(in_links)
+        len(sdmmc_links) + len(i2c_links) + len(in_links) + len(eth_links)
     tzcint = next(x for x in m.irq_links if x.id == 'tzc_tzcint')
     assert (tzcint.source.line, tzcint.target.device) == ('tzcint', 'gic')
     assert next(x.line for x in devs['gic'].irq_in
@@ -990,7 +1037,7 @@ def check_plan(s, *, strict_gates=True):
     assert ('merge', 'ddrctrl.registers.DDRCTRL_STAT') in entries
     assert ('merge', 'memory.rom') in entries
     for path in ('memory.sysram', 'memory.bkpsram', 'memory.sram1',
-                 'memory.fdcan_mram', 'usart2', 'i2c4'):
+                 'memory.fdcan_mram', 'usart2', 'i2c4', 'eth'):
         assert ('merge', path) in entries, path
     for path in ('tamp', 'bsec'):
         assert ('merge', path) not in entries, path
@@ -1075,6 +1122,139 @@ def test_machine_prepare():
 
 
 test_machine_prepare.svd = True
+
+
+def test_eth_netdev_spec():
+    """U492 (D92 Q6/Q7): eth=/mac= and NetdevSpec validation (pure)."""
+    assert dk2.eth_netdev(None) == (None, dk2.ETH_MAC)
+    assert dk2.eth_netdev({'mac': '52:54:00:d2:00:07'}) == \
+        (None, '52:54:00:d2:00:07')
+    spec, mac = dk2.eth_netdev({'kind': 'socket', 'fd': '5',
+                                'mac': '52:54:00:d2:00:02'})
+    assert (spec.id, spec.kind, dict(spec.options), spec.slirp, mac) == \
+        ('eth0', 'socket', {'fd': '5'}, False, '52:54:00:d2:00:02')
+    spec, _ = dk2.eth_netdev({'kind': 'stream', 'addr': {
+        'type': 'unix', 'path': '/tmp/x'}, 'server': False})
+    assert spec.options['addr']['path'] == '/tmp/x'
+    spec, _ = dk2.eth_netdev({'kind': 'user', 'slirp': True})
+    assert (spec.kind, spec.slirp) == ('user', True)
+    assert set(NETDEV_KINDS) == {'tap', 'bridge', 'stream', 'dgram',
+                                 'socket', 'hubport', 'x-pyqemu-link',
+                                 'user'}
+    refused = (
+        ({'kind': 'vde'}, ValueError, 'unknown netdev kind'),
+        ({'kind': 'passt'}, ValueError, 'unknown netdev kind'),
+        ({'kind': 'user'}, ValueError, 'slirp=True'),
+        ({'kind': 'user', 'slirp': 1}, ValueError, 'slirp must be a bool'),
+        ({'kind': 'socket', 'slirp': True}, ValueError, 'user kind only'),
+        ({'kind': 'socket', 'bogus': '1'}, ValueError, 'not an option'),
+        ({'kind': 'tap', 'id': 'x'}, ValueError, 'not an option'),
+        ({'kind': 'stream'}, ValueError, 'needs addr'),
+        ({'kind': 'hubport'}, ValueError, 'needs hubid'),
+        ({'kind': 'x-pyqemu-link', 'chardev': 'c'}, ValueError,
+         'needs auth, peer-id'),
+        ({'kind': 'socket', 'fd': 5.0}, ValueError, 'not a QAPI value'),
+        ({'kind': 'socket', 'fd': 'a\0'}, ValueError, 'NUL'),
+        ({'fd': '5'}, TypeError, 'needs its kind'),
+        ('socket', TypeError, 'mapping'),
+    )
+    for value, exc, text in refused:
+        try:
+            dk2.eth_netdev(value)
+        except exc as e:
+            assert text in str(e), (value, e)
+        else:
+            raise AssertionError(f'{value!r} accepted')
+    assert netdev_problem('0bad', 'socket', {}) is not None
+    assert netdev_problem('ok', 'socket', {}) is None
+    s = synth.svd()
+    # the board MAC: fused in OTP 57-58 and the NIC's mac; a bad one
+    # is refused before any IR
+    for bad, exc in (('01:00:5e:00:00:01', ValueError),
+                     ('00:00:00:00:00:00', ValueError),
+                     ('52:54:00:d2:00', ValueError),
+                     ('52-54-00-d2-00-01', ValueError), (5, TypeError)):
+        try:
+            dk2.machine_ir(s, strict_gates=False, mac=bad)
+        except exc:
+            pass
+        else:
+            raise AssertionError(f'mac {bad!r} accepted')
+    assert dk2.mac_otp('02:80:E1:01:02:03') == \
+        ((57, 0x01E1_8002), (58, 0x0302))
+    # the netdev: one NetdevSpec of the IR, the NIC's netdev names it
+    spec, mac = dk2.eth_netdev({'kind': 'socket', 'fd': '7',
+                                'mac': '52:54:00:d2:00:03'})
+    plan = dk2.prepare_machine(s, strict_gates=False, eth=spec, mac=mac)
+    m = plan.machine
+    assert [(n.id, n.kind, dict(n.options)) for n in m.netdevs] == \
+        [('eth0', 'socket', {'fd': '7'})], m.netdevs
+    eth = next(d for d in m.devices if d.id == 'eth')
+    assert dict(eth.props) == {'mac': '52:54:00:d2:00:03',
+                               'netdev': 'eth0'}, eth.props
+    bsec = next(d for d in m.devices if d.id == 'bsec')
+    assert '39:d2005452' in bsec.python.init['otp'] and \
+        '3a:300' in bsec.python.init['otp'], bsec.python.init['otp']
+    # a NetdevSpec the validation pass refuses (unknown kind, user
+    # without slirp), however it got into the IR
+    for bad in (NetdevSpec('eth0', 'vde'), NetdevSpec('eth0', 'user'),
+                NetdevSpec('eth0', 'socket', {'nope': '1'})):
+        try:
+            dk2.prepare_machine(s, strict_gates=False, eth=bad)
+        except SchemaError as e:
+            assert 'netdev' in str(e), e
+        else:
+            raise AssertionError(f'{bad!r} accepted')
+    # an override adds a netdev (section netdevs, kind netdev) and a
+    # bad one is refused there, before the validation pass
+    ir0 = dk2.machine_ir(s, strict_gates=False)
+    prov = Provenance('override', 'test', 'test_eth_netdev_spec')
+    res = apply_overrides(ir0, (Override(
+        'netdevs.n1', 'add', NetdevSpec('n1', 'hubport', {'hubid': 1}),
+        'U492 test', prov), Override('eth', 'merge', {'props': {
+            'netdev': 'n1'}}, 'U492 test', prov)))
+    assert [n.id for n in res.machine.netdevs] == ['n1']
+    assert ('add', 'netdevs.n1') in [(e.op, e.path)
+                                     for e in res.report.entries]
+    # a merge of an existing netdev's options
+    res = apply_overrides(res.machine, (Override(
+        'netdevs.n1', 'merge', {'options': {'hubid': 2}}, 'U492 test',
+        prov),))
+    assert dict(res.machine.netdevs[0].options) == {'hubid': 2}
+    assert ('merge', 'netdevs.n1') in [(e.op, e.path)
+                                       for e in res.report.entries]
+    try:
+        apply_overrides(ir0, (Override(
+            'netdevs.n1', 'add', NetdevSpec('n1', 'user'), 'U492 test',
+            prov),))
+    except SchemaError as e:
+        assert 'slirp' in str(e), e
+    else:
+        raise AssertionError('a user netdev without slirp accepted')
+    # an ETH_MTL/ETH_DMA block reaching past the 0x2000 window (here an
+    # ETH_DMA of 0x1400 bytes at +0x1000) is refused, not mapped short
+    text = synth.text().replace(
+        '<name>ETH_DMA</name><baseAddress>0x5800b000</baseAddress>'
+        '<addressBlock><offset>0</offset><size>0x400</size>',
+        '<name>ETH_DMA</name><baseAddress>0x5800b000</baseAddress>'
+        '<addressBlock><offset>0</offset><size>0x1400</size>')
+    assert '<size>0x1400</size>' in text
+    wide = parse_svd(text.encode(), source_id='synthetic-wide-eth',
+                     catalog_sha256=hashlib.sha256(
+                         text.encode()).hexdigest(),
+                     origin='wide.svd', default_endian='little')
+    try:
+        dk2.machine_ir(wide, strict_gates=False)
+    except SchemaError as e:
+        assert 'ETH_DMA' in str(e) and 'window' in str(e), e
+    else:
+        raise AssertionError('an ETH_DMA past the window accepted')
+    try:
+        dk2.machine_ir(s, strict_gates=False, eth={'kind': 'socket'})
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('a mapping eth accepted by machine_ir')
 
 
 # The machine, built
@@ -1279,6 +1459,255 @@ def test_machine_build():
 
 test_machine_build.machine = True
 test_machine_build.svd = True
+
+
+# U492 (D92 Q6/Q7): the DK2 built with its Ethernet NIC on a socket
+# netdev over a socketpair (no host network, no privilege): the
+# stm32mp1-eth device and the netdev exist and are connected, its
+# registers answer behind the ETH gate, the board MAC is in OTP 57-58,
+# and Machine.add_netdev refuses bad arguments before QEMU.
+ETH_CHILD = r"""
+import json, socket, sys
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.ir import NetdevSpec
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.peripheral import Attrs
+
+if sys.argv[1] == 'synthetic':
+    import stm32mp157_synth
+    svd = stm32mp157_synth.svd()
+    strict = False
+else:
+    svd = dk2.load_svd(local=sys.argv[1] or None)
+    strict = True
+host, guest = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+# QEMU takes the descriptor over (add_netdev); the test keeps host
+fd = guest.detach()
+spec, mac = dk2.eth_netdev({'kind': 'socket', 'fd': str(fd),
+                            'mac': '52:54:00:d2:00:42'})
+b = IRBuilder(dk2.machine_ir(svd, strict_gates=strict, eth=spec, mac=mac),
+              warn=None)
+out = {'refused': []}
+
+
+def build(m):
+    for args, kw in ((('n0', 'vde'), {}), (('n0', 'user'), {}),
+                     (('n0', 'socket'), {'slirp': True}),
+                     (('n0', 'socket'), {'bogus': '1'}),
+                     (('n0', 'stream'), {}), (('0n', 'socket'), {}),
+                     (('n0', 'user'), {'slirp': 'yes'})):
+        try:
+            m.add_netdev(*args, **kw)
+            out['refused'].append('accepted')
+        except (TypeError, ValueError) as e:
+            out['refused'].append(type(e).__name__)
+    b(m)
+    try:
+        m.add_netdev('eth0', 'socket', fd='0')
+        out['dup'] = 'accepted'
+    except ValueError as e:
+        out['dup'] = str(e)
+
+
+with Machine.local('arm', build, **b.local_options()) as m:
+    c = b.result
+    eth = c.devices['eth']
+    out['eth'] = [eth.type, eth.path, eth.realized, eth.props['netdev'],
+                  eth.props['mac']]
+    out['netdevs'] = [sorted(m.netdevs), sorted(c.netdevs),
+                      c.netdevs['eth0'].kind, c.netdevs['eth0'].options]
+    ns, sec = c.views['nonsecure'], c.views['secure']
+    S, NS = Attrs(secure=True), Attrs(secure=False)
+    out['macvr'] = int.from_bytes(ns.read(0x5800A110, 4, attrs=NS),
+                                  'little')
+    out['otp'] = [int.from_bytes(sec.read(0x5C005000 + 0x200 + 4 * w, 4,
+                                          attrs=S), 'little')
+                  for w in (57, 58)]
+    # outside the construction hook: refused before QEMU
+    try:
+        m.add_netdev('late', 'hubport', hubid=9)
+        out['late'] = 'accepted'
+    except RuntimeError:
+        out['late'] = 'RuntimeError'
+host.close()
+print(json.dumps(out))
+"""
+
+
+def run_eth_build(source):
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', ETH_CHILD, source],
+                          env=env, cwd=PKGDIR, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    assert 'has no peer' not in proc.stderr, proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    assert out['refused'] == ['ValueError'] * 6 + ['TypeError'], out
+    assert "netdev 'eth0' already" in out['dup'], out
+    assert out['eth'] == ['stm32mp1-eth', '/machine/eth', True, 'eth0',
+                          '52:54:00:d2:00:42'], out
+    assert out['netdevs'][:3] == [['eth0'], ['eth0'], 'socket'], out
+    assert set(out['netdevs'][3]) == {'fd'}, out
+    assert out['macvr'] == 0x4042, out
+    assert out['otp'] == [0xD200_5452, 0x4200], out
+    assert out['late'] == 'RuntimeError', out
+
+
+def test_machine_eth_synthetic():
+    """U492: the DK2 NIC on a socketpair netdev (synthetic SVD)."""
+    run_eth_build('synthetic')
+
+
+test_machine_eth_synthetic.machine = True
+
+
+def test_machine_eth():
+    """U492: the DK2 NIC on a socketpair netdev (pinned ST SVD)."""
+    run_eth_build(os.environ.get(SVD_ENV, ''))
+
+
+test_machine_eth.machine = True
+test_machine_eth.svd = True
+
+
+# U492: Machine.add_netdev's failure paths.  A refusal before QEMU
+# leaves the descriptor the caller's and the construction intact; a
+# QEMU-side failure (a descriptor that is not a socket; a netdev type
+# this build lacks, x-pyqemu-link without --enable-pyqemu-link) is a
+# QEMUError that poisons the construction (ConstructionError, D26).
+NETDEV_REFUSED = r"""
+import json, os, socket, sys
+from pyqemu.board import Machine
+out = {}
+
+
+def build(m):
+    m.add_cpu('cortex-a15-arm-cpu')
+    case = sys.argv[1]
+    if case == 'python':
+        a, b = socket.socketpair()
+        try:
+            m.add_netdev('n0', 'socket', fd=str(b.fileno()), bogus='1')
+        except ValueError as e:
+            out['err'] = type(e).__name__
+        os.fstat(b.fileno())  # still open: the caller's
+        out['fd'] = 'open'
+        a.close()
+        b.close()
+    elif case == 'notsocket':
+        fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            m.add_netdev('n0', 'socket', fd=str(fd))
+        except Exception as e:  # pylint: disable=broad-except
+            out['err'] = type(e).__name__
+    else:
+        try:
+            m.add_netdev('n0', 'x-pyqemu-link', chardev='c', auth='none',
+                         **{'peer-id': 'p'})
+        except Exception as e:  # pylint: disable=broad-except
+            out['err'] = type(e).__name__
+    out['left'] = sorted(m.netdevs)
+
+
+try:
+    Machine.local('arm', build)
+    out['result'] = 'built'
+except Exception as e:  # pylint: disable=broad-except
+    out['result'] = type(e).__name__
+print(json.dumps(out))
+"""
+
+
+def test_add_netdev_failures():
+    """U492: add_netdev refusals before QEMU and QEMU-side failures."""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    want = {
+        'python': {'err': 'ValueError', 'fd': 'open', 'left': [],
+                   'result': 'built'},
+        'notsocket': {'err': 'QEMUError', 'left': [],
+                      'result': 'ConstructionError'},
+        'link': {'err': 'QEMUError', 'left': [],
+                 'result': 'ConstructionError'},
+    }
+    for case, expect in want.items():
+        proc = subprocess.run([sys.executable, '-c', NETDEV_REFUSED, case],
+                              env=env, cwd=PKGDIR, check=False, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=120)
+        assert proc.returncode == 0, (case, proc.stderr)
+        assert not any(r in proc.stderr for r in SANITIZER_REPORTS), \
+            proc.stderr
+        out = json.loads(proc.stdout.splitlines()[-1])
+        assert out == expect, (case, out, proc.stderr[-2000:])
+
+
+test_add_netdev_failures.machine = True
+
+
+def test_build_eth_refuses_fd():
+    """U492: build(eth=...) refuses a descriptor, locally and spawned."""
+    for eth in ({'kind': 'socket', 'fd': '5'},
+                {'kind': 'tap', 'fds': '5:6'},
+                {'kind': 'tap', 'ifname': 't', 'vhostfd': '5'},
+                {'kind': 'stream', 'addr': {'type': 'fd', 'str': '5'}},
+                {'kind': 'dgram', 'local': {'type': 'fd', 'str': '5'}}):
+        try:
+            dk2.build(None, eth=eth)
+        except ValueError as e:
+            assert 'descriptor' in str(e), e
+        else:
+            raise AssertionError(f'{eth!r} accepted')
+    assert dk2.eth_fd_options({'kind': 'stream', 'addr': {
+        'type': 'unix', 'path': '/x'}}) == ()
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    try:
+        with board.Machine.spawn(
+                target, 'pyqemu.machines.stm32mp157c_dk2:build', cpus=2,
+                pythonpath=[PKGDIR, SRCROOT, TESTS],
+                build_args={'eth': {'kind': 'socket', 'fd': '3'}}):
+            pass
+    except board.ConstructionError as e:
+        assert 'descriptor' in str(e), e
+        assert e.cause == 'ValueError', (e.cause, e.output)
+    else:
+        raise AssertionError('a spawned build took eth fd=3')
+
+
+test_build_eth_refuses_fd.machine = True
+
+
+def test_build_eth_spawn():
+    """U492: build(eth=...) in a spawned child, seen by 'info network'."""
+    # pylint: disable=import-outside-toplevel
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    with board.Machine.spawn(
+            target, 'pyqemu.machines.stm32mp157c_dk2:build', cpus=2,
+            pythonpath=[PKGDIR, SRCROOT, TESTS],
+            build_args={'eth': {'kind': 'hubport', 'hubid': 3,
+                                'mac': '52:54:00:d2:00:05'}}) as p:
+        info = p.qmp('human-monitor-command',
+                     **{'command-line': 'info network'})
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    # the hub port eth0 on hub 3, peered with the NIC and its MAC
+    assert 'hub 3\n \\ eth0: stm32mp1-eth.0: index=0,type=nic,' \
+        'model=stm32mp1-eth,macaddr=52:54:00:d2:00:05' in \
+        info.replace('\r\n', '\n'), info
+
+
+test_build_eth_spawn.machine = True
+test_build_eth_spawn.svd = True
 
 
 # U384: the TZC-400 illegal-access interrupt on the DK2 machine's GIC.

@@ -104,6 +104,30 @@ Machine
   'vcan0'}`` bridges FDCAN1 to the host SocketCAN interface ``vcan0``,
   ``{'fdcan1': {'bus': 'can0'}, 'fdcan2': {'bus': 'can0'}}`` puts both
   on one internal bus.  The CCU stays an SVD stub.
+- Ethernet (``qemu:U492``, D92 Q6/Q7/Q11): ETH1 is the C
+  ``stm32mp1-eth`` (the DWC Ethernet QoS 4.20a core with its embedded
+  RTL8211F PHY at MDIO address 0, ``hw/net/stm32mp1_eth.c``, U491;
+  `ETH_TYPE`, `eth_node`, device id `ETH_ID`) in place of the three SVD
+  blocks `ETH_SVD` (ETH_MAC_MMC at ``0x5800A000``, ETH_MTL at
+  ``+0xC00``, ETH_DMA at ``+0x1000``): one `ETH_MMIO_SIZE` window
+  (``0x2000``, the pinned DTB's ``reg``) at the MAC block's base, behind
+  the ETH gate (DECPROT 94, `GATE_MEMBERS` ``eth``), its sysbus IRQ 0
+  on GIC SPI 61 (SVD ``ETH1``; ``ETH1_WKUP`` 62 and ``ETH1_LPI`` 142
+  are not modelled and stay unwired), its DMA mastering the
+  `ETH_DMA_VIEW` view (``dma-memory``, the SDMMC precedent) and its
+  ``hclk`` the fixed source clock `ETH_CLOCK` at `ETH_CLOCK_HZ`
+  (266.5 MHz, the DK2's AXI clock as the pinned U-Boot printed it in a
+  full-chain boot, ``AXI : 266.500 MHz``, inferred to be the ETHMAC
+  clock, to verify in ``qemu:U493``; the stmmac driver times the RX
+  watchdog by its ``stmmaceth`` clock; D92 Q11: no RCC gate yet).  The
+  board's ``eth_mac`` (`soc_ir`) is the NIC's ``mac`` property and is
+  fused in BSEC OTP words 57-58 (`ETH_MAC_OTP`, `mac_otp`: the pinned
+  DTB's nvmem cell ``mac@e4``, 6 bytes little-endian), where U-Boot and
+  Linux read it (D92 Q6); without one the OTP words stay 0 and QEMU
+  picks the NIC's MAC.  ``eth_netdev`` (a `pyqemu.ir.NetdevSpec`) is
+  the machine's netdev the NIC's ``netdev`` property names (D92 Q7,
+  N3); without it the NIC has no peer.  SYSCFG_PMCSETR stays a stub
+  bit (the model does not read ETH_SEL).
 - Console UART (``qemu:U443``, D80 console option A; ``qemu:U450``,
   D83): each U(S)ART the board names in ``uarts`` (the DK2: UART4, SVD
   ``USART4`` at ``0x40010000``, GIC SPI 52; the pinned DTB's
@@ -268,9 +292,10 @@ Machine
     indices the ST SVD splits into
     several blocks (TT_FDCAN: FDCAN1 at ``0x4400E000``, FDCAN2 at
     ``0x4400F000`` and CCU at ``0x44010000``; ADC: ADC, ADC2,
-    ADC_common; ETH: ETH_MAC_MMC, ETH_MTL, ETH_DMA; `GATE_MEMBERS`)
-    have one gate over the pages of all their blocks, which share its
-    view.  The FDCAN message RAM (``fdcan_mram``, `MEMORY`), absent
+    ADC_common; ETH: ETH_MAC_MMC, ETH_MTL, ETH_DMA, which are the one C
+    node `ETH_ID` since ``qemu:U492``; `GATE_MEMBERS`) have one gate
+    over the pages of all their blocks, which share its view.  The
+    FDCAN message RAM (``fdcan_mram``, `MEMORY`), absent
     from the ST SVD, is one 10 KiB RAM at ``0x44011000``+``0x2800``
     shared by FDCAN1 and FDCAN2 (the pinned catalogue DTB member
     ``stm32mp157c-dk2.dtb``: both ``bosch,m_can`` nodes have their
@@ -493,8 +518,8 @@ from ..ir import (
     DirectBoot, Field, Hook, InterruptController,
     BusNode, IRQInput, IRQLink, IRQOutput, IRQRef, LinkRef, MachineIR,
     MemoryNode,
-    MMIOMapping, Override, Provenance, PythonImpl, Register, RegisterBlock,
-    SchemaError, SourceRef, ViewNode,
+    MMIOMapping, NetdevSpec, Override, Provenance, PythonImpl, Register,
+    RegisterBlock, SchemaError, SourceRef, ViewNode,
 )
 from ..overrides import apply_overrides
 from ..svd import SvdImport, parse_svd
@@ -508,7 +533,9 @@ from .stm32mp1_boot import (
     handoff_boot, load_stub_blob,
 )
 from .inputs import MAX_INPUTS, inputs_init
-from .stm32mp1_peripherals import PERIPHERALS, python_node
+from .stm32mp1_peripherals import (
+    DK2_OTP, PERIPHERALS, otp_text, python_node,
+)
 
 __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'SVD_ID', 'CPU_TYPE', 'NUM_CPUS', 'CNTFRQ_HZ', 'GIC_BASE',
@@ -522,6 +549,9 @@ __all__ = ('SOC_NAME', 'SOC_COMPATIBLE', 'SdSlot', 'soc_ir',
            'INPUTS_TYPE',
            'FDCAN_TYPE', 'FDCAN', 'FDCAN_MMIO_SIZE', 'FDCAN_MRAM',
            'FDCAN_CLOCK', 'FDCAN_IRQS', 'fdcan_node',
+           'ETH_TYPE', 'ETH_ID', 'ETH_SVD', 'ETH_MMIO_SIZE', 'ETH_IRQ',
+           'ETH_DMA_VIEW', 'ETH_CLOCK', 'ETH_CLOCK_HZ', 'ETH_MAC_OTP',
+           'eth_node', 'mac_otp',
            'UART_TYPE', 'UART_MMIO_SIZE',
            'UART_CLOCK', 'UART_CLOCK_HZ', 'uart_node',
            'SDMMC_TYPE', 'SDMMC_MMIO_SIZE', 'SDCARD_TYPE',
@@ -629,6 +659,31 @@ FDCAN_MRAM = 'fdcan_mram'
 FDCAN_CLOCK = 'fdcan_k'
 #: (local output name, sysbus IRQ output, SVD interrupt suffix)
 FDCAN_IRQS = (('it0', 0, 'IT0'), ('it1', 1, 'IT1'))
+#: the Ethernet MAC (D92 Q1, U491/U492; module doc): the C
+#: ``stm32mp1-eth`` in place of the SVD blocks `ETH_SVD` (the first
+#: holds the base and the interrupts), device id `ETH_ID`
+ETH_TYPE = 'stm32mp1-eth'
+ETH_ID = 'eth'
+ETH_SVD = ('ETH_MAC_MMC', 'ETH_MTL', 'ETH_DMA')
+#: the controller's register window (MAC, MTL at +0xC00, DMA at
+#: +0x1000; the pinned DTB's reg <0x5800a000 0x2000>)
+ETH_MMIO_SIZE = 0x2000
+#: the SVD interrupt on sysbus IRQ 0 (GIC SPI 61); ETH1_WKUP/ETH1_LPI
+#: are not modelled
+ETH_IRQ = 'ETH1'
+#: the view the MAC's DMA masters (``dma-memory``; `SDMMC_DMA_VIEW`)
+ETH_DMA_VIEW = 'nonsecure'
+#: the MAC's ``hclk``: a fixed source (D92 Q11) at the DK2's AXI clock
+#: as the pinned U-Boot printed it in a full-chain boot ("AXI : 266.500
+#: MHz"; a run log, not the pinned device tree); that the ETHMAC
+#: (stmmaceth) clock is the AXI one is an inference to verify in
+#: qemu:U493 (stm32mp1-ethernet.md section 9.1); no RCC gate
+ETH_CLOCK = 'eth_hclk'
+ETH_CLOCK_HZ = 266_500_000
+#: the BSEC OTP words of the MAC address (the pinned DTB's nvmem cell
+#: mac@e4, reg <0xe4 6>: bytes 0-3 in word 57, 4-5 in word 58's low
+#: half, little-endian, as U-Boot and Linux read them)
+ETH_MAC_OTP = (57, 58)
 #: a board's console UART (D80, U443; D83, U450): QEMU's
 #: ``stm32mp1-usart`` (the STM32MP15 USART of RM0436 and the ST SVD,
 #: a subtype of the STM32L4x5 USART model) in place of the SVD block of
@@ -724,9 +779,12 @@ def _gate_id(name: str) -> str:
 #: peripheral (its SVD name lower-cased) or, for an SVD group, the
 #: firmware name lower-cased (`GATE_MEMBERS`)
 GATED = tuple((n, _gate_id(name)) for n, name in etzpc.DECPROT)
-#: gate id -> the device ids behind it (`GATED`; memory nodes not listed)
+#: gate id -> the device ids behind it (`GATED`; memory nodes not
+#: listed); the ETH group's SVD blocks are the one C node `ETH_ID`
+#: (U492)
 GATE_MEMBERS = types.MappingProxyType({
-    _gate_id(name): tuple(x.lower() for x in etzpc.svd_names(name))
+    _gate_id(name): (ETH_ID,) if name == 'ETH' else
+    tuple(x.lower() for x in etzpc.svd_names(name))
     for _n, name in etzpc.DECPROT if name.lower() not in _MEMORY_IDS})
 #: gate id of an SVD group -> the memory nodes (`MEMORY`) that share
 #: its view: the FDCAN message RAM is behind the TT_FDCAN gate (DECPROT
@@ -1033,7 +1091,8 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
            lse_hz: int = LSE_HZ, lsi_hz: int = LSI_HZ,
            cntfrq_hz: int = CNTFRQ_HZ, uarts=None,
            sdmmc=None, card_detect=None, i2c=None, inputs=None,
-           pressed=()) -> MachineIR:
+           pressed=(), eth_mac: 'str | None' = None,
+           eth_netdev: 'NetdevSpec | None' = None) -> MachineIR:
     """
     The SoC constructor (D79): the STM32MP157 machine IR named ``name``
     from the imported SVD, with `ready_overrides` and `secure_overrides`
@@ -1078,7 +1137,19 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
       output of that name drives the pin (`INPUTS_TYPE`), released at
       construction unless its name is in ``pressed``; each port named is
       `GPIO_TYPE` too.  Two signals (card detects, inputs) on one pin
-      are a `SchemaError`.
+      are a `SchemaError`;
+    - ``eth_mac`` (``qemu:U492``, D92 Q6): the board's Ethernet MAC
+      (``xx:xx:xx:xx:xx:xx``, unicast, not all zero), the `ETH_TYPE`
+      NIC's ``mac`` property and BSEC OTP words 57-58 (`mac_otp`);
+      None leaves the OTP words 0 and the NIC's MAC to QEMU;
+    - ``eth_netdev`` (D92 Q7, N3): a `pyqemu.ir.NetdevSpec`, the
+      machine's one netdev (``netdevs``) that the NIC's ``netdev``
+      property names; None leaves the NIC without a peer.
+
+    The ETH node (`eth_node`) replaces the SVD blocks `ETH_SVD` when the
+    SVD has ETH_MAC_MMC; an ETH_MTL/ETH_DMA block outside its window is
+    `SchemaError`, as are ``eth_mac``/``eth_netdev`` for an SVD
+    without ETH_MAC_MMC (``strict_gates``; otherwise they are dropped).
 
     TypeError for a value of the wrong type; ValueError for a bad size
     or frequency, or two `I2cDevice` at one address of a bus;
@@ -1097,6 +1168,9 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     if isinstance(compatible, str) or not all(
             isinstance(c, str) for c in compatible):
         raise TypeError('compatible must be a sequence of str')
+    mac = None if eth_mac is None else _mac(eth_mac)
+    if eth_netdev is not None and not isinstance(eth_netdev, NetdevSpec):
+        raise TypeError('eth_netdev must be a NetdevSpec or None')
     uart_map = _board_map('uarts', uarts, _chardev)
     sd_map = _board_map('sdmmc', sdmmc, _slot)
     cd_map = _board_map('card_detect', card_detect, _pin)
@@ -1150,6 +1224,9 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
     spis = GIC_NUM_IRQ - 32
     fdcan = dict(FDCAN)
     fdcan_clocks = ()
+    eth_clocks = ()
+    netdevs = ()
+    eth_svd = {p.name: p for p in svd.peripherals if p.name in ETH_SVD}
     uart_clocks = ()
     buses = ()
     rcc_gates = set()
@@ -1186,6 +1263,32 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             wires += links
             uart_clocks = (ClockNode(UART_CLOCK, 'source', hz=UART_CLOCK_HZ,
                                      provenance=_IR),)
+            continue
+        if p.name in ETH_SVD:
+            # U492: the three ETH blocks are one C node, at the MAC's
+            if p.name == ETH_SVD[0]:
+                node, links = eth_node(
+                    p, 'gic', spis, mac=mac,
+                    netdev=None if eth_netdev is None else eth_netdev.id,
+                    dma_view=ETH_DMA_VIEW)
+                devices.append(node)
+                wires += links
+                eth_clocks = (ClockNode(ETH_CLOCK, 'source', hz=ETH_CLOCK_HZ,
+                                        provenance=_IR),)
+                netdevs = () if eth_netdev is None else (eth_netdev,)
+                for other in ETH_SVD[1:]:
+                    q = eth_svd.get(other)
+                    if q is None:
+                        continue
+                    end = max((b.base + b.size for b in
+                               q.registers.address_blocks),
+                              default=q.base + 1)
+                    if not p.base <= q.base < end <= \
+                            p.base + ETH_MMIO_SIZE:
+                        raise SchemaError(
+                            f'{other} at {q.base:#x}..{end - 1:#x} is not '
+                            f'inside the ETH window {p.base:#x}+'
+                            f'{ETH_MMIO_SIZE:#x}', at=f'devices.{ETH_ID}')
             continue
         if p.name in fdcan:
             node, links = fdcan_node(p, fdcan[p.name], 'gic', spis)
@@ -1227,6 +1330,10 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
             elif p.name in LPTIM_CLOCKS:
                 clocks = {'ker_ck': ClockRef(device='rcc',
                                              output=LPTIM_CLOCKS[p.name])}
+            elif p.name == 'BSEC' and mac is not None and \
+                    ETH_SVD[0] in eth_svd:
+                # U492 (D92 Q6): the board MAC fused in OTP 57-58
+                extra = {'otp': otp_text(DK2_OTP + mac_otp(mac))}
             node, links = python_node(did, p, block, mmio, 'gic', spis,
                                       clock_in=clocks, init=extra)
             devices.append(node)
@@ -1271,6 +1378,10 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                 raise SchemaError(f'{port}: the SVD block has no SECCFGR '
                                   '(a TrustZone-aware GPIO port, D90)',
                                   at=f'devices.{port.lower()}')
+    if strict_gates and ETH_SVD[0] not in eth_svd and \
+            (mac is not None or eth_netdev is not None):
+        raise SchemaError(f'eth_mac/eth_netdev: the SVD has no '
+                          f'{ETH_SVD[0]}', at=f'devices.{ETH_ID}')
     for what, chosen in (('uarts', uart_map), ('sdmmc', sd_map),
                          ('i2c', i2c_map),
                          ('card_detect', {v.port: v
@@ -1323,7 +1434,8 @@ def soc_ir(svd: SvdImport, *, name: str, ddr_size: int,
                ViewNode('nonsecure', 'system', provenance=_IR),
                ViewNode('ddr-bus', None, provenance=_IR)),
         buses=buses,
-        clocks=fdcan_clocks + uart_clocks,
+        clocks=fdcan_clocks + uart_clocks + eth_clocks,
+        netdevs=netdevs,
         controllers=(InterruptController('gic-spi', 'gic', spis,
                                           provenance=_IR),),
         devices=tuple(devices), irq_links=wires, overrides=overrides)
@@ -1371,6 +1483,81 @@ def fdcan_node(periph, ttcan: bool, gic: str, spis: int) -> tuple:
                           provenance=periph.provenance),),
         irq_out=tuple(outs), provenance=periph.provenance)
     return node, tuple(links)
+
+
+def _mac(mac) -> str:
+    """``mac`` checked: ``xx:xx:xx:xx:xx:xx`` (hex), a unicast address
+    that is not all zero; returned lower-case."""
+    if not isinstance(mac, str):
+        raise TypeError('eth_mac must be a str (xx:xx:xx:xx:xx:xx)')
+    parts = mac.split(':')
+    if len(parts) != 6 or not all(
+            len(x) == 2 and all(c in '0123456789abcdefABCDEF' for c in x)
+            for x in parts):
+        raise ValueError(f'eth_mac {mac!r} is not xx:xx:xx:xx:xx:xx')
+    octets = [int(x, 16) for x in parts]
+    if octets[0] & 1 or not any(octets):
+        raise ValueError(f'eth_mac {mac!r} is not a unicast address')
+    return mac.lower()
+
+
+def mac_otp(mac: str) -> tuple:
+    """
+    The BSEC OTP ``(word, value)`` pairs that fuse the MAC address
+    ``mac`` (``xx:xx:xx:xx:xx:xx``) in `ETH_MAC_OTP` (D92 Q6): bytes
+    0-3 little-endian in word 57, bytes 4-5 in word 58's low half (the
+    DTB nvmem cell ``mac@e4``, 6 bytes at byte offset 0xe4).
+    ValueError/TypeError for a bad address.
+    """
+    octets = bytes(int(x, 16) for x in _mac(mac).split(':'))
+    lo, hi = ETH_MAC_OTP
+    return ((lo, int.from_bytes(octets[:4], 'little')),
+            (hi, int.from_bytes(octets[4:], 'little')))
+
+
+def eth_node(periph, gic: str, spis: int, *, mac: 'str | None' = None,
+             netdev: 'str | None' = None,
+             dma_view: 'str | None' = None) -> tuple:
+    """
+    The IR node of the Ethernet MAC whose SVD MAC block is ``periph``
+    (ETH_MAC_MMC) as the C `ETH_TYPE` (D92, U491/U492), id `ETH_ID`,
+    and its IRQ link to the GIC device ``gic``: ``(DeviceNode,
+    links)``.  Its `ETH_MMIO_SIZE` window at the SVD base (the MTL and
+    DMA blocks inside it), sysbus IRQ 0 (``irq``) on the GIC SPI of the
+    SVD interrupt `ETH_IRQ` (61), ``hclk`` from `ETH_CLOCK`, the PHY at
+    its default MDIO address 0.  ``mac`` (checked as `soc_ir`'s
+    ``eth_mac``) is its ``mac`` property, ``netdev`` (a netdev id) its
+    ``netdev`` property; with ``dma_view`` its ``dma-memory`` link is
+    ``LinkRef(view=dma_view)`` (`soc_ir` passes `ETH_DMA_VIEW`), else
+    it masters the system memory.  `SchemaError` for an interrupt the
+    SVD lacks or one outside the GIC.
+    """
+    irqs = {i.name: i.value for i in periph.interrupts}
+    if ETH_IRQ not in irqs:
+        raise SchemaError(f'{ETH_ID}: the SVD has no interrupt {ETH_IRQ}',
+                          at=ETH_ID)
+    spi = irqs[ETH_IRQ]
+    if not 0 <= spi < spis:
+        raise SchemaError(f'{ETH_ID}: interrupt {ETH_IRQ} {spi} is not a '
+                          f'GIC SPI below {spis}', at=ETH_ID)
+    props = {}
+    if mac is not None:
+        props['mac'] = _mac(mac)
+    if netdev is not None:
+        if not isinstance(netdev, str) or not netdev:
+            raise TypeError('netdev must be a netdev id str or None')
+        props['netdev'] = netdev
+    node = DeviceNode(
+        ETH_ID, impl='qom', qom_type=ETH_TYPE, props=props,
+        links={} if dma_view is None else
+        {'dma-memory': LinkRef(view=dma_view)},
+        clock_in={'hclk': ClockRef(clock=ETH_CLOCK)},
+        mmio=(MMIOMapping(0, periph.base, ETH_MMIO_SIZE,
+                          provenance=periph.provenance),),
+        irq_out=(IRQOutput('irq', 0),), provenance=periph.provenance)
+    link = IRQLink(f'{ETH_ID}_irq', IRQRef(ETH_ID, 'irq'), IRQRef(gic, spi),
+                   provenance=periph.provenance)
+    return node, (link,)
 
 
 def uart_node(periph, gic: str, spis: int, *,

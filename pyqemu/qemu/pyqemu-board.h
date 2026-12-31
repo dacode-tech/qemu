@@ -522,6 +522,20 @@ bool pyqemu_board_gdb_start(const char *device, Error **errp);
 bool pyqemu_board_blockdev_add(const char *options_json, Error **errp);
 
 /*
+ * Network backends (D92 Q7, N3): create the netdev described by
+ * @netdev_json, a QAPI Netdev in JSON (the arguments of the QMP command
+ * netdev_add, e.g. {"id": "eth0", "type": "socket", "fd": "5"}), as
+ * netdev_add does: QEMU's net layer, no state of its own.  The net
+ * layer owns the backend until qemu_cleanup() (net_cleanup()); a NIC's
+ * "netdev" property names it by its id.  A descriptor named in the
+ * options ("fd", an "fd" socket address) is the backend's from then on,
+ * as with -netdev.  False with @errp set for malformed JSON, options
+ * QAPI refuses (an unknown or uncompiled type), an id that is not well
+ * formed or taken, or a backend that fails to open.  Needs the BQL.
+ */
+bool pyqemu_board_netdev_add(const char *netdev_json, Error **errp);
+
+/*
  * The length in bytes of the block node @node_name, or -1 with @errp
  * set if there is no such node or the driver cannot tell.  Needs the
  * BQL.

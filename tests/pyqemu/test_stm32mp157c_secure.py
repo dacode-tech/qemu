@@ -134,8 +134,9 @@ _SVD = []
 # The DECPROT targets are 19 (synthetic) and 80 (ST; 81 before D90
 # removed the false GPIOZ index 6); the six memories with an index of
 # their own (BKPSRAM, SRAM1..4, RETRAM) are behind an IOMMU port since
-# U395, not a pyqemu-attrs-gate, so 13 and 74 gates.
-SYNTH_GATE_COUNT = 13
+# U395, not a pyqemu-attrs-gate, so 13 and 74 gates; the synthetic
+# fixture gained the ETH blocks in U492 (20 targets, 14 gates).
+SYNTH_GATE_COUNT = 14
 ST_GATE_COUNT = 74
 PORT_COUNT = 6
 GATE_PAGE = 0x1000
@@ -236,7 +237,8 @@ def test_decprot_table():
     assert len(set(gids)) == 80
     assert dict(dk2.GATED)[30] == 'usart2' and dict(dk2.GATED)[16] == 'tim2'
     assert dict(dk2.GATED)[32] == 'usart4'
-    assert dk2.GATE_MEMBERS['eth'] == ('eth_mac_mmc', 'eth_mtl', 'eth_dma')
+    # U492: the three ETH SVD blocks are the one C node eth
+    assert dk2.GATE_MEMBERS['eth'] == ('eth',)
     assert dk2.GATE_MEMBERS['tt_fdcan'] == \
         ('fdcan1', 'fdcan2', 'ccu')
     # U402: the FDCAN message RAM, a memory node in the TT_FDCAN view
@@ -378,6 +380,9 @@ def check_ir(s, *, strict_gates=True):
         [(0, dk2.ETZPC_BASE, 0x400), (2, 0x2FFC_0000, 0x4_0000)]
     # every DECPROT index with a target in the machine has a gate (U383)
     svd_base = {p.name.lower(): p.base for p in s.peripherals}
+    # U492: the C ETH node sits at the ETH_MAC_MMC block's base
+    if 'eth_mac_mmc' in svd_base:
+        svd_base['eth'] = svd_base['eth_mac_mmc']
     gated = [(n, i) for n, i in dk2.GATED if i in mem or
              any(x in svd_base for x in dk2.GATE_MEMBERS[i]) or
              i in dk2.GATE_MEMORY]
@@ -446,6 +451,8 @@ def check_ir(s, *, strict_gates=True):
     py += [x for x in links.values() if x.source.device == 'i2c4']
     # U472: and the board inputs' USER button link (to GPIOA pin 14)
     py += [x for x in links.values() if x.source.device == 'inputs']
+    # U492: and the C ETH node's GIC link (ETH1, SPI 61)
+    py += [x for x in links.values() if x.source.device == 'eth']
     # U481: and the Python LPTIM1-5's GIC links
     py += [x for x in links.values()
            if x.source.device in {f'lptim{n}' for n in range(1, 6)}]
@@ -488,9 +495,10 @@ def test_ir_synthetic():
     """The secure map over the synthetic SVD (pure Python)."""
     gated = check_ir(synth.svd(), strict_gates=False)
     # Deliberate pin: the 12 reset-secure targets, USART2, SRAM1..4,
-    # RETRAM and TT_FDCAN (the FDCAN message RAM alone, U402) over the
-    # synthetic SVD; BKPSRAM, SRAM1..4 and RETRAM behind ports (U395),
-    # the 13 others behind gates (SYNTH_GATE_COUNT).  The synthetic
+    # RETRAM, TT_FDCAN (the FDCAN message RAM alone, U402) and ETH
+    # (U492) over the synthetic SVD; BKPSRAM, SRAM1..4 and RETRAM behind
+    # ports (U395), the 14 others behind gates (SYNTH_GATE_COUNT).  The
+    # synthetic
     # GPIOZ block has no SECCFGR: an ungated SVD stub (D90).
     _check_counts(gated, SYNTH_GATE_COUNT)
     assert sum(etzpc.reset_secure(n) for n, _ in gated) == 12

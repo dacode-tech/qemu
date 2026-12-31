@@ -222,6 +222,8 @@ class MachineIR:
     overrides: tuple[Override, ...] = ()
     hooks: tuple[Hook, ...] = ()
     ports: tuple[PortDecl, ...] = ()
+    can_buses: tuple[CanBusNode, ...] = ()        # D77 O12
+    netdevs: tuple[NetdevSpec, ...] = ()          # D92 Q7 (U492)
 ```
 
 | Field | Type | Required | Rule |
@@ -233,6 +235,37 @@ class MachineIR:
 | `sources` | `tuple[SourceRef]` | no | every DTS/SVD input used; resolved through the catalogue |
 | `memory`, `views`, `shared_memory`, `buses`, `clocks`, `controllers`, `devices`, `irq_links` | tuples | no | cross-references validated as below; the id namespaces of `memory`, `views`, `shared_memory` and `devices` are disjoint (`DuplicateNameError`) |
 | `firmware` | `tuple[FirmwareImage]` | no | construction-time file load, never a D27 machine property |
+| `netdevs` | `tuple[NetdevSpec]` | no | D92 Q7 (N3, `qemu:U492`): network backends lowered by `Machine.add_netdev` before the devices, in order; checked by `pyqemu.ir.netdev_problem` (below); a NIC names one by its `netdev` string prop |
+
+`NetdevSpec(id, kind, options={}, slirp=False, provenance=None)`
+(`pyqemu/ir.py`, D92 Q7, `qemu:U492`; the name `NetdevSpec` is D92
+approved, `MachineIR.netdevs`, the `netdevs` override section and the
+`NETDEV_*`/`netdev_problem`/`netdev_json` helpers were approved by
+the D92 follow-up of 2026-12-31) is one QEMU netdev, lowered
+through QMP `netdev_add`'s own path (`pyqemu_board_netdev_add()`):
+
+- `id`: a QEMU id (a letter, then letters, digits, `-`, `.`, `_`);
+  an overrides target `netdevs.<id>` (report kind `netdev`, merge keys
+  `kind`, `options`, `slirp`).
+- `kind`: one of `NETDEV_KINDS` = `tap`, `bridge`, `stream`, `dgram`,
+  `socket`, `hubport`, `x-pyqemu-link` (E3; refused by QEMU in a build
+  without `--enable-pyqemu-link`) and `user` (slirp). `user` needs
+  `slirp=True` (D47/D93 explicit request); `slirp=True` with another
+  kind is refused.
+- `options`: the kind's QAPI `Netdev` members as QMP `netdev_add` takes
+  them (`NETDEV_OPTIONS`, from `qapi/net.json`; required ones in
+  `NETDEV_REQUIRED`: stream `addr`, hubport `hubid`, x-pyqemu-link
+  `chardev`/`peer-id`/`auth`). Values are str (no NUL), int, bool or
+  mappings/lists of them (`fd` is a str; `addr`/`local`/`remote` are
+  SocketAddress mappings). Python checks names and value shapes only;
+  QAPI checks the types.
+- A NIC joins it by the qdev `netdev` string property (not a `LinkRef`:
+  `DEFINE_NIC_PROPERTIES` is a `str`). The property is not
+  cross-checked against `netdevs` (a caller may make a netdev in the
+  hook first, as with chardevs); an unknown id fails in QEMU at
+  construction (D26).
+- A descriptor named in the options becomes QEMU's (as with `-netdev`).
+
 | `boot` | `BootSpec \| None` | no | boot schema (D69): `mode` is `firmware` or `direct`; `direct` is required iff `mode == "direct"`, `entry_cpu` names an enabled CPU (required for `direct`), and `images` follow the firmware rules. Direct boot is lowered since U416 (`prepare(..., dtbs=...)` builds a `DirectBootPlan`, see below); firmware (non-direct) boot remains schema-only (D68, W5). D78 adds no `DirectBoot` schema fields; the DK2 direct-boot variant is `qemu:U417` |
 | `overrides` | `tuple[Override]` | no | applied in tuple order; see section 4 |
 | `hooks` | `tuple[Hook]` | no | construction-time only at machine level |
@@ -3939,6 +3972,37 @@ a SoC constructor argument, not a new IR field (no `BootSpec` change).
   EXTI line 24 (and the error to SPI 96). EXTI is not modelled, so the
   event goes straight to GIC SPI 95; runtime GIC delivery is not
   exercised without a guest (`qemu:U407`), a Linux (S6) item.
+
+**SoC Ethernet node** (`pyqemu/machines/stm32mp157.py`; D92
+Q1/Q6/Q7/Q11, `qemu:U492`; the names below are proposed, awaiting user
+approval):
+
+- `eth_node(periph, gic, spis, *, mac=None, netdev=None,
+  dma_view=None)` lowers the SVD MAC block `ETH_MAC_MMC` as the C
+  `ETH_TYPE = 'stm32mp1-eth'` (U491), device id `ETH_ID = 'eth'`: one
+  `ETH_MMIO_SIZE = 0x2000` mapping at `0x5800A000`, sysbus IRQ 0 `irq`
+  on the GIC SPI of `ETH_IRQ = 'ETH1'` (61; `ETH1_WKUP` 62 and
+  `ETH1_LPI` 142 unwired), `dma-memory` -> `ETH_DMA_VIEW =
+  'nonsecure'`, `hclk` -> the fixed source `ETH_CLOCK = 'eth_hclk'` at
+  `ETH_CLOCK_HZ = 266_500_000` (the DK2 AXI clock U-Boot printed in a
+  full-chain boot log; that the ETHMAC/`stmmaceth` clock equals it is
+  an inference (I), to verify in `qemu:U493`), the PHY at its default
+  MDIO address 0. `soc_ir` replaces all three
+  `ETH_SVD` blocks with it (`ETH_MTL`/`ETH_DMA` must lie inside the
+  window, else `SchemaError`).
+- `GATE_MEMBERS['eth'] == ('eth',)` (DECPROT 94); the ETH gate window
+  is unchanged (`0x5800A000+0x2000`). `stm32mp15_etzpc.SVD_GROUP['ETH']`
+  still lists the SVD blocks.
+- `soc_ir(..., eth_mac=None, eth_netdev=None)`: `eth_mac` (unicast,
+  not zero) is the NIC `mac` prop and BSEC OTP 57-58 (`mac_otp`,
+  `ETH_MAC_OTP`: bytes 0-3 LE in word 57, 4-5 in word 58); `eth_netdev`
+  (a `NetdevSpec`) becomes `MachineIR.netdevs` and the NIC `netdev`.
+  With `strict_gates`, either on an SVD without `ETH_MAC_MMC` is
+  `SchemaError`.
+- DK2: `machine_ir(..., mac=ETH_MAC, eth=None)` with `ETH_MAC =
+  '52:54:00:d2:00:01'`; `eth_netdev(value)` turns a `build`/`construct`
+  `eth=` mapping (`add_netdev` kwargs with `kind`, optional `mac`,
+  `slirp`) into `(NetdevSpec('eth0', ...), mac)`; `ETH_NETDEV = 'eth0'`.
 
 ## Pitfalls
 

@@ -561,6 +561,72 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `svd_stub`. A unix path that itself ends in `,server=on`-style
   suffixes is ambiguous in `ChardevInfo.unix`.
 
+### Netdev — network backends (owner U492, D92 Q7, N3)
+
+- **Wraps** a QEMU netdev, created by `pyqemu_board_netdev_add()`
+  (`pyqemu/qemu/pyqemu-board.c`): the QAPI `Netdev` JSON goes through
+  QMP `netdev_add`'s own path (`qmp_netdev_add()`). No pyqemu state and
+  no `NetClientState` pointer in Python (a netdev is its id); the net
+  layer's client list is the existing process-wide one (one machine
+  per process, D1).
+- **Approval state:** D92 Q7 approved only `Machine.add_netdev(name,
+  kind, **opts)`, the IR `NetdevSpec` and the board's `build(eth=...)`.
+  The other public names below were **approved by the D92 follow-up of
+  2026-12-31** (user): `Netdev`,
+  `Machine.netdevs`, `Construction.netdevs`, `MachineIR.netdevs`,
+  `NETDEV_KINDS`/`NETDEV_OPTIONS`/`NETDEV_REQUIRED`/`NETDEV_SLIRP`,
+  `netdev_problem`, `netdev_json`, the overrides section `netdevs`,
+  `soc_ir(eth_mac=, eth_netdev=)`, `eth_node`, `mac_otp`, the `ETH_*`
+  constants, DK2 `ETH_MAC`, `ETH_NETDEV`, `ETH_FD_OPTIONS`,
+  `eth_netdev()`, `eth_fd_options()`, `machine_ir(mac=, eth=)`, the
+  `mac` key of `eth=`, the `slirp=True` keyword (of `add_netdev` and
+  `eth=`) and `NetdevSpec.slirp`, and the board's `construct(eth=...)`.
+- **Surface:** `m.add_netdev(name, kind, **opts) -> Netdev`, inside the
+  hook only. `kind` is one of
+  `pyqemu.ir.NETDEV_KINDS`: `tap`, `bridge`, `stream`, `dgram`,
+  `socket`, `hubport`, `x-pyqemu-link` (a `--enable-pyqemu-link` build)
+  and `user`, which needs `slirp=True` (an explicit request, D47/D93;
+  `slirp` is not passed to QEMU). `opts` are the kind's QAPI members as
+  QMP takes them (`NETDEV_OPTIONS`; `fd='5'`, `addr={'type': 'unix',
+  'path': ...}`, `**{'poll-us': 10}`). `m.netdevs` is id -> `Netdev`;
+  `Netdev` has `.name`, `.kind`, `.options` (a copy) and `.closed`. A
+  NIC's `netdev` property takes a `Netdev` or the id str. IR:
+  `MachineIR.netdevs` of `NetdevSpec`, lowered before the devices
+  (`Construction.netdevs`).
+- **Board:** `stm32mp157c_dk2.build(m, eth=...)` / `construct(m,
+  eth=...)`, the analogue of `can=`: a mapping of `add_netdev` kwargs
+  with `kind` and an optional board `mac` (`{'kind': 'stream', 'addr':
+  {'type': 'unix', 'path': '/tmp/dk2-eth.sock'}}`, `{'kind': 'tap',
+  'ifname': 'tap-dk2', 'script': 'no', 'downscript': 'no', 'mac':
+  '52:54:00:d2:00:02'}`), the netdev id `eth0`. `build` (the spawn
+  hook) refuses a descriptor option (`ETH_FD_OPTIONS` `fd`/`fds`/
+  `vhostfd`/`vhostfds`, or an `fd` socket address) with ValueError: a
+  spawned child inherits none of the caller's descriptors, and the
+  number could name the child's own control socket. Pass descriptors
+  through `construct` in a hook of the owning process (the socketpair
+  test does). Without `eth=` the NIC has no peer: QEMU prints
+  `warning: nic stm32mp1-eth.0 has no peer`, frames sent are dropped,
+  and the PHY still reports the link up (no cable model). The
+  alternative, a link-down NIC when unconnected, is an open choice for
+  the user.
+- **Ownership:** a descriptor named in the options (`fd`, an `fd`
+  socket address) is QEMU's from the call on, as with `-netdev`; the
+  caller must not use or close it, even after a failure.
+- **Security:** host exposure is the backend's own
+  (`docs/system/security.rst`): `tap`/`bridge` reach the host network
+  the interface is on, `user` the host's sockets. QEMU stays
+  unprivileged: pre-create the tap or pass an fd.
+- **Teardown:** the net layer owns it until `qemu_cleanup()`
+  (`net_cleanup()`); `Netdev.close` only marks the wrapper. No removal.
+- **Errors:** checked before QEMU (`pyqemu.ir.netdev_problem`), not
+  poisoning: `TypeError` for a non-bool `slirp` or a non-str name/kind;
+  `ValueError` for a malformed or reused name, an unknown kind (`vde`,
+  `passt`, `l2tpv3`, `vhost-*`, ... are not offered), `user` without
+  `slirp=True`, `slirp` on another kind, an option the kind lacks, a
+  missing required one, or a non-QAPI value. QEMU's refusals (a taken
+  id, a type this build lacks, a QAPI type error, a backend that cannot
+  open) give `QEMUError` and poison the construction (D26).
+
 ### Drive and Image — boot media and the in-house image API (owner U444, D81, D86)
 
 - **Wraps** a block node opened by `pyqemu_board_blockdev_add()`

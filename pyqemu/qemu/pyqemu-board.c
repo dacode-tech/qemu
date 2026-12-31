@@ -23,8 +23,10 @@
 #include "qapi/error.h"
 #include "qapi/qapi-commands-block-core.h"
 #include "qapi/qapi-commands-char.h"
+#include "qapi/qapi-commands-net.h"
 #include "qapi/qapi-visit-block-core.h"
 #include "qapi/qapi-visit-char.h"
+#include "qapi/qapi-visit-net.h"
 #include "block/block.h"
 #include "system/block-backend.h"
 #include "qapi/qobject-input-visitor.h"
@@ -2057,6 +2059,32 @@ bool pyqemu_board_blockdev_add(const char *options_json, Error **errp)
     /* blockdev-add's own path: opens the node, the monitor owns it */
     qmp_blockdev_add(options, errp);
     qapi_free_BlockdevOptions(options);
+    return !*errp;
+}
+
+bool pyqemu_board_netdev_add(const char *netdev_json, Error **errp)
+{
+    ERRP_GUARD();
+    QObject *obj;
+    Netdev *netdev = NULL;
+    Visitor *v;
+    bool ok;
+
+    assert(bql_locked());
+    obj = qobject_from_json(netdev_json, errp);
+    if (!obj) {
+        return false;
+    }
+    v = qobject_input_visitor_new(obj);
+    ok = visit_type_Netdev(v, NULL, &netdev, errp);
+    visit_free(v);
+    qobject_unref(obj);
+    if (!ok) {
+        return false;
+    }
+    /* netdev_add's own path: checks the id, opens, the net layer owns it */
+    qmp_netdev_add(netdev, errp);
+    qapi_free_Netdev(netdev);
     return !*errp;
 }
 

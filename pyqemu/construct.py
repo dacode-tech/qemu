@@ -91,6 +91,9 @@ and the dangling references a delete or a rename left are caught here:
   (``Machine.add_can_bus``), a host that is None or a ``socketcan``
   `pyqemu.ir.CanHostSpec` with a valid interface name, and one bus per
   host interface.
+- network backends (D92 Q7, `SchemaError`): each `pyqemu.ir.NetdevSpec`
+  as `pyqemu.ir.netdev_problem` checks it (a QEMU id, a known kind,
+  its QAPI members; ``user`` only with ``slirp``).
 - buses: a provided bus names its ``local_name`` (the provider's child
   bus, ``dev.bus(local_name)``); the schema defines no default.
 - overlaps (`AddressOverlapError`): two mappings (memory nodes and the
@@ -210,7 +213,10 @@ In this order, inside ``build(m)``:
    (``m.add_can_bus(id)``, D77 O12) with its host bridge
    (``m.add_can_host``), which a device's ``LinkRef(can_bus=id)`` link
    (a CAN controller's ``canbus``) names (``Construction.can_buses``
-   and ``can_hosts``, by bus id); then each
+   and ``can_hosts``, by bus id); then each network backend
+   (``m.add_netdev(id, kind, **options)``, D92 Q7), in IR order, which
+   a NIC's ``netdev`` property names (``Construction.netdevs``); then
+   each
    ``shared_memory`` entry as an unmapped shared RAM backing
    (``m.add_shared_ram(id, None, size, fd=grant)``), which the memory
    nodes with ``alias_of`` its id show as this instance's windows;
@@ -382,11 +388,12 @@ from .ir import (
     DeviceNode, AddressOverlapError, Diagnostic, DirectBoot,
     DuplicateNameError, FirmwareImage, FrozenMap, FrozenValue,
     InterruptController, IRQInput, IRQLink, IRQOutput, IRQRef, LINK_KINDS,
-    LinkRef, MachineIR, MemoryNode, MMIOMapping, NormalizeError, PortDecl,
+    LinkRef, MachineIR, MemoryNode, MMIOMapping, NetdevSpec, NormalizeError,
+    PortDecl,
     Provenance, PythonImpl, RegisterBlock, RegisterConflictError,
     RegisterSchemaError, SchemaError, SharedRAM, SourceRef,
     UnknownReferenceError, UnsupportedHookError, ViewNode, _alias_table,
-    _link_ref,
+    _link_ref, netdev_problem,
 )
 from .overrides import (
     HookBinding, MergeReport, _element_ids, apply_overrides,
@@ -412,7 +419,7 @@ _SMP_MAX_CPUS = 512                  # pyqemu/board.py _SMP_MAX_CPUS
 _IMPLS = ('qom', 'python', 'svd_stub', 'unimp')
 _ROLES = ('device', 'cpu', 'soc')
 _SECTIONS = ('memory', 'views', 'shared_memory', 'buses', 'clocks',
-             'controllers', 'irq_links', 'can_buses')
+             'controllers', 'irq_links', 'can_buses', 'netdevs')
 _UNIMP_TYPE = 'unimplemented-device'
 _LOADER_TYPE = 'loader'
 _ELF_MAGIC = b'\x7fELF'
@@ -794,6 +801,16 @@ class _Validator:
                       f'{hosts.get(b.host.ifname)!r} already', at)
                 hosts[b.host.ifname] = b.id
             self.can_bus_ids.add(b.id)
+
+    # network backends (D92 Q7, N3)
+
+    def check_netdevs(self) -> None:
+        for n in self.m.netdevs:
+            at = f'netdevs.{n.id}'
+            _need(isinstance(n, NetdevSpec), SchemaError,
+                  'not a NetdevSpec', at)
+            problem = netdev_problem(n.id, n.kind, n.options, n.slirp)
+            _need(problem is None, SchemaError, problem or '', at)
 
     # views and shared memory
 
@@ -1749,6 +1766,7 @@ def validate_machine(machine: MachineIR, *,
     v.check_buses()
     v.check_controllers()
     v.check_can_buses()
+    v.check_netdevs()
     v.check_devices()
     v.check_irq_links()
     v.check_firmware()
@@ -2431,6 +2449,7 @@ class Construction:
     `Device` or, for the CPU, `CPU`), ``regions`` (memory id: `Region`),
     ``views`` (view id: `View`), ``can_buses`` and ``can_hosts`` (CAN
     bus id: `pyqemu.board.CanBus`, its `pyqemu.board.CanHost`; D77 O12),
+    ``netdevs`` (netdev id: `pyqemu.board.Netdev`; D92 Q7),
     ``clocks`` (clock id: `Clock`),
     ``clock_outputs`` ((device id, local output name): `Clock`),
     ``loaders`` (the firmware loader devices),
@@ -2449,6 +2468,7 @@ class Construction:
         self.views: dict = {}
         self.can_buses: dict = {}
         self.can_hosts: dict = {}
+        self.netdevs: dict = {}
         self.clocks: dict = {}
         self.clock_outputs: dict = {}
         self.loaders: list = []
@@ -2641,6 +2661,12 @@ class Construction:
                     bus, b.host.kind, ifname=b.host.ifname,
                     ensure_fd=b.host.ensure_fd,
                     error_frames=b.host.error_frames)
+        # D92 Q7 (N3): the network backends, in IR order (a hubport's
+        # netdev names an earlier one), before the NICs whose netdev
+        # property names them
+        for n in ir.netdevs:
+            self.netdevs[n.id] = m.add_netdev(n.id, n.kind, slirp=n.slirp,
+                                              **n.options)
         # the shared backings are unmapped: the memory nodes that alias
         # them (alias_of the SharedRAM id) are the instance's windows
         for r in ir.shared_memory:

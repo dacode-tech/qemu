@@ -44,6 +44,20 @@ imports it and adds what the DK2 board decides:
   (device id `PMIC_ID`) on its ``i2c-bus`` `PMIC_BUS`, its one IRQ on
   GIC SPI 95 (``I2C4_EVT``; ``I2C4_ERR`` SPI 96 unwired, debt), behind
   the DECPROT 5 gate; the other I2C controllers stay SVD stubs;
+- the Ethernet port CN8 (``qemu:U492``, D92 Q6/Q7): ETH1 is the C
+  ``stm32mp1-eth`` with its RTL8211F at MDIO address 0 (the SoC's
+  `eth_node`); the board MAC (`ETH_MAC` unless ``mac=``) is fused in
+  BSEC OTP 57-58 and is the NIC's ``mac``; ``eth=`` connects the NIC to
+  a netdev `ETH_NETDEV` (`eth_netdev`: ``{'kind': 'stream', 'addr':
+  {'type': 'unix', 'path': '/tmp/dk2-eth.sock'}}``, ``{'kind': 'tap',
+  'ifname': 'tap-dk2', 'script': 'no', 'downscript': 'no'}``,
+  ``{'kind': 'user', 'slirp': True}``; a descriptor option such as
+  ``fd`` only through `construct` in the caller's own process, never
+  through `build`, `ETH_FD_OPTIONS`), or leaves it without a peer.
+  Without ``eth=`` QEMU warns ``nic stm32mp1-eth.0 has no peer`` and
+  the NIC drops what it sends, while its PHY still reports the link up
+  (the QEMU NIC link state is up whether or not a peer exists; a guest
+  sees a cable that goes nowhere);
 - the board constructors: `machine_ir`/`prepare_machine` (pure Python,
   the IR and its plan) and `construct` (the live board, inside a
   `pyqemu.board.Machine` construction hook), with `build` its
@@ -107,7 +121,7 @@ from ..construct import ConstructionPlan, construct_from_ir, prepare
 from ..firmware import (
     Board, FirmwareLoad, MaskRomTarget, MediaTarget, MemoryTarget,
 )
-from ..ir import MachineIR, Provenance
+from ..ir import MachineIR, NetdevSpec, Provenance, netdev_problem
 from ..media import generate_media
 from ..overrides import can_overrides
 from ..svd import SvdImport
@@ -123,6 +137,8 @@ from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
     INPUTS_ID,
     INPUTS_TYPE, FDCAN_TYPE, FDCAN,
     FDCAN_MMIO_SIZE, FDCAN_MRAM, FDCAN_CLOCK, FDCAN_IRQS, fdcan_node,
+    ETH_TYPE, ETH_ID, ETH_SVD, ETH_MMIO_SIZE, ETH_IRQ, ETH_DMA_VIEW,
+    ETH_CLOCK, ETH_CLOCK_HZ, ETH_MAC_OTP, eth_node, mac_otp,
     UART_TYPE, UART_MMIO_SIZE, UART_CLOCK, UART_CLOCK_HZ, uart_node,
     SDMMC_TYPE, SDMMC_MMIO_SIZE,
     SDCARD_TYPE, SDMMC_DMA_VIEW, SDMMC_KERNEL_CLOCKS, sdmmc_node,
@@ -149,6 +165,8 @@ __all__ = tuple(x for x in soc.__all__
     'SDCARD_SDMMC', 'SDCARD_DRIVE', 'SDCARD_BUS', 'SDCARD_CARD',
     'SDCARD_TARGET', 'SDCARD_DETECT', 'USER_BUTTON', 'BOARD_INPUTS',
     'PMIC_I2C', 'PMIC', 'PMIC_ID', 'PMIC_BUS', 'BOARD_I2C', 'BOOT_CONTEXT',
+    'ETH_MAC', 'ETH_NETDEV', 'ETH_FD_OPTIONS', 'eth_netdev',
+    'eth_fd_options',
     'ROM_TARGET',
     'VIEW_TARGETS', 'DIRECT_RCC_BDCR', 'machine_ir',
     'direct_boot_overrides', 'prepare_machine', 'Dk2Board', 'construct',
@@ -196,6 +214,14 @@ PMIC_BUS = 'i2c4-i2c'
 #: the board's ``i2c`` map (`soc_ir`), immutable: the default of
 #: `machine_ir` and `prepare_machine`
 BOARD_I2C = types.MappingProxyType({PMIC_I2C: (PMIC,)})
+#: the DK2's Ethernet MAC when the board is given none (D92 Q6,
+#: ``qemu:U492``): a fixed, locally administered unicast address in
+#: QEMU's 52:54:00 range ("d2" for the DK2), fused in BSEC OTP 57-58
+#: and set as the NIC's ``mac``; give each board on one segment its own
+#: (``machine_ir(mac=...)``, ``build(eth={..., 'mac': ...})``)
+ETH_MAC = '52:54:00:d2:00:01'
+#: the netdev id of ``eth=`` (`eth_netdev`), the NIC's ``netdev``
+ETH_NETDEV = 'eth0'
 #: the DK2's BootAPIContext (D87 D2(a); module doc): boot from SD on
 #: SDMMC1 (instance 1), the SoC defaults otherwise
 BOOT_CONTEXT = boot_api_context(
@@ -227,7 +253,8 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
                strict_gates: bool = True,
                console: 'str | None' = None,
                sdcard: 'str | None' = None,
-               i2c=BOARD_I2C, pressed=()) -> MachineIR:
+               i2c=BOARD_I2C, pressed=(), mac: str = ETH_MAC,
+               eth: 'NetdevSpec | None' = None) -> MachineIR:
     """
     The board constructor's IR (D79): `pyqemu.machines.stm32mp157.soc_ir`
     of the imported SVD with the DK2's choices (module doc).
@@ -245,7 +272,10 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     I2C map, by default the DK2's `BOARD_I2C` (the STPMIC1 on I2C4);
     None or ``{}`` leaves every I2C controller an SVD stub.  The USER
     button (`BOARD_INPUTS`) is wired, released unless ``pressed`` (a
-    sequence of `BOARD_INPUTS` names) names it.
+    sequence of `BOARD_INPUTS` names) names it.  ``mac`` is the board's
+    Ethernet MAC (default `ETH_MAC`; fused in BSEC OTP 57-58 and the
+    NIC's ``mac``) and ``eth`` the `pyqemu.ir.NetdevSpec` the NIC is
+    connected to (`eth_netdev` makes one), None for none (U492).
     """
     if console is not None and not isinstance(console, str):
         raise TypeError('console must be a chardev id str or None')
@@ -260,7 +290,63 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
         sdmmc={SDCARD_SDMMC: None if sdcard is None else SdSlot(
             sdcard, card=SDCARD_CARD, bus=SDCARD_BUS)},
         card_detect={SDCARD_SDMMC: SDCARD_DETECT},
-        i2c=i2c, inputs=BOARD_INPUTS, pressed=tuple(pressed))
+        i2c=i2c, inputs=BOARD_INPUTS, pressed=tuple(pressed),
+        eth_mac=mac, eth_netdev=eth)
+
+
+#: the netdev options that name host descriptors (``tap``/``socket``
+#: ``fd``, ``tap`` ``fds``/``vhostfd``/``vhostfds``), refused by
+#: `build` (a spawned child has none of the caller's), as is a socket
+#: address (``addr``/``local``/``remote``) of type ``fd``
+ETH_FD_OPTIONS = ('fd', 'fds', 'vhostfd', 'vhostfds')
+
+
+def eth_fd_options(eth) -> tuple:
+    """The descriptor-naming options of an ``eth=`` value
+    (`ETH_FD_OPTIONS`, ``<addr>.type=fd``), in order; ``()`` for None
+    or a value of another shape (`eth_netdev` checks it)."""
+    if not isinstance(eth, dict):
+        return ()
+    out = [k for k in ETH_FD_OPTIONS if k in eth]
+    for k in ('addr', 'local', 'remote'):
+        v = eth.get(k)
+        if isinstance(v, dict) and v.get('type') == 'fd':
+            out.append(f'{k}.type=fd')
+    return tuple(out)
+
+
+def eth_netdev(eth) -> 'tuple[NetdevSpec | None, str]':
+    """
+    The ``eth=`` value of `construct`/`build` (D92 Q7, N3; U492) as
+    ``(NetdevSpec or None, mac)``: None (no netdev, `ETH_MAC`) or a
+    dict (a JSON object; another mapping type is TypeError) of
+    `pyqemu.board.Machine.add_netdev` keyword arguments with
+    its ``kind`` (and ``slirp=True`` for ``user``), plus an optional
+    ``mac``, the board MAC (not a netdev option), or ``{'mac': ...}``
+    alone for a MAC without a netdev.  The netdev's id is `ETH_NETDEV`.
+    JSON values, for ``Machine.spawn(build_args=...)``.  TypeError for
+    a value of the wrong shape, ValueError for what
+    `pyqemu.ir.netdev_problem` refuses (an unknown kind, ``user``
+    without ``slirp``, an option the kind lacks).  Pure Python.
+    """
+    if eth is None:
+        return None, ETH_MAC
+    if not isinstance(eth, dict):
+        raise TypeError('eth must be a mapping of add_netdev arguments '
+                        'with its kind (and an optional mac), or None')
+    opts = dict(eth)
+    mac = opts.pop('mac', ETH_MAC)
+    if 'kind' not in opts:
+        if opts:
+            raise TypeError('eth: a netdev needs its kind')
+        return None, mac
+    kind = opts.pop('kind')
+    slirp = opts.pop('slirp', False)
+    problem = netdev_problem(ETH_NETDEV, kind, opts, slirp)
+    if problem is not None:
+        raise ValueError(f'eth: {problem}')
+    return NetdevSpec(ETH_NETDEV, kind, opts, slirp=slirp,
+                      provenance=_l3('eth')), mac
 
 
 def direct_boot_overrides(ir: MachineIR, direct, *,
@@ -298,7 +384,10 @@ def prepare_machine(svd: SvdImport | None = None, *,
     inside the hook before lowering the plan; ``i2c`` as `machine_ir`
     (default `BOARD_I2C`; None or ``{}``: no I2C controller); ``kw``
     the other keywords of `machine_ir` (``ddr_size``,
-    ``strict_gates``).
+    ``strict_gates``, ``pressed``, and U492's ``mac``, the board MAC,
+    default `ETH_MAC`, and ``eth``, the `pyqemu.ir.NetdevSpec` of the
+    NIC's netdev or None; `eth_netdev` makes both from an ``eth=``
+    value).
     """
     if svd is None:
         svd = load_svd(cache)
@@ -400,7 +489,7 @@ def _check_args(console, sdcard, firmware) -> tuple:
 
 
 def construct(m, *, can=None, direct=None, console=None, sdcard=None,
-              firmware=None, svd: SvdImport | None = None,
+              firmware=None, eth=None, svd: SvdImport | None = None,
               cache: InputCache | None = None, dtbs=None,
               **kw) -> Dk2Board:
     """
@@ -439,14 +528,26 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     ``{'target': 'rom', 'path': <fsbl>, 'format': 'stm32-v1'}`` is the
     mask-ROM handoff of an STM32 v1 image (module doc).
 
+    ``eth`` (D92 Q7, U492) connects the Ethernet NIC: None (no peer,
+    the MAC `ETH_MAC`) or a mapping of
+    `pyqemu.board.Machine.add_netdev` keyword arguments with its
+    ``kind`` and an optional board ``mac`` (`eth_netdev`), lowered as
+    the netdev `ETH_NETDEV` (``Construction.netdevs``).  A ``kw``
+    ``mac`` without ``eth`` sets the MAC alone.
+
     The arguments are checked before ``m`` is used: TypeError for a
-    ``console``/``sdcard``/``firmware`` of the wrong shape, ValueError
+    ``console``/``sdcard``/``firmware``/``eth`` of the wrong shape, ValueError
     for a generated card with a ``format`` or a load into a target the
     board will not have.  Then the errors of each step (D26: a QEMU
     failure fails the construction).
     """
     chardev_args, drive_args, generate, loads = _check_args(
         console, sdcard, firmware)
+    if eth is not None:
+        if 'mac' in kw:
+            raise TypeError('construct: give the MAC in eth or as mac=, '
+                            'not both')
+        kw['eth'], kw['mac'] = eth_netdev(eth)
     chardevs = {}
     chardev = None
     if chardev_args is not None:
@@ -484,7 +585,7 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
 
 
 def build(m, can=None, direct=None, console=None, sdcard=None,
-          firmware=None, pressed=None) -> None:
+          firmware=None, pressed=None, eth=None) -> None:
     """
     The M1 construction hook (an importable ``module:function`` for a
     spawned child): `construct` with JSON arguments, the board instance
@@ -501,11 +602,28 @@ def build(m, can=None, direct=None, console=None, sdcard=None,
     'path': fsbl, 'format': 'stm32-v1'}]``) as `construct` takes them,
     and ``pressed`` (a list of `BOARD_INPUTS` names held from power-up,
     ``{'pressed': ['user']}``; U472), the SVD from the default user
-    cache (`load_svd`).  A caller that needs the board instance uses
-    `construct` in its own hook.
+    cache (`load_svd`), and ``eth`` (D92 Q7, U492; the analogue of
+    ``can``: ``{'eth': {'kind': 'stream', 'addr': {'type': 'unix',
+    'path': '/tmp/dk2-eth.sock'}}}``, ``{'eth': {'kind': 'tap',
+    'ifname': 'tap-dk2', 'script': 'no', 'downscript': 'no', 'mac':
+    '52:54:00:d2:00:02'}}``; `eth_netdev`).  A caller that needs the
+    board instance uses `construct` in its own hook.
+
+    ``build`` runs in a spawned child, which inherits no descriptor of
+    the caller: a descriptor number in ``eth`` (`ETH_FD_OPTIONS`, or a
+    socket address of type ``fd``) would name whatever the child has
+    open under it (its own control sockets), so it is ValueError here,
+    before the machine is touched.  Pass a descriptor through
+    `construct` in a hook of the process that owns it.
     """
+    fds = eth_fd_options(eth)
+    if fds:
+        raise ValueError(f'build: eth {", ".join(fds)} names a descriptor, '
+                         'which a spawned child does not inherit; use a '
+                         'path or address, or construct() in the '
+                         'process that owns the descriptor')
     construct(m, can=can, direct=direct, console=console, sdcard=sdcard,
-              firmware=firmware, pressed=tuple(pressed or ()))
+              firmware=firmware, pressed=tuple(pressed or ()), eth=eth)
 
 
 def generate_sdcard(m, *, directory=None, regenerate: bool = False,

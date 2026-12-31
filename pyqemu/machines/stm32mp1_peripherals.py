@@ -2462,7 +2462,8 @@ def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
     links)``.  ``clock_in`` maps the class's clock inputs to
     `pyqemu.ir.ClockRef`s (U393); an `Rtc` whose ``rtc_ck`` is connected
     follows it (``rtcclk_hz=None``).  ``init`` adds IR init values the
-    SoC chooses (U472: a `Tim`'s ``tisel``).  An interrupt the SVD does
+    SoC chooses (U472: a `Tim`'s ``tisel``; U492: a `Bsec`'s ``otp``
+    profile, `DK2_OTP` otherwise).  An interrupt the SVD does
     not list
     leaves its output unwired (and undeclared); an SVD layout that
     contradicts the model, an interrupt number outside the GIC or a
@@ -2472,7 +2473,7 @@ def python_node(did: str, periph, block: RegisterBlock, mmio: tuple,
     cls = _CLASSES[name]
     _check_layout(cls, block)
     init = {**(init or {}), 'regs': regs_init(block, cls.SIZE)}
-    if cls is Bsec:
+    if cls is Bsec and 'otp' not in init:
         init['otp'] = otp_text()
     clock_in = dict(clock_in or {})
     for cname in clock_in:
