@@ -618,7 +618,9 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `build(eth=)` cannot (it makes no chardev): use `construct(eth=)` in
   a hook (`tests/pyqemu/link_eth_build.py`). A NIC peered with it
   reports its link up before the session is (`stm32mp1-ethernet.md`
-  10.1).
+  11.1). A client chardev, a `secret` object (`auth=token`), chardev
+  TLS (`auth=tls`) and `build(eth=x-pyqemu-link)` stay new-API
+  follow-ups, deferred by the user (`qemu:U501`).
 - **Ownership:** a descriptor named in the options (`fd`, an `fd`
   socket address) is QEMU's from the call on, as with `-netdev`; the
   caller must not use or close it, even after a failure.

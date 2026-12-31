@@ -258,10 +258,9 @@ through QMP `netdev_add`'s own path (`pyqemu_board_netdev_add()`):
   `chardev`/`peer-id`/`auth`). The IR has no chardev spec: an
   x-pyqemu-link netdev's `chardev` must already exist when the IR is
   lowered (made by the hook before `construct_from_ir`, U494). Values
-  are str (no NUL), int, bool or
-  mappings/lists of them (`fd` is a str; `addr`/`local`/`remote` are
-  SocketAddress mappings). Python checks names and value shapes only;
-  QAPI checks the types.
+  are str (no NUL), int, bool or mappings/lists of them (`fd` is a
+  str; `addr`/`local`/`remote` are SocketAddress mappings). Python
+  checks names and value shapes only; QAPI checks the types.
 - A NIC joins it by the qdev `netdev` string property (not a `LinkRef`:
   `DEFINE_NIC_PROPERTIES` is a `str`). The property is not
   cross-checked against `netdevs` (a caller may make a netdev in the

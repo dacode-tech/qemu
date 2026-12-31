@@ -35,21 +35,23 @@
 #   --binary a qemu-system-* that has slirp: the guest's ARP request for
 #   10.0.2.2 answered by slirp in a real uplink child.  Skipped without
 #   slirp.
-# - the DK2 board (pinned ST SVD from the user input cache, else
-#   skipped): construct(eth={'kind': 'x-pyqemu-link', 'chardev': ...})
+# - the DK2 board (arm target only; pinned ST SVD from the user input
+#   cache or PYQEMU_STM32MP157_SVD, else skipped):
+#   construct(eth={'kind': 'x-pyqemu-link', 'chardev': ...})
 #   in a hook that made the chardev first; the session comes up, the
 #   netdev is the NIC's peer with the board MAC, and a frame of the stub
 #   reaches the netdev (no guest driver: the binding only).
 #
 # Never a real tap or bridge, never sudo.  The T1/T2 host runs are
-# manual (.agents/knowledge/patterns/stm32mp1-ethernet.md section 10).
+# manual (.agents/knowledge/patterns/stm32mp1-ethernet.md section 11).
 #
 # Needs a --enable-pyqemu-link build (the netdev is in the extension),
 # the protobuf runtime and the generated schema; exits 77 (skip) when no
 # scenario could run.
 #
 # Usage: test_link_netdev_child.py --pkgdir <build>/pyqemu --gendir <build>
-#            [--module qemu._qemu_arm] [--binary <qemu-system-arm>] [-k name]
+#            [--module qemu._qemu_<target>]
+#            [--binary <qemu-system-<target>>] [-k name]
 
 import argparse
 import os
@@ -616,8 +618,9 @@ def slirp_reason():
         return 'no --binary'
     if not shutil.which(BINARY) and not os.access(BINARY, os.X_OK):
         return f'{BINARY} is not executable'
-    out = subprocess.run([BINARY, '-netdev', 'help'], capture_output=True,
-                         text=True, timeout=30, check=False).stdout
+    out = subprocess.run([BINARY, '-M', 'none', '-netdev', 'help'],
+                         capture_output=True, text=True, timeout=30,
+                         check=False).stdout
     if 'user' not in out.split():
         return f'no slirp ("user" netdev) in {BINARY}'
     return None
@@ -653,6 +656,8 @@ def svd_reason():
 def test_dk2_segment():
     """The DK2 board's NIC on E3 -> EthSegment: the binding and the
     session (no guest driver)."""
+    if _target() != 'arm':
+        raise Skip('the DK2 board IR is for the arm target')
     reason = svd_reason()
     if reason:
         raise Skip(reason)

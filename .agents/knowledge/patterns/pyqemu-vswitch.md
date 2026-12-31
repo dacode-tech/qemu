@@ -1248,6 +1248,11 @@ wire, schema or public API change; no new dependency. Full record:
   (orchestrator), options for the user in `stm32mp1-ethernet.md` 11.1.
 - **Test:** `pyqemu-link-netdev-child-<target>`
   (`tests/pyqemu/test_link_netdev_child.py`, `link_eth_build.py`).
+- **U501 follow-up:** the same test is also registered and run for
+  `aarch64-softmmu`; auth/client/TLS and `build(eth=x-pyqemu-link)`
+  remain new-API choices, deferred by the user; real tap/bridge T2 and
+  slirp T2 stay manual/skipped on this host (`stm32mp1-ethernet.md`
+  11.4, 11.6).
 
 ## 17. U495 record: U328 review lows and follow-up decisions
 

@@ -1765,7 +1765,9 @@ meson option `pyqemu_link`, default off; D56). Full record:
   (`pyqemu-link-netdev-child-*`; `pyqemu-vswitch.md` section 16). In a
   child the chardev is a server made by `Machine.add_chardev` and the
   coordinator side connects to it; `auth=token`/`tls` are not reachable
-  from a child yet.
+  from a child yet (new-API follow-ups, deferred by the user,
+  `qemu:U501`). The child test is registered for `arm-softmmu` and
+  `aarch64-softmmu` (U501).
 
 ## U334 record (partner lifecycle notice, D57)
 

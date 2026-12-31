@@ -468,22 +468,29 @@ if pyqemu_protoc.found()
       # Q8 T2): a guest-driven stm32mp1-eth NIC on an EthSegment with a
       # stub peer, the T2 chain to a U328 uplink whose host side is a
       # mock ARP/ICMP responder (and slirp, explicit, with a
-      # qemu-system-arm that has it), and the DK2 NIC's binding (pinned
-      # SVD only).  Only with --enable-pyqemu-link; same prerequisites
+      # qemu-system-<target> that has it), and the DK2 NIC's binding
+      # (arm only; pinned SVD only).  Only with --enable-pyqemu-link;
+      # same prerequisites
       # and skip as pyqemu-lockstep.  Never a tap, bridge or sudo.
-      # arm-softmmu only: the scenarios were built and run there (U494);
-      # aarch64 was never built with --enable-pyqemu-link.
-      if get_option('pyqemu_link') and target == 'arm-softmmu'
+      # arm-softmmu (U494) and aarch64-softmmu (U501) are both built and
+      # run with the gate on; the other targets are not registered.
+      if get_option('pyqemu_link') and \
+         target in ['arm-softmmu', 'aarch64-softmmu']
         pyqemu_eth_child_args = [files('test_link_netdev_child.py'),
                                  '--pkgdir',
                                  meson.project_build_root() / 'pyqemu',
                                  '--gendir', meson.project_build_root(),
                                  '--module', info['module']]
         pyqemu_eth_child_deps = [info['ext'], pyqemu_link_schema]
-        if 'qemu-system-arm' in emulators
+        if target == 'arm-softmmu' and 'qemu-system-arm' in emulators
           pyqemu_eth_child_args += [
             '--binary', emulators['qemu-system-arm'].full_path()]
           pyqemu_eth_child_deps += [emulators['qemu-system-arm']]
+        elif target == 'aarch64-softmmu' and \
+             'qemu-system-aarch64' in emulators
+          pyqemu_eth_child_args += [
+            '--binary', emulators['qemu-system-aarch64'].full_path()]
+          pyqemu_eth_child_deps += [emulators['qemu-system-aarch64']]
         endif
         test('pyqemu-link-netdev-child-' + target, python,
              args: pyqemu_eth_child_args,

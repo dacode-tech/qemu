@@ -220,7 +220,7 @@ def dk2(m, path, svd_local=None, peer_id='dk2', mac='52:54:00:d2:00:12',
     from pyqemu.machines import stm32mp157c_dk2 as board
     svd = board.load_svd(local=svd_local)
     chardev = m.add_chardev(CHARDEV, 'socket', path=path)
-    board.construct(m, svd=svd, eth={'kind': 'x-pyqemu-link',
-                            'chardev': chardev.name, 'peer-id': peer_id,
-                            'auth': 'none', 'heartbeat-ms': heartbeat_ms,
-                            'mac': mac})
+    eth = {'kind': 'x-pyqemu-link', 'chardev': chardev.name,
+           'peer-id': peer_id, 'auth': 'none',
+           'heartbeat-ms': heartbeat_ms, 'mac': mac}
+    board.construct(m, svd=svd, eth=eth)

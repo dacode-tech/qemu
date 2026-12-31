@@ -14,7 +14,10 @@ A2 (`qemu:U492`) landed at `f5f33d05c4`; section 9 is its record.
 A3 (`qemu:U493`) landed 2026-12-31; section 10 is its record (opt-in
 mock network stage passing; EXTI event-70 fix; T1 tap manual).
 B (`qemu:U494`) landed at `4b9ec7e15b`; section 11 is its record (E3 in
-a pyqemu child, the T2 chain, the manual T1/T2 host commands).
+a pyqemu child, the T2 chain, the manual T1/T2 host commands). The
+non-API U494 follow-ups (`qemu:U501`) are in section 11.6; the API
+additions (client chardev, token secret, TLS, `build(eth=x-pyqemu-link)`)
+are deferred for the user (11.5).
 U492 follow-ups (`qemu:U499`) landed 2026-12-31; section 12 is their
 record (qapi drift test, clock/gate and IRQ decisions, overrides
 deferral, no-peer NIC).
@@ -1081,7 +1084,8 @@ stm32mp157c_dk2.py`); this note, `pyqemu-vswitch.md` section 16,
   `-chardev socket,...` on a stock binary), `auth=token` (needs a QOM
   `secret` object; there is no `Machine.add_object`), `auth=tls`
   (`add_chardev` has no `tls-creds`). All three are follow-up API
-  choices for the user (11.4).
+  choices for the user (11.5; deferred by the user on 2026-12-31,
+  `qemu:U501`).
 - DK2: `build(eth=...)` cannot use `x-pyqemu-link` (it makes no
   chardev; QEMU fails the construction with `chardev "..." not found`).
   A hook does it: `m.add_chardev(...)` then `stm32mp157c_dk2.construct(
@@ -1104,15 +1108,18 @@ stm32mp157c_dk2.py`); this note, `pyqemu-vswitch.md` section 16,
   behaviour, confirmed by the U494 review); the orchestrator tracks it
   as a store finding with options (a)/(b)/(c). No C change here.
 
-### 11.2 Tests (`pyqemu-link-netdev-child-arm-softmmu`)
+### 11.2 Tests (`pyqemu-link-netdev-child-<target>`)
 
 `tests/pyqemu/test_link_netdev_child.py`, registered only with
-`--enable-pyqemu-link` (inside the `pyqemu_protoc` block) and for
-`arm-softmmu` only: aarch64 was never built with the gate, so it is not
-registered there (debt). `--binary` qemu-system-arm is passed for the
-slirp case. Exit 77 only when no scenario ran; no SO_PEERCRED on the
-host is a skip. `test_dk2_segment` takes the SVD from the user cache
-or `PYQEMU_STM32MP157_SVD` (passed to the child hook as `svd_local`).
+`--enable-pyqemu-link` (inside the `pyqemu_protoc` block) for
+`arm-softmmu` (U494) and `aarch64-softmmu` (U501); `--binary` is the
+target's `qemu-system-*` for the slirp case. Exit 77 only when no
+scenario ran; no SO_PEERCRED on the host is a skip.
+`test_dk2_segment` takes the SVD from the user cache or
+`PYQEMU_STM32MP157_SVD` (passed to the child hook as `svd_local`).
+The DK2 board IR is target `arm`, so `test_dk2_segment` skips on
+`aarch64-softmmu`; the NIC and mock-host T2 scenarios run on both
+targets.
 The tests do not depend on the link-up-while-idle finding (11.1): the
 guest sends only after a first received frame, which needs the
 session.
@@ -1122,7 +1129,7 @@ session.
 | `test_nic_segment_stub` | guest -> `stm32mp1-eth` -> E3 (pyqemu child) -> `EthSegment` -> stub `PeerLink` | the netdev idle and nothing sent before the coordinator connects; PEER_QEMU, `port.stream` only, an inout PORT_ETH; GO from the stub through RX DMA; the guest's broadcast at the stub byte for byte with a non-zero vtime; the stub's unicast reply through RX DMA byte for byte; `info network` counters (tx 1, rx 2, no drops), the NIC peered with `n0` and its MAC; both segment ports up, the NIC MAC learnt on its port; BYE at child exit |
 | `test_t2_mock_host` | the same NIC -> E3 -> `EthSegment` -> U328 `EthUplink` (`tap,ifname=tap-dk2,script=no,downscript=no`) whose child is a `launcher=` mock: QMP handshake + an ARP/ICMP echo responder on the uplink's stream socket | the uplink argv carries the tap backend; the guest's ARP request for 192.0.2.1 and its ping reach the host side byte for byte; the ARP reply and the echo reply (checksums recomputed) come back into RX DMA; `repeatable` False; the uplink port counted the host frames; `Coordinator.close` takes the uplink down |
 | `test_t2_slirp` | the same with a real uplink child `user,restrict=on,ipv6=off`, `slirp=True` (explicit, D47) | slirp's ARP reply for 10.0.2.2 (52:55:0a:00:02:02) in RX DMA. **Skipped here**: this host has no libslirp (configure `slirp support: NO`) |
-| `test_dk2_segment` | the DK2 board (pinned ST SVD from the user cache) built by `construct(eth=x-pyqemu-link)` in a hook -> `EthSegment` + stub | the session up, `eth0` of type `x-pyqemu-link` peered with `stm32mp1-eth.0` and the board MAC, a stub broadcast reaching the netdev (no driver; `rx + rx_drop == 1`), session down at exit. Skips without the SVD |
+| `test_dk2_segment` | the DK2 board (pinned ST SVD from the user cache or `PYQEMU_STM32MP157_SVD`) built by `construct(eth=x-pyqemu-link)` in a hook -> `EthSegment` + stub | the session up, `eth0` of type `x-pyqemu-link` peered with `stm32mp1-eth.0` and the board MAC, a stub broadcast reaching the netdev (no driver; `rx + rx_drop == 1`), session down at exit. Skips without the SVD |
 
 The guest (`link_eth_build.NIC_DRIVER`, 30 A32 words, llvm-mc +
 ld.lld, listing in the file) is a table interpreter (write, wait for
@@ -1219,10 +1226,31 @@ coord.wait_peer('dk2', 10)
 # host: ping -c3 192.0.2.2; seg.status() shows both ports
 ```
 
-Status: **manual/skipped** (needs the root tap step; not run). A
-bridge uplink (`bridge,br=br0`) needs the setuid `qemu-bridge-helper`,
-which this host lacks. The 2.8 time-base caveat applies to T2 as to T1
-(E3 is advisory, D55; run performance mode).
+Status: **manual/skipped** (needs the root tap step; not run; U494
+and U501 did not run it). **Real tap/bridge T2 is manual/skipped** on
+this host: creating `tap-dk2` needs root, and a bridge uplink
+(`bridge,br=br0`) needs the setuid `qemu-bridge-helper`, which this
+host lacks. **Slirp T2 is manual/skipped** too: this host has no
+libslirp (configure summary `slirp support: NO`), so `test_t2_slirp`
+skips (not run here; no libslirp run was made on this host). On a
+libslirp build (`--enable-slirp` with libslirp found) the probe
+`qemu-system-<target> -M none -netdev help` lists `user`, and it is
+the unprivileged command, no tap, for either target (`<target>` =
+`arm` or `aarch64`):
+
+```bash
+timeout --kill-after=5s 300 <build>/pyvenv/bin/python3 \
+    tests/pyqemu/test_link_netdev_child.py \
+    --pkgdir <build>/pyqemu --gendir <build> \
+    --module qemu._qemu_<target> \
+    --binary <build>/qemu-system-<target> -k test_t2_slirp
+```
+
+The test builds the uplink child with
+`user,restrict=on,ipv6=off,id=uplink` (`slirp=True`, explicit D47),
+so the slirp namespace is confined to the guest (no host sockets).
+The 2.8 time-base caveat applies to T2 as to T1 (E3 is advisory, D55;
+run performance mode).
 
 ### 11.5 Debt and choices left for the user
 
@@ -1235,15 +1263,74 @@ which this host lacks. The 2.8 time-base caveat applies to T2 as to T1
   (`add_chardev` makes servers only), a `secret` object for
   `auth=token` (no `Machine.add_object`), chardev TLS for `auth=tls`
   (no `tls-creds` in `add_chardev`). Each is new public API, not
-  added.
+  added. **User decision 2026-12-31: deferred for now; kept as the
+  follow-up in `qemu:U501`** (no API was added in the U501 round).
 - `build(eth=x-pyqemu-link)` for `Machine.spawn` (e.g. an
   `eth_chardev=` argument that makes the chardev): new public API, not
-  added; the hook recipe stands in.
+  added; deferred with the above (`qemu:U501`), the hook recipe stands
+  in.
 - The T2 run with a real tap and a booted Linux (11.4) and slirp
-  (`test_t2_slirp`) on a host that has libslirp.
-- A pyqemu-child E3 test under ASan/UBSan (none was run; no C changed).
-- `pyqemu-link-netdev-child-*` on aarch64 (needs an aarch64
-  `--enable-pyqemu-link` tree; registered for arm-softmmu only).
+  (`test_t2_slirp`) on a host that has libslirp: manual/skipped (11.4,
+  11.6).
+- A pyqemu-child E3 test under ASan/UBSan: see 11.6 (no C changed in
+  U494/U501).
+- `pyqemu-link-netdev-child-*` on aarch64: registered and run in U501
+  (11.6); `test_dk2_segment` skips there (the DK2 board IR is target
+  `arm`).
+
+### 11.6 U501 follow-up record (2026-12-31)
+
+Non-API part of `qemu:U501` only. **No C, no production/API change**;
+the API additions in 11.5 (client chardev, `secret`/`auth=token`,
+`tls-creds`/`auth=tls`, `build(eth=x-pyqemu-link)`) stay deferred by
+the user decision of 2026-12-31, recorded as the follow-up in
+`qemu:U501`. Files: `tests/pyqemu/meson.build` (register the child
+test for `aarch64-softmmu` and pass the target's `qemu-system-*` as
+`--binary`), `tests/pyqemu/test_link_netdev_child.py` (skip
+`test_dk2_segment` outside the `arm` target; `-M none` in the slirp
+probe `-netdev help`; docstring section/env nits),
+`tests/pyqemu/link_eth_build.py` (hanging indent of the DK2
+`eth` mapping), this note, `pyqemu-vswitch.md` section 16,
+`interconnect-protocol.md` (U329 record), `high-level-api.md`,
+`machine-definition-schema.md` (re-wrap). `MAINTAINERS` already listed
+`link_eth_build.py` and `test_link_netdev_child.py` from U494; no
+change.
+
+Trees (all configured with `CYTHON=<pxdgen-venv>/bin/cython`,
+`--disable-docs --enable-python-bindings --enable-pxdgen
+--enable-pyqemu-link`, the pxdgen options of 11.3, and protobuf
+7.37.0 in `pyvenv`):
+
+- `<build-arm>` (`--target-list=arm-softmmu`):
+  `ninja pyqemu-arm-softmmu qemu-system-arm pyqemu-link-schema`;
+  direct child test 3 PASS (`test_dk2_segment`,
+  `test_nic_segment_stub`, `test_t2_mock_host`) + 1 SKIP
+  (`test_t2_slirp`: no slirp); probe `qemu-system-arm -M none -netdev
+  help` exits 0 and lists no `user` (no libslirp); meson
+  `pyqemu-link-netdev-child-arm-softmmu` OK.
+- `<build-a64>` (`--target-list=aarch64-softmmu`):
+  `ninja pyqemu-aarch64-softmmu qemu-system-aarch64
+  pyqemu-link-schema`; direct child test 2 PASS
+  (`test_nic_segment_stub`, `test_t2_mock_host`) + 2 SKIP
+  (`test_dk2_segment`: the DK2 board IR is for the `arm` target;
+  `test_t2_slirp`: no slirp in `qemu-system-aarch64`), exit 0; meson
+  `pyqemu-link-netdev-child-aarch64-softmmu` OK.
+- `<build-asan>` (`--target-list=arm-softmmu
+  --enable-asan --enable-ubsan`): `ninja pyqemu-arm-softmmu
+  qemu-system-arm pyqemu-link-schema`; meson
+  `pyqemu-link-netdev-child-arm-softmmu` OK with the test
+  env's `LD_PRELOAD=libasan.so`,
+  `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1`,
+  `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`; stdout 3 PASS +
+  1 SKIP (no slirp), no sanitizer report in any child.
+
+Real tap/bridge T2 and slirp T2 remain **manual/skipped** on this host
+(no root tap, no `qemu-bridge-helper`, no libslirp; commands in 11.4);
+no privileged run was made. The low doc nits of the U494 reviews are
+fixed (SVD cache-or-env wording in 11.2 and the test docstring, DK2
+mapping indent, the stale `10.x` section references in
+`high-level-api.md`/11.1, the 80-column re-wrap in
+`machine-definition-schema.md`).
 
 ## 12. U492 follow-up record (`qemu:U499`, 2026-12-31)
 
