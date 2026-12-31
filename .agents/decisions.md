@@ -5,13 +5,13 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. 89 dossiers are signed and 1 is superseded: all 41
+Open decisions: none. 92 dossiers are signed and 1 is superseded: all 41
 earlier dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47,
 D48-D50 on 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23,
 D65-D76 on 2026-12-24, D77 on 2026-12-28, D78-D84, D86 and D87 on
-2026-12-29, and D88, D89 and D90 on 2026-12-30; D85 is superseded by
-D86 (its qemu-img-based options were rejected in favour of the in-house
-qcow API); the signed record follows.
+2026-12-29, D88, D89 and D90 on 2026-12-30, and D91-D93 on 2026-12-31;
+D85 is superseded by D86 (its qemu-img-based options were rejected in
+favour of the in-house qcow API); the signed record follows.
 
 ---
 
@@ -989,6 +989,8 @@ a participant's stamp is clamped to the granted quantum; each port may
 hold only its fair share of the D-strict buffer.
 Follow-up (2026-12-22, user): D47 open items 1, 5 and 6 are resolved
 by D48, D50 and D49 respectively.
+Follow-up (2026-12-31, user): D47 open item 4 (the host-uplink adapter
+shape) and the U328 vSwitch public names are resolved by D93.
 
 ## D48 — PeerLink.stream_send optional vtime_ns for P1 timestamp forwarding
 Store: qemu:D48
@@ -2339,6 +2341,74 @@ On sign-off: the next fresh session implements B1 in `qemu:U472`'s
 worktree, updates the docs it names, and then continues `qemu:U472` to
 Linux; `qemu:U480` records D89/D90 and the S4 GPIOZ diagnosis in
 `.agents/knowledge/patterns/stm32mp1-bringup.md`.
+
+## D91 — pyqemu gdb endpoints: option surface, defaults and work order (U410 GD1-GD8)
+Store: qemu:D91
+Signed: 2026-12-31, user
+Resolution: The user chose GD1-GD8 as proposed:
+- GD1: `gdb=` on `Machine.local`/`Machine.spawn`, honoring the D82
+  launcher flags as the default transport, off by default; runtime
+  `start_gdb()` later allowed.
+- GD2: accepted as proposed: `True` (loopback, port 0), narrow string
+  grammar `'tcp:HOST:PORT'`, `'unix:PATH'`, `'chardev:NAME'`, or
+  `GdbEndpoint`; refuse `stdio` and raw QEMU `-gdb` pass-through.
+- GD3: `wait=True` stop-at-start on the endpoint.
+- GD4: `Machine.gdb`/`SpawnedMachine.gdb` returning `ChardevInfo` plus
+  the child ready report.
+- GD5: off by default, loopback only, explicit `allow_remote`, refuse
+  `tcp::PORT`, unix socket in a 0700 directory.
+- GD6: single-instance CPU clusters planned from the beginning:
+  `Machine.add_cluster()`/`cluster=` on `add_cpu`, `cpu-cluster`
+  children before realize, TCG TB grouping, heterogeneous CPUs and
+  multiple gdb inferiors on one endpoint.
+- GD7: no cross-instance stop coordination now.
+- GD8: automated tests use a stub virtual-address breakpoint plus a
+  static marker test program; in-guest gdbserver optional.
+On sign-off: qemu:U490; the design note is
+`.agents/knowledge/patterns/pyqemu-gdb.md`.
+
+## D92 — STM32MP157C-DK2 Ethernet model and host bridge (U489 Q1-Q12)
+Store: qemu:D92
+Signed: 2026-12-31, user
+Resolution: "take as recommended":
+- Q1 M1: new `hw/net/dwc_eqos.c` Synopsys DWC Ethernet QoS core +
+  STM32MP1 subtype `stm32mp1-eth`.
+- Q2: Renode EQoS (MIT) behaviour-only reference, no copy.
+- Q3: S1 first (channel-0 TX/RX rings, normal descriptors, SWR, RX
+  watchdog RIWT, MAC filter, interrupts, back-pressure, migration;
+  PTP/EEE/PMT/TSO/COE RAZ/WI), S2/S3 later.
+- Q4: HWF0 advertises TXCOESEL=RXCOESEL=TSSEL=0 (no TX/RX checksum
+  offload, no TSO/USO and no PTP; Linux does them in software) until the
+  silicon HWF0 is known.
+- Q5: P1a embedded RTL8211F PHY.
+- Q6: MAC from BSEC OTP 57-58 plus matching NIC `mac`.
+- Q7: N3 generic pyqemu netdev API with approved spelling:
+  `Machine.add_netdev(name, kind, **opts)`, IR `NetdevSpec`,
+  `build(eth=...)`; `x-pyqemu-link` (E3) as one kind.
+- Q8: socketpair mock in CI; manual/privileged T1 tap; T2 vSwitch+U328
+  after U328.
+- Q9: guest static IP by `ip addr` script.
+- Q10: measure network-stage time base (likely `sleep=on` or no icount).
+- Q11: fixed ETH clock first.
+- Q12: include the earlier U-Boot `dwc_eth_qos` ping milestone.
+On sign-off: qemu:U491 (A1 C model), qemu:U492 (A2 pyqemu wiring/N3
+API), qemu:U493 (A3 Linux/U-Boot tests), qemu:U494 (B T2 vSwitch via
+E3/EthSegment/U328); the design note is
+`.agents/knowledge/patterns/stm32mp1-ethernet.md`.
+
+## D93 — U328 vSwitch host-network uplink adapter shape and public names
+Store: qemu:D93
+Signed: 2026-12-31, user
+Resolution: The user accepted the D47 item 4 adapter shape: a guest-less
+QEMU child owning the host backend (tap/bridge on Linux, vmnet-* on
+macOS, user only with `slirp=True`; switch and adapter unprivileged;
+host exposure exactly the backend's, docs/system/security.rst framing).
+Accepted new public names: `EthSegment.attach_uplink(netdev, **options)`;
+`pyqemu.link.uplink` (`EthUplink` and options, `check_netdev`,
+`split_options`, `netdev_type`, `HOST_BACKENDS`); `EthSegment.status()`
+`repeatable` key; uplink port entries and host MACs report `peer`/`port`
+as `None`.  Kept out of `pyqemu.link.__all__` for now; a D50-style
+export may follow.  Security framing per `docs/system/security.rst`.
 
 Format for a signed decision:
 

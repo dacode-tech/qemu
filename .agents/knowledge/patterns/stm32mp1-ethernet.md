@@ -1,0 +1,550 @@
+# STM32MP1 Ethernet: DWMAC4 (st,stm32mp1-dwmac) + RTL8211F model and host-bridge verification
+
+Store: qemu:U489 · Epic: E11 · Wave: W69 · Base: `1c0f0bf0ce` (branch
+`pyqemu`) · Date: 2026-12-31 · Status: **signed 2026-12-31, user
+(qemu:D92, "take as recommended")**. Section 6 lists the resolutions
+for Q1-Q12. Work order:
+- `qemu:U491` (A1, C model)
+- `qemu:U492` (A2, pyqemu wiring and N3 API)
+- `qemu:U493` (A3, Linux and U-Boot tests)
+- `qemu:U494` (B, T2 via E3/EthSegment/U328)
+
+Sections 2-5 are still written as the proposal. Where section 2 offers
+options, section 6 says which one was chosen. Related
+signed decisions: D47 (vSwitch and uplink), D49/D51-D56 (E3
+`x-pyqemu-link` netdev), D50 (EthSegment export), D9/D62 (reference
+reuse and licences). Related in-flight work: `qemu:U328` (vSwitch host
+uplink, separate worktree; cited read-only, may still change).
+
+Legend: **O** = observed here (file, DTB, SVD, log or host probe);
+**I** = inference; **U** = unverified (needs RM0436, hardware or a run);
+**P** = proposal.
+Linux line references are to mainline **v6.18**, fetched to
+`/tmp/opencode/u489-linux/` (not tracked). The pinned kernel is ST's
+6.18.37 and may differ from mainline in places.
+
+## When to Use
+
+Read this before planning or implementing DK2 Ethernet: the C
+DWMAC4/PHY model, its pyqemu SoC/board wiring, the netdev binding, the
+host-bridge path (QEMU tap/bridge, or E3 + EthSegment + U328 uplink),
+or the Linux `end0` ping/TCP test. For the vSwitch itself read
+`pyqemu-vswitch.md`. For the boot chain read `stm32mp1-bringup.md`
+section 4.5.
+
+## 1. Facts
+
+### 1.1 DK2 DTB wiring (O)
+
+Pinned DTB: catalogue `stm32mp1-openstlinux` member `stm32mp157c-dk2.dtb`,
+sha256 `b46c35a8...d7b27554`, 122737 bytes (also at
+`/tmp/opencode/u459/stm32mp157c-dk2.dtb`). It was decoded with
+`pyqemu.dts.read_fdt` (there is no `dtc` on this host). Offsets are
+file offsets of the `FDT_BEGIN_NODE` token (`off_dt_struct` 0x38).
+
+| Node / property | Value | Offset |
+|---|---|---|
+| `/soc/bus@5c007000/ethernet@5800a000` | `compatible = "st,stm32mp1-dwmac", "snps,dwmac-4.20a"`; `reg = <0x5800a000 0x2000>` (`stmmaceth`) | 0x12e68 |
+| interrupts | `interrupts-extended = <&gic 0 61 4>, <&exti 70 4>`, names `macirq`, `eth_wake_irq` (GIC SPI 61, level high; EXTI line 70) | " |
+| clocks | `<&rcc 105 ETHMAC>, <103 ETHTX>, <104 ETHRX>, <123 ETHCK_K>, <169 ETHPTP_K>, <112 ETHSTP>` with names `stmmaceth`, `mac-clk-tx`, `mac-clk-rx`, `eth-ck`, `ptp_ref`, `ethstp` (IDs from `include/dt-bindings/clock/stm32mp1-clks.h:116-180`) | " |
+| syscon | `st,syscon = <&syscfg 0x4>` (SYSCFG_PMCSETR) | " |
+| DMA/AXI | `snps,mixed-burst`, `snps,pbl = 2`, `snps,tso`, `snps,axi-config` (wr/rd_osr_lmt 7, blen 16/8/4) | 0x130e0 |
+| PHY | `phy-mode = "rgmii-id"`, `max-speed = 1000`, `phy-handle` -> `mdio` (`snps,dwmac-mdio`) / `ethernet-phy@0` (`reg = 0`). It has no `compatible`, no IRQ and no reset GPIO, so Linux matches the PHY by its ID registers and polls it | 0x13154 / 0x1319c |
+| absent | no `resets`, no `st,ext-phyclk`, no `st,eth-clk-sel`, no `st,eth-ref-clk-sel`, no `fixed-link`, no `mac-address` | — |
+| firewall | `access-controllers = <&etzpc 94>` | " |
+| MAC | `nvmem-cells = <&mac@e4>` (`mac-address`). `/soc/efuse@5c005000/mac@e4` has `reg = <0xe4 6>`, which is BSEC OTP words 57-58 | 0xbd18 |
+| pins | `rgmii-0`/`rgmii-sleep-0` (AF11): PG5 CLK125, PG4 GTX_CLK, PG13/PG14/PC2/PE2 TXD0-3, PB11 TX_CTL, PC1 MDC, PA2 MDIO, PC4/PC5/PB0/PB1 RXD0-3, PA1 RX_CLK, PA7 RX_CTL | 0x2140 / 0x224c |
+| other | `power-domains = <&pd_d1>`, `wakeup-source`, alias `ethernet0` | aliases 0x148e8 |
+
+Board fact (from the task): CN8 is a 10/100/1000 RGMII port with a
+Realtek RTL8211F-CG PHY at MDIO address 0. The PHY supplies the 125 MHz
+clock (PG5 CLK125) because `st,eth-clk-sel` is absent (I).
+
+### 1.2 SoC side: SVD, IRQ, RCC, SYSCFG, ETZPC, BSEC (O)
+
+- SVD (pinned ST STM32MP157x.svd v1.7, sha256 `141e7a4f...ed14f`) has
+  three blocks:
+  - `ETH_MAC_MMC` at 0x5800A000+0xBD4: 95 registers.
+  - `ETH_MTL` at 0x5800AC00+0x400: 25 registers, queues 0 and 1.
+  - `ETH_DMA` at 0x5800B000+0x400: 36 registers. DMAC0 has TX and RX;
+    DMAC1 has TX only.
+
+  Interrupts: `ETH1` 61, `ETH1_WKUP` 62, `ETH1_LPI` 142.
+- Reset values that Linux reads:
+  - `ETH_MACVR` (0x110) 0x4042.
+  - `MACHWF1R` (0x120) 0x11141945: TSOEN=1, ADDR64=32-bit,
+    L3L4FNUM=2, AV=1, SPHEN=0.
+  - `MACHWF2R` (0x124) 0x41040041: 2 TX queues, 2 RX queues, 2 TX DMA
+    channels, 1 RX DMA channel.
+  - `MACA0HR/LR` 0x8000FFFF/0xFFFFFFFF.
+  - `MTLRxQnOMR` 0x00700000.
+- **The SVD has no `ETH_MACHWF0R` (0x11C) and no HWF3 (0x128)** (O).
+  The silicon HWF0 value is **U** (RM0436 or a hardware dump is needed).
+  HWF0 controls what Linux enables: 1000 Mbps, TX/RX checksum offload,
+  the MMC counters, the PTP timestamp, EEE, PMT
+  (`dwmac4_dma.c:390-412`).
+- Linux dwmac4 offsets match the SVD layout: MTL at +0xC00, DMA at
+  +0x1000, channel n at +0x1100+0x80·n, TX/RX tail pointers at +0x20
+  and +0x28, RX watchdog at +0x38, status at +0x60
+  (`dwmac4.h:24-39,272,291`; `dwmac4_dma.h:18,96-134`).
+- RCC (SVD):
+  - The enables are in `RCC_MP_AHB6ENSETR`/`ENCLRR` (0x218/0x21C):
+    ETHCKEN 7, ETHTXEN 8, ETHRXEN 9, ETHMACEN 10. ETHSTPEN is only in
+    `RCC_MP_AHB6LPENSETR` (0x318) bit 11.
+  - The reset is `RCC_AHB6RSTSETR` (0x198) ETHMACRST 10.
+  - The kernel clock is `RCC_ETHCKSELR` (0x8FC): ETHSRC and ETHPTPDIV.
+
+  The pyqemu `Rcc` treats SETR/CLRR as a generic pair, but it has no
+  ETH clock output. Its `RCC_KERNEL_GATES` holds only
+  sdmmc/tim15/lptim (`pyqemu/machines/stm32mp1.py:250-295`).
+- SYSCFG: `SYSCFG_PMCSETR` (0x04) and `PMCCLRR` (0x44) carry
+  ETH_CLK_SEL 16, ETH_REF_CLK_SEL 17, ETH_SELMII 20 and ETH_SEL 23:21.
+  dwmac-stm32 writes ETH_SEL=RGMII (bit 21) (`dwmac-stm32.c:24-51,
+  236-288`). The DK2 SYSCFG is an SVD stub with one preset
+  (`stm32mp157.py:1630`).
+- ETZPC: DECPROT 94 = `ETH` (`pyqemu/machines/stm32mp15_etzpc.py:106`).
+  It is an SVD group of the three blocks (`:124-128`) behind one gate
+  `eth-gate` (`stm32mp157.py:271`, `GATE_MEMBERS` `:728`). Its reset
+  state is 0b11, open to both worlds (DECPROT5 reset all ones,
+  `stm32mp15_etzpc.py` `_DECPROT_RESET`).
+- BSEC: the DK2 OTP profile sets MAC words 57-58 to 0
+  (`pyqemu/machines/stm32mp1_peripherals.py:109-117`). The profile can
+  be overridden by the `otp` init string.
+- EXTI is not modelled (`stm32mp157.py:184,222`), so the
+  `eth_wake_irq` line is dead (I: harmless; it only matters for WoL).
+
+### 1.3 What pyqemu has today, and the observed boot (O)
+
+- The ETH blocks are SVD register stubs behind the ETH gate. There is
+  no C model and no netdev binding.
+- `pyqemu.ir.LinkRef` kinds are view/memory/device/can_bus
+  (`pyqemu/ir.py:758-772`). `Machine.local` options have no netdev or
+  extra args (`pyqemu/board.py:303`). The CAN precedent is
+  `Machine.add_can_bus`/`add_can_host` (`board.py:3295,3323`) and
+  `build(m, can=...)` (`pyqemu/machines/stm32mp157c_dk2.py:486`).
+- U481 full-chain boot log `/tmp/opencode/u481-boot.log`:
+  - U-Boot: `Error: ethernet@5800a000 No valid MAC address found.` /
+    `No ethernet found.` (l.110-129).
+  - Linux 6.18.37 (l.505-518) probes `stm32-dwmac` and reports `User
+    ID: 0x40, Synopsys ID: 0x42`, `DWMAC4/5`, `TSO supported`, `Enable
+    RX Mitigation via HW Watchdog Timer` and a random `device MAC
+    address c2:bd:5f:e9:e6:08`. Then it fails: `Cannot register the MDIO
+    bus` -EIO, so the probe fails with -5. The stub keeps
+    MACMDIOAR.GB set, and Linux polls GB for at most 10 ms
+    (`stmmac_mdio.c:52-53`).
+- Pinned rootfs (`daac9bb0.../...splitted-rootfs.ext4`, read with
+  `debugfs`):
+  - `modules.builtin` has `stmmac`, `stmmac-platform`, `dwmac-stm32`,
+    `libphy`, `phylink` and `realtek`, all built in.
+  - Userland has busybox `ping`/`nc`, `ip`, `python3`, `ethtool` and
+    `curl`.
+  - systemd-networkd `80-wired.network` runs DHCP on every `ether` link
+    unless the kernel cmdline has `ip=`/`nfsroot`. `99-default.link`
+    keeps the kernel name, then `onboard`.
+  - ST's sample `52-static.network.static` matches `Name=end0`. So the
+    interface is **`end0`** after udev (I: from the `ethernet0` alias).
+    Before the rename it is `eth0`.
+- The only Linux login path today is the opt-in full chain. It reaches
+  `login:` at ~319 s guest time, about 25 min of host time on a
+  non-sanitizer build with `-icount shift=4,sleep=off`
+  (`stm32mp1-bringup.md:995-1000`; `tests/pyqemu/test_stm32mp1_ostl_boot.py`).
+  Direct boot stops at a rootfs panic and has no console
+  (`stm32mp1-bringup.md:2143-2148`).
+
+### 1.4 Linux driver path: what eth0 up + ping/TCP needs (O from v6.18 source, I for the minimum)
+
+1. **Probe.** The glue reads the clocks, `st,syscon` and the PMCSETR
+   ETH_SEL write. `eth-ck` is not rate-checked because `enable_eth_ck`
+   is false without `st,ext-phyclk`/`st,eth-clk-sel`
+   (`dwmac-stm32.c:201-232`). The glue sets no `set_clk_tx_rate`, so
+   there is no 125 MHz requirement.
+
+   The driver then reads MACVR, HWF0-3 and MDIO registration. The MDIO
+   command layout is: GB bit 0, C45E bit 1, GOC 3:2 (read=3, write=1),
+   CR, RDA 20:16, PA 25:21, data at 0x204 (`stmmac_mdio.c:31-35`). The
+   PHY ID is read from registers 2 and 3.
+2. **PHY.** RTL8211F ID `0x001cc916` binds `realtek` (built in;
+   `realtek_main.c:1773`). Its `config_init` pokes pages through
+   register 0x1f (`:42`):
+   - 0xa43 regs 0x18/0x19 (PHYCR1/2), 0x1d (INSR)
+   - 0xd08 regs 0x11/0x15 (TX/RX delay for `rgmii-id`)
+   - 0xd04 (LED), 0xd8a (WoL; the probe writes it, `:257-283`)
+
+   `read_status` is `genphy_read_status`, then page 0xa43 reg 0x12
+   PHYSR for speed and duplex (`:1069-1087`). There is no PHY IRQ, so
+   phylib polls once a second.
+3. **Open.**
+   - `DMAMR.SWR` must self-clear (`dwmac4_lib.c:16-25`).
+   - Linux programs DMASBMR, DMAC0CR (DSL, PBLx8), TxCR/RxCR (ST, SR,
+     RBSZ, PBL, TSE), the descriptor list address, ring length and tail
+     registers, and DMAC0IER.
+   - It programs MTL TxQ0/RxQ0 OMR and MAC_RXQ_CTRL0 (RXQ0EN), MACA0,
+     MACPFR and MACCR (TE/RE, PS/FES/DM from phylink `link_up`).
+4. **Descriptors** (`dwmac4_descs.h`):
+   - TX normal: TDES2 bit31 IOC and B1L; TDES3 OWN 31, CTXT 30, FD 29,
+     LD 28, TSE 18, CIC 17:16. A TX context descriptor carries
+     MSS/VLAN.
+   - RX read format: RDES3 OWN 31, IOC 30, BUF1V 24. Write-back: PL
+     14:0, ES, LD/FD, and checksum status in RDES1.
+5. **RX interrupts rely on the RX watchdog.** `use_riwt` is set for
+   core >= 3.50 unless `riwt_off` (`stmmac_main.c:7243-7247`). The
+   refill then clears RDES3.IOC (`:4826-4832`,
+   `dwmac4_descs.c:193-201`). So without a DMACxRxIWTR timer the
+   guest gets **no RX interrupt**.
+6. **Offloads follow HWF0.** TSO is advertised from HWF1.TSOEN plus
+   `snps,tso` (`stmmac_main.c:7512-7517`). The netdev core then drops
+   TSO when there is no TX checksum offload (I: `netdev_fix_features`).
+   TX/RX checksum offload comes from HWF0 TXCOESEL/RXCOESEL. PTP comes
+   from HWF0 TSSEL.
+
+The minimum for `end0` up plus ping/TCP (I) is:
+- MDIO and the PHY
+- SWR
+- channel-0 TX/RX rings with tail-pointer kick, OWN write-back and
+  multi-descriptor frames
+- RBSZ
+- TI/RI/NIS status with W1C and DMAISR/MAC summary, ORed into SPI 61
+- the RX watchdog
+- the MAC filter: broadcast, perfect MACA0, the multicast hash for IPv6
+  ND, promiscuous and all-multicast
+- TE/RE gating
+- a link up/down follow-up to the PHY
+
+PTP, EEE/LPI, PMT, MMC counter values, L3/L4 filters, multi-queue and
+safety features are not needed.
+
+### 1.5 Reusable code and licence boundary (O/I)
+
+| Source | What it is | Reuse |
+|---|---|---|
+| QEMU `hw/net/` | **No DWMAC4/EQoS model**. `npcm_gmac.c` (GPL-2.0-or-later, 952 lines) is DWC **GMAC 3.x**: DMA at 0x1000 with the old descriptor format and no MDIO (its header says so) | patterns only (NIC plumbing, `net/checksum`) |
+| `hw/net/ftgmac100.c` | inline RTL8211E PHY (PHYID, CTRL1000/STAT1000, page-select stubs; `:227-408`) | PHY pattern |
+| `hw/net/lan9118_phy.c` + `include/hw/net/lan9118_phy.h` | separate QOM C22 PHY, 10/100 only (used by lan9118 and imx_fec) | no gigabit; pattern for a separate PHY object |
+| `include/hw/net/mii.h` | C22 constants, including 1000BASE-T | reuse |
+| `hw/net/net_tx_pkt.c`/`net_rx_pkt.c` | checksum and TSO helpers (e1000e/igb/vmxnet3) | reuse if COE/TSO are modelled |
+| qemu-old, espressif-qemu | only `xgmac.c` (Calxeda, older DWC), `npcm_gmac.c`, `opencores_eth.c` | none |
+| Renode `SynopsysDWCEthernetQualityOfService*.cs` (renode-infrastructure `59288fb2`, MIT, 4400 lines; used by `stm32h7.repl:567`) | a DWC EQoS 4.x/5.x model including RX watchdog, context descriptors and TSO | **behaviour reference only** (D9/D62: rewrite, do not copy without a user decision) |
+| Linux `stmmac` (GPL-2.0-only) | driver | spec-by-observation only. Not copied: a GPL-2.0-only file cannot become a GPL-2.0-or-later QEMU file. Register facts come from the SVD/RM0436 |
+
+A web search on 2026-12-31 found no upstream QEMU DWMAC4/EQoS model (U:
+qemu-devel was not searched exhaustively).
+
+### 1.6 Network layers and host probe (O)
+
+- QEMU netdevs: `tap`, `bridge`, `stream`, `dgram`, `socket`,
+  `hubport` and `user` (slirp).
+- E3 `x-pyqemu-link` (`net/pyqemu-link.c`, `qapi/net.json:744`):
+  - default-off `--enable-pyqemu-link` (D56)
+  - advisory vtime only (D53/D55)
+  - tested only from a stock `qemu-system-arm -M none`, not from a
+    pyqemu child (`pyqemu-vswitch.md` section 13)
+- EthSegment (D47/D50): P2 lockstep placement.
+- U328 (in flight, `qemu-wt-u328/pyqemu/link/uplink.py`): an
+  `EthUplink` started by `EthSegment.attach_uplink`. It is a guest-less
+  child running `-netdev <tap|bridge|vmnet-*>` + hubport + `stream`
+  fd. `user` is accepted only with `slirp=True`.
+- Host probe on 2026-12-31 (kernel 7.0.0-48):
+  - `/dev/net/tun` is 0666, so a persistent tap owned by the user opens
+    without privilege. Creating it needs root.
+  - No `qemu-bridge-helper` is installed.
+  - `unshare -rn` fails: `write /proc/self/uid_map: Operation not
+    permitted`, with `kernel.apparmor_restrict_unprivileged_userns=1`.
+    So there is **no unprivileged network-namespace path** on this
+    host.
+  - No `passt` and no `slirp4netns`.
+  - No ARM Linux cross compiler (`arm-linux-gnueabihf-gcc` absent), so
+    the guest test uses rootfs tools, not a new static binary.
+
+## 2. Proposal (P; resolved by D92, section 6)
+
+### 2.1 MAC model placement: options
+
+| Option | Description | For | Against |
+|---|---|---|---|
+| **M1 (recommended)** | New C core `hw/net/dwc_eqos.c` (Synopsys DWC Ethernet QoS 4.x MAC/MTL/DMA) plus an STM32MP1 subtype `stm32mp1-eth`, split the way `m_can.c` + `stm32mp1_fdcan.c` are (D77). The subtype fixes MACVR 0x4042, HWF0-3, 2 TX / 1 RX channels and a 0x2000 window. Kconfig `DWC_EQOS` / `STM32MP1_ETH` default y on ARM, like `STM32MP1_FDCAN` (`hw/net/Kconfig:172`) | hot path in C (`stm32mp1-bringup.md:1429` "ETH DWMAC4 … future C qdev"; G5 places C in `hw/`, upstreamable); reusable for other EQoS SoCs | ~1.5-2.5k lines of new C |
+| M2 | Extend `npcm_gmac.c` | — | different register map and descriptors (GMAC 3.x); amounts to a rewrite |
+| M3 | Python peripheral | no C | DMA rings and netdev on the hot path; the Python peripheral API has no NetClient |
+| M4 | Port Renode's EQoS (MIT) | fastest start | D9/D62 make it behaviour-only; copying needs a user decision plus licence/attribution work |
+| V0 (stop-gap) | Replace the DT node with `virtio-net-device` on a virtio-mmio slot through a DTB override | proves the host bridge early | not the DK2 NIC; the pinned DTB is edited |
+
+### 2.2 Scope: options
+
+- **S1 (recommended first).** The minimum of 1.4: channel 0 TX/RX, normal
+  descriptors with chained FD/LD buffers, DSL skip, SWR, the RX watchdog
+  (`QEMU_CLOCK_VIRTUAL` timer, RWT·256·(2^RWTU)-ish CSR cycles; I) and
+  the MAC filter (perfect, hash, broadcast, promiscuous, all-multicast).
+  - Interrupts: DMACxSR/IER/NIS/AIS, DMAISR, MACISR/IER, MTLISR, ORed
+    on one line.
+  - RX back-pressure: `can_receive` false while there is no descriptor
+    or the DMA is stopped, plus RBU. `qemu_flush_queued_packets` on an
+    RX tail write.
+  - The DMAC1 TX registers are stored but do not transmit (Linux uses 1
+    queue without `snps,mtl-tx-config`; I).
+  - MMC counters read 0. PTP, EEE, PMT and FPE/EST are RAZ/WI and
+    logged with `LOG_UNIMP`.
+  - Advertisement: HWF0 has GMIISEL, MIISEL, ADDMACADRSEL and the hash
+    filter, and **TXCOESEL=RXCOESEL=TSSEL=0**. Linux then checksums in
+    software, the core drops TSO and PTP is not initialised (I).
+- S2: TX/RX checksum offload and TSO/USO through `net_tx_pkt`/`net_rx_pkt`
+  (context descriptors, MSS) with the silicon HWF0, once its value is
+  known.
+- S3: PTP clock/timestamps, multi-queue/channel 1, EEE/LPI, PMT wake
+  (needs EXTI), L3/L4 filters and safety features.
+
+### 2.3 PHY: options
+
+| Option | Description |
+|---|---|
+| **P1 (recommended)** | RTL8211F-faithful C22 PHY. Standard registers: BMCR/BMSR, ID `0x001c`/`0xc916`, ANAR/ANLPAR, CTRL1000/STAT1000, ESTATUS. Realtek page select 0x1f with a paged register file for 0xa43 (0x12 PHYSR from link state, 0x18, 0x19, 0x1d INSR), 0xd08 (0x11, 0x15), 0xd04, 0xd8a, 0xd8c; anything else RAZ/WI and logged. Autoneg completes at once to 1000/full. Link follows `nc->link_down` (`set_link`, QMP `set_link`). No IRQ line (the DT has none) |
+| P2 | Generic gigabit C22 PHY with a neutral ID, so Linux binds `Generic PHY`. Fewer registers, but `realtek` does not bind as it does on the board |
+| P3 | DTB `fixed-link` override with no PHY. Diverges from the pinned DTB and MDIO is still probed |
+| P4 | `lan9118-phy`. 10/100 only, rejected |
+
+P1 placement sub-choice:
+- (a) **embedded** in `dwc_eqos` with a `phy-addr` property, defaulting
+  to 0, as `ftgmac100`/`cadence_gem` do;
+- (b) a separate QOM `rtl8211f-phy` linked by the MAC, as `imx_fec` +
+  `lan9118-phy` are. QEMU has no MDIO bus.
+
+(a) is simpler. (b) lets another board reuse the MAC with another PHY.
+Recommendation: (b) only if a second PHY is expected soon, otherwise (a)
+behind a small internal PHY interface.
+
+### 2.4 DK2 / pyqemu wiring (P, mirrors FDCAN/SDMMC)
+
+- `soc_ir`: an `eth_node(periph, gic, spis)` builds a `DeviceNode`
+  (`impl='qom'`, `qom_type='stm32mp1-eth'`), modelled on `fdcan_node`
+  (`stm32mp157.py:1332-1373`):
+  - one MMIO 0x5800A000+0x2000
+  - sysbus IRQ 0 -> GIC SPI 61 (SVD `ETH1`)
+  - link `dma-memory` -> the `nonsecure` view (`SDMMC_DMA_VIEW`, `:663`)
+  - clock input from a fixed source at first
+  - optional (I): RCC `eth_k` gated by ETHMACEN, which needs an RCC
+    output (`stm32mp1.py:250`)
+
+  It replaces the three SVD blocks.
+- The ETH gate: `GATE_MEMBERS['eth']` must become the one C node when
+  the model is present. Today it is `eth_mac_mmc`/`eth_mtl`/`eth_dma`,
+  and strict gates require each one to exist with a single MMIO mapping
+  (`secure_overrides`, `:1708`). This is an IR change in the same task
+  (I).
+- MAC address: the board sets BSEC OTP 57-58 from the board's MAC (the
+  `otp` override), so U-Boot and Linux (nvmem, possibly through OP-TEE
+  for upper OTP words; U) see a stable MAC. The NIC `mac` property gets
+  the same value. MACA0 keeps the SVD reset value. Alternative: preload
+  MACA0 from `conf.macaddr` (the QEMU NIC habit, not silicon).
+- SYSCFG PMCSETR/PMCCLRR stay a stub: the MAC model need not read
+  ETH_SEL (I).
+- The PHY is board-level: the DK2 board module says RTL8211F at address
+  0 (P1).
+
+### 2.5 Netdev binding and pyqemu API: options
+
+- N1: a generic pyqemu netdev API. For example `Machine.add_netdev(name,
+  kind, **opts)` plus an IR `NetdevSpec`, lowered in the hook through
+  QEMU's netdev-add path. The NIC takes the `netdev` string property
+  (DEFINE_NIC_PROPERTIES; it is not a QOM link, so `LinkRef` does not
+  fit as is).
+
+  Kinds:
+  - `tap`, `bridge`, `stream`, `dgram`, `socket`, `hubport`,
+    `x-pyqemu-link`;
+  - `user` only when explicitly requested (D47 spirit).
+
+  The board adds `build(m, eth=...)`, the analogue of `can=`.
+- N2: E3 only. The DK2 always joins a Coordinator EthSegment, and the
+  host is reached only through the U328 uplink. This needs a
+  `--enable-pyqemu-link` build, and E3 has not been tested in a pyqemu
+  child.
+- **N3 (recommended):** N1 first (it unlocks the socketpair tests and a
+  direct tap), with E3 as one more `kind` through the same API. The
+  spelling is a public API change, so the user decides it (as with D77
+  O12/D50).
+
+### 2.6 Host-bridge topologies (P)
+
+| Topology | Path | Privilege | Notes |
+|---|---|---|---|
+| **T1 direct tap** | DK2 NIC <-> `-netdev tap,ifname=tap-dk2,script=no,downscript=no` <-> host `tap-dk2` 192.0.2.1/24 | one-time root setup `ip tuntap add dev tap-dk2 mode tap user $USER` (or a bridge with a NIC), **manual/skipped in automation**. QEMU then runs unprivileged (`/dev/net/tun` 0666) | simplest; one board; host exposure is the tap only |
+| **T2 vSwitch (D47)** | DK2 NIC <-> E3 `x-pyqemu-link` (chardev) <-> Coordinator `EthSegment` <-> U328 `EthUplink` child (`tap`/`bridge` + hubport + `stream`) <-> host | the same tap/bridge privilege, kept in the uplink child; the switch needs none | several boards and Python peers; a run with an uplink is non-repeatable; E3 is advisory under lockstep (D55) |
+| T3 slirp | `-netdev user` directly, or an uplink with `slirp=True` | none | **only on explicit request** (D47). It is the only unprivileged real-host path on this host (1.6) |
+| Mock (CI default) | NIC <-> `-netdev stream`/`socket` fd socketpair, or an EthSegment Python peer, <-> a Python responder | none | ARP reply, ICMP echo and UDP echo in about 100 test lines with no new dependency. TCP needs a host stack, so TCP runs in T1/T2 |
+
+Security framing (`docs/system/security.rst:67-75,263-270`): the DK2 is
+a TCG-only, non-virtualization board, so a `dwc_eqos` bug is not
+classified as a security bug (`security.rst:74`). Host exposure equals
+that of the tap/bridge backend. Per `security.rst:263-270`, QEMU is not
+run as root: the tap is pre-created, or an fd is passed. A build with
+E3 is not TCG-only (D56). No vulnerability is classified here.
+
+### 2.7 Linux-side static test (P)
+
+The test is a checked-in shell snippet typed over the UART4 console
+after `login:` by the pyqemu boot test. It uses rootfs tools only and
+prints markers:
+
+```sh
+IF=end0; [ -e /sys/class/net/$IF ] || IF=eth0
+ip link set $IF up; ip addr flush dev $IF; ip addr add 192.0.2.2/24 dev $IF
+for i in $(seq 30); do [ "$(cat /sys/class/net/$IF/carrier)" = 1 ] && break; sleep 1; done
+echo ETH-LINK=$(cat /sys/class/net/$IF/carrier)
+ping -c 3 -W 2 192.0.2.1 && echo ETH-PING-OK
+python3 -c "import socket;s=socket.create_connection(('192.0.2.1',5555),5);s.sendall(b'dk2');print('ETH-TCP',s.recv(16))"
+```
+
+The host side:
+- a TCP echo listener on 192.0.2.1:5555, owned by the test;
+- a host-to-guest `ping -c3 192.0.2.2` (T1/T2).
+
+networkd's `80-wired` DHCP runs alongside, which is harmless. The
+alternative is a kernel `ip=192.0.2.2::192.0.2.1:255.255.255.0::eth0:off`
+on the cmdline, which disables `80-wired` (needs `CONFIG_IP_PNP`, U). In
+the mock topology the TCP line is replaced by a UDP echo (`nc -u` or
+python).
+
+An optional earlier milestone is U-Boot's `dwc_eth_qos` (polled, no
+IRQ): stop autoboot, `setenv ipaddr 192.0.2.2; ping 192.0.2.1`. It
+needs a valid MAC (OTP 57-58 or `ethaddr`) and is reached much sooner
+than Linux login (I).
+
+### 2.8 Time base risk (I, needs measurement)
+
+The boot test runs with `-icount shift=4,sleep=off`. While idle, guest
+time warps forward without waiting for host time. So ARP retries, ping
+`-W` and TCP SYN retransmit timers can expire before a host or tap
+reply is polled. Two mitigations, to be measured:
+- run the network stage with `sleep=on`;
+- run the network stage without icount.
+
+Also keep RX-watchdog time on `QEMU_CLOCK_VIRTUAL` so it scales with
+the guest.
+
+## 3. Test plan (P)
+
+| Level | Test | Covers | Privilege |
+|---|---|---|---|
+| unit/qtest | `hw/arm/stm32mp1-eth-test.c` test machine (the `stm32mp1-fdcan-test.c` pattern, Kconfig `STM32MP1_ETH_TEST`) + `tests/qtest/stm32-eth-test.c`, with `-nic socket,fd=` socketpair (`npcm7xx_emc-test.c:225`) | reset values (MACVR, HWF1/2, MACA0), SWR self-clear, MDIO read/write and GB timing, PHY ID/paging/PHYSR, link down via QMP `set_link`, TX ring -> socket frame plus write-back, RX socket -> ring, RBSZ split FD/LD, RIWT interrupt without IOC, filter (unicast drop, broadcast, hash, promiscuous), RBU back-pressure and flush on tail write, W1C status, IRQ level, reset mid-DMA, migration vmstate round-trip | none |
+| pyqemu machine | `tests/pyqemu/test_stm32mp157c_dk2.py` (+ synthetic SVD) | `eth` node and gate membership, SPI 61, DMA view, OTP MAC, netdev spec/API validation and refusal (slirp without request, unknown kind) | none |
+| pyqemu link | `tests/pyqemu/test_link_netdev.py`-style: DK2 NIC (or the qtest machine) on E3 -> EthSegment + Python stub peer | E3 in a pyqemu child (gap today) | needs `--enable-pyqemu-link` |
+| Linux boot (opt-in) | extend `test_stm32mp1_ostl_boot.py` behind `PYQEMU_OSTL_TEST=1` + a new `PYQEMU_ETH_TEST=mock|tap` | `stm32-dwmac` probe without -EIO, `RTL8211F Gigabit Ethernet` bound, `Link is Up - 1Gbps/Full`, markers of 2.7 against the mock responder | mock: none; ~25-30 min host time |
+| host bridge | the same with `PYQEMU_ETH_TEST=tap` (T1), later T2 via U328 | ping both ways + TCP echo | **manual/skipped**: tap creation needs root |
+| sanitizer | qtest under the ASan/UBSan build (DMA bounds, descriptor loops, reset/unrealize) | memory and lifetime | none |
+
+Gates:
+- `scripts/checkpatch.pl` on every C patch;
+- the `qemu-system-arm` build;
+- `meson test` of the qtest;
+- the pyqemu unit tests;
+- the vSwitch tests, unchanged.
+
+The full Linux boot is not run under a sanitizer (too slow;
+`stm32mp1-bringup.md`).
+
+Robustness cases for the qtest:
+- a descriptor ring of length 0 or 1;
+- tail == current;
+- a descriptor address outside RAM: the DMA error goes to FBE/AIS,
+  never an abort;
+- a frame larger than the ring;
+- an endless OWN loop: bounded per kick.
+
+## 4. Docs to update (P)
+
+- This note, plus `INDEX.md` (done).
+- `stm32mp1-bringup.md`: section 6.2 inventory row ETH (C model and
+  wiring) and the section 1.3/4.5 Linux milestones.
+- `pyqemu-vswitch.md`: first guest NIC on E3/EthSegment and a T2 record.
+- `MAINTAINERS`: the `STM32MP1 pyqemu machine` entry gets
+  `hw/net/dwc_eqos.c`, `stm32mp1_eth.c` and the tests.
+- `docs/system/devices/net.rst` only if a user-visible netdev rule
+  changes (none expected).
+- The pyqemu API docstrings for N1/N3.
+- `.agents/decisions.md`: record D92 (signed; a separate docs
+  worktree, not this task).
+
+## 5. Staging and cost (P, I)
+
+1. A1 (`qemu:U491`): `dwc_eqos` core + `stm32mp1-eth` + P1a PHY +
+   qtest (S1). About 2k lines of C and 600 lines of test.
+2. A2 (`qemu:U492`): the pyqemu IR/board wiring + N3 API
+   (`Machine.add_netdev`, `NetdevSpec`, `build(eth=)`) + OTP MAC +
+   machine tests. About 300 + 300 lines.
+3. A3 (`qemu:U493`): the U-Boot ping milestone and the opt-in Linux
+   mock test, then the manual T1 tap run. Measure the time base (Q10)
+   here.
+4. B (`qemu:U494`): T2 via E3 + EthSegment + U328 uplink, and the
+   E3-in-pyqemu-child test. Starts after U328 lands.
+5. Later: S2 offloads once the silicon HWF0 is confirmed; S3.
+
+A1 and A2 can run in parallel worktrees. A2 depends on A1's QOM type
+name, so fix that name first.
+
+## 6. Resolved choices (qemu:D92, signed 2026-12-31, user: "take as recommended")
+
+| # | Choice | Resolution | Work order |
+|---|---|---|---|
+| Q1 | MAC model placement | **M1**: new core `hw/net/dwc_eqos.c` + STM32MP1 subtype `stm32mp1-eth` in `hw/net` | U491 |
+| Q2 | Renode EQoS reuse | **Behaviour-only reference**, no copy (D9/D62) | U491 |
+| Q3 | Feature scope | **S1 first** (channel-0 MAC/DMA, RX watchdog, filter, interrupts). S2 offloads and S3 later | U491 |
+| Q4 | HWF0 advertisement | **Model value TXCOESEL=RXCOESEL=TSSEL=0** (the D92 option text). The silicon HWF0 stays unknown until RM0436 or a hardware dump. Note: the D92 resolution sentence reads "advertises TX/RX COE and TSSEL=0"; its option text and S1 both mean all three bits are 0 | U491 |
+| Q5 | PHY | **P1a**: an RTL8211F PHY embedded in the MAC model (`phy-addr`, default 0) | U491 |
+| Q6 | MAC address source | **BSEC OTP 57-58** from the board MAC, plus the same value in the NIC `mac` | U492 |
+| Q7 | Netdev binding and API | **N3**, with the public spelling approved: `Machine.add_netdev(name, kind, **opts)`, IR `NetdevSpec`, board `build(eth=...)`; E3 `x-pyqemu-link` is one `kind`. `user` (slirp) is allowed only on explicit request | U492 |
+| Q8 | Host verification topology | **Socketpair mock in CI**; T1 tap run by hand with privilege (manual/skipped in automation); T2 (vSwitch + U328 uplink) after U328 lands. T3 slirp only on request | U493, U494 |
+| Q9 | Guest IP setup | **Static `ip addr` script** (2.7) using rootfs busybox and python3 | U493 |
+| Q10 | Network-stage time base | **Measure it.** Likely `sleep=on` or no icount for the network stage | U493 |
+| Q11 | RCC ETH clock | **Fixed clock first** (FDCAN/UART precedent); an RCC `eth_k` gate later if needed | U492 |
+| Q12 | U-Boot milestone | **Include** the U-Boot `dwc_eth_qos` ping before the Linux test | U493 |
+
+## 7. Uncertainty and risks
+
+- U: the silicon HWF0/HWF3 values.
+- U: whether the ST 6.18.37 stmmac differs from mainline v6.18 on the
+  cited paths.
+- U: whether OP-TEE's BSEC PTA serves OTP 57-58 to Linux under the
+  Python BSEC.
+- U: `CONFIG_IP_PNP`.
+- U: whether a busybox `ping` reply under icount is timely (2.8).
+- U: the exact RIWT units (RM0436).
+- I: TSO is dropped without TX checksum offload.
+- I: Linux uses only DMA channel 0.
+- I: `end0` naming.
+- Risk: E3 has not been built or tested in a pyqemu child (U329 debt).
+  U328 is still in flight, and its `EthSegment.attach_uplink` spelling
+  may change.
+- Risk: there is no unprivileged host network namespace here (AppArmor),
+  so any real host-bridge evidence is a manual privileged run.
+
+## Commands run (2026-12-31, read-only)
+
+- `python3` + `pyqemu.dts.read_fdt` (stub package import) over the
+  pinned DTB; the node dump and the `FDT_BEGIN_NODE` offsets.
+- `python3` ElementTree over the pinned SVD (ETH, RCC and SYSCFG
+  registers).
+- `debugfs -R` over the pinned rootfs (`modules.builtin`, tools,
+  networkd files).
+- `grep` over `/tmp/opencode/u481-boot.log`.
+- `curl` of Linux v6.18 `stmmac`/`realtek`/`stm32mp1-clks.h` into
+  `/tmp/opencode/u489-linux/`.
+- Host probes: `ls -l /dev/net/tun`, `unshare -rn ...` (failed as
+  above), `which` (passt, slirp4netns, cross compilers).
+- No build and no test: this is a docs-only task.
+
+## References
+
+- `.agents/knowledge/patterns/pyqemu-vswitch.md` (sections 2.6, 9, 13),
+  `interconnect-protocol.md`, `stm32mp1-bringup.md` (sections 4.5, 6.2,
+  6.6), `machine-definition-schema.md` (`LinkRef`), `pyqemu-can.md` (the
+  layout precedent).
+- `pyqemu/machines/stm32mp157.py`, `stm32mp15_etzpc.py`, `stm32mp1.py`,
+  `stm32mp1_peripherals.py`, `stm32mp157c_dk2.py`; `pyqemu/ir.py`;
+  `pyqemu/board.py`.
+- `net/pyqemu-link.c`, `qapi/net.json`, `hw/net/npcm_gmac.c`,
+  `hw/net/ftgmac100.c`, `hw/net/lan9118_phy.c`, `include/hw/net/mii.h`,
+  `hw/arm/stm32mp1-fdcan-test.c`, `tests/qtest/npcm7xx_emc-test.c`.
+- `docs/system/security.rst`, `docs/system/devices/net.rst`.
+- Linux v6.18:
+  - `drivers/net/ethernet/stmicro/stmmac/{dwmac-stm32.c, stmmac_mdio.c, stmmac_main.c, dwmac4.h, dwmac4_dma.[ch], dwmac4_descs.[ch], dwmac4_lib.c}`
+  - `drivers/net/phy/realtek/realtek_main.c`
+- Renode `src/Infrastructure/src/Emulator/Peripherals/Peripherals/Network/SynopsysDWCEthernetQualityOfService/`
+  (MIT, behaviour only).
