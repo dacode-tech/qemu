@@ -358,9 +358,17 @@ acceptance criterion.
   `f1_cxx_typedef`/`skip2_main`: an `N::T` named from the global
   namespace becomes a `CIMPORT` (`Import namespace`), not a live
   `Forward_Decl 2.2` forward; `classify_finish` still labels it 2.2
-  before the collector converts it). Residual follow-ups: a declaration
-  of another named namespace outside the main header is still not
-  imported (`qemu:U286`); an out-of-line nested definition (`struct
+  before the collector converts it). A declaration of another named
+  namespace outside the main header (`Other::T` in a sibling header,
+  named from the `Mine` module) is not imported or forwarded: no module
+  of the run declares it, so every field, variable, function and
+  typedef spelling it (directly, in a template argument or a function
+  part) is commented out under `# pxdgen: unsupported: ... names
+  Other::T, of another C++ namespace outside the main header, which is
+  not declared`, and a declaration naming such a typedef is commented
+  out with it (`is_alias_unsupported`); a standard name cimported from
+  `libcpp`/`libc` is not affected. **Met** (`qemu:U286`, fork
+  `1072a60`; `test_foreign_ns`). Residual follow-ups: an out-of-line nested definition (`struct
   Outer::Inner { ... };`) is not nested and its user stays live
   (`qemu:U287`); an inline-namespace cross-namespace cimport uses the
   folded module path (`qemu:U288`).
