@@ -368,10 +368,8 @@ acceptance criterion.
   not declared`, and a declaration naming such a typedef is commented
   out with it (`is_alias_unsupported`); a standard name cimported from
   `libcpp`/`libc` is not affected. **Met** (`qemu:U286`, fork
-  `1072a60`; `test_foreign_ns`). Residual follow-ups: an out-of-line nested definition (`struct
-  Outer::Inner { ... };`) is not nested and its user stays live
-  (`qemu:U287`); an inline-namespace cross-namespace cimport uses the
-  folded module path (`qemu:U288`).
+  `1072a60`; `test_foreign_ns`). Residual follow-up: an inline-namespace
+  cross-namespace cimport uses the folded module path (`qemu:U288`).
 - A pointer template argument keeps its `*`, so `std::vector<const
   char*>` is `std_vector[const char*]`, not `std_vector[const char]`
   (the U67 fidelity residual). A reference argument still loses its
@@ -456,11 +454,23 @@ acceptance criterion.
   (`__pyx_t_10WithMember_Node`), and it rejects `cdef enum`/`cdef
   union` there. A member type of a class template specialization keeps
   its template arguments (`A<int>::Inner` is `A[int].Inner`, not
-  `A.Inner`). Except for an out-of-line definition (`struct
-  Outer::Inner { ... };`, `qemu:U287`), a member type is never
-  forwarded at namespace scope (the old `cppclass Inner`/`ctypedef
-  struct Inner` forward named a C++ type that does not exist). Nested
-  in a union, which Cython cannot nest
+  `A.Inner`). A member type is never forwarded at namespace scope (the
+  old `cppclass Inner`/`ctypedef struct Inner` forward named a C++ type
+  that does not exist). A member type defined outside its class
+  (`struct Outer::Inner { ... };`, `enum E::Kind : int { ... };`, a
+  member of a class template or of an explicit or partial
+  specialization) is neither nested nor declared. Its definition is
+  commented out under `# pxdgen: unsupported: C++ member type
+  N::Outer::Inner defined outside its class is not declared`. Every
+  field, variable, function and typedef that spells it, a type declared
+  in it, or a member typedef or alias of it (`Outer::Inner::T`) is
+  commented out under `... names N::Outer::Inner, a C++ member type
+  defined outside its class, which is not declared`. A declaration
+  naming such a typedef is commented out with it (`is_alias_unsupported`,
+  no marker of its own). Member typedefs of other records are
+  unaffected. **Met** (`qemu:U287`, fork `a5f12e8`;
+  `test_cxxrecord.OutOfLineNested`). Nested in a union, which Cython
+  cannot nest
   into, a member type's definition and every declaration naming it are
   still commented out under a `# pxdgen: unsupported: C++ member type`
   note. **Met** (`qemu:U176`; fork tests `test_cxxrecord`, which
