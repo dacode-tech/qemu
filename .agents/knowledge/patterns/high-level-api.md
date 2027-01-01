@@ -59,7 +59,7 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `.clock()`, `.attach()`, `.reset()`, `.run()`, `.rtc`, `.clusters`,
   `.gdb`, `.gdb_endpoint`. Spawned (`SpawnedMachine`): `.qmp()`,
   `.events`, `.pid`, `.peer_id`, `.rtc`, `.rtc_time()`, `.chardevs()`,
-  `.gdb`, `.gdb_endpoint`.
+  `.gdb`, `.gdb_endpoint`, `.start_gdb()`.
 - **Options** (both, checked before QEMU): `datadir`, `ram_size`,
   `props`, `rtc`, `icount`, `cpus`, `tcg_thread`, `gdb` (D91, see
   "gdb endpoint" below); `local` also `shared_memory`; `spawn` also
@@ -173,11 +173,36 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `add_chardev` is refused (before QEMU) on a non-loopback host or a
   path outside the user's 0700 directory, and `_check_gdb_chardev()`
   re-checks the made chardev (QEMU's TCP description, the Unix path)
-  before the stub starts; `allow_remote=True` lifts both. A machine
-  without a CPU and an endpoint is a `ValueError` ("pass gdb=False"):
-  with the launcher's `--gdb` every machine gets one, so a CPU-less
-  helper instance must pass `gdb=False`. `GdbEndpoint` is immutable;
-  a Unix path with `,`/`=`/NUL is refused.
+  before the stub starts; `allow_remote=True` lifts both. A pyqemu
+  machine without a CPU and an endpoint is a `ValueError` ("pass
+  gdb=False"): with the launcher's `--gdb` every pyqemu machine gets
+  one, so a CPU-less pyqemu helper must pass `gdb=False` explicitly
+  (strict, not auto-skipped; the raw-QEMU host uplink child of
+  `pyqemu.link.uplink` is not a `Machine` and is unaffected by
+  `PYQEMU_GDB`). `GdbEndpoint` is immutable; a Unix path with
+  `,`/`=`/NUL is refused.
+- **Run-time start (D91 follow-up, user-approved 2027-01-01):**
+  `SpawnedMachine.start_gdb(endpoint=None)` starts the stub on a
+  running child launched without `gdb=` over QMP HMP `gdbserver`, and
+  returns the `GdbEndpoint` (bound TCP port or generated Unix path;
+  a `chardev:NAME` endpoint keeps only the name, and `gdb` is the
+  `ChardevInfo` with its address); `gdb`/`gdb_endpoint` report it
+  afterwards. `endpoint` has the `gdb=` grammar and `None` is TCP
+  `127.0.0.1` port 0 (never the launcher default); `False` is refused
+  (`TypeError`). A child launched with `gdb=False` is the intended use
+  under `--gdb`. `wait=True`, the `gdb=` grammar refusals, GD5 Unix and
+  `chardev:` checks (socket server from `query-chardev`, no attached
+  frontend: `frontend-open` plus a QOM walk of the device chardev
+  properties `chardev`/`chardev0`..`7`/`chrA`/`chrB`/`chrdev`/
+  `serialN`/`parallel`, so a closed-frontend device is refused too)
+  are `ValueError`; a closed child, one launched with `gdb=`, a second
+  `start_gdb()` and an HMP failure (CPU-less, port in use) are
+  `MachineError` (the HMP failure carries QEMU's error text).  The
+  checks are Python-side only: a direct HMP `gdbserver chardev:NAME`
+  bypass still aborts QEMU on an attached frontend (accepted residual,
+  follow-up qemu:U505).  `GdbEndpoint(unix=True)` makes a 0700
+  directory removed on close and on an HMP failure. `Machine.local` is
+  not extended.
 - **Stop at start (GD3):** `wait=True` makes `run()` skip `vm_start()`
   (`_run_main_loop(start=False)`); gdb `continue` or QMP `cont` starts
   it. Lockstep attaches the virtual-clock hook as before, so the
@@ -191,8 +216,9 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
 - **Behaviour:** one stub per process, so one endpoint per instance;
   stops are all-stop per instance, independent across instances (GD7);
   memory reads run on the main loop with `current_cpu == NULL` and
-  `attrs.debug` (a 2-CPU `arm_gic` read needs qemu:U407). Security
-  framing in `pyqemu-gdb.md` GD5. Recipe: `workflows/pyqemu-gdb.md`.
+  `attrs.debug` (a 2-CPU `arm_gic` read is guarded by qemu:U407: warns
+  once and uses CPU 0). Security framing in `pyqemu-gdb.md` GD5.
+  Recipe: `workflows/pyqemu-gdb.md`.
 
 ### Memory
 

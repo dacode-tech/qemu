@@ -2373,6 +2373,24 @@ Follow-up (2026-12-31, user): approved the U490 public names
 `gdb_default`/`GDB_ENV`, new `__all__` exports), the post-construction
 `gdbserver_start()` mechanism instead of QEMU `-gdb`, and the
 `add_chardev` GD5 refusal for a chardev named as a gdb endpoint.
+Follow-up (2027-01-01, user, qemu:U498): approved
+`SpawnedMachine.start_gdb(endpoint=None) -> GdbEndpoint` (gdb= grammar;
+None is TCP 127.0.0.1 port 0, not the launcher default; HMP `gdbserver`
+over QMP; success confirmed from the HMP reply and `query-chardev`;
+returns the resolved endpoint, `.gdb`/`.gdb_endpoint` populated after;
+refusals: `wait=True`, non-loopback without `allow_remote`, unix outside
+a 0700 directory, `stdio`/raw `-gdb` strings, missing or non-socket or
+attached-frontend chardev -> `ValueError`; `False` and other types ->
+`TypeError`; launched with `gdb=`, a second call, closed or CPU-less
+machine -> `MachineError`; `unix=True` directory removed on close/reap;
+`Machine.local` not extended). Chose the U498 item (6) behaviour: the
+launcher `--gdb` default stays strict for a CPU-less machine (clear
+`ValueError` naming `gdb=False`) and a CPU-less helper passes `gdb=False`
+explicitly, no auto-skip (the U328 uplink child is raw `qemu-system`
+argv, unaffected). Chose to drop the proposed `gdbstub/system.c` guard
+(`gdbserver_start()` propagating `qemu_chr_fe_init()`'s error instead of
+`&error_abort`) from U498: the refusal is Python-side only and the direct
+HMP `gdbserver chardev:NAME` abort is recorded as debt qemu:U505.
 
 ## D92 — STM32MP157C-DK2 Ethernet model and host bridge (U489 Q1-Q12)
 Store: qemu:D92

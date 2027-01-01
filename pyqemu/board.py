@@ -85,9 +85,15 @@ stays stopped until the debugger continues it, or QMP ``cont``).
 Without ``gdb=`` the launcher default applies (``pyqemu --gdb
 tcp|unix [--gdb-wait]``, i.e. ``PYQEMU_GDB``/``PYQEMU_GDB_WAIT``;
 `gdb_default`), one endpoint per machine.  `Machine.gdb` and
-`SpawnedMachine.gdb` report it as a `ChardevInfo`.  One instance is one
+`SpawnedMachine.gdb` report it as a `ChardevInfo`.
+`SpawnedMachine.start_gdb(endpoint=None)` starts the stub later over QMP
+(HMP `gdbserver`) on a child launched without `gdb=`; the intended way
+under a launcher `--gdb` default is to pass `gdb=False` at launch and
+call `start_gdb()` once it runs; `Machine.local` is not extended (its
+stub, if any, is fixed by `gdb=` at construction).  One instance is one
 endpoint (one stub per process); a gdb stop stops that instance only,
-all its CPUs (all-stop), and in lockstep its peers wait at the barrier.
+all its CPUs
+(all-stop), and in lockstep its peers wait at the barrier.
 The endpoint is unauthenticated and equivalent to the monitor; under
 TCG it gives code execution in the QEMU process: it binds loopback
 unless ``allow_remote=True``.  Gdb memory reads reach device models on
@@ -2505,6 +2511,54 @@ def _check_gdb_chardev(chr_: 'Chardev') -> None:
     if not _is_loopback(tcp[0]):
         raise ValueError(f'gdb: chardev:{chr_.name} listens on {tcp[0]!r}, '
                          f'not a loopback address{hint}')
+
+
+def _start_gdb_endpoint(value: Any) -> GdbEndpoint:
+    """
+    The endpoint argument of `SpawnedMachine.start_gdb()`: None is TCP
+    127.0.0.1 port 0 (never the launcher default); otherwise the
+    ``gdb=`` grammar (`_gdb_endpoint`), with the same refusals.  False
+    is refused: it means no endpoint at launch, not "start one".
+    """
+    if value is None:
+        return GdbEndpoint(tcp=('127.0.0.1', 0))
+    if value is False:
+        raise TypeError('start_gdb endpoint must be True, a str, a '
+                        'GdbEndpoint or None (False means no endpoint at '
+                        'launch)')
+    if value is not True and not isinstance(value, (str, GdbEndpoint)):
+        raise TypeError(f'start_gdb endpoint must be True, a str, a '
+                        f'GdbEndpoint or None, not {type(value).__name__}')
+    ep = _gdb_endpoint(value, True)
+    if ep is None:
+        raise TypeError('start_gdb endpoint must be True, a str, a '
+                        'GdbEndpoint or None')
+    return ep
+
+
+def _is_chardev_prop_name(name: str) -> bool:
+    """Whether a QOM property name is a qdev chardev property
+    (DEFINE_PROP_CHR in hw/): ``chardev``, ``chardev0``..``chardev7``,
+    ``chrA``, ``chrB``, ``chrdev``, ``serialN`` or ``parallel``.  A
+    bare ``serial``/``serial-number`` or other unrelated string
+    property is not one."""
+    return bool(re.fullmatch(
+        r'chardev[0-7]?|chrA|chrB|chrdev|serial[0-9]+|parallel', name))
+
+
+def _hmp_arg(text: str) -> str:
+    """text as one quoted HMP argument (monitor/hmp.c get_str())."""
+    out = []
+    for ch in text:
+        if ch in ('\\', '"'):
+            out.append('\\' + ch)
+        elif ch == '\n':
+            out.append('\\n')
+        elif ch == '\r':
+            out.append('\\r')
+        else:
+            out.append(ch)
+    return '"' + ''.join(out) + '"'
 
 
 def gdb_default(env: Optional[Dict[str, str]] = None
@@ -5337,7 +5391,9 @@ class Machine:
           the build's socket) is a ``pyqemu.LaunchError``.  With
           ``wait=True`` the child stays stopped until gdb continues it
           or QMP ``cont``; in lockstep its hook is attached all the
-          same, so the barrier waits for it
+          same, so the barrier waits for it.  A child launched with
+          ``gdb=False`` can start its stub later with
+          `SpawnedMachine.start_gdb()`
         - sync: a `pyqemu.sync.SyncPolicy`; default the coordinator's.
           ``clock_synchronized`` (lockstep) needs link= with a time
           master of the same policy and a declared peer_id; the child
@@ -5447,6 +5503,15 @@ class SpawnedMachine:
     `pyqemu.QMPEvents` of `pyqemu.MachineProcess.events` with a
     ``_SPAWN_MAX_EVENTS`` buffer.  Its event listeners run on that loop
     thread, where `qmp`, `close` and `kill` raise MachineError.
+
+    `start_gdb(endpoint=None)` starts a gdb stub on a running child
+    that was launched without ``gdb=``, over QMP's HMP ``gdbserver``
+    command, and returns the resolved `GdbEndpoint`; `gdb` and
+    `gdb_endpoint` report it afterwards.  Launching with ``gdb=False``
+    is the intended way under a launcher ``--gdb`` default (the child
+    does not apply the default again).  One stub per process: a child
+    launched with ``gdb=`` or a second `start_gdb()` raises
+    MachineError.
     """
 
     # pylint: disable=too-many-instance-attributes
@@ -6024,9 +6089,216 @@ class SpawnedMachine:
 
     @property
     def gdb_endpoint(self) -> Optional[GdbEndpoint]:
-        """The resolved gdb endpoint the child was launched with, or
-        None (a ``unix=True`` one carries its generated path)."""
+        """The resolved gdb endpoint the child was launched with or
+        started with `start_gdb()`, or None.  A ``unix=True`` one and a
+        TCP one carry the generated path / bound port; a ``chardev:``
+        one carries only the chardev name (`gdb` has its address)."""
         return self._gdb
+
+    def _stderr_text(self, limit: int = 4096) -> str:
+        """The child's stdout/stderr written so far (for an error)."""
+        if self._stderr is None:
+            return self._output or ''
+        try:
+            size = os.fstat(self._stderr.fileno()).st_size
+            start = max(0, size - limit)
+            data = os.pread(self._stderr.fileno(), size - start, start)
+        except (OSError, ValueError):
+            return ''
+        return data.decode(errors='replace')
+
+    def start_gdb(self, endpoint: Any = None) -> GdbEndpoint:
+        """
+        Start the gdb stub on this running child (D91 follow-up,
+        user-approved 2027-01-01; O16: HMP ``gdbserver`` over QMP
+        ``human-monitor-command``) and return the `GdbEndpoint`.
+        ``endpoint`` has the ``gdb=`` grammar: ``True``,
+        ``'tcp:HOST:PORT'``, ``'unix:PATH'``, ``'chardev:NAME'`` or a
+        `GdbEndpoint`; None is TCP ``127.0.0.1`` port 0 (never the
+        launcher default, which was applied at launch).  For TCP the
+        returned endpoint carries the bound port and for Unix the
+        generated path; a ``chardev:`` endpoint carries only the
+        chardev name and `gdb` (`ChardevInfo`) has the resolved
+        address.  Afterwards `gdb` and `gdb_endpoint` report it; a
+        ``unix=True`` endpoint makes a fresh 0700 directory under
+        ``PYQEMU_STATE_DIR`` (else the temporary directory) and removes
+        it when the child is reaped.
+
+        The stub's device string is the endpoint's (`GdbEndpoint.device`:
+        ``tcp:HOST:PORT``, ``unix:PATH,server=on,wait=off`` or
+        ``chardev:NAME``).  A child launched with ``gdb=False`` is the
+        intended use, e.g. under the launcher's ``--gdb`` default.
+
+        Refused before QEMU: TypeError for another type (False
+        included: it means no endpoint at launch); ValueError for
+        ``wait=True`` (the VM is already running; a debugger connect
+        pauses it), the ``gdb=`` grammar refusals (``stdio``, raw
+        ``-gdb`` strings, a non-loopback TCP host without
+        ``allow_remote``, a Unix path outside the user's 0700 directory
+        or an existing non-socket), and a ``chardev:`` endpoint that is
+        missing, not a socket server in ``query-chardev``, has a
+        frontend attached (``frontend-open`` or a device chardev
+        property found by a QOM walk, even when its frontend is
+        closed), or breaks the GD5 rules unless ``allow_remote=True``.
+        The chardev checks are Python-side only: a direct HMP
+        ``gdbserver chardev:NAME`` bypass can still abort QEMU on an
+        attached frontend (follow-up qemu:U505).
+        MachineError if the child is closed or not running, was launched
+        with ``gdb=`` or already has a stub, or the HMP start fails
+        (e.g. a machine without a CPU, a TCP port in use): the message
+        carries the QEMU error text (the HMP reply when non-empty, else
+        the child's stderr tail).
+        """
+        self._refuse_listener('start_gdb')
+        if self._proc is None or self._qmp is None:
+            raise MachineError('the machine is not running')
+        if self._proc.poll() is not None:
+            self.close()
+            raise MachineError(f'the machine child exited with '
+                               f'{self._exitcode}')
+        if self._gdb is not None:
+            raise MachineError('gdb: the machine already has a gdb '
+                               'endpoint (one stub per process; launched '
+                               'with gdb= or start_gdb() called already)')
+        ep = _start_gdb_endpoint(endpoint)
+        if ep.wait:
+            raise ValueError('start_gdb: wait=True is refused: the '
+                             'machine is already running, and a debugger '
+                             'connect pauses it')
+        ep._check_host()  # pylint: disable=protected-access
+        if ep.chardev is not None:
+            self._check_start_gdb_chardev(ep)
+        ep, rundir = ep._resolve()
+        if rundir is not None:
+            self._gdb_dir = rundir
+        started = False
+        try:
+            reply = self.qmp(
+                'human-monitor-command',
+                **{'command-line': f'gdbserver {_hmp_arg(ep.device)}'})
+            if not (isinstance(reply, str) and
+                    reply.startswith("Waiting for gdb connection on "
+                                     "device '")):
+                detail = reply.strip() if isinstance(reply, str) else ''
+                if not detail:
+                    detail = self._stderr_text().strip()
+                raise MachineError(
+                    f'gdb: the child could not start the stub on '
+                    f'{ep.device}: '
+                    f'{detail or "the HMP gdbserver command gave no reply"}')
+            started = True
+            # one stub per process: record it before the confirmation,
+            # so a failure below cannot let a second start replace it
+            self._gdb = ep
+            info = self.chardevs().get(ep.label)
+            if info is None:
+                raise MachineError(
+                    f'gdb: the stub started on {ep.device}, but '
+                    f'query-chardev has no {ep.label!r} chardev')
+            self._gdb_info = info
+            if ep.tcp is not None:
+                if info.tcp is None:
+                    raise MachineError(
+                        f'gdb: the stub chardev {ep.label!r} has no TCP '
+                        f'address: {info.filename!r}')
+                self._gdb = GdbEndpoint(tcp=info.tcp,
+                                        allow_remote=ep.allow_remote)
+            elif ep.unix is not None:
+                if info.unix != ep.unix:
+                    raise MachineError(
+                        f'gdb: the stub reports Unix socket '
+                        f'{info.unix!r}, not {ep.unix!r}')
+            return self._gdb
+        except BaseException:
+            if not started:
+                # HMP refused: the stub is not running, drop the dir
+                self._remove_gdb_dir()
+            # started: keep _gdb and _gdb_dir; _reap() removes the dir
+            # if the child dies while confirming
+            raise
+
+    def _chardev_frontend(self, label: str) -> Optional[str]:
+        """
+        ``path.property`` of the first object in the QOM tree whose
+        string property names the chardev ``label``, or None.  A device
+        attaches a frontend through a qdev chardev property (type
+        ``str``: ``chardev``, ``chardevN``, ``chrA``/``chrB``,
+        ``chrdev``, ``serialN``, ``parallel``); this finds it even when
+        the frontend is closed (``frontend-open`` is then false).
+        """
+        seen = set()
+        stack = ['/']
+        while stack:
+            path = stack.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                entries = self.qmp('qom-list', path=path)
+            except CommandError:
+                continue
+            for entry in entries:
+                name = entry.get('name', '')
+                etype = entry.get('type', '')
+                if etype.startswith('child<'):
+                    child = f'{path.rstrip("/")}/{name}'
+                    if child not in seen:
+                        stack.append(child)
+                elif etype in ('str', 'string') and \
+                        _is_chardev_prop_name(name):
+                    try:
+                        value = self.qmp('qom-get', path=path,
+                                         property=name)
+                    except CommandError:
+                        continue
+                    if value == label:
+                        return f'{path}.{name}'
+        return None
+
+    def _check_start_gdb_chardev(self, ep: GdbEndpoint) -> None:
+        """
+        GD5 and frontend checks for a ``chardev:`` endpoint of
+        `start_gdb()`: a socket server in ``query-chardev``, with no
+        frontend attached (``frontend-open`` covers an open frontend;
+        `_chardev_frontend` covers a device's chardev property even
+        while its frontend is closed), listening on loopback or in this
+        user's 0700 directory unless ``allow_remote``.  ValueError
+        otherwise.
+        """
+        entries = {c['label']: c for c in self.qmp('query-chardev')
+                   if c['label'] != _QMP_CHARDEV and
+                   not c['label'].startswith('#')}
+        entry = entries.get(ep.chardev)
+        if entry is None:
+            raise ValueError(f'gdb: no such chardev {ep.chardev!r}')
+        info = ChardevInfo(entry['label'], entry['filename'])
+        if info.tcp is None and info.unix is None:
+            raise ValueError(f'gdb: chardev:{ep.chardev} is not a socket '
+                             f'chardev (query-chardev: '
+                             f'{entry["filename"]!r})')
+        if entry.get('frontend-open'):
+            raise ValueError(f'gdb: chardev:{ep.chardev} already has a '
+                             f'frontend attached and open (in use)')
+        frontend = self._chardev_frontend(ep.chardev)
+        if frontend is not None:
+            raise ValueError(f'gdb: chardev:{ep.chardev} already has a '
+                             f'frontend attached (in use by {frontend})')
+        if ep.allow_remote:
+            return
+        hint = ('; the endpoint is unauthenticated and equivalent to the '
+                'monitor, use GdbEndpoint(chardev=..., allow_remote=True) '
+                'to expose it')
+        if info.unix is not None:
+            try:
+                _check_private_dir(os.path.dirname(
+                    os.path.abspath(info.unix)))
+            except ValueError as exc:
+                raise ValueError(f'gdb: chardev:{ep.chardev}: {exc}{hint}') \
+                    from exc
+        elif not _is_loopback(info.tcp[0]):
+            raise ValueError(f'gdb: chardev:{ep.chardev} listens on '
+                             f'{info.tcp[0]!r}, not a loopback address'
+                             f'{hint}')
 
     def _remove_gdb_dir(self) -> None:
         gdb_dir, self._gdb_dir = self._gdb_dir, None

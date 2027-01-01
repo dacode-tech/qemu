@@ -819,13 +819,18 @@ foreach target, info : pyqemu_import_tests
   endif
 endforeach
 
-# gdb endpoints and CPU clusters (D91, U490): the gdb= spellings,
-# refusals and launcher default without QEMU; with the extension,
-# add_cluster()/add_cpu(cluster=), and over the RSP client gdb_rsp.py a
-# local 2-CPU machine, start stopped, breakpoints, all-stop and one-
-# thread step, two instances, a Python peripheral's attrs.debug, Unix
-# and chardev endpoints, failures, teardown and cluster inferiors; the
-# lockstep cases need the protobuf runtime (skipped without it).
+# gdb endpoints and CPU clusters (D91, U490; U407, U498): the gdb=
+# spellings, refusals and launcher default without QEMU; with the
+# extension, add_cluster()/add_cpu(cluster=), and over the RSP client
+# gdb_rsp.py a local 2-CPU machine, start stopped, breakpoints, all-stop
+# and one-thread step, two instances, a Python peripheral's attrs.debug,
+# Unix and chardev endpoints, failures, teardown, cluster inferiors, T11
+# (a 2-CPU GICD read from the stub after U407's guard), GD8 (a static
+# A32 marker program, Z0 on the marker and the magic register set over
+# RSP), SpawnedMachine.start_gdb() and its refusals, and a CPU-less
+# machine under PYQEMU_GDB (strict, gdb=False escapes).  The lockstep
+# cases need the protobuf runtime (pyvenv_pyqemu_group) and the generated
+# link schema (pyqemu-link-schema); without them they skip.
 test('pyqemu-gdb', python,
      args: [files('test_gdb.py')],
      suite: 'pyqemu',

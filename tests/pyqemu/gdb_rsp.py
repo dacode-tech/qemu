@@ -8,8 +8,8 @@ test without an Arm gdb on the host.  Packet framing (``$data#cs``),
 checksums, acknowledgements (``+``/``-``), run-length decoding, the
 interrupt byte ``\\x03``, ``qSupported:multiprocess+``, ``?``,
 ``qfThreadInfo``/``qsThreadInfo``, ``qThreadExtraInfo``, ``Hg``,
-``g``/``p``, ``m``, ``Z0``/``z0``, ``vCont``, ``vAttach``, ``D`` and
-``k``, over TCP or a Unix socket.  Thread ids are the stub's
+``g``/``p``/``P``, ``m``, ``Z0``/``z0``, ``vCont``, ``vAttach``, ``D``
+and ``k``, over TCP or a Unix socket.  Thread ids are the stub's
 ``p<pid>.<tid>`` in hex once multiprocess is negotiated.
 """
 
@@ -168,6 +168,12 @@ class RSPClient:
         """``p``: register n of the selected thread, little endian."""
         return int.from_bytes(bytes.fromhex(self.command(f'p{n:x}')),
                               'little')
+
+    def set_register(self, n: int, value: int, width: int = 4) -> None:
+        """``P``: register n of the selected thread, little endian."""
+        data = value.to_bytes(width, 'little').hex()
+        if self.command(f'P{n:x}={data}') != 'OK':
+            raise RSPError(f'P{n:x} refused')
 
     def registers(self) -> bytes:
         return bytes.fromhex(self.command('g'))

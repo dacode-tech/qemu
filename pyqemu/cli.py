@@ -34,8 +34,12 @@ stopped until a debugger continues them.  A ``gdb=`` given to
 ``Machine.local``/``Machine.spawn`` (``gdb=False`` included) wins.  The
 endpoint is unauthenticated and equivalent to the QEMU monitor; see
 ``pyqemu.board.GdbEndpoint``.  QEMU refuses a gdb stub on a machine
-without a CPU, so a CPU-less helper machine of such a script must pass
-``gdb=False``.
+without a CPU, so a CPU-less pyqemu machine of such a script must pass
+``gdb=False`` (the strict rule, not auto-skipped).  A spawned child
+launched with ``gdb=False`` can start its stub later with
+``SpawnedMachine.start_gdb()``.  The raw-QEMU host uplink child of
+``pyqemu.link.uplink`` (``-M none``, no CPU) is not a pyqemu `Machine`
+and does not read ``PYQEMU_GDB``, so it is unaffected.
 
 Environment
 -----------

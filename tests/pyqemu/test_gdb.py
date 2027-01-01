@@ -36,9 +36,26 @@
 #   allow_remote (T10), teardown with a client attached (T9), cluster
 #   inferiors over RSP (T13), and a lockstep peer stopped by gdb stalling
 #   run_until() until it continues (T8, needs the protobuf runtime and
-#   the link schema; skipped otherwise).
-# - T11 (a GICD read from gdb on a 2-CPU GIC) needs qemu:U407's guard,
-#   not in this tree: not run.
+#   the link schema; skipped otherwise);
+# - T11: a gdb m read of the 2-CPU DK2 GICD runs on the stub's main-loop
+#   thread (current_cpu == NULL), warns once through U407's guard and
+#   returns the distributor's reset values;
+# - GD8: a static non-PIE marker program as hand-assembled A32 words at a
+#   fixed address, a Z0 breakpoint on the marker, and the program's own
+#   magic-register test: the breakpoint fires when the test sets the
+#   magic in r1 over RSP (P) and not when it is absent.  The real DK2
+#   Linux VA route (vmlinux symbols, Arm gdb) is manual, not run here;
+# - SpawnedMachine.start_gdb() (D91 follow-up, user-approved 2027-01-01):
+#   a stub started at run time on a gdb=False child (default TCP port 0,
+#   an explicit Unix path in a 0700 directory, GdbEndpoint(unix=True)
+#   whose directory is removed on close, and chardev:NAME), and its
+#   refusals (wait=True, remote/stdio/raw, GD5 Unix and chardev with an
+#   open or closed frontend, second call, launched with gdb=, CPU-less,
+#   closed; a closed-frontend device is refused by the QOM walk
+#   pre-check); with PYQEMU_GDB set a
+#   CPU-less machine still raises ValueError naming gdb=False while an
+#   explicit gdb=False builds (the launcher default stays strict; the
+#   raw-QEMU U328 uplink child is not a pyqemu Machine).
 #
 # Run, with the build tree's pyvenv (on an ASan/UBSan build, with the
 # environment of tests/pyqemu/meson.build):
@@ -75,7 +92,7 @@ sys.dont_write_bytecode = True
 
 # pylint: disable=wrong-import-position
 from gdb_rsp import RSPClient, parse_thread, stop_thread  # noqa: E402
-from pyqemu import LaunchError  # noqa: E402
+from pyqemu import LaunchError, MachineError  # noqa: E402
 from pyqemu import board  # noqa: E402
 from pyqemu.board import Device, GdbEndpoint  # noqa: E402
 from pyqemu.peripheral import (AccessSize, MMIORegion,  # noqa: E402
@@ -96,6 +113,20 @@ R5 = 'cortex-r5f-arm-cpu'
 # The peripheral guest: ldr r1, [r2]; str r1, [r0]; b <start>
 PERIPH_LOOP = (0xe5921000, 0xe5801000, 0xeafffffc)
 PERIPH = 0x4000_0000
+# GD8: a static, non-PIE marker program (A32, fixed address CODE):
+#   cmp r1, #0x5a            @ magic register r1
+#   beq marker               @ 0x10 when r1 == MAGIC
+#   b   start                @ else re-check
+#   nop
+#   marker: add r4, r4, #1
+#   b   start
+MARKER_PROG = (0xE351005A, 0x0A000001, 0xEAFFFFFC, 0xE1A00000,
+               0xE2844001, 0xEAFFFFF9)
+MARKER = CODE + 0x10
+MAGIC = 0x5A
+# T11: the DK2 GIC (a15mpcore_priv) and U407's once-only guard text
+GIC_BASE = 0xA002_0000
+GICD_WARNING = 'gic_get_current_cpu: no current CPU'
 
 
 def _words(words):
@@ -146,9 +177,22 @@ def _loop_cpu(m, cpu, i):
     cpu.set_reset_registers({0: COUNTERS + 4 * i}, pc=CODE + 0x100 * i)
 
 
+def _build_gicd(m):
+    """T11: the DK2 IR over the synthetic SVD, as a spawn build hook."""
+    # pylint: disable=import-outside-toplevel
+    import stm32mp157_synth as synth
+    from pyqemu.construct import IRBuilder
+    from pyqemu.machines import stm32mp157c_dk2 as dk2
+    IRBuilder(dk2.machine_ir(synth.svd(), strict_gates=False),
+              warn=None)(m)
+
+
 def _build(m, kind='smp', out=None, chardev=None, chardev_host=None,
            uart=False):
     """Spawned/local child build (module test_gdb)."""
+    if kind == 'gicd':
+        _build_gicd(m)
+        return
     m.add_ram('ram', 0, 0x10000)
     if kind == 'nocpu':
         return
@@ -168,6 +212,26 @@ def _build(m, kind='smp', out=None, chardev=None, chardev_host=None,
         cpu.set_reset_registers({0: COUNTERS, 2: PERIPH}, pc=CODE)
         dev = m.add_peripheral(Peek(), name='peek')
         dev.mmio[0].map(PERIPH)
+        return
+    if kind == 'marker':
+        m.memory.write_rom(CODE, _words(MARKER_PROG))
+        cpu = m.add_cpu(A7)
+        cpu.set_reset_registers({1: 0}, pc=CODE)
+        return
+    if kind == 'virtserial':
+        # a frontend attached with set_open=false: virtserialport on a
+        # virtio-serial bus leaves frontend-open false (U498 review)
+        m.memory.write_rom(CODE, _words(LOOP))
+        cpu = m.add_cpu(A7)
+        cpu.set_reset_registers({0: COUNTERS}, pc=CODE)
+        m.add_chardev('dbg', 'socket', path=chardev)
+        vio = Device('virtio-mmio')
+        m.attach(vio, name='vio')
+        vio.mmio[0].map(0x1000_0000)
+        vs = Device('virtio-serial-device')
+        m.attach(vs, bus=vio.bus('virtio-mmio-bus.0'))
+        port = Device('virtserialport', chardev='dbg', nr=1)
+        m.attach(port, bus=vs.bus('virtio-serial-bus.0'))
         return
     for i in range(2):
         m.memory.write_rom(CODE + 0x100 * i, _words(LOOP))
@@ -698,6 +762,55 @@ def test_local_no_cpu():
 test_local_no_cpu.machine = True
 
 
+NOCPU_ENV = r'''
+import json, os, sys
+import test_gdb
+from pyqemu import board
+from pyqemu.board import Machine
+os.environ[board.GDB_ENV] = 'tcp'
+os.environ[board.GDB_WAIT_ENV] = '1'
+mode = sys.argv[2]
+out = {}
+if mode in ('local', 'local_false'):
+    kw = {} if mode == 'local' else {'gdb': False}
+    try:
+        m = Machine.local(sys.argv[1],
+                          lambda m: test_gdb._build(m, 'nocpu'), **kw)
+    except Exception as e:
+        out['error'] = [type(e).__name__, str(e)]
+    else:
+        out['gdb'] = [m.gdb is None, m.gdb_endpoint is None]
+        m.close()
+else:
+    kw = {} if mode == 'spawn' else {'gdb': False}
+    try:
+        p = Machine.spawn(sys.argv[1], 'test_gdb:_build',
+                          build_args={'kind': 'nocpu'}, **kw)
+    except Exception as e:
+        out['error'] = [type(e).__name__, str(e)]
+    else:
+        out['gdb'] = [p.gdb is None, p.gdb_endpoint is None]
+        p.close()
+print(json.dumps(out))
+'''
+
+
+def test_no_cpu_launcher_env():
+    """The launcher --gdb default stays strict for a CPU-less machine."""
+    for mode in ('local', 'spawn'):
+        out = run_local(NOCPU_ENV, mode)
+        assert out['error'][0] == ('ValueError' if mode == 'local'
+                                   else 'LaunchError'), out
+        assert 'no CPU' in out['error'][1] and \
+            'gdb=False' in out['error'][1], out
+    for mode in ('local_false', 'spawn_false'):
+        out = run_local(NOCPU_ENV, mode)
+        assert out['gdb'] == [True, True], out
+
+
+test_no_cpu_launcher_env.machine = True
+
+
 GUARDS = r'''
 import json, os, sys, tempfile
 import test_gdb
@@ -1026,6 +1139,331 @@ def test_cluster_inferiors():
 
 
 test_cluster_inferiors.machine = True
+
+
+# SpawnedMachine.start_gdb() (D91 follow-up, user-approved 2027-01-01)
+
+
+def test_start_gdb_default():
+    """start_gdb(): TCP 127.0.0.1 port 0 on a gdb=False child."""
+    with spawn('single', gdb=False) as p:
+        assert p.gdb is None and p.gdb_endpoint is None
+        ep = p.start_gdb()
+        assert isinstance(ep, GdbEndpoint), ep
+        assert ep.tcp is not None and ep.tcp[0] == '127.0.0.1', ep
+        assert ep.tcp[1] > 0 and not ep.wait and not ep.allow_remote, ep
+        assert p.gdb_endpoint == ep, (p.gdb_endpoint, ep)
+        info = p.gdb
+        assert info is not None and info.name == 'gdb', info
+        assert info.tcp == ep.tcp, (info, ep)
+        assert 'gdb' in p.chardevs()
+        with connect(info) as c:
+            assert c.handshake().startswith('T')
+            assert c.threads() == ['p01.01']
+            assert isinstance(c.register(PC), int)
+            assert p.gdb.connected is True
+            assert status(p)['running'] is False
+            c.resume('vCont;c')
+            wait_for(lambda: status(p)['running'] is True,
+                     what='continue after connect')
+    assert p.exitcode == 0, p.output
+    check_output(p)
+
+
+test_start_gdb_default.machine = True
+
+
+def test_start_gdb_unix():
+    """start_gdb(): an explicit 0700 Unix path and unix=True cleanup."""
+    d = tempfile.mkdtemp(prefix='u498-')
+    os.chmod(d, 0o700)
+    try:
+        path = os.path.join(d, 'g.sock')
+        with spawn('single', gdb=False) as p:
+            ep = p.start_gdb(f'unix:{path}')
+            assert ep.unix == path and ep.tcp is None and \
+                ep.chardev is None, ep
+            assert p.gdb_endpoint == ep
+            info = p.gdb
+            assert info is not None and info.name == 'gdb', info
+            assert info.unix == path, info
+            with connect(info) as c:
+                assert c.handshake().startswith('T')
+                assert c.threads() == ['p01.01']
+                assert isinstance(c.register(PC), int)
+        assert p.exitcode == 0, p.output
+        check_output(p)
+        state = tempfile.mkdtemp(prefix='u498-state-')
+        old = os.environ.get('PYQEMU_STATE_DIR')
+        os.environ['PYQEMU_STATE_DIR'] = state
+        try:
+            with spawn('single', gdb=False) as p:
+                ep = p.start_gdb(GdbEndpoint(unix=True))
+                assert ep.unix is not None and ep.tcp is None, ep
+                rundir = os.path.dirname(ep.unix)
+                assert os.path.dirname(rundir) == state, (rundir, state)
+                assert stat.S_IMODE(os.stat(rundir).st_mode) == 0o700
+                assert stat.S_ISSOCK(os.stat(ep.unix).st_mode)
+                assert p.gdb.unix == ep.unix and p.gdb_endpoint == ep
+                with connect(p.gdb) as c:
+                    assert c.handshake().startswith('T')
+                    assert c.threads() == ['p01.01']
+            assert p.exitcode == 0, p.output
+            assert not os.path.exists(rundir), rundir
+            check_output(p)
+        finally:
+            if old is None:
+                os.environ.pop('PYQEMU_STATE_DIR', None)
+            else:
+                os.environ['PYQEMU_STATE_DIR'] = old
+            shutil.rmtree(state, ignore_errors=True)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+test_start_gdb_unix.machine = True
+
+
+def test_start_gdb_chardev():
+    """start_gdb(): a socket chardev of the build and its GD5 rules."""
+    d = tempfile.mkdtemp(prefix='u498-')
+    try:
+        os.chmod(d, 0o700)
+        sock = os.path.join(d, 'dbg.sock')
+        with spawn('single', gdb=False,
+                   build_args={'chardev': sock}) as p:
+            ep = p.start_gdb('chardev:dbg')
+            assert ep.chardev == 'dbg' and ep.tcp is None and \
+                ep.unix is None, ep
+            assert p.gdb_endpoint == ep
+            info = p.gdb
+            assert info is not None and info.name == 'dbg', info
+            assert info.unix == sock, info
+            with connect(info) as c:
+                assert c.handshake().startswith('T')
+                assert c.threads() == ['p01.01']
+        assert p.exitcode == 0, p.output
+        check_output(p)
+        open_dir = os.path.join(d, 'open')
+        os.mkdir(open_dir, 0o755)
+        os.chmod(open_dir, 0o755)
+        sock2 = os.path.join(open_dir, 'dbg.sock')
+        with spawn('single', gdb=False,
+                   build_args={'chardev': sock2}) as p:
+            exc = raises(ValueError, p.start_gdb, 'chardev:dbg')
+            assert '0700' in str(exc), exc
+            assert p.gdb is None and p.gdb_endpoint is None
+            ep = p.start_gdb(GdbEndpoint(chardev='dbg',
+                                         allow_remote=True))
+            assert ep.chardev == 'dbg'
+            with connect(p.gdb) as c:
+                assert c.handshake().startswith('T')
+                assert c.threads() == ['p01.01']
+        assert p.exitcode == 0, p.output
+        check_output(p)
+        with spawn('guards', gdb=False,
+                   build_args={'out': os.path.join(d, 'log'),
+                               'chardev': sock}) as p:
+            exc = raises(ValueError, p.start_gdb, 'chardev:busy')
+            assert 'frontend' in str(exc) and 'in use' in str(exc), exc
+            assert p.gdb is None and p.gdb_endpoint is None
+            assert p.qmp('query-status')['status'] is not None
+            exc = raises(ValueError, p.start_gdb, 'chardev:log')
+            assert 'not a socket' in str(exc), exc
+            exc = raises(ValueError, p.start_gdb, 'chardev:nope')
+            assert 'no such chardev' in str(exc), exc
+            ep = p.start_gdb()
+            assert p.gdb_endpoint == ep and p.gdb.name == 'gdb'
+        assert p.exitcode == 0, p.output
+        check_output(p)
+        with spawn('single', gdb=False,
+                   build_args={'chardev_host': '0.0.0.0'}) as p:
+            exc = raises(ValueError, p.start_gdb, 'chardev:dbg')
+            assert 'loopback' in str(exc) and \
+                'allow_remote' in str(exc), exc
+            assert p.gdb is None
+            ep = p.start_gdb(GdbEndpoint(chardev='dbg',
+                                         allow_remote=True))
+            assert ep.chardev == 'dbg'
+            assert p.gdb is not None and p.gdb.tcp is not None and \
+                p.gdb.tcp[1] > 0
+        assert p.exitcode == 0, p.output
+        check_output(p)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+test_start_gdb_chardev.machine = True
+
+
+def test_start_gdb_closed_frontend():
+    """start_gdb(): a closed-frontend device is refused by the QOM walk."""
+    d = tempfile.mkdtemp(prefix='u498-')
+    try:
+        os.chmod(d, 0o700)
+        sock = os.path.join(d, 'dbg.sock')
+        with spawn('virtserial', gdb=False,
+                   build_args={'chardev': sock}) as p:
+            raw = {c['label']: c for c in p.qmp('query-chardev')}
+            assert raw['dbg']['frontend-open'] is False, raw
+            exc = raises(ValueError, p.start_gdb, 'chardev:dbg')
+            assert 'frontend' in str(exc) and 'in use' in str(exc), exc
+            assert p.gdb is None and p.gdb_endpoint is None
+            # the refusal left the child alive and the stub unstarted:
+            # a different endpoint starts afterwards
+            assert p.qmp('query-status')['status'] is not None
+            ep = p.start_gdb()
+            assert p.gdb_endpoint == ep
+            with connect(p.gdb) as c:
+                assert c.handshake().startswith('T')
+                assert c.threads() == ['p01.01']
+        assert p.exitcode == 0, p.output
+        check_output(p)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+test_start_gdb_closed_frontend.machine = True
+
+
+def test_start_gdb_refusals():
+    """start_gdb(): argument refusals, second call, gdb=, no CPU, closed."""
+    d = tempfile.mkdtemp(prefix='u498-')
+    try:
+        os.chmod(d, 0o700)
+        open_dir = os.path.join(d, 'open')
+        os.mkdir(open_dir, 0o755)
+        os.chmod(open_dir, 0o755)
+        notsock = os.path.join(d, 'plain')
+        with open(notsock, 'w', encoding='utf-8'):
+            pass
+        with spawn('single', gdb=False) as p:
+            exc = raises(TypeError, p.start_gdb, False)
+            assert 'False' in str(exc) and 'no endpoint' in str(exc), exc
+            for bad in ('stdio', '-gdb tcp::1234', 'tcp::1234',
+                        'tcp:0.0.0.0:1', 'none', '1234', ''):
+                raises(ValueError, p.start_gdb, bad)
+            exc = raises(ValueError, p.start_gdb,
+                         GdbEndpoint(tcp=('127.0.0.1', 0), wait=True))
+            assert 'wait' in str(exc), exc
+            exc = raises(ValueError, p.start_gdb,
+                         GdbEndpoint(unix=True, wait=True))
+            assert 'wait' in str(exc), exc
+            exc = raises(ValueError, p.start_gdb,
+                         f'unix:{open_dir}/g.sock')
+            assert '0700' in str(exc), exc
+            exc = raises(ValueError, p.start_gdb, f'unix:{notsock}')
+            assert 'not a socket' in str(exc), exc
+            exc = raises(ValueError, p.start_gdb, 'chardev:nope')
+            assert 'no such chardev' in str(exc), exc
+            assert p.gdb is None and p.gdb_endpoint is None
+            ep = p.start_gdb()
+            assert p.gdb_endpoint == ep
+            exc = raises(MachineError, p.start_gdb)
+            assert 'already' in str(exc), exc
+        assert p.exitcode == 0, p.output
+        check_output(p)
+        with spawn('single', gdb=True) as p:
+            raises(MachineError, p.start_gdb)
+        assert p.exitcode == 0, p.output
+        check_output(p)
+        with spawn('nocpu', gdb=False) as p:
+            exc = raises(MachineError, p.start_gdb)
+            assert 'without any CPU' in str(exc), exc
+            assert p.gdb is None and p.gdb_endpoint is None
+            assert 'gdb' not in p.chardevs()
+            state = os.path.join(d, 'state')
+            os.mkdir(state, 0o700)
+            old = os.environ.get('PYQEMU_STATE_DIR')
+            os.environ['PYQEMU_STATE_DIR'] = state
+            try:
+                exc = raises(MachineError, p.start_gdb,
+                             GdbEndpoint(unix=True))
+                assert 'without any CPU' in str(exc), exc
+                assert os.listdir(state) == [], os.listdir(state)
+            finally:
+                if old is None:
+                    os.environ.pop('PYQEMU_STATE_DIR', None)
+                else:
+                    os.environ['PYQEMU_STATE_DIR'] = old
+        assert p.exitcode == 0, p.output
+        check_output(p)
+        p = spawn('single', gdb=False)
+        p.close()
+        exc = raises(MachineError, p.start_gdb)
+        assert 'not running' in str(exc), exc
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+test_start_gdb_refusals.machine = True
+
+
+# T11: GICD main-thread read over the stub
+
+
+def _skip_dk2():
+    if _target() != 'arm':
+        return 'the DK2 IR is an arm-target machine'
+    return None
+
+
+def test_gicd_gdb_read():
+    """T11: a gdb m read of the 2-CPU GICD warns once, no crash."""
+    with spawn('gicd', cpus=2,
+               gdb=GdbEndpoint(tcp=('127.0.0.1', 0), wait=True)) as p:
+        with connect(p.gdb) as c:
+            c.handshake()
+            ctlr = c.read_u32(GIC_BASE + 0x1000)
+            typer = c.read_u32(GIC_BASE + 0x1004)
+            iidr = c.read_u32(GIC_BASE + 0x1008)
+        assert typer & 0x1f == 7, hex(typer)       # 256 IRQs
+        assert (typer >> 5) & 7 == 1, hex(typer)    # 2 CPUs
+        assert iidr == 0x043b, hex(iidr)
+        assert ctlr == 0, hex(ctlr)
+    assert p.exitcode == 0, p.output
+    check_output(p)
+    assert p.output.count('warning: ' + GICD_WARNING) == 1, p.output
+    assert p.output.count(GICD_WARNING) == 1, p.output
+
+
+test_gicd_gdb_read.machine = True
+test_gicd_gdb_read.skip = _skip_dk2
+
+
+# GD8: static marker program, VA breakpoint, magic register
+
+
+def test_marker_va_breakpoint():
+    """GD8: a VA breakpoint fires only with the magic register value."""
+    with spawn('marker', gdb=GdbEndpoint(tcp=('127.0.0.1', 0),
+                                         wait=True)) as p:
+        with connect(p.gdb) as c:
+            c.handshake()
+            assert c.threads() == ['p01.01']
+            c.set_breakpoint(MARKER)
+            # magic absent (r1 == 0): the program loops, never the marker
+            c.resume('vCont;c')
+            wait_for(lambda: status(p)['running'] is True, what='running')
+            time.sleep(0.2)
+            reply = c.interrupt(20)
+            assert not reply.startswith('T05'), reply
+            assert c.register(PC) != MARKER
+            assert c.register(4) == 0
+            # magic present: set r1 over RSP (P), the marker fires
+            c.set_register(1, MAGIC)
+            assert c.register(1) == MAGIC
+            c.resume('vCont;c')
+            reply = c.wait_stop(20)
+            assert reply.startswith('T05'), reply
+            assert c.register(PC) == MARKER
+            assert c.register(4) == 0
+            c.remove_breakpoint(MARKER)
+    assert p.exitcode == 0, p.output
+    check_output(p)
+
+
+test_marker_va_breakpoint.machine = True
 
 
 # T8: lockstep
