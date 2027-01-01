@@ -579,6 +579,21 @@ if pyqemu_protoc.found()
        depends: [pyqemu_link_schema],
        suite: 'pyqemu',
        timeout: 60)
+  # The coordinator UART bridge (U508, D95 C4 L-B; T4 of
+  # cortex-m0-uart-link.md): pyqemu.link.serial.ChardevUartBridge between
+  # two fake socket chardev servers and a real coordinator: the byte
+  # stream both ways and over MAX_STREAM_CHUNK events, the 64 KiB write
+  # buffer's drop-and-count on a stalled socket (the session stays up, the
+  # other direction flows), the coordinator's own drops, DOWN on chardev
+  # EOF with the partner RESET, bridge peer ids beside the children's,
+  # fault injection and teardown.  No QEMU; same prerequisites and skip
+  # as pyqemu-link.
+  test('pyqemu-link-serial', python,
+       args: [files('test_link_serial.py'),
+              '--gendir', meson.project_build_root()],
+       depends: [pyqemu_link_schema],
+       suite: 'pyqemu',
+       timeout: 60)
   # Fault injection (U40): pyqemu.link.faults.FaultTransport drops,
   # duplicates, reorders, delays or tampers with frames of the U37 stub
   # peers, or disconnects, over every transport; authentication and
