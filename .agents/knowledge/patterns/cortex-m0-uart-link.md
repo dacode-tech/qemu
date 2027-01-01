@@ -2,14 +2,15 @@
 
 Store: `qemu:U488` · Epic: E8 · Wave: W73 · Related: `qemu:U410`/D91
 (gdb endpoints), D1, D6, D21, D44, D55, D59, D64, D77, D79, D80, D82,
-D83, D86, D92 · Base: `2369e731cf` · Date: 2026-12-31.
+D83, D86, D92, D95 · Base: `2369e731cf` · Date: 2026-12-31.
 
-Status: **design proposal for user review; nothing here is signed and
-no code exists for it.**  Section 9 lists the choices C1-C10 that
-become decision dossiers.  Markers: **O** read in this tree (or in the
-pinned DK2 DTB of the user input cache) at note time, with `path:line`;
-**I** an inference; **Q** open or unverified; **P** a proposed name or
-behaviour that needs sign-off.
+Status: **signed 2027-01-01, user (qemu:D95): C1-C10 taken as
+recommended** (section 9).  Implementation: work order W1-W5 (section
+11) as wave qemu:W76, tasks qemu:U506-U510; no code exists yet.
+Markers: **O** read in this tree (or in the pinned DK2 DTB of the user
+input cache) at note time, with `path:line`; **I** an inference; **Q**
+open or unverified; **P** a name or behaviour approved by D95 (renames
+at implementation review, as for D91's follow-up).
 
 Goal (user request 2026-12-31): an Arm Cortex-M0 machine running a
 simple UART program, connected by a simple UART link to the
@@ -411,6 +412,17 @@ line and the bridge counters.
 | C9 | New public names (P) | `pyqemu.machines.cortex_m0_demo` (`build`/`construct`), DK2 `uarts=` on `construct`/`build`, IR support for an `armv7m` node, `pyqemu.link.serial.ChardevUartBridge` (provisional, not exported), `--m0uart-stage`/`PYQEMU_M0UART_TEST` | approve or rename at implementation review, as for D91's follow-up |
 | C10 | EXTI event 32 for UART7 (section 6.1, `qemu:U503`) | X-a `EXTI_HWCFGR3` bit 0 only; X-b full v5.10 bank-2 table (IWDG starts, USB probes change); X-c accept the failure | **X-a** |
 
+**Signed 2027-01-01 (qemu:D95, user): C1-C10 taken as recommended
+above.**  The work order is section 11: W1 (U506), W2 (U507), W3
+(U508), W4 (U509), W5 (U510), wave qemu:W76.  The approved public
+names (C9) are `pyqemu.machines.cortex_m0_demo` (`build`/`construct`),
+the DK2 `uarts=` option on `construct`/`build`, the `armv7m` IR
+support, `pyqemu.link.serial.ChardevUartBridge` (provisional, not
+exported), and `--m0uart-stage`/`PYQEMU_M0UART_TEST`; renames at
+implementation review as for D91's follow-up.  C10 is X-a
+(`EXTI_HWCFGR3` bit 0 cleared, reset 0x0001FFFE), recorded against
+`qemu:U503`; X-b stays U503's decision.
+
 ## 10. Relation to other work (no signed decision is reopened)
 
 - **D1/D82:** two `Machine.spawn` children and a coordinator in a
@@ -473,7 +485,8 @@ line and the bridge counters.
   D80 (:2079), D82 (:2108), D83 (:2119), D86 (:2158), D91 (:2345),
   D92 (:2377), D93 (:2430), D94 (:2444, U500: a NIC peered with a
   link-down backend starts link-down in net core; it concerns NIC link
-  state with the E3 netdev and does not change the UART link).
+  state with the E3 netdev and does not change the UART link), D95
+  (signed 2027-01-01: C1-C10 as recommended).
 - [`interconnect-protocol.md`](interconnect-protocol.md) sections 5, 8,
   10 and the open choices
 - [`stm32mp1-bringup.md`](stm32mp1-bringup.md) (console, W5 loading),

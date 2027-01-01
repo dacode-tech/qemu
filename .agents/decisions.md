@@ -5,13 +5,14 @@ recommendation, confidence, blocking edges). This file is the human
 sign-off record: when a decision is signed, its resolution and work
 order are written here.
 
-Open decisions: none. 92 dossiers are signed and 1 is superseded: all 41
+Open decisions: none. 94 dossiers are signed and 1 is superseded: all 41
 earlier dossiers as of 2026-12-20, D44 on 2026-12-21, D46, D47,
 D48-D50 on 2026-12-22, D51-D58 on 2026-12-23, D59-D64 on 2026-12-23,
 D65-D76 on 2026-12-24, D77 on 2026-12-28, D78-D84, D86 and D87 on
-2026-12-29, D88, D89 and D90 on 2026-12-30, and D91-D93 on 2026-12-31;
-D85 is superseded by D86 (its qemu-img-based options were rejected in
-favour of the in-house qcow API); the signed record follows.
+2026-12-29, D88, D89 and D90 on 2026-12-30, D91-D94 on 2026-12-31, and
+D95 on 2027-01-01; D85 is superseded by D86 (its qemu-img-based options
+were rejected in favour of the in-house qcow API); the signed record
+follows.
 
 ---
 
@@ -2476,6 +2477,52 @@ Implementation: qemu:U500 (wave W74, after U497); check upstream impact
 and any existing NIC tests (stream/passt and pyqemu E3-in-child cases);
 record the rule and result in
 `.agents/knowledge/patterns/stm32mp1-ethernet.md` (section 14).
+
+## D95 — Cortex-M0 instance on a UART link to STM32MP1-DK2 with a Linux verifier (U488 C1-C10)
+Store: qemu:D95
+Signed: 2027-01-01, user
+Resolution: The user chose "take as recommended" for C1-C10:
+- C1: M-C, a minimal pyqemu Cortex-M0 SoC/board
+  (`pyqemu.machines.cortex_m0_demo`, one file: `armv7m` with
+  `cortex-m0-arm-cpu`, `num-irq 32`, `memory` ->system, `cpuclk` from a
+  fixed 16 MHz source, flash ROM 256 KiB at 0, SRAM 16 KiB at
+  0x20000000, one `nrf51_soc.uart` at 0x40002000 IRQ 2 with a chardev);
+  the stock `microbit` board (M-A) stays the firmware cross-check.
+- C2: the in-tree nRF51 UART.
+- C3: Thumb-1 `.S` firmware `pyqemu/machines/cortex_m0_uart_demo.S`
+  assembled by `llvm-mc` + `llvm-objcopy` as the
+  `pyqemu-m0-uart-demo` custom target, implementing the note's section
+  4 protocol (HELLO/PING/SUM/STAT, RX ring + WFI sleep, RXDRDY
+  clear-then-read).
+- C4: L-B now, a Python coordinator UART bridge
+  (`pyqemu.link.serial.ChardevUartBridge`, provisional, not exported)
+  over D6 `PORT_UART`; the L-A test pump stays the debugging fallback;
+  L-C (a C chardev `x-pyqemu-link` backend) is a later separate
+  decision.
+- C5: UART7 (`/dev/ttySTM2`) as a second DK2 UART (`uarts=` board
+  option mapping to the SoC's `USART7`, `usart=False`).
+- C6: U-a, the typed U-Boot command enables
+  `/soc/bus@5c007000/serial@40018000` with `fdt set` (needs C10).
+- C7: no-libc static ARM verifier `tests/pyqemu/data/m0uart_check.c`
+  built with `clang`/`ld.lld`, delivered as base64 over the UART4
+  console.
+- C8: T1, T2, T4, T5 in the pyqemu suite; T6 opt-in
+  (`PYQEMU_OSTL_TEST=1 PYQEMU_M0UART_TEST=1 --m0uart-stage`) at
+  `sleep=on`; T3 and T7 manual.
+- C9: the proposed names approved: `pyqemu.machines.cortex_m0_demo`
+  (`build`/`construct`), DK2 `uarts=` on `construct`/`build`, `armv7m`
+  IR support, `pyqemu.link.serial.ChardevUartBridge` (provisional, not
+  exported), `--m0uart-stage`/`PYQEMU_M0UART_TEST`; renames at
+  implementation review as for D91's follow-up.
+- C10: X-a, `EXTI_HWCFGR3` reset with bit 0 cleared (0x0001FFFE,
+  event 32 direct), recorded against qemu:U503; X-b stays U503's
+  decision.
+On sign-off: design note
+`.agents/knowledge/patterns/cortex-m0-uart-link.md`; work order W1-W5
+(section 11) as wave qemu:W76: U506 (W1 M0 board), U507 (W2 DK2 UART7 +
+fdt + EXTI X-a), U508 (W3 bridge), U509 (W4 verifier + T6), U510 (W5
+docs); qemu:U488 stays the umbrella until the T6 `M0UART-PASS`
+evidence.
 
 Format for a signed decision:
 
