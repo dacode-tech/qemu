@@ -3493,6 +3493,53 @@ class Machine:
         ext.qemu_register_resettable(handle)
         self._ncpus += 1
 
+    def _adopt_cpu(self, dev: 'Device', child: str = 'cpu') -> CPU:
+        """
+        The CPU that the realized device dev created itself as its QOM
+        child ``child`` (U506: ``armv7m`` makes its M-profile CPU, with
+        the NVIC it needs, at its own realize), adopted as if `add_cpu`
+        had made it: counted towards the configured smp CPUs (D67) and
+        registered with the system reset (armv7m leaves that to the
+        board, as armv7m_load_kernel() does for C boards).  Returns a
+        new `CPU` wrapper with its own reference.  Inside the
+        construction hook only.  ValueError if dev is not realized or
+        has no such CPU child; RuntimeError if the machine already has
+        its configured number of CPUs.  Private: the armv7m lowering's
+        (pyqemu.construct), until a public surface is decided.
+        """
+        self._check_thread('Machine._adopt_cpu()')
+        self._check_hook('Machine._adopt_cpu()')
+        if not isinstance(dev, Device) or dev._machine is not self:
+            raise TypeError('dev must be a Device of this machine')
+        if not dev.realized:
+            raise ValueError(f'{dev.type}: not realized, so it has no CPU '
+                             f'yet')
+        ext = self._ext
+        want = f'{dev.path}/{child}'
+        index = 0
+        while True:
+            handle = ext.qemu_get_cpu(index)
+            if handle is None:
+                raise ValueError(f'{dev.type} at {dev.path} has no CPU '
+                                 f'child {child!r}')
+            if ext.object_get_canonical_path(handle) == want:
+                break
+            ext.object_unref(handle)
+            index += 1
+        max_cpus = ext._board_smp_max_cpus(self.handle)
+        if self._ncpus + self._pending_cpus() >= max_cpus:
+            ext.object_unref(handle)
+            raise RuntimeError(f'{want}: the pyqemu-board machine is '
+                               f'configured for at most {max_cpus} CPUs '
+                               f'(-smp maxcpus)')
+        try:
+            ext.qemu_register_resettable(handle)
+        except BaseException:
+            ext.object_unref(handle)
+            raise
+        self._ncpus += 1
+        return CPU(self, handle)
+
     def add_cluster(self, cluster_id: Optional[int] = None) -> 'Cluster':
         """
         Create an unrealized QEMU ``cpu-cluster`` (D91 GD6) as

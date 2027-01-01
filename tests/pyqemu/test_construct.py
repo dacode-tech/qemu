@@ -458,6 +458,50 @@ def test_device_rules():
                                                  container='ext'),)))
 
 
+def _armv7m_ir(**kw):
+    """A minimal M-profile machine: an armv7m node, no role=cpu node."""
+    node = DeviceNode(
+        'armv7m', role='soc', impl='qom', qom_type='armv7m',
+        props={'cpu-type': 'cortex-m0-arm-cpu', 'num-irq': 32},
+        links={'memory': LinkRef(view='m0')},
+        clock_in={'cpuclk': ClockRef(clock='sysclk')})
+    node = dataclasses.replace(node, **kw)
+    return MachineIR(
+        name='m0', target='arm',
+        memory=(MemoryNode('flash', 'rom', 0, 0x1000),),
+        views=(ViewNode('m0', 'system'),),
+        clocks=(ClockNode('sysclk', 'source', hz=16_000_000),),
+        devices=(node,))
+
+
+def test_armv7m_node():
+    """U506: an armv7m node counts as one CPU and needs its inputs."""
+    plan = prepare(_armv7m_ir())
+    assert plan.cpus == 1 and plan.devices == ('armv7m',), plan
+    assert IRBuilder(plan, warn=None).local_options() == {'cpus': 1}
+    # beside a role=cpu node: two CPUs
+    two = dataclasses.replace(_armv7m_ir(), devices=_armv7m_ir().devices +
+                              (dataclasses.replace(CPU, id='cpu0'),))
+    assert prepare(two).cpus == 2
+    # a disabled one is no CPU
+    raises(SchemaError, validate_machine, _armv7m_ir(enabled=False),
+           contains='armv7m')
+    raises(SchemaError, validate_machine, _armv7m_ir(role='cpu'),
+           contains='creates its CPU itself')
+    raises(SchemaError, validate_machine, _armv7m_ir(props={'num-irq': 32}),
+           contains="'cpu-type'")
+    raises(SchemaError, validate_machine, _armv7m_ir(links={}),
+           contains="'memory' link")
+    raises(SchemaError, validate_machine, _armv7m_ir(clock_in={}),
+           contains="'cpuclk' input clock")
+    # an entry CPU is a role=cpu node: the armv7m node is not one
+    raises(SchemaError, validate_machine, dataclasses.replace(
+        _armv7m_ir(), firmware=(FirmwareImage(
+            cb.__file__, 'raw', cpu='armv7m', load_address=0x100,
+            provenance=Provenance('ir', 't', 't')),)),
+           contains='not a CPU')
+
+
 def test_bus_address():
     """qemu:D43: bus_address validated against the bus kind's property."""
     m = prepare(cb.bus_address_ir()).machine

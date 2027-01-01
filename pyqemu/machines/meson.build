@@ -34,3 +34,31 @@ if have_stm32mp1_rom_stub
     build_by_default: have_stm32mp1_rom_stub)
   alias_target('pyqemu-stm32mp1-rom-stub', pyqemu_stm32mp1_rom_stub)
 endif
+
+# The Cortex-M0 UART demo firmware (qemu:D95 C3, U506): the in-tree
+# Thumb-1 source is assembled the same way, with the same two optional
+# tools, to the flat image that pyqemu.machines.cortex_m0_demo loads at
+# address 0 (and that the stock microbit board runs unchanged).  The
+# default build makes it whenever both tools are found; "meson compile
+# pyqemu-m0-uart-demo" builds it alone; the board finds
+# <build>/pyqemu/machines/cortex_m0_uart_demo.bin next to the extension.
+# Never checked in.
+have_m0_uart_demo = have_stm32mp1_rom_stub
+pyqemu_m0_uart_demo = disabler()
+if have_m0_uart_demo
+  pyqemu_m0_uart_demo_obj = custom_target(
+    'm0-uart-demo-obj',
+    input: files('cortex_m0_uart_demo.S'),
+    output: 'cortex_m0_uart_demo.o',
+    command: [pyqemu_llvm_mc, '-triple=thumbv6m-none-eabi',
+              '-mcpu=cortex-m0', '-filetype=obj',
+              '-o', '@OUTPUT@', '@INPUT@'],
+    build_by_default: have_m0_uart_demo)
+  pyqemu_m0_uart_demo = custom_target(
+    'm0-uart-demo-bin',
+    input: pyqemu_m0_uart_demo_obj,
+    output: 'cortex_m0_uart_demo.bin',
+    command: [pyqemu_llvm_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'],
+    build_by_default: have_m0_uart_demo)
+  alias_target('pyqemu-m0-uart-demo', pyqemu_m0_uart_demo)
+endif

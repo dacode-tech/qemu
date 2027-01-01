@@ -999,6 +999,48 @@ foreach target, info : pyqemu_import_tests
   endif
 endforeach
 
+# The Cortex-M0 demo board and its UART firmware (qemu:D95 C1-C3, U506):
+# T1, the vector table of the pyqemu-m0-uart-demo image, and the board
+# IR, pure Python; with the extension, the armv7m node's CPU adopted and
+# reset from the flash, and T2, a spawned board running the demo's line
+# protocol over its socket chardev; with qemu-system-arm, T3, the same
+# firmware and protocol on the stock microbit machine.  Without llvm-mc
+# and llvm-objcopy the firmware tests skip.
+pyqemu_m0_uart_args = [files('test_m0_uart.py')]
+pyqemu_m0_uart_deps = []
+if have_m0_uart_demo
+  pyqemu_m0_uart_args += [
+    '--firmware', meson.project_build_root() / 'pyqemu' / 'machines' /
+                  'cortex_m0_uart_demo.bin']
+  pyqemu_m0_uart_deps += [pyqemu_m0_uart_demo]
+endif
+test('pyqemu-m0-uart', python,
+     args: pyqemu_m0_uart_args,
+     depends: pyqemu_m0_uart_deps,
+     suite: 'pyqemu',
+     timeout: 30)
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu' and \
+     config_target_mak[target].has_key('CONFIG_NRF51_SOC')
+    pyqemu_m0_uart_qemu = []
+    pyqemu_m0_uart_qemu_deps = []
+    if 'qemu-system-arm' in emulators
+      pyqemu_m0_uart_qemu = [
+        '--qemu', emulators['qemu-system-arm'].full_path()]
+      pyqemu_m0_uart_qemu_deps = [emulators['qemu-system-arm']]
+    endif
+    test('pyqemu-m0-uart-' + target, python,
+         args: pyqemu_m0_uart_args + pyqemu_m0_uart_qemu + [
+           '--pkgdir', meson.project_build_root() / 'pyqemu',
+           '--module', info['module']],
+         depends: pyqemu_m0_uart_deps + pyqemu_m0_uart_qemu_deps +
+                  [info['ext']],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 120)
+  endif
+endforeach
+
 # The STM32MP157C-DK2 full boot of the pinned OpenSTLinux SD chain, stage
 # S1 (U375/U460; D87): a spawned DK2 with the generated SD card and the
 # pinned TF-A BL2 handed over through the board's mask-ROM target, its

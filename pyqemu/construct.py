@@ -106,7 +106,10 @@ and the dangling references a delete or a rename left are caught here:
   through the alias table), ``qom`` with ``qom_type``, ``python`` with
   ``python``, ``svd_stub`` with ``registers`` naming the node, at least
   one and at most 512 enabled CPU nodes (the ``pyqemu-board`` limit;
-  D67: the CPU count is the number of enabled ``role="cpu"`` nodes);
+  D67: the CPU count is the number of enabled ``role="cpu"`` nodes,
+  plus one per enabled CPU-creating ``qom`` node, U506: an ``armv7m``,
+  which is not ``role="cpu"`` and needs its ``cpu-type`` str prop, its
+  ``memory`` link and its ``cpuclk`` input clock);
   scalar ``props`` (none on a
   ``python``, ``svd_stub`` or ``unimp`` node: their QOM properties are
   the lowering's), a ``bus_address`` that the device's bus can lower
@@ -175,7 +178,8 @@ and the dangling references a delete or a rename left are caught here:
   `ConstructionPlan.machine_props` is the ``props=`` of
   `Machine.local`/``spawn``; `construct_from_ir` checks that they hold.
   `ConstructionPlan.cpus` is the number of enabled ``role="cpu"``
-  nodes, passed as ``cpus=plan.cpus`` (D67); `Construction.build`
+  nodes and CPU-creating nodes (``armv7m``, U506), passed as
+  ``cpus=plan.cpus`` (D67); `Construction.build`
   refuses a machine whose configured CPU count differs.
 
 Overrides keep the ``qemu:D42`` error split of `pyqemu.overrides`: a
@@ -243,9 +247,15 @@ In this order, inside ``build(m)``:
    ``error_abort``), attached as ``/machine/<id>`` on its bus (a
    provided bus is ``provider.bus(local_name)``), ``clock_out`` resolved
    with ``dev.clock_out(name)``; a CPU is ``m.add_cpu(qom_type,
-   **props)``; ``python`` as an instance of ``python.class_ref`` (its
-   declared ``irq_out`` lines checked against the class's
-   ``IRQ_OUTPUTS`` first) with ``python.init`` through
+   **props)``; a CPU-creating ``armv7m`` node (U506) is a ``qom`` device
+   as above (its ``memory`` link and ``cpuclk`` set before its realize,
+   its NVIC inputs the unnamed GPIO lines an `InterruptController` on it
+   numbers), and once realized its child CPU is adopted
+   (``Machine._adopt_cpu``: counted towards ``cpus=``, registered with
+   the system reset, which ``armv7m`` leaves to the board) as
+   ``Construction.cpus[id]``; ``python`` as an instance of
+   ``python.class_ref`` (its declared ``irq_out`` lines checked against
+   the class's ``IRQ_OUTPUTS`` first) with ``python.init`` through
    ``m.add_peripheral``, its ``clock_in`` connected before its
    realize (``clocks=``, U393); ``svd_stub`` through ``m.add_register_block``
    with the plan's descriptor; ``unimp`` as an ``unimplemented-device``
@@ -294,11 +304,13 @@ In this order, inside ``build(m)``:
    them (a machine with its own bring-up: without one the secondaries
    run from their reset vector, as there is no secondary boot stub).
    More than one CPU with ``disabled`` or None is a
-   ``DIRECT-SMP-NO-PSCI`` warning.  M-profile (armv7m) machines cannot
-   take this path: a ``role="cpu"`` node is a bare ``add_cpu``, and an
+   ``DIRECT-SMP-NO-PSCI`` warning.  M-profile machines cannot take
+   this path: a ``role="cpu"`` node is a bare ``add_cpu``, and an
    M-profile CPU without its NVIC fails its realize ("This board cannot
-   be used with Cortex-M CPUs", target/arm/cpu.c); an M-profile core
-   boots from its vector table anyway, not by the Linux protocol below.
+   be used with Cortex-M CPUs", target/arm/cpu.c); an M-profile core is
+   built by an ``armv7m`` node instead (U506, below), which is no
+   ``entry_cpu``, and boots from its vector table, not by the Linux
+   protocol below.
    Once built, the kernel's exception level follows hw/arm/boot.c's
    ``do_cpu_reset()``: Secure SVC (EL3) for ``secure_boot`` on a CPU
    with EL3, else non-secure Hyp (EL2) if the CPU has EL2, else
@@ -440,6 +452,29 @@ _ELF_TARGETS = FrozenMap({
 # (DEFINE_PROP_UINT8); hw/ssi/ssi.c: SSIPeripheral "cs" (UINT8).  The
 # QOM type names of the buses are "i2c-bus" (TYPE_I2C_BUS) and "SSI"
 # (TYPE_SSI_BUS); "i2c", "ssi" and "spi" are their schema spellings.
+# U506 (qemu:D95 C1): QOM types that create one CPU of their own at
+# realize, as a QOM child, so the IR has no role="cpu" node for it: the
+# type, then the CPU's child name, the props, links and input clocks
+# its realize needs.  hw/arm/armv7m.c: the "memory" link and a
+# connected "cpuclk" (armv7m_realize), the "cpu-type" string
+# (object_new_with_props of s->cpu_type), the CPU as child "cpu" (with
+# the NVIC its realize checks, target/arm/cpu.c).  Each such node counts
+# as one CPU (ConstructionPlan.cpus) and its CPU is adopted into the
+# machine once the node is realized (Machine._adopt_cpu: the smp count
+# and the system reset).
+_CPU_CONTAINERS = FrozenMap({
+    'armv7m': FrozenMap({'child': 'cpu', 'props': ('cpu-type',),
+                         'links': ('memory',), 'clocks': ('cpuclk',)}),
+})
+
+
+def _cpu_container(d: DeviceNode) -> Any:
+    """The `_CPU_CONTAINERS` entry of the qom node ``d``, or None."""
+    if d.impl != 'qom' or not isinstance(d.qom_type, str):
+        return None
+    return _CPU_CONTAINERS.get(d.qom_type)
+
+
 _I2C_ADDRESS = ('address', 0xff)
 _SSI_CS = ('cs', 0xff)
 _BUS_ADDRESS = FrozenMap({
@@ -1050,12 +1085,14 @@ class _Validator:
     # devices
 
     def check_devices(self) -> None:
-        cpus = [d for d in self.enabled.values() if d.role == 'cpu']
+        cpus = [d for d in self.enabled.values()
+                if d.role == 'cpu' or _cpu_container(d) is not None]
         if not cpus:
             raise SchemaError('devices: no enabled role="cpu" node; the CPU '
                               'count is the number of enabled role=cpu '
-                              'nodes (at least one, at most '
-                              f'{_SMP_MAX_CPUS})', at='devices')
+                              'nodes and CPU-creating nodes '
+                              f'({", ".join(_CPU_CONTAINERS)}; at least '
+                              f'one, at most {_SMP_MAX_CPUS})', at='devices')
         if len(cpus) > _SMP_MAX_CPUS:
             raise SchemaError(f'devices: {len(cpus)} CPUs; the pyqemu-board '
                               f'machine supports at most {_SMP_MAX_CPUS}',
@@ -1076,6 +1113,24 @@ class _Validator:
         if d.impl == 'qom':
             _need(_sid(d.qom_type), SchemaError, 'impl "qom" needs qom_type',
                   at)
+        box = _cpu_container(d)
+        if box is not None:
+            # U506: the node makes its CPU itself at realize
+            _need(d.role != 'cpu', SchemaError,
+                  f'a {d.qom_type} node is not role="cpu": it creates its '
+                  'CPU itself (give it role "device" or "soc"; it counts '
+                  'as one CPU)', at)
+            for p in box['props']:
+                _need(_sid(d.props.get(p)), SchemaError,
+                      f'a {d.qom_type} node needs the str prop {p!r}', at)
+            for k in box['links']:
+                _need(k in d.links, SchemaError,
+                      f'a {d.qom_type} node needs its {k!r} link (its '
+                      'realize refuses it unset)', at)
+            for c in box['clocks']:
+                _need(c in d.clock_in, SchemaError,
+                      f'a {d.qom_type} node needs its {c!r} input clock '
+                      '(its realize refuses it unconnected)', at)
         if d.role == 'cpu':
             _need(d.impl == 'qom', SchemaError, 'a CPU is impl "qom"', at)
             _need(not d.mmio and d.bus is None and not d.clock_in and
@@ -2072,7 +2127,8 @@ class ConstructionPlan(FrozenValue):
     the construction order of the enabled devices, ``clocks`` that of
     the clocks, ``memory`` that of the non-alias memory nodes and
     ``aliases`` that of the aliases, ``cpus`` the number of enabled
-    ``role="cpu"`` devices (the ``cpus=`` option of
+    ``role="cpu"`` devices and CPU-creating (``armv7m``) devices, U506
+    (the ``cpus=`` option of
     `Machine.local`/``spawn``, D67), ``overlapping`` the mappings that
     overlap another one (mapped with an explicit priority),
     ``direct_boot`` the `DirectBootPlan` of a direct boot (D69) or None.
@@ -2365,7 +2421,9 @@ def prepare(machine: MachineIR, aliases: Any = None, *, extra: tuple = (),
     return ConstructionPlan(
         machine=final, report=result.report, hooks=bindings,
         descriptors=descs, diagnostics=tuple(diags), devices=order,
-        clocks=corder, memory=morder, aliases=aorder, cpus=len(cpus),
+        clocks=corder, memory=morder, aliases=aorder,
+        cpus=len(cpus) + sum(1 for d in enabled.values()
+                             if _cpu_container(d) is not None),
         overlapping=overlapping, direct_boot=direct)
 
 
@@ -2446,7 +2504,11 @@ class Construction:
     """
     One machine built from a plan, owned by the build that made it
     (no global): ``plan``, ``machine``, ``devices`` (IR device id: the
-    `Device` or, for the CPU, `CPU`), ``regions`` (memory id: `Region`),
+    `Device` or, for the CPU, `CPU`), ``cpus`` (U506: the `CPU` of
+    each CPU-bearing node by IR id: a ``role="cpu"`` node's, the same
+    wrapper as in ``devices``, and the one an ``armv7m`` node created,
+    whose ``devices`` entry is its `Device`), ``regions`` (memory id:
+    `Region`),
     ``views`` (view id: `View`), ``can_buses`` and ``can_hosts`` (CAN
     bus id: `pyqemu.board.CanBus`, its `pyqemu.board.CanHost`; D77 O12),
     ``netdevs`` (netdev id: `pyqemu.board.Netdev`; D92 Q7),
@@ -2464,6 +2526,7 @@ class Construction:
         self.machine = machine
         self.plan = plan
         self.devices: dict = {}
+        self.cpus: dict = {}
         self.regions: dict = {}
         self.views: dict = {}
         self.can_buses: dict = {}
@@ -2748,6 +2811,7 @@ class Construction:
             extra = {} if boot is None else boot.cpu_props.get(node.id, {})
             self.devices[node.id] = m.add_cpu(
                 node.qom_type, **{**node.props, **extra, **links})
+            self.cpus[node.id] = self.devices[node.id]
         elif node.impl == 'qom':
             dev = hooked
             if dev is None:
@@ -2773,6 +2837,10 @@ class Construction:
                     bus = self.devices[b.provider].bus(b.local_name)
             m.attach(dev, bus=bus, name=node.id)
             self.devices[node.id] = dev
+            box = _cpu_container(node)
+            if box is not None:
+                # U506: the CPU the node made at its realize
+                self.cpus[node.id] = m._adopt_cpu(dev, box['child'])
             self._map(node, dev)
         elif node.impl == 'python':
             cls = _import_class(node.python.class_ref, at)
