@@ -1827,6 +1827,12 @@ def ready_overrides() -> tuple:
 
 #: (register, value, reason) of `_exti_overrides`
 _EXTI_TRG_RESETS = (
+    ('EXTI_HWCFGR3', 0x0001_FFFE,
+     'D95 C10 X-a (U507): EXTI event 32 (UART7) direct, so the DK2 DT\'s '
+     'level-high UART7 IRQ passes set_type; bit 0 of TRG2 cleared only, '
+     'the rest of bank 2 (events 33-48 configurable) left at the SVD '
+     'reset 0x0001FFFF; unconfirmed on silicon (RM0436), the full bank 2 '
+     '(X-b) stays debt qemu:U503'),
     ('EXTI_HWCFGR4', 0x0000_0212,
      'D92 (U493): EXTI events 64-95 trigger type (TRG3) inferred from '
      'Linux v5.10 irq-stm32-exti (65/68/73 configurable, 70 ETH1 '
@@ -1837,19 +1843,30 @@ _EXTI_TRG_RESETS = (
 def _exti_overrides(svd) -> tuple:
     """
     The EXTI (an SVD stub) hardware-configuration reset values that
-    Linux reads (U493, D92 A3): ``irq-stm32mp-exti`` picks the direct
-    or the configurable chip of an event by its TRG bit (bank 3, events
-    64-95: ``EXTI_HWCFGR4`` at 0x3E4).  The SVD reset 0x0001FFFF makes
-    event 70 (ETH1 wakeup) configurable, so the DK2 DT's ``<&exti 70
-    IRQ_TYPE_LEVEL_HIGH>`` fails ``set_type`` (-EINVAL) and the stmmac
-    open fails on its WoL IRQ.  0x212 marks events 65, 68 and 73
-    configurable and the rest direct, as the STM32MP1 event table of
-    Linux v5.10 ``irq-stm32-exti.c`` (``stm32mp1_desc_irq``: 70
-    ``stm32_exti_h_chip_direct``) - the silicon value is not
-    observed (RM0436 not checked).  Bank 2 (``EXTI_HWCFGR3``, SVD
-    0x0001FFFF; that table has no configurable event in 32-63) is left
-    alone: it would also change the USB/IWDG probes (debt, with the
-    silicon value: qemu:U503).  Only when
+    Linux reads (U493, D92 A3; U507, D95 C10): ``irq-stm32mp-exti``
+    picks the direct or the configurable chip of an event by its TRG
+    bit (bank 2, events 32-63: ``EXTI_HWCFGR3`` at 0x3E8; bank 3,
+    events 64-95: ``EXTI_HWCFGR4`` at 0x3E4), and a level-high
+    ``set_type`` of a configurable event fails -EINVAL.
+
+    Bank 3: the SVD reset 0x0001FFFF makes event 70 (ETH1 wakeup)
+    configurable, so the DK2 DT's ``<&exti 70 IRQ_TYPE_LEVEL_HIGH>``
+    fails ``set_type`` and the stmmac open fails on its WoL IRQ.  0x212
+    marks events 65, 68 and 73 configurable and the rest direct, as the
+    STM32MP1 event table of Linux v5.10 ``irq-stm32-exti.c``
+    (``stm32mp1_desc_irq``: 70 ``stm32_exti_h_chip_direct``).
+
+    Bank 2 (D95 C10 option X-a): the SVD reset 0x0001FFFF makes event
+    32 (UART7, the DK2 DT's ``<&exti 32 IRQ_TYPE_LEVEL_HIGH>``)
+    configurable, so the first open of ``/dev/ttySTM2`` would fail in
+    ``request_irq``.  0x0001FFFE clears bit 0 only (event 32 direct);
+    events 33-48 stay configurable as in the SVD, so the IWDG (event 46,
+    today's ``request_irq`` -EINVAL) and USB (events 43/44) probes keep
+    their behaviour.  The v5.10 table has no configurable event in
+    32-63 (option X-b), which would change those probes: it stays with
+    the silicon value in debt qemu:U503.
+
+    Neither silicon value is observed (RM0436 not checked).  Only when
     the SVD has an ``EXTI`` block with the register (a subset SVD
     without it gets none).
     """

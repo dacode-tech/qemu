@@ -21,6 +21,18 @@ imports it and adds what the DK2 board decides:
   subtype with polling plus the D83 FIFO/interrupt mode, `usart=False`
   for this UARTx instance), connected to the chardev `CONSOLE_CHARDEV`
   that ``console=`` makes (D80, U443; D83, U450);
+- the board's other UARTs (``uarts=``, ``qemu:D95`` C5, U507;
+  ``.agents/knowledge/patterns/cortex-m0-uart-link.md`` section 6): a
+  mapping of firmware UART name (a UARTx instance of the DECPROT
+  table, e.g. ``UART7``, the pinned DTB's ``serial2``, disabled there
+  until the boot enables it) to an ``add_chardev`` mapping, the same
+  shape as ``console=``; each named one is the same C UART (its SVD
+  name by `pyqemu.machines.stm32mp15_etzpc.svd_name`: ``UART7`` is
+  ``USART7`` at 0x40018000, GIC SPI 82 from the SVD, a UARTx instance
+  so ``usart`` False, behind its ETZPC gate, DECPROT 40) connected to a
+  chardev whose id is the firmware name lower-cased (``uart7``,
+  ``m.chardevs['uart7']``, ``SpawnedMachine.chardevs()['uart7']``);
+  the console's UART4 is not one of them;
 - the microSD slot: SDMMC1 (`SDCARD_SDMMC`, ``mmc@58005000``) is the C
   host, with the card of ``sdcard=`` (D81, D84, D86): a given image or
   the OP-TEE card `generate_sdcard` makes or reuses; SDMMC2 (the Wi-Fi
@@ -73,9 +85,9 @@ Board instance and firmware loading (D79)
 ------------------------------------------
 
 `construct` returns a `Dk2Board` (`pyqemu.firmware.Board`): the
-`Construction`, its devices by IR id, its chardev (`Dk2Board.console`)
-and its load targets, which a target script uses to load firmware
-without reaching into private structures:
+`Construction`, its devices by IR id, its chardevs (`Dk2Board.console`,
+`Dk2Board.uarts`) and its load targets, which a target script uses to
+load firmware without reaching into private structures:
 
 - ``'secure'``, ``'nonsecure'`` (the CPUs' ``secure-memory``/``memory``
   views) and ``'system'`` (the system memory):
@@ -118,6 +130,7 @@ full boot of the pinned OpenSTLinux chain is ``firmware=[{'target':
 """
 
 import types
+from collections.abc import Mapping
 
 from ..catalogue import InputCache
 from ..construct import ConstructionPlan, construct_from_ir, prepare
@@ -129,6 +142,7 @@ from ..media import generate_media
 from ..overrides import can_overrides
 from ..svd import SvdImport
 from . import stm32mp157 as soc
+from . import stm32mp15_etzpc as etzpc
 # the SoC layer, re-exported for the callers of this module (D79)
 from .stm32mp157 import (  # noqa: F401  pylint: disable=unused-import
     SOC_NAME, SOC_COMPATIBLE, SdSlot, GpioPin, I2cDevice, soc_ir,
@@ -185,6 +199,12 @@ CONSOLE_UART = 'USART4'
 #: the chardev id `build`/`construct` give the console's chardev
 #: (``console=``)
 CONSOLE_CHARDEV = 'console'
+#: the firmware names ``uarts=`` takes (qemu:D95 C5, U507): the UARTx
+#: instances of the ETZPC DECPROT table (RM0436: UART4, UART5, UART7,
+#: UART8), which the SoC's `uart_node` models (``usart`` False, D83);
+#: the console's UART4 (`CONSOLE_UART`) is refused there.  The USARTx
+#: instances (USART1/2/3/6) would need ``usart`` True: not offered
+_BOARD_UARTS = tuple(n for _i, n in etzpc.DECPROT if n.startswith('UART'))
 #: the DK2's microSD slot (D84): SDMMC1; SDMMC2 is the on-board Wi-Fi's
 #: SDIO (``wifi@1``) and SDMMC3 is disabled, both SVD stubs
 SDCARD_SDMMC = 'SDMMC1'
@@ -252,12 +272,43 @@ def _l3(what: str) -> Provenance:
 _direct_rcc_construct = soc.direct_rcc_construct
 
 
+def _uart_names(uarts) -> dict:
+    """``uarts`` (``machine_ir``/``construct``, U507) as a dict keyed by
+    firmware UART name, the names checked: TypeError for a value that
+    is not a mapping (a JSON object) or None, or a name that is not a
+    str; ValueError for a name that is not a UARTx of the DECPROT
+    table or is the console's (`CONSOLE_UART`, ``console=``)."""
+    if uarts is None:
+        return {}
+    if not isinstance(uarts, Mapping):
+        raise TypeError('uarts must be a mapping of firmware UART name '
+                        '(UART7) to its chardev, or None')
+    console = next(n for n in _BOARD_UARTS
+                   if etzpc.svd_name(n) == CONSOLE_UART)
+    for name in uarts:
+        if not isinstance(name, str):
+            raise TypeError('uarts: firmware UART names are str')
+        if name in (console, CONSOLE_UART):
+            raise ValueError(f'uarts: {name} is the console UART '
+                             f'({console}, SVD {CONSOLE_UART}); use '
+                             'console=')
+        if name not in _BOARD_UARTS:
+            svd = {etzpc.svd_name(n): n for n in _BOARD_UARTS}
+            hint = f'; give its firmware name {svd[name]}' \
+                if name in svd else ''
+            has = ', '.join(n for n in _BOARD_UARTS if n != console)
+            raise ValueError(f'uarts: no board UART {name!r} (has '
+                             f'{has}){hint}')
+    return dict(uarts)
+
+
 def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
                strict_gates: bool = True,
                console: 'str | None' = None,
                sdcard: 'str | None' = None,
                i2c=BOARD_I2C, pressed=(), mac: str = ETH_MAC,
-               eth: 'NetdevSpec | None' = None) -> MachineIR:
+               eth: 'NetdevSpec | None' = None,
+               uarts=None) -> MachineIR:
     """
     The board constructor's IR (D79): `pyqemu.machines.stm32mp157.soc_ir`
     of the imported SVD with the DK2's choices (module doc).
@@ -279,17 +330,30 @@ def machine_ir(svd: SvdImport, *, ddr_size: int = DDR_SIZE,
     Ethernet MAC (default `ETH_MAC`; fused in BSEC OTP 57-58 and the
     NIC's ``mac``) and ``eth`` the `pyqemu.ir.NetdevSpec` the NIC is
     connected to (`eth_netdev` makes one), None for none (U492).
+    ``uarts`` (qemu:D95 C5, U507) names the board's other UARTs: a
+    mapping of firmware UART name (``UART7``; not the console's
+    UART4) to the id of the chardev it is connected to, made by the
+    caller inside the hook before the lowering (`construct` does), or
+    None (no chardev); each is `soc_ir`'s ``uarts`` entry of its SVD
+    name (``USART7``) beside the console's.  TypeError for a value of
+    the wrong shape, ValueError for a name that is not a UARTx or is
+    the console's.
     """
     if console is not None and not isinstance(console, str):
         raise TypeError('console must be a chardev id str or None')
     if sdcard is not None and not isinstance(sdcard, str):
         raise TypeError('sdcard must be a block node name str or None')
+    uart_map = {CONSOLE_UART: console}
+    for name, chardev in _uart_names(uarts).items():
+        if chardev is not None and not isinstance(chardev, str):
+            raise TypeError(f'uarts[{name!r}]: a chardev id str or None')
+        uart_map[etzpc.svd_name(name)] = chardev
     return soc_ir(
         svd, name=NAME, compatible=COMPATIBLE,
         description='STM32MP157C-DK2, Cortex-A7 instance (U368)',
         ddr_size=ddr_size, strict_gates=strict_gates, hse_hz=HSE_HZ,
         lse_hz=LSE_HZ, lsi_hz=LSI_HZ, cntfrq_hz=CNTFRQ_HZ,
-        uarts={CONSOLE_UART: console},
+        uarts=uart_map,
         sdmmc={SDCARD_SDMMC: None if sdcard is None else SdSlot(
             sdcard, card=SDCARD_CARD, bus=SDCARD_BUS)},
         card_detect={SDCARD_SDMMC: SDCARD_DETECT},
@@ -366,7 +430,7 @@ def direct_boot_overrides(ir: MachineIR, direct, *,
 def prepare_machine(svd: SvdImport | None = None, *,
                     cache: InputCache | None = None, can=None,
                     direct=None, dtbs=None, console=None,
-                    sdcard=None, i2c=BOARD_I2C,
+                    sdcard=None, i2c=BOARD_I2C, uarts=None,
                     **kw) -> ConstructionPlan:
     """
     `pyqemu.construct.prepare` of `machine_ir` (pure Python).  ``can``
@@ -384,7 +448,8 @@ def prepare_machine(svd: SvdImport | None = None, *,
     ``dtb`` is a `pyqemu.ir.SourceRef`.  None (the default) is the
     machine a firmware boots.  ``console`` and ``sdcard`` as
     `machine_ir`: the chardev id and block node name the caller makes
-    inside the hook before lowering the plan; ``i2c`` as `machine_ir`
+    inside the hook before lowering the plan; ``uarts`` as `machine_ir`
+    (firmware UART name -> chardev id, U507); ``i2c`` as `machine_ir`
     (default `BOARD_I2C`; None or ``{}``: no I2C controller); ``kw``
     the other keywords of `machine_ir` (``ddr_size``,
     ``strict_gates``, ``pressed``, and U492's ``mac``, the board MAC,
@@ -394,7 +459,8 @@ def prepare_machine(svd: SvdImport | None = None, *,
     """
     if svd is None:
         svd = load_svd(cache)
-    ir = machine_ir(svd, console=console, sdcard=sdcard, i2c=i2c, **kw)
+    ir = machine_ir(svd, console=console, sdcard=sdcard, i2c=i2c,
+                    uarts=uarts, **kw)
     extra = can_overrides(ir, can, provenance=_l3('can'))
     if direct is not None:
         extra += direct_boot_overrides(ir, direct, before=extra)
@@ -406,8 +472,8 @@ class Dk2Board(Board):
     The live STM32MP157C-DK2 (`construct`; `pyqemu.firmware.Board`):
     its memory load targets `secure`, `nonsecure`, `system`, its
     mask-ROM target `rom`, its microSD media target `sdcard` (None
-    without a card) and its `console` chardev (None without
-    ``console=``).
+    without a card), its `console` chardev (None without
+    ``console=``) and its other UARTs' chardevs `uarts` (``uarts=``).
     """
 
     @property
@@ -441,10 +507,35 @@ class Dk2Board(Board):
         return self.chardevs.get('console')
 
     @property
+    def uarts(self) -> dict:
+        """The chardevs of ``uarts=`` (U507) by firmware UART name
+        (``{'UART7': <Chardev uart7>}``; ``{}`` without ``uarts=``)."""
+        return {n: self.chardevs[n.lower()] for n in _BOARD_UARTS
+                if n.lower() in self.chardevs}
+
+    @property
     def inputs(self):
         """The board inputs (`pyqemu.machines.inputs.BoardInputs`: the
         USER button ``user``; U472, D89)."""
         return self.devices[INPUTS_ID].peripheral
+
+
+def _check_uarts(uarts) -> dict:
+    """``uarts=`` of `construct` (U507) checked before the machine is
+    touched: firmware UART name -> add_chardev args (a dict with its
+    ``kind``), in `_BOARD_UARTS` order; the errors of `_uart_names`, and
+    TypeError for a value that is not such a dict."""
+    names = _uart_names(uarts)
+    out = {}
+    for name in _BOARD_UARTS:
+        if name not in names:
+            continue
+        args = names[name]
+        if not isinstance(args, dict) or 'kind' not in args:
+            raise TypeError(f'uarts[{name!r}] must be a mapping of '
+                            'add_chardev arguments with its kind')
+        out[name] = dict(args)
+    return out
 
 
 def _check_args(console, sdcard, firmware) -> tuple:
@@ -492,7 +583,8 @@ def _check_args(console, sdcard, firmware) -> tuple:
 
 
 def construct(m, *, can=None, direct=None, console=None, sdcard=None,
-              firmware=None, eth=None, svd: SvdImport | None = None,
+              firmware=None, eth=None, uarts=None,
+              svd: SvdImport | None = None,
               cache: InputCache | None = None, dtbs=None,
               **kw) -> Dk2Board:
     """
@@ -510,6 +602,15 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     ``kind`` (``{'kind': 'pty'}``, ``{'kind': 'socket', 'path':
     '/tmp/dk2.sock'}``, ``{'kind': 'file', 'path': 'console.log'}``);
     it is `Dk2Board.console` (``m.chardevs['console']``).
+
+    ``uarts`` (qemu:D95 C5, U507) attaches the board's other UARTs the
+    same way: a mapping of firmware UART name (``UART7``; not the
+    console's UART4) to a mapping of ``add_chardev`` keyword arguments
+    with its ``kind`` (``{'UART7': {'kind': 'socket', 'path':
+    '/tmp/dk2-uart7.sock'}}``), each chardev made first with the
+    firmware name lower-cased as its id (``m.chardevs['uart7']``,
+    `Dk2Board.uarts`), its UART the C UART of the SVD name (``USART7``;
+    module doc).
 
     ``sdcard`` (D81, D84, D86, U444) puts a card in the microSD slot
     (SDMMC1): a mapping of `pyqemu.board.Machine.add_drive` keyword
@@ -539,13 +640,15 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     ``mac`` without ``eth`` sets the MAC alone.
 
     The arguments are checked before ``m`` is used: TypeError for a
-    ``console``/``sdcard``/``firmware``/``eth`` of the wrong shape, ValueError
-    for a generated card with a ``format`` or a load into a target the
-    board will not have.  Then the errors of each step (D26: a QEMU
+    ``console``/``sdcard``/``firmware``/``eth``/``uarts`` of the wrong
+    shape, ValueError for a generated card with a ``format``, a load into
+    a target the board will not have, or a ``uarts`` name that is not a
+    UARTx or is the console's.  Then the errors of each step (D26: a QEMU
     failure fails the construction).
     """
     chardev_args, drive_args, generate, loads = _check_args(
         console, sdcard, firmware)
+    uart_args = _check_uarts(uarts)
     if eth is not None:
         if 'mac' in kw:
             raise TypeError('construct: give the MAC in eth or as mac=, '
@@ -558,6 +661,11 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
         chardevs['console'] = m.add_chardev(CONSOLE_CHARDEV, kind,
                                             **chardev_args)
         chardev = chardevs['console'].name
+    uart_ids = {}
+    for name, args in uart_args.items():
+        kind = args.pop('kind')
+        chardevs[name.lower()] = m.add_chardev(name.lower(), kind, **args)
+        uart_ids[name] = chardevs[name.lower()].name
     drive = image = None
     if drive_args is not None:
         if generate is not None:
@@ -570,7 +678,7 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
     plan = prepare_machine(svd, cache=cache, can=can, direct=direct,
                            dtbs=dtbs, console=chardev,
                            sdcard=None if drive is None else drive.name,
-                           **kw)
+                           uarts=uart_ids, **kw)
     construction = construct_from_ir(m, plan)
     targets = {}
     for name, view in VIEW_TARGETS:
@@ -588,7 +696,7 @@ def construct(m, *, can=None, direct=None, console=None, sdcard=None,
 
 
 def build(m, can=None, direct=None, console=None, sdcard=None,
-          firmware=None, pressed=None, eth=None) -> None:
+          firmware=None, pressed=None, eth=None, uarts=None) -> None:
     """
     The M1 construction hook (an importable ``module:function`` for a
     spawned child): `construct` with JSON arguments, the board instance
@@ -609,7 +717,10 @@ def build(m, can=None, direct=None, console=None, sdcard=None,
     ``can``: ``{'eth': {'kind': 'stream', 'addr': {'type': 'unix',
     'path': '/tmp/dk2-eth.sock'}}}``, ``{'eth': {'kind': 'tap',
     'ifname': 'tap-dk2', 'script': 'no', 'downscript': 'no', 'mac':
-    '52:54:00:d2:00:02'}}``; `eth_netdev`).  A caller that needs the
+    '52:54:00:d2:00:02'}}``; `eth_netdev`), and ``uarts`` (U507; the
+    analogue of ``console``: ``{'uarts': {'UART7': {'kind': 'socket',
+    'path': '/tmp/dk2-uart7.sock'}}}``; the chardev is
+    ``SpawnedMachine.chardevs()['uart7']``).  A caller that needs the
     board instance uses `construct` in its own hook.
 
     ``build`` runs in a spawned child, which inherits no descriptor of
@@ -626,7 +737,8 @@ def build(m, can=None, direct=None, console=None, sdcard=None,
                          'path or address, or construct() in the '
                          'process that owns the descriptor')
     construct(m, can=can, direct=direct, console=console, sdcard=sdcard,
-              firmware=firmware, pressed=tuple(pressed or ()), eth=eth)
+              firmware=firmware, pressed=tuple(pressed or ()), eth=eth,
+              uarts=uarts)
 
 
 def generate_sdcard(m, *, directory=None, regenerate: bool = False,

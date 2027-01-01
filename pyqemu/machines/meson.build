@@ -62,3 +62,32 @@ if have_m0_uart_demo
     build_by_default: have_m0_uart_demo)
   alias_target('pyqemu-m0-uart-demo', pyqemu_m0_uart_demo)
 endif
+
+# The STM32MP157C-DK2 direct-boot T5 client of the M0 UART demo
+# (qemu:D95 C8, U507; cortex-m0-uart-link.md section 8 T5): an A32
+# bare-metal program that runs the demo's line protocol on the DK2's
+# UART7 and reports on its UART4 console, assembled the same way with
+# the same two optional tools to the flat image the test
+# tests/pyqemu/test_stm32mp157c_m0uart.py hands the DK2 direct boot as
+# its kernel.  The default build makes it whenever both tools are
+# found; "meson compile pyqemu-m0uart-blob" builds it alone, as
+# <build>/pyqemu/machines/stm32mp1_m0uart_blob.bin.  Never checked in.
+have_m0uart_blob = have_stm32mp1_rom_stub
+pyqemu_m0uart_blob = disabler()
+if have_m0uart_blob
+  pyqemu_m0uart_blob_obj = custom_target(
+    'm0uart-blob-obj',
+    input: files('stm32mp1_m0uart_blob.S'),
+    output: 'stm32mp1_m0uart_blob.o',
+    command: [pyqemu_llvm_mc, '-triple=armv7a-none-eabi',
+              '-mcpu=cortex-a7', '-filetype=obj',
+              '-o', '@OUTPUT@', '@INPUT@'],
+    build_by_default: have_m0uart_blob)
+  pyqemu_m0uart_blob = custom_target(
+    'm0uart-blob-bin',
+    input: pyqemu_m0uart_blob_obj,
+    output: 'stm32mp1_m0uart_blob.bin',
+    command: [pyqemu_llvm_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'],
+    build_by_default: have_m0uart_blob)
+  alias_target('pyqemu-m0uart-blob', pyqemu_m0uart_blob)
+endif

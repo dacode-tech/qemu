@@ -1205,3 +1205,27 @@ foreach target, info : pyqemu_import_tests
          timeout: 180)
   endif
 endforeach
+
+# T5 of the Cortex-M0 UART link (qemu:D95 C5/C8, U507): a spawned M0
+# demo board (the pyqemu-m0-uart-demo firmware, the protocol server) and
+# a spawned STM32MP157C-DK2 direct-booting the pyqemu-m0uart-blob client
+# on its UART7 (uarts=), linked by a test-local socket pump (the D95 C4
+# L-A fallback), until "T5-PASS" on the DK2 console, in < 90 s.  Skips
+# (77) without llvm-mc/llvm-objcopy or without the pinned ST SVD in the
+# default user cache (the synthetic SVD has no USART4/USART7).
+foreach target, info : pyqemu_import_tests
+  if target == 'arm-softmmu' and have_m0_uart_demo and have_m0uart_blob
+    test('pyqemu-stm32mp157c-m0uart-' + target, python,
+         args: [files('test_stm32mp157c_m0uart.py'),
+                '--pkgdir', meson.project_build_root() / 'pyqemu',
+                '--module', info['module'],
+                '--firmware', meson.project_build_root() / 'pyqemu' /
+                              'machines' / 'cortex_m0_uart_demo.bin',
+                '--blob', meson.project_build_root() / 'pyqemu' /
+                          'machines' / 'stm32mp1_m0uart_blob.bin'],
+         depends: [info['ext'], pyqemu_m0_uart_demo, pyqemu_m0uart_blob],
+         env: pyqemu_test_env,
+         suite: 'pyqemu',
+         timeout: 120)
+  endif
+endforeach

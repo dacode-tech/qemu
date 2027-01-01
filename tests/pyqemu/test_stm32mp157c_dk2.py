@@ -1041,7 +1041,7 @@ def check_plan(s, *, strict_gates=True):
         assert ('merge', path) in entries, path
     for path in ('tamp', 'bsec'):
         assert ('merge', path) not in entries, path
-    assert all(e.reason.startswith(('D74', 'G7', 'G11', 'D92'))
+    assert all(e.reason.startswith(('D74', 'G7', 'G11', 'D92', 'D95'))
                for e in plan.report.entries)
     # U493 (D92 A3): EXTI event 70 (ETH1 wakeup) is a direct event, so
     # the DT's level-high wake IRQ passes set_type (the pinned SVD has
@@ -1056,6 +1056,19 @@ def check_plan(s, *, strict_gates=True):
                 if e.path == 'exti.registers.EXTI_HWCFGR4']
         assert [p.location.endswith(':_exti_overrides') for p in prov] \
             == [True], prov
+        # U507 (D95 C10 X-a): EXTI event 32 (UART7) direct, bit 0 of
+        # bank 2 only, events 33-48 still configurable (qemu:U503)
+        assert exti['EXTI_HWCFGR3'].reset == 0x0001_FFFE, \
+            exti['EXTI_HWCFGR3']
+        assert ('merge', 'exti.registers.EXTI_HWCFGR3') in entries
+        why = [e for e in plan.report.entries
+               if e.path == 'exti.registers.EXTI_HWCFGR3']
+        assert len(why) == 1 and why[0].reason.startswith('D95 C10 X-a') \
+            and 'qemu:U503' in why[0].reason and \
+            why[0].provenance.location.endswith(':_exti_overrides'), why
+        # the other banks as the SVD has them
+        assert exti['EXTI_HWCFGR2'].reset == 0x0001_FFFF, \
+            exti['EXTI_HWCFGR2']
     else:
         assert not any(p.startswith('exti.') for _op, p in entries)
 
@@ -1883,6 +1896,229 @@ def test_machine_tzc_irq():
 
 test_machine_tzc_irq.machine = True
 test_machine_tzc_irq.svd = True
+
+
+# U507 (qemu:D95 C5): the DK2's second UART, uarts= beside console=.
+
+def test_uarts_plan():
+    """uarts= names UART7 (SVD USART7): the C UART beside the console."""
+    for source, strict in ((synth.svd(), False), (svd(), True)):
+        if source is None:
+            continue
+        plan = dk2.prepare_machine(source, strict_gates=strict,
+                                   console='console',
+                                   uarts={'UART7': 'uart7'})
+        devs = {d.id: d for d in plan.machine.devices}
+        if 'usart7' not in devs:
+            # the synthetic subset SVD has no USART7: not modelled
+            assert not strict and 'USART7' not in {
+                p.name for p in source.peripherals}
+            continue
+        u7, u4 = devs['usart7'], devs['usart4']
+        assert (u7.qom_type, dict(u7.props)) == (
+            dk2.UART_TYPE, {'usart': False, 'chardev': 'uart7'}), u7
+        assert dict(u4.props) == {'usart': False, 'chardev': 'console'}
+        # behind its ETZPC gate (DECPROT 40), its window in the gate view
+        assert (u7.mmio[0].base, u7.mmio[0].container) == (0, 'usart7-bus')
+        links = {x.id: x for x in plan.machine.irq_links}
+        assert (links['usart7_irq'].target.device,
+                links['usart7_irq'].target.line) == ('gic', 82)
+        for sfx in ('s', 'ns_r', 'ns_w'):
+            assert f'etzpc_usart7_{sfx}' in links, sfx
+        assert dict(dk2.GATED)[40] == 'usart7'
+        # without uarts=, USART7 stays an SVD stub
+        bare = {d.id: d for d in dk2.prepare_machine(
+            source, console='console').machine.devices}
+        assert bare['usart7'].qom_type != dk2.UART_TYPE, bare['usart7']
+        assert dk2.machine_ir(source, uarts={}) == dk2.machine_ir(source)
+        assert dk2.machine_ir(source, uarts={'UART7': None}).devices != \
+            dk2.machine_ir(source).devices
+
+
+test_uarts_plan.svd = True
+
+
+def test_uarts_args():
+    """uarts= refusals, before the machine is touched (pure Python)."""
+    # pylint: disable=protected-access
+    assert dk2._BOARD_UARTS == ('UART4', 'UART5', 'UART7', 'UART8')
+    assert dk2._check_uarts(None) == {}
+    assert dk2._check_uarts({'UART8': {'kind': 'pty'},
+                             'UART7': {'kind': 'socket', 'path': '/x'}}) \
+        == {'UART7': {'kind': 'socket', 'path': '/x'},
+            'UART8': {'kind': 'pty'}}
+    for bad, exc, text in (
+            ('UART7', TypeError, 'mapping'),
+            (['UART7'], TypeError, 'mapping'),
+            ({7: {'kind': 'pty'}}, TypeError, 'str'),
+            ({'UART7': 'pty'}, TypeError, 'kind'),
+            ({'UART7': {'path': '/x'}}, TypeError, 'kind'),
+            ({'UART4': {'kind': 'pty'}}, ValueError, 'console'),
+            ({'USART4': {'kind': 'pty'}}, ValueError, 'console'),
+            ({'USART7': {'kind': 'pty'}}, ValueError, 'UART7'),
+            ({'USART2': {'kind': 'pty'}}, ValueError, 'no board UART'),
+            ({'UART9': {'kind': 'pty'}}, ValueError, 'no board UART')):
+        for fn in (lambda b=bad: dk2.construct(None, uarts=b),
+                   lambda b=bad: dk2.build(None, uarts=b)):
+            try:
+                fn()
+            except exc as e:
+                assert text in str(e), (bad, e)
+            else:
+                raise AssertionError(f'uarts={bad!r} accepted')
+    source = synth.svd()
+    for bad, exc in (({'UART7': 3}, TypeError), ({'UART4': 'c'}, ValueError),
+                     ('x', TypeError)):
+        try:
+            dk2.machine_ir(source, strict_gates=False, uarts=bad)
+        except exc:
+            pass
+        else:
+            raise AssertionError(f'machine_ir uarts={bad!r} accepted')
+
+
+# The local DK2 with uarts=: Dk2Board.uarts, the UART7 behind its ETZPC
+# gate (DECPROT 40, non-secure at reset; a secure DECPROT2 write closes
+# it) and the RCC registers Linux's clock driver reads for uart7_k.
+UARTS_CHILD = r"""
+import json, sys
+from pyqemu.board import Machine
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.peripheral import Attrs
+
+S, NS = Attrs(secure=True), Attrs(secure=False)
+d = sys.argv[1]
+held = {}
+
+
+def build(m):
+    held['b'] = dk2.construct(
+        m, console={'kind': 'file', 'path': d + '/console.log'},
+        uarts={'UART7': {'kind': 'file', 'path': d + '/uart7.log'}})
+
+
+def rd(a, attrs):
+    try:
+        return int.from_bytes(m.memory.read(a, 4, attrs=attrs), 'little')
+    except m._ext.MemoryAccessError:
+        return 'MemoryAccessError'
+
+
+def wr(a, v, attrs):
+    m.memory.write(a, v.to_bytes(4, 'little'), attrs=attrs)
+
+
+U7, ETZPC, RCC = 0x40018000, dk2.ETZPC_BASE, 0x50000000
+with Machine.local('arm', build, cpus=2) as m:
+    b = held['b']
+    out = {'uarts': {k: v.name for k, v in b.uarts.items()},
+           'chardevs': sorted(m.chardevs),
+           'console': b.console.name}
+    # DECPROT2 (indices 32..47; 40 is bits 17:16) at reset
+    out['decprot2'] = rd(ETZPC + 0x18, S)
+    # the UART7 from both worlds: ISR (0x1C) and HWCFGR1 (0x3F0)
+    out['open'] = [rd(U7 + 0x1C, S), rd(U7 + 0x1C, NS),
+                   rd(U7 + 0x3F0, NS)]
+    # TX through the gate from the non-secure world
+    wr(U7 + 0x0, 0x9, NS)        # UE | TE
+    for c in b'U7-NS\n':
+        wr(U7 + 0x28, c, NS)
+    # a secure DECPROT2 write closing index 40 (0b00: secure only)
+    wr(ETZPC + 0x18, 0xffffffff & ~(3 << 16), S)
+    out['closed'] = [rd(ETZPC + 0x18, S), rd(U7 + 0x1C, S),
+                     rd(U7 + 0x1C, NS)]
+    wr(ETZPC + 0x18, 0xffffffff, S)
+    out['reopened'] = rd(U7 + 0x1C, NS)
+    # RCC: UART78CKSELR (0x8F0) and MP_APB1ENSETR/CLRR (0xA00/0xA04)
+    # UART7EN (bit 18), as TF-A/Linux program them
+    out['rcc'] = [rd(RCC + 0x8F0, NS), rd(RCC + 0x8E8, NS),
+                  rd(RCC + 0xA00, NS)]
+    wr(RCC + 0x8F0, 2, NS)       # UART78SRC = hsi_ker_ck
+    wr(RCC + 0xA00, 1 << 18, NS)
+    out['rcc_set'] = [rd(RCC + 0x8F0, NS), rd(RCC + 0xA04, NS)]
+    wr(RCC + 0xA04, 1 << 18, NS)
+    out['rcc_clr'] = rd(RCC + 0xA00, NS)
+with open(d + '/uart7.log', 'rb') as fh:
+    out['uart7_log'] = fh.read().decode()
+print(json.dumps(out))
+"""
+
+
+def test_uarts_machine():
+    """A local DK2 with uarts={'UART7': ...}: chardev, gate and RCC."""
+    # pylint: disable=import-outside-toplevel
+    import tempfile
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    with tempfile.TemporaryDirectory(prefix='u507-') as d:
+        proc = subprocess.run([sys.executable, '-c', UARTS_CHILD, d],
+                              env=env, cwd=PKGDIR, check=False, text=True,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    print(f'  uarts machine: {out}')
+    assert out['uarts'] == {'UART7': 'uart7'}, out
+    assert out['chardevs'] == ['console', 'uart7'], out
+    assert out['console'] == 'console', out
+    # DECPROT 40 is 0b11 (non-secure read/write) at reset: DECPROT2
+    # resets to all ones; the direct boot's decprot0-reset touches
+    # DECPROT0 (indices 0..15) only
+    assert out['decprot2'] == 0xFFFF_FFFF, out
+    # ISR reset 0xC0 (TXE, TC) from both worlds; HWCFGR1 of a UARTx
+    # (usart False: CFG1/CFG4 0, RM0436 53.8.16)
+    assert out['open'][:2] == [0xC0, 0xC0], out
+    assert out['open'][2] == 0x4011_0110, hex(out['open'][2])
+    assert out['uart7_log'] == 'U7-NS\n', out
+    # index 40 closed (0b00): the secure world only (ISR now with TEACK,
+    # bit 21, after the UE | TE write)
+    assert out['closed'] == [0xFFFF_FFFF & ~(3 << 16), 0x20_00C0,
+                             'MemoryAccessError'], out
+    assert out['reopened'] == 0x20_00C0, out
+    # the RCC stub keeps the uart7_k registers (SVD resets 0) and the
+    # APB1 set/clear pair (UART7EN bit 18)
+    assert out['rcc'] == [0, 0, 0], out
+    assert out['rcc_set'] == [2, 1 << 18], out
+    assert out['rcc_clr'] == 0, out
+
+
+test_uarts_machine.machine = True
+test_uarts_machine.svd = True
+
+
+def test_uarts_spawn():
+    """build(uarts=...) in a spawned child: its chardevs by QMP id."""
+    # pylint: disable=import-outside-toplevel
+    import tempfile
+    import pyqemu.board as board
+    target = MODULE.split('_qemu_', 1)[-1]
+    with tempfile.TemporaryDirectory(prefix='u507-') as d:
+        with board.Machine.spawn(
+                target, 'pyqemu.machines.stm32mp157c_dk2:build', cpus=2,
+                pythonpath=[PKGDIR, SRCROOT, TESTS],
+                build_args={'console': {'kind': 'socket',
+                                        'path': d + '/console.sock'},
+                            'uarts': {'UART7': {
+                                'kind': 'socket',
+                                'path': d + '/uart7.sock'}}}) as p:
+            info = p.chardevs()
+            chardev = p.qmp('qom-get', path='/machine/usart7',
+                            property='chardev')
+            raw = {c['label']: c['filename'] for c in p.qmp('query-chardev')}
+    assert p.exitcode == 0, p.output
+    assert not any(r in (p.output or '') for r in SANITIZER_REPORTS), \
+        p.output
+    assert sorted(info) == ['console', 'uart7'], info
+    assert info['uart7'].unix == d + '/uart7.sock', info
+    assert info['console'].unix == d + '/console.sock', info
+    assert 'uart7.sock' in raw['uart7'], raw
+    assert chardev == 'uart7', chardev
+
+
+test_uarts_spawn.machine = True
+test_uarts_spawn.svd = True
 
 
 def main():

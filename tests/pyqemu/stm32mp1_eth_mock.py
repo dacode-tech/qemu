@@ -269,14 +269,21 @@ def parse_extlinux(text, label=None):
     return entries[want]
 
 
-def uboot_boot_cmd(entry, dtb, dev='mmc 0:8'):
+def uboot_boot_cmd(entry, dtb, dev='mmc 0:8', fdt_cmds=()):
     """
     The U-Boot command that boots the extlinux ``entry`` (`parse_extlinux`)
     from ``dev`` without its INITRD: load the kernel and the DTB (the
-    entry's FDT, else ``dtb`` in its FDTDIR), set bootargs to its APPEND
-    and ``bootm`` (a legacy uImage).  ValueError without a kernel, a DTB
-    or an APPEND.
+    entry's FDT, else ``dtb`` in its FDTDIR), run ``fdt_cmds`` (U-Boot
+    commands that edit the loaded DTB, e.g. `UBOOT_FDT_UART7`; none by
+    default), set bootargs to its APPEND and ``bootm`` (a legacy
+    uImage).  ValueError without a kernel, a DTB or an APPEND, or for an
+    ``fdt_cmds`` entry that is not a str or holds a ``;``.
     """
+    if isinstance(fdt_cmds, str):
+        raise ValueError('fdt_cmds is a sequence of commands')
+    for cmd in fdt_cmds:
+        if not isinstance(cmd, str) or ';' in cmd or not cmd.strip():
+            raise ValueError(f'fdt_cmds: {cmd!r} is not one command')
     for key in ('kernel', 'append'):
         if key not in entry:
             raise ValueError(f'extlinux entry {entry.get("label")!r} has '
@@ -290,6 +297,7 @@ def uboot_boot_cmd(entry, dtb, dev='mmc 0:8'):
     append = ' '.join(entry['append'].split())
     return (f'load {dev} ${{kernel_addr_r}} {entry["kernel"]}; '
             f'load {dev} ${{fdt_addr_r}} {fdt}; '
+            + ''.join(f'{cmd}; ' for cmd in fdt_cmds) +
             f'setenv bootargs {append}; '
             f'bootm ${{kernel_addr_r}} - ${{fdt_addr_r}}')
 
@@ -306,6 +314,31 @@ EXTLINUX_DTB = 'stm32mp157c-dk2.dtb'
 UBOOT_BOOT_NO_RESIZE = (
     'load mmc 0:8 ${kernel_addr_r} /uImage; '
     'load mmc 0:8 ${fdt_addr_r} /stm32mp157c-dk2.dtb; '
+    'setenv bootargs root=PARTUUID=e91c4e10-16e6-4c0e-bd0e-77becf4a3582 '
+    'rootwait rw earlycon console=${console},${baudrate}; '
+    'bootm ${kernel_addr_r} - ${fdt_addr_r}')
+#: the U-Boot commands that enable the DK2's UART7 (``/dev/ttySTM2``,
+#: disabled in the pinned DTB) in the loaded DTB before ``bootm``
+#: (qemu:D95 C6 U-a, U507; cortex-m0-uart-link.md section 6): the pinned
+#: U-Boot (catalogue role ``uboot``, sha256 15ef4e3e...) has the ``fdt``
+#: command (the strings of the binary: its help "flattened device tree
+#: utility commands", the ``fdt resize``/``fdt set`` usage lines, and
+#: ``fdt addr -q ${fdt_addr_r}`` in its built-in environment); the node
+#: path and its ``status = "disabled"`` are the pinned DTB's (role
+#: ``dtb``, sha256 b46c35a8...)
+UBOOT_FDT_UART7 = (
+    'fdt addr ${fdt_addr_r}',
+    'fdt resize',
+    'fdt set /soc/bus@5c007000/serial@40018000 status okay')
+#: `UBOOT_BOOT_NO_RESIZE` with `UBOOT_FDT_UART7` after the DTB load, as
+#: `uboot_boot_cmd` makes it with ``fdt_cmds=UBOOT_FDT_UART7`` (the M0
+#: UART Linux stage's boot, U509; test_stm32mp1_eth_mock checks they
+#: agree)
+UBOOT_BOOT_UART7 = (
+    'load mmc 0:8 ${kernel_addr_r} /uImage; '
+    'load mmc 0:8 ${fdt_addr_r} /stm32mp157c-dk2.dtb; '
+    'fdt addr ${fdt_addr_r}; fdt resize; '
+    'fdt set /soc/bus@5c007000/serial@40018000 status okay; '
     'setenv bootargs root=PARTUUID=e91c4e10-16e6-4c0e-bd0e-77becf4a3582 '
     'rootwait rw earlycon console=${console},${baudrate}; '
     'bootm ${kernel_addr_r} - ${fdt_addr_r}')

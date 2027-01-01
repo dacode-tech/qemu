@@ -210,6 +210,11 @@ def ir_digest(machine):
 #: event 70 direct, `stm32mp157._exti_overrides`); without that
 #: override the pinned digests are the U492 ones (checked), and the
 #: synthetic SVD has no EXTI, so its digests are unchanged.
+#: Recomputed again after U507 (D95 C10 X-a): over the pinned SVD the
+#: EXTI stub's ``EXTI_HWCFGR3`` reset is 0x0001FFFE (event 32, UART7,
+#: direct); without that override the pinned digests are the U493 ones
+#: (checked), and the DK2 ``uarts=`` option, unused here, changes no
+#: digest; the synthetic SVD has no EXTI, so its digests are unchanged.
 U461_DIGESTS = {
     'synth/default':
         '1d24ebfeb4ce1736006aa072997aac8011110ee2ab828afc7a8c81f99d096bb2',
@@ -218,15 +223,15 @@ U461_DIGESTS = {
     'synth/direct':
         '3cc3ed8f584ae04a57509d222aea36c13fc68769e3b3d08a7e682db8a466bac3',
     'pinned/default':
-        '5e8d146061a1d49189cdd5331662f7d7fd2123d7023aa05447550655216aea5e',
+        '4de9a37d435c690cd3bcc7679e9072437be3f9368f3fcf3317a04dd8a08a7251',
     'pinned/media':
-        '8151608550ae74a01e15a907ff2a1846d1f952d69aa64fede297cb476f18acae',
+        '075ad6de7e03796ae4c2a831db4814d3bfee9680e73928afd71df9c5b99fc6e5',
     'pinned/direct':
-        'be1467e39169662a8a713e4f080e5e50276670d08cd363ca97ecd32c15bd7714',
+        'b7127fa869a24957e22b687b79313160766d0cb59d7a1fbff2a4f465218f1747',
     'pinned/can':
-        '388e090088843c88e6ef73e5948f5faa7eea25bfed9ad0a0d994d3c339e228a5',
+        'c9a21d2297b0c65d904e8bb19bbeea97e97847b2ca9ba56be118e95b63114ac1',
     'pinned/direct_can':
-        '5901b789997fe9e6f23016f54abcc73a55e6b04c9ec855c4eb2be093169f520e',
+        '5efde4b47580123f5a2e89aef505b3d5b915bd779da40d836c90b8fa004dcab5',
 }
 #: the same plans with ``i2c={}``: the digests before U461
 U455_DIGESTS = {
@@ -237,15 +242,15 @@ U455_DIGESTS = {
     'synth/direct':
         '72ddff0f92aec7d060eff81488a53115bae7702da3d926415c3b9bc27c11c6bd',
     'pinned/default':
-        'efb420cbcc641cd61451205ca6022e46162ffe61c577c20419286595048228b7',
+        'b5132485cb6b2aaaec6e20b52adbab53b6dfd93af0e9cb8445bdd693589c43a3',
     'pinned/media':
-        '2d0fe7184cce82403bed18930db37a34a3c47bd55e0c899edfa4ca21b69d98c8',
+        '1bfbfc5bd96b21f68006a8218aa0d320b9962b1d78d25b1579942f78625a74e9',
     'pinned/direct':
-        'bed919a83590cfec60e246cc974312c9c6b5b590580da13b71f81d44a906199e',
+        '1e3742c0b2a8e24a494f44ba4e3f573256c184df3ec9ede8eb28680ef7df8656',
     'pinned/can':
-        '774a75053e7f02ea876735748b970b4aa5009382c1154a353705b5455f510a97',
+        '42ae68b5af183658d697e19d748b4fc37cf4956a98ad93cbe49804a28ce97d70',
     'pinned/direct_can':
-        'eb96d53127fb9bb5efac071d164f1fbc2caf2e15acb9e6a84683c00f788227df',
+        'a18dbefddc19f99655fde5d7286095b3005b4a6205cb1f035477d6e36ea45b8b',
 }
 
 

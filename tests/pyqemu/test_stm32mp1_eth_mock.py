@@ -411,6 +411,21 @@ class Extlinux(unittest.TestCase):
         self.assertEqual(entry['initrd'], '/st-image-resize-initrd')
         self.assertEqual(eth.uboot_boot_cmd(entry, eth.EXTLINUX_DTB),
                          eth.UBOOT_BOOT_NO_RESIZE)
+        # U507 (D95 C6 U-a): the UART7 fdt edit after the DTB load
+        self.assertEqual(eth.uboot_boot_cmd(entry, eth.EXTLINUX_DTB,
+                                            fdt_cmds=eth.UBOOT_FDT_UART7),
+                         eth.UBOOT_BOOT_UART7)
+        self.assertEqual(eth.UBOOT_BOOT_UART7.replace(
+            '; '.join(eth.UBOOT_FDT_UART7) + '; ', ''),
+            eth.UBOOT_BOOT_NO_RESIZE)
+        cmds = eth.UBOOT_BOOT_UART7.split('; ')
+        self.assertLess(cmds.index('load mmc 0:8 ${fdt_addr_r} '
+                                   '/stm32mp157c-dk2.dtb'),
+                        cmds.index('fdt addr ${fdt_addr_r}'))
+        self.assertEqual(cmds[-1], 'bootm ${kernel_addr_r} - ${fdt_addr_r}')
+        for bad in ('fdt resize', ['fdt resize; reset'], [''], [3]):
+            with self.assertRaises(ValueError):
+                eth.uboot_boot_cmd(entry, eth.EXTLINUX_DTB, fdt_cmds=bad)
         a7 = eth.parse_extlinux(text, 'stm32mp157c-dk2-a7-examples')
         self.assertIn('${fdt_addr_r} /stm32mp157c-dk2-a7-examples.dtb;',
                       eth.uboot_boot_cmd(a7, eth.EXTLINUX_DTB))
