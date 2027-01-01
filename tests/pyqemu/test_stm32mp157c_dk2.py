@@ -1476,6 +1476,56 @@ test_machine_build.machine = True
 test_machine_build.svd = True
 
 
+# U407 (choice B): a main-thread GICD read on the 2-CPU DK2 GIC has no
+# current_cpu.  The guard in gic_get_current_cpu falls back to CPU 0,
+# warning once, so the read returns the distributor's reset values
+# without the NULL dereference (and without a sanitizer report).
+GICD_MAIN_THREAD_WARNING = 'gic_get_current_cpu: no current CPU'
+GICD_CHILD = r"""
+import json
+from pyqemu.board import Machine
+from pyqemu.construct import IRBuilder
+from pyqemu.machines import stm32mp157c_dk2 as dk2
+from pyqemu.peripheral import Attrs
+import stm32mp157_synth as synth
+
+b = IRBuilder(dk2.machine_ir(synth.svd(), strict_gates=False), warn=None)
+gicd = dk2.GIC_BASE + 0x1000
+with Machine.local('arm', b, **b.local_options()) as m:
+    c = b.result
+    s, ns = c.views['secure'], c.views['nonsecure']
+    S, NS = Attrs(secure=True), Attrs(secure=False)
+    typer = int.from_bytes(s.read(gicd + 4, 4, attrs=S), 'little')
+    iidr = int.from_bytes(ns.read(gicd + 8, 4, attrs=NS), 'little')
+    ctlr = int.from_bytes(s.read(gicd, 4, attrs=S), 'little')
+print(json.dumps({'typer': typer, 'iidr': iidr, 'ctlr': ctlr}))
+"""
+
+
+def test_machine_gicd_main_thread():
+    """U407: main-thread GICD read on the 2-CPU GIC is guarded."""
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([PKGDIR, SRCROOT, TESTS])
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    proc = subprocess.run([sys.executable, '-c', GICD_CHILD],
+                          env=env, cwd=PKGDIR, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=180)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(r in proc.stderr for r in SANITIZER_REPORTS), proc.stderr
+    assert proc.stderr.count('warning: ' + GICD_MAIN_THREAD_WARNING) == 1, \
+        proc.stderr
+    assert proc.stderr.count(GICD_MAIN_THREAD_WARNING) == 1, proc.stderr
+    out = json.loads(proc.stdout.splitlines()[-1])
+    assert out['typer'] & 0x1f == 7, out        # 256 IRQs
+    assert (out['typer'] >> 5) & 7 == 1, out    # 2 CPUs
+    assert out['iidr'] == 0x043b, out
+    assert out['ctlr'] == 0, out
+
+
+test_machine_gicd_main_thread.machine = True
+
+
 # U492 (D92 Q6/Q7): the DK2 built with its Ethernet NIC on a socket
 # netdev over a socketpair (no host network, no privilege): the
 # stm32mp1-eth device and the netdev exist and are connected, its

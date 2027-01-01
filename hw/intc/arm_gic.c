@@ -24,6 +24,7 @@
 #include "gic_internal.h"
 #include "qapi/error.h"
 #include "hw/core/cpu.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "trace.h"
@@ -59,6 +60,17 @@ static const uint8_t gic_id_gicv2[] = {
 static inline int gic_get_current_cpu(GICState *s)
 {
     if (!qtest_enabled() && s->num_cpu > 1) {
+        if (!current_cpu) {
+            /*
+             * There is no current CPU on a host access (monitor, gdb,
+             * or a pyqemu main-thread read).  Fall back to CPU 0 as
+             * the qtest and single-CPU paths do, and warn once so the
+             * unsupported access is visible.
+             */
+            warn_report_once("gic_get_current_cpu: no current CPU; "
+                             "using CPU 0");
+            return 0;
+        }
         return current_cpu->cpu_index - s->first_cpu_index;
     }
     return 0;
