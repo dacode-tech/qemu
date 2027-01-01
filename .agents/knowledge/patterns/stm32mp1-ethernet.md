@@ -587,8 +587,16 @@ unchanged.
 - RX suspends only when the DMA *advances* onto the tail.  An RX tail
   write always resumes, even when it equals the current descriptor.
   The reason: Linux `stmmac_rx_refill` writes tail == current after a
-  full refill (v6.18 `stmmac_main.c:4837`).  TX suspends whenever
-  current == tail, as RM0436 rev 5 p.3440 says.
+  full refill (v6.18 `stmmac_main.c:4837`); the replay is the qtest
+  `rx-linux-refill`.  TX suspends whenever current == tail, as RM0436
+  rev 5 p.3440 says.  The U493 U-Boot+Linux mock boot (section 10.2,
+  runs 8 and 9) used this model; Linux received ping requests and UDP
+  data (`end0` RX 5) and sent the replies (TX) with no mismatch, so
+  the rule is confirmed
+  compatible with real Linux behaviour; it stays **I** for silicon,
+  and a guest writing tail == current to mean "nothing available"
+  would still get its owned descriptors used (Linux and U-Boot do not
+  write that).
 - MAC (MACISR) and MTL queue interrupt sources are not modelled: their
   status stays 0, so only the DMA channels drive the line.
 - MTL_RxQ_DMA_Map0/1 (0xc30/0xc34) are in neither RM0436 rev 5 nor the
@@ -1484,6 +1492,52 @@ build and no guest run are needed; no ASan/UBSan tree is relevant, and
 the extension-dependent pyqemu tests need `pyqemu-arm-softmmu`
 (not built; the change adds no C and the full suite is left to the
 orchestrator's integration gate).
+
+## 13. U491 follow-up record (`qemu:U497`, 2027-01-01)
+
+Revisit of the two low findings of the U491 heavy re-review; no model
+behaviour or public interface changes.
+
+- **RX advance-only tail rule** (section 8.2; `dwc_eqos.c`).  Recorded
+  evidence only (the ~25-30 min mock boot was not rerun): the U493
+  runs 8 (`/tmp/opencode/u493-mock-off-noresize.log`: `ETH-LINK=1`,
+  `ETH-PING-OK` 3/3, `ETH-UDP-OK`, `ip -s link` RX 5 / TX 51, 0
+  errors) and 9 (`/tmp/opencode/u493-stage-sleepon.log`: the stage
+  markers and the same RX 5 / TX 48, 0 errors; U493, commit
+  2369e731cf) booted U-Boot and Linux on the U491 model with this
+  rule.  The logs have no register trace,
+  so this confirms the rule is compatible with both firmware drivers,
+  not silicon semantics.  No discrepancy: the rule stays; the source
+  comment and 8.2 record the confirmation and that it remains **I**,
+  and that a guest using tail == current as "nothing available" would
+  have its owned descriptors used (Linux/U-Boot do not).
+- **Migration link-down test** (`tests/qtest/stm32-eth-test.c`,
+  `test_migration_link_down`).  `NetClientState.link_down` is not
+  migrated and no QMP/QOM query exposes it (`x-query-network` exposes
+  only type, name, queue-index, `info-str`, peer and filters), so the
+  test now calls QMP
+  `announce-self` with `rounds` 1 on the destination: the RARP leaves
+  through `qemu_send_packet_raw()` only if the netdev link is up, and
+  synchronously.  Migration's own announce (first round at completion,
+  later rounds on a timer) is still exercised; its RARPs are skipped
+  after `set_link` up.  Removing the `link_down` assignment in
+  `dwc_eqos_post_load` makes the subtest fail at
+  `test_migration_link_down: 'host_pending(&dst)' should be FALSE`
+  (temporary check, reverted).
+
+Verification in `qemu-wt-u497-build`:
+
+```bash
+ninja -C ../qemu-wt-u497-build qemu-system-arm \
+    tests/qtest/stm32-eth-test
+../qemu-wt-u497-build/run meson test --no-rebuild -v qtest-arm/stm32-eth-test
+git diff --cached | scripts/checkpatch.pl --no-signoff -
+```
+
+Results: build OK; stm32-eth-test OK, 24 subtests, 5.21 s; checkpatch
+0 errors, 0 warnings.  Not run: ASan/UBSan (no sanitizer tree; the C
+change is a comment only) and the opt-in Linux/U-Boot mock boot
+(evidence from U493, as above).
 
 ## Commands run (2026-12-31, read-only)
 

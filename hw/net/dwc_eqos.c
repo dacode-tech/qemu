@@ -19,8 +19,11 @@
  *   applies it only when the DMA advances onto the tail: Linux stmmac
  *   refills the whole ring and writes a tail equal to the current
  *   descriptor, which hardware must read as "ring available" since
- *   Linux works on silicon (inferred).  So an RX tail write always
- *   resumes, even when it equals the current descriptor.
+ *   Linux works on silicon (inferred; exercised without mismatch by
+ *   the U-Boot and Linux network mock boot).  So an RX tail write
+ *   always resumes, even when it equals the current descriptor; a
+ *   guest writing tail == current to mean "nothing available" would
+ *   see its owned descriptors used, which Linux and U-Boot never do.
  *   TX completes synchronously in the register write that starts it;
  *   a packet whose LD descriptor is not yet available is left
  *   untouched until a later kick.  A kick visits at most twice the ring
@@ -1199,7 +1202,10 @@ static void dwc_eqos_write_chan(DwcEqosState *s, unsigned ch, hwaddr rel,
         }
         break;
     case CH_RXDTPR:
-        /* resume, also for a tail equal to the current descriptor */
+        /*
+         * Resume, also for a tail equal to the current descriptor
+         * (Linux stmmac refill; see the top of the file).
+         */
         s->rx_suspended = false;
         s->rx_at_tail = false;
         dwc_eqos_flush(s);

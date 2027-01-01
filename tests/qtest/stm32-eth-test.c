@@ -1354,6 +1354,14 @@ static void migrate(EthTest *src, EthTest *dst, const char *uri)
     wait_migration(src->qts);
 }
 
+/* One synchronous self-announce round, dropped on sender->link_down */
+static void announce_self(EthTest *t)
+{
+    qtest_qmp_assert_success(t->qts, "{ 'execute': 'announce-self', "
+                             "'arguments': { 'initial': 0, 'max': 0, "
+                             "'rounds': 1, 'step': 0 } }");
+}
+
 static void test_migration(void)
 {
     EthTest src, dst;
@@ -1423,6 +1431,13 @@ static void test_migration(void)
  * A link set down before migration stays down on the destination,
  * also for the netdev: the self-announce after migration must not
  * leave the NIC (it did while only the PHY knew the link was down).
+ *
+ * NetClientState.link_down is not migrated and no QMP/QOM query
+ * exposes it, so drive announce-self synchronously: the RARP leaves
+ * through qemu_send_packet_raw() only if the NIC's link is up.
+ * Migration's own announce also sends RARPs (first round at
+ * completion, later rounds on a timer), so test the path here instead
+ * of depending on when they reach the peer.
  */
 static void test_migration_link_down(void)
 {
@@ -1453,6 +1468,12 @@ static void test_migration_link_down(void)
     tx_desc(&dst, 0, TX_BUF, 60, 0, FD | LD);
     wr(&dst, C0TXDTPR, tx_desc_addr(1));
     g_assert_cmphex(mrd(&dst, tx_desc_addr(0) + 12) & OWN, ==, 0);
+    /*
+     * Check the netdev link state post_load restored from the PHY:
+     * a synchronous announce-self is dropped on sender->link_down,
+     * without depending on migration's announce timing.
+     */
+    announce_self(&dst);
     g_assert_false(host_pending(&dst));
     /* the link comes back with set_link on the destination */
     set_link(&dst, true);
