@@ -1224,10 +1224,20 @@ endforeach
 # T5 of the Cortex-M0 UART link (qemu:D95 C5/C8, U507): a spawned M0
 # demo board (the pyqemu-m0-uart-demo firmware, the protocol server) and
 # a spawned STM32MP157C-DK2 direct-booting the pyqemu-m0uart-blob client
-# on its UART7 (uarts=), linked by a test-local socket pump (the D95 C4
-# L-A fallback), until "T5-PASS" on the DK2 console, in < 90 s.  Skips
-# (77) without llvm-mc/llvm-objcopy or without the pinned ST SVD in the
-# default user cache (the synthetic SVD has no USART4/USART7).
+# on its UART7 (uarts=), until "T5-PASS" on the DK2 console, in < 90 s,
+# twice: linked by the coordinator and two ChardevUartBridge peers (the
+# D95 C4 L-B link, U508; needs the link schema, built here when protoc
+# is found, and the protobuf runtime, else that case alone skips) and by
+# a test-local socket pump (the L-A fallback).  Skips (77) without
+# llvm-mc/llvm-objcopy or without the pinned ST SVD in the default user
+# cache (the synthetic SVD has no USART4/USART7).
+pyqemu_m0uart_deps = [pyqemu_m0_uart_demo, pyqemu_m0uart_blob]
+pyqemu_m0uart_link_args = []
+if pyqemu_protoc.found()
+  # without protoc the coordinator case gets no --gendir and skips
+  pyqemu_m0uart_deps += [pyqemu_link_schema]
+  pyqemu_m0uart_link_args = ['--gendir', meson.project_build_root()]
+endif
 foreach target, info : pyqemu_import_tests
   if target == 'arm-softmmu' and have_m0_uart_demo and have_m0uart_blob
     test('pyqemu-stm32mp157c-m0uart-' + target, python,
@@ -1237,8 +1247,9 @@ foreach target, info : pyqemu_import_tests
                 '--firmware', meson.project_build_root() / 'pyqemu' /
                               'machines' / 'cortex_m0_uart_demo.bin',
                 '--blob', meson.project_build_root() / 'pyqemu' /
-                          'machines' / 'stm32mp1_m0uart_blob.bin'],
-         depends: [info['ext'], pyqemu_m0_uart_demo, pyqemu_m0uart_blob],
+                          'machines' / 'stm32mp1_m0uart_blob.bin'] +
+               pyqemu_m0uart_link_args,
+         depends: [info['ext']] + pyqemu_m0uart_deps,
          env: pyqemu_test_env,
          suite: 'pyqemu',
          timeout: 120)
