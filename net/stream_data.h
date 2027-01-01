@@ -29,3 +29,4 @@ int net_stream_data_client_connected(QIOTask *task, NetStreamData *d);
 void net_stream_data_listen(QIONetListener *listener,
                             QIOChannelSocket *cioc,
                             NetStreamData *d);
+void net_stream_data_set_link(NetStreamData *d, bool up);

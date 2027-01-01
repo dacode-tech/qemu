@@ -146,7 +146,6 @@ static void net_stream_server_listening(QIOTask *task, gpointer opaque)
     }
     qapi_free_SocketAddress(addr);
 
-    d->nc.link_down = true;
     d->listener = qio_net_listener_new();
 
     qemu_set_info_str(&d->nc, "listening");
@@ -170,6 +169,7 @@ static int net_stream_server_init(NetClientState *peer,
     d = DO_UPCAST(NetStreamData, nc, nc);
     d->send = net_stream_send;
     d->listen = net_stream_listen;
+    net_stream_data_set_link(d, false);
     qemu_set_info_str(&d->nc, "initializing");
 
     d->listen_ioc = QIO_CHANNEL(listen_sioc);
@@ -241,7 +241,7 @@ static int net_stream_client_init(NetClientState *peer,
     qemu_set_info_str(&s->data.nc, "connecting");
 
     s->data.ioc = QIO_CHANNEL(sioc);
-    s->data.nc.link_down = true;
+    net_stream_data_set_link(&s->data, false);
     s->data.send = net_stream_send;
     s->data.listen = net_stream_listen;
 

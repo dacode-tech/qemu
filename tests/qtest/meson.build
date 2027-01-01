@@ -292,6 +292,11 @@ qtests_arm = \
    config_all_devices.has_key('CONFIG_CAN_BUS') and \
    config_all_devices.has_key('CONFIG_ARM_VIRT') ? \
    ['can-host-socketcan-test'] : []) + \
+  (host_os != 'windows' and \
+   config_all_devices.has_key('CONFIG_ARM_VIRT') and \
+   config_all_devices.has_key('CONFIG_VIRTIO_NET') and \
+   config_all_devices.has_key('CONFIG_VIRTIO_MMIO') ? \
+   ['virtio-net-link-test'] : []) + \
   ['arm-cpu-features',
    'boot-serial-test'] + \
   (config_all_devices.has_key('CONFIG_ALLWINNER_A10')? ['allwinner-gpio-test'] : []) + \
@@ -328,6 +333,11 @@ qtests_aarch64 = \
    config_all_devices.has_key('CONFIG_STM32MP1_ETH_TEST') ? \
    ['stm32-eth-test'] : []) + \
   qtests_cxl +                                                                                  \
+  (host_os != 'windows' and \
+   config_all_devices.has_key('CONFIG_ARM_VIRT') and \
+   config_all_devices.has_key('CONFIG_VIRTIO_NET') and \
+   config_all_devices.has_key('CONFIG_VIRTIO_MMIO') ? \
+   ['virtio-net-link-test'] : []) + \
   ['arm-cpu-features',
    'numa-test',
    'boot-serial-test',

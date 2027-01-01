@@ -4137,6 +4137,15 @@ static void virtio_net_device_realize(DeviceState *dev, Error **errp)
                               &dev->mem_reentrancy_guard, n);
     }
 
+    /*
+     * Net core starts a NIC down when its backend is down: reflect the
+     * initial state before the guest runs.  Later changes arrive through
+     * virtio_net_set_link_status().
+     */
+    if (qemu_get_queue(n->nic)->link_down) {
+        n->status &= ~VIRTIO_NET_S_LINK_UP;
+    }
+
     for (i = 0; i < n->max_queue_pairs; i++) {
         n->nic->ncs[i].do_not_pad = true;
     }

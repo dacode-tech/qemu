@@ -617,8 +617,9 @@ All wrapper calls hold the GIL and need the BQL on the calling thread
   `Coordinator.attach`es a private `SocketTransport`. The DK2's
   `build(eth=)` cannot (it makes no chardev): use `construct(eth=)` in
   a hook (`tests/pyqemu/link_eth_build.py`). A NIC peered with it
-  reports its link up before the session is (`stm32mp1-ethernet.md`
-  11.1). A client chardev, a `secret` object (`auth=token`), chardev
+  starts link-down and comes up with the session (D94;
+  `stm32mp1-ethernet.md` 11.1 and 14). A client chardev, a `secret`
+  object (`auth=token`), chardev
   TLS (`auth=tls`) and `build(eth=x-pyqemu-link)` stay new-API
   follow-ups, deferred by the user (`qemu:U501`).
 - **Ownership:** a descriptor named in the options (`fd`, an `fd`

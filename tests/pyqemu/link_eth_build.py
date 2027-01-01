@@ -105,16 +105,20 @@ LD = 1 << 28
 RDES3_IOC = 1 << 30
 RDES3_BUF1V = 1 << 24
 # an MDIO read of the PHY (address 0) BMSR (register 1); BMSR bit 2 is
-# the link status.  On an x-pyqemu-link netdev it is already up before
-# the session is (`GO_STEP`), so the poll only checks the PHY answers
+# the link status.  On an x-pyqemu-link netdev the PHY link is down
+# until the session is up (D94: the netdev starts link-down, the NIC
+# realizes link-down, and WELCOME brings the netdev link up through
+# net_client_set_link), so the guest stays in this poll until the
+# coordinator attaches
 MDIO_READ_BMSR = (0 << 21) | (1 << 16) | (3 << 2) | 1
 BMSR_LINK = 1 << 2
+#: the index of the PHY link poll in `driver_table`; the driver does
+#: not leave it while the netdev is link-down
+LINK_STEP = 14
 #: the index of the wait for the first received frame in
-#: `driver_table`.  The guest does not send before it: a NIC realized on
-#: an x-pyqemu-link netdev reports the PHY link up before the session is
-#: (the netdev's initial link-down is not seen by a NIC peered later, as
-#: with QEMU's stream and passt netdevs), and the netdev drops a frame
-#: sent while its session is not up
+#: `driver_table`.  The guest does not send before it: the netdev drops
+#: a frame sent while its session is not up, so the stub sends GO once
+#: the session is up and the guest waits for it before sending
 GO_STEP = 16
 
 
@@ -153,6 +157,7 @@ def driver_table(nframes, mac=MAC):
         w(C0RXDTPR, RX_RING + 16 * (nframes + 1)),
         (OP_WAIT0, RX_RING + 12, OWN, 0),
     ]
+    assert steps[LINK_STEP][0] == OP_MDIO
     assert steps[GO_STEP][0] == OP_WAIT0
     for i in range(nframes):
         steps += [w(C0TXDTPR, TX_RING + 16 * (i + 1)),

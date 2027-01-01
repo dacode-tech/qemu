@@ -10,7 +10,9 @@
 #include "qemu/iov.h"
 #include "qobject/qdict.h"
 #include "libqtest.h"
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 
 #define ETH_BASE        0x5800a000
 #define IRQ_LATCH       0x58020000
@@ -525,6 +527,99 @@ static void set_link(EthTest *t, bool up)
     qtest_qmp_assert_success(t->qts, "{ 'execute': 'set_link', "
                              "'arguments': { 'name': %s, 'up': %i } }",
                              NIC_NAME, up);
+}
+
+static void wait_link(EthTest *t, bool up)
+{
+    unsigned n;
+
+    for (n = 0; n < 5000; n++) {
+        if (!!(mdio_read(t, 0, 1) & 4) == up) {
+            return;
+        }
+        g_usleep(1000);
+    }
+    g_assert_not_reached();
+}
+
+static int accept_retry(int lfd)
+{
+    int64_t deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+
+    for (;;) {
+        int fd = accept(lfd, NULL, NULL);
+
+        if (fd >= 0) {
+            return fd;
+        }
+        g_assert_true(errno == EAGAIN || errno == EWOULDBLOCK);
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * A NIC whose backend starts link-down starts link-down too (net core
+ * rule, D94), even though the backend is created before the NIC.  Here
+ * the backend is the generic "stream" client netdev: it starts
+ * link-down, the NIC (and its RTL8211F) realizes down, the stream
+ * connection brings both up, and closing it takes both down again.
+ */
+static void test_link_down_stream(void)
+{
+    EthTest t;
+    GError *gerr = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("stm32-eth-stream-XXXXXX",
+                                             &gerr);
+    g_autofree char *path = NULL;
+    struct sockaddr_un addr;
+    int lfd, cfd, flags;
+
+    g_assert_no_error(gerr);
+    path = g_build_filename(tmpdir, "stream.sock", NULL);
+    g_assert_cmpuint(strlen(path), <, sizeof(addr.sun_path));
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    /*
+     * Leave no directory until we are ready to listen: the stream
+     * client fails to connect and retries, so its link stays down
+     * while the NIC realizes and while the PHY is polled below.
+     */
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+
+    t.qts = qtest_initf("-M stm32mp1-eth-test -m 16M "
+                        "-netdev stream,id=n0,server=off,addr.type=unix,"
+                        "addr.path=%s,reconnect-ms=50 -net nic,netdev=n0",
+                        path);
+    setup(&t, 4, 4, 1536, MACCR_CST);
+    /* the peer is the idle stream netdev: the NIC starts link-down */
+    g_assert_cmphex(mdio_read(&t, 0, 1) & 4, ==, 0);
+    g_assert_cmphex(phy_read_paged(&t, 0xa43, 0x12), ==, 0);
+
+    /* the retry connects: the stream netdev and the NIC come up */
+    g_assert_cmpint(g_mkdir(tmpdir, 0700), ==, 0);
+    lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    g_assert_cmpint(lfd, >=, 0);
+    flags = fcntl(lfd, F_GETFL, 0);
+    g_assert_cmpint(flags, >=, 0);
+    g_assert_cmpint(fcntl(lfd, F_SETFL, flags | O_NONBLOCK), ==, 0);
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)), ==, 0);
+    g_assert_cmpint(listen(lfd, 1), ==, 0);
+    wait_link(&t, true);
+    cfd = accept_retry(lfd);
+    /* the path and directory are no longer needed once connected */
+    unlink(path);
+    g_rmdir(tmpdir);
+    close(lfd);
+    g_assert_cmphex(phy_read_paged(&t, 0xa43, 0x12), ==, 0x002c);
+
+    /* closing the connection takes both down; the retry cannot connect */
+    close(cfd);
+    wait_link(&t, false);
+    g_assert_cmphex(phy_read_paged(&t, 0xa43, 0x12), ==, 0);
+
+    qtest_quit(t.qts);
 }
 
 static void test_link_down(void)
@@ -1524,6 +1619,7 @@ int main(int argc, char **argv)
     qtest_add_func("/stm32-eth/swr", test_swr);
     qtest_add_func("/stm32-eth/mdio-phy", test_mdio_phy);
     qtest_add_func("/stm32-eth/link-down", test_link_down);
+    qtest_add_func("/stm32-eth/link-down-stream", test_link_down_stream);
     qtest_add_func("/stm32-eth/tx", test_tx);
     qtest_add_func("/stm32-eth/tx-partial", test_tx_partial);
     qtest_add_func("/stm32-eth/rx", test_rx);

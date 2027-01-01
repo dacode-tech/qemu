@@ -17,10 +17,11 @@
 #   private transport).  The netdev's session starts on the chardev's
 #   OPENED; nothing crosses the spawn but the path.
 # - nic + EthSegment + stub peer: a minimal machine (link_eth_build.nic)
-#   whose guest programs the NIC, polls the PHY link (already up before
-#   the session is: a NIC peered after the netdev does not see its
-#   initial link-down), waits for a first received frame (GO, sent by
-#   the stub once the session is up), sends a broadcast that the
+#   whose guest programs the NIC, polls the PHY link (down until the
+#   session is up: the netdev starts link-down and the NIC realizes
+#   down with it, D94; WELCOME brings it up), waits for a first
+#   received frame (GO, sent by the stub once the session is up),
+#   sends a broadcast that the
 #   segment floods to the Python stub peer, and receives the stub's
 #   unicast answer through the NIC's RX DMA; the frames are compared
 #   byte for byte, and the netdev's and the segment's counters are
@@ -502,9 +503,16 @@ def test_nic_segment_stub():
         peer, station = stub(coord)
         hello = frame(BCAST, NIC_MAC, b'U494 hello')
         child = Child('nic', frames=[hello.hex()])
-        # nothing is sent before the session: the guest sends only after
-        # a first received frame (GO_STEP), whether its PHY link poll
-        # sees the link up early (today) or only with the session
+        # the guest waits in the PHY link poll: the netdev starts
+        # link-down and the NIC realized link-down with it (D94)
+        wait_for(lambda: child.words(eb.RESULT + 4, 1)[0] ==
+                 eb.TABLE + 16 * eb.LINK_STEP,
+                 what='the guest to reach the PHY link poll')
+        assert child.words(eb.RESULT, 1)[0] != eb.DONE
+        time.sleep(0.2)
+        assert child.words(eb.RESULT + 4, 1)[0] == \
+            eb.TABLE + 16 * eb.LINK_STEP, 'the guest left the link poll'
+        # nothing is sent before the session
         info = child.info(eb.NETDEV)
         assert (info['state'], info['tx'], info['tx_drop']) == \
             ('idle', 0, 0), info

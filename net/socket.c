@@ -45,6 +45,13 @@ typedef struct NetSocketState {
     bool write_poll;              /* waiting to transmit data? */
 } NetSocketState;
 
+static void net_socket_set_link(NetSocketState *s, bool up)
+{
+    NetClientState *nc = &s->nc;
+
+    net_client_set_link(&nc, 1, up);
+}
+
 static void net_socket_accept(void *opaque);
 static void net_socket_writable(void *opaque);
 
@@ -176,7 +183,7 @@ static void net_socket_send(void *opaque)
 
         s->fd = -1;
         net_socket_rs_init(&s->rs, net_socket_rs_finalize, false);
-        s->nc.link_down = true;
+        net_socket_set_link(s, false);
         qemu_set_info_str(&s->nc, "%s", "");
 
         return;
@@ -485,7 +492,7 @@ static void net_socket_accept(void *opaque)
     }
 
     s->fd = fd;
-    s->nc.link_down = false;
+    net_socket_set_link(s, true);
     net_socket_connect(s);
     qemu_set_info_str(&s->nc, "socket: connection from %s:%d",
                       inet_ntoa(saddr.sin_addr), ntohs(saddr.sin_port));
@@ -536,7 +543,7 @@ static int net_socket_listen_init(NetClientState *peer,
     s = DO_UPCAST(NetSocketState, nc, nc);
     s->fd = -1;
     s->listen_fd = fd;
-    s->nc.link_down = true;
+    net_socket_set_link(s, false);
     net_socket_rs_init(&s->rs, net_socket_rs_finalize, false);
 
     qemu_set_fd_handler(s->listen_fd, net_socket_accept, NULL, s);

@@ -1116,22 +1116,26 @@ stm32mp157c_dk2.py`); this note, `pyqemu-vswitch.md` section 16,
   A hook does it: `m.add_chardev(...)` then `stm32mp157c_dk2.construct(
   m, eth={'kind': 'x-pyqemu-link', 'chardev': 'ethlink', 'peer-id':
   'dk2', 'auth': 'none'})` (`link_eth_build.dk2`).
-- Finding (O, C behaviour, not changed): the netdev starts with
-  `nc->link_down = true` until WELCOME, but a NIC realized **after** it
-  (always, in a hook: netdev first, then the device) does not see
-  that: `net_client_set_link` propagates only on a later change, and
+- Finding (O, C behaviour; settled by D94, implemented in `qemu:U500`,
+  section 14): the netdev starts with `nc->link_down = true` until
+  WELCOME, but originally a NIC realized **after** it (always, in a
+  hook: netdev first, then the device) did not see that:
+  `net_client_set_link` propagated only on a later change, and
   `dwc_eqos` reads its own queue's `link_down` at realize. So the
-  RTL8211F reports the link **up** while the session is idle, and
-  frames sent then are dropped by the netdev (`tx_drop`). QEMU's
-  `stream` and `passt` netdevs behave the same. Linux/U-Boot retry
-  (ARP, DHCP), so it is a fidelity gap, not a blocker; the test's guest
-  waits for a first received frame instead of the PHY link. Options
-  (user): (a) the NIC mirrors its peer's `link_down` at realize
-  (`dwc_eqos`, one line, NIC-specific); (b) a net-core rule that a NIC
-  peered with a link-down backend starts down (all NICs, upstream
-  semantics); (c) leave it (documented). Pre-existing (U329
-  behaviour, confirmed by the U494 review); the orchestrator tracks it
-  as a store finding with options (a)/(b)/(c). No C change here.
+  RTL8211F reported the link **up** while the session was idle, and
+  frames sent then were dropped by the netdev (`tx_drop`); QEMU's
+  `stream` and `passt` netdevs behaved the same. Linux/U-Boot retry
+  (ARP, DHCP), so it was a fidelity gap, not a blocker. Options (user):
+  (a) the NIC mirrors its peer's `link_down` at realize (`dwc_eqos`,
+  one line, NIC-specific); (b) a net-core rule that a NIC peered with a
+  link-down backend starts down (all NICs, upstream semantics); (c)
+  leave it (documented). User decision 2026-12-31: option (b) (D94).
+  U500 implements it: a NIC peered with a link-down backend starts
+  link-down in net core, stream/socket/passt/pyqemu-link propagate
+  later link changes through `net_client_set_link()`, and the RTL8211F
+  therefore reports the link down while the session is idle. The
+  guest driver already polls BMSR for the link and now stays in that
+  poll until WELCOME; the tests assert it.
 
 ### 11.2 Tests (`pyqemu-link-netdev-child-<target>`)
 
@@ -1145,13 +1149,15 @@ scenario ran; no SO_PEERCRED on the host is a skip.
 The DK2 board IR is target `arm`, so `test_dk2_segment` skips on
 `aarch64-softmmu`; the NIC and mock-host T2 scenarios run on both
 targets.
-The tests do not depend on the link-up-while-idle finding (11.1): the
-guest sends only after a first received frame, which needs the
+With D94 (section 14) the tests check the link state directly: the
+netdev starts link-down, the NIC realizes link-down, and the guest
+stays in the PHY link poll (step `LINK_STEP`) until the coordinator
+attaches; it sends only after a first received frame, which needs the
 session.
 
 | Test | Chain | What it checks |
 |---|---|---|
-| `test_nic_segment_stub` | guest -> `stm32mp1-eth` -> E3 (pyqemu child) -> `EthSegment` -> stub `PeerLink` | the netdev idle and nothing sent before the coordinator connects; PEER_QEMU, `port.stream` only, an inout PORT_ETH; GO from the stub through RX DMA; the guest's broadcast at the stub byte for byte with a non-zero vtime; the stub's unicast reply through RX DMA byte for byte; `info network` counters (tx 1, rx 2, no drops), the NIC peered with `n0` and its MAC; both segment ports up, the NIC MAC learnt on its port; BYE at child exit |
+| `test_nic_segment_stub` | guest -> `stm32mp1-eth` -> E3 (pyqemu child) -> `EthSegment` -> stub `PeerLink` | the netdev idle and nothing sent before the coordinator connects; the guest stays in the PHY link poll until the coordinator attaches (D94); PEER_QEMU, `port.stream` only, an inout PORT_ETH; GO from the stub through RX DMA; the guest's broadcast at the stub byte for byte with a non-zero vtime; the stub's unicast reply through RX DMA byte for byte; `info network` counters (tx 1, rx 2, no drops), the NIC peered with `n0` and its MAC; both segment ports up, the NIC MAC learnt on its port; BYE at child exit |
 | `test_t2_mock_host` | the same NIC -> E3 -> `EthSegment` -> U328 `EthUplink` (`tap,ifname=tap-dk2,script=no,downscript=no`) whose child is a `launcher=` mock: QMP handshake + an ARP/ICMP echo responder on the uplink's stream socket | the uplink argv carries the tap backend; the guest's ARP request for 192.0.2.1 and its ping reach the host side byte for byte; the ARP reply and the echo reply (checksums recomputed) come back into RX DMA; `repeatable` False; the uplink port counted the host frames; `Coordinator.close` takes the uplink down |
 | `test_t2_slirp` | the same with a real uplink child `user,restrict=on,ipv6=off`, `slirp=True` (explicit, D47) | slirp's ARP reply for 10.0.2.2 (52:55:0a:00:02:02) in RX DMA. **Skipped here**: this host has no libslirp (configure `slirp support: NO`) |
 | `test_dk2_segment` | the DK2 board (pinned ST SVD from the user cache or `PYQEMU_STM32MP157_SVD`) built by `construct(eth=x-pyqemu-link)` in a hook -> `EthSegment` + stub | the session up, `eth0` of type `x-pyqemu-link` peered with `stm32mp1-eth.0` and the board MAC, a stub broadcast reaching the netdev (no driver; `rx + rx_drop == 1`), session down at exit. Skips without the SVD |
@@ -1195,6 +1201,9 @@ SVD from the cache and with only `PYQEMU_STM32MP157_SVD` set (an empty
 mirrors its peer's `link_down`; rebuilt, then reverted and rebuilt):
 the guest stays in the MDIO link poll (step 14) until the coordinator
 attaches, and `test_nic_segment_stub` and `test_t2_mock_host` pass.
+The D94 net-core rule (section 14) gives the same result without the
+NIC-specific change; the test now asserts the guest stays at step 14
+(`LINK_STEP`).
 
 Not run: the ASan/UBSan tree (no C change), a real tap or
 bridge (manual, below), slirp (not in this build), a Linux/U-Boot
@@ -1281,8 +1290,8 @@ run performance mode).
 
 - The NIC-starts-link-up finding (11.1) is settled by D94 (signed
   2026-12-31): option (b), the net-core rule that a NIC peered with a
-  link-down backend starts down, implemented by `qemu:U500` (not in
-  this task); section 12.
+  link-down backend starts down, implemented by `qemu:U500` (section
+  14); no longer debt.
 - Auth and API limits of E3 in a pyqemu child: only `auth=none` over
   the private server chardev works. Missing: a client chardev
   (`add_chardev` makes servers only), a `secret` object for
@@ -1470,10 +1479,10 @@ invented here.
 - The separate case of a NIC peered with a backend that starts
   link-down (an idle `x-pyqemu-link` or `stream` at realize, finding
   11.1) is D94 (signed 2026-12-31): a net-core rule that a NIC peered
-  with a link-down backend starts down.  It is implemented separately
-  by `qemu:U500` (W74) and not preempted here.  `dwc_eqos` still
-  follows the peer's `link_down` on a later change, and the default
-  no-peer NIC is unaffected.
+  with a link-down backend starts down.  Implemented by `qemu:U500`
+  (W74, section 14).  The NIC follows the peer's `link_down` on a
+  later change through `net_client_set_link()`, and the default
+  no-peer NIC is unaffected (no peer, so it still starts up).
 
 ### 12.6 Verification (2026-12-31)
 
@@ -1538,6 +1547,99 @@ Results: build OK; stm32-eth-test OK, 24 subtests, 5.21 s; checkpatch
 0 errors, 0 warnings.  Not run: ASan/UBSan (no sanitizer tree; the C
 change is a comment only) and the opt-in Linux/U-Boot mock boot
 (evidence from U493, as above).
+
+## 14. U500 record (`qemu:U500`, wave W74, 2027-01-01)
+
+D94 option (b) implemented: a NIC peered with a link-down backend
+starts link-down in net core, for every NIC.
+
+- `net/net.c` `qemu_new_nic()`: for each queue, if `peers[i]` is
+  link-down then `nic->ncs[i].link_down` starts true (the backend is
+  always created before the NIC realizes; `net_client_set_link()`
+  propagated only later changes).  The net-core packet paths already
+  drop TX and RX on `link_down`, so the net-core link state applies to
+  every NIC; NICs that read their queue's `link_down` at realize or
+  reset (`dwc_eqos` realize; `e1000`, `e1000e`, `rtl8139`, `igb`
+  reset) follow it.  `hw/net/virtio-net.c` now clears
+  `VIRTIO_NET_S_LINK_UP` from `qemu_get_queue(n->nic)->link_down` at
+  realize as well.
+- Backend link changes now reach the NIC through
+  `net_client_set_link()` instead of direct assignment:
+  `net/stream_data.c` (`net_stream_data_set_link()`, used for EOC
+  link-down, server accept link-up and client connect link-up, and by
+  `net/stream.c`'s server-init (now link-down from the start, not only
+  in the async listen callback), client-init and listening paths and
+  `net/passt.c` start); `net/socket.c` (`net_socket_set_link()`, used
+  for accept up, EOC down and listen init down).  `x-pyqemu-link`
+  already used `net_client_set_link()` on WELCOME/down.
+- Tests: `tests/qtest/virtio-net-link-test.c` (arm/virt,
+  `virtio-net-device`; stream client with `reconnect-ms`, stream server
+  and socket listen: config `VIRTIO_NET_S_LINK_UP` clear at realize,
+  set on connect, clear on close; gated `host_os != 'windows'` like
+  `stm32-eth-test`, so no POSIX-only build on Windows; `SO_RCVTIMEO`
+  not used, accept/connect retry with a bounded `g_get_monotonic_time`
+  loop); `tests/qtest/stm32-eth-test.c` new
+  `/arm/stm32-eth/link-down-stream` (same with `stm32mp1-eth` and the
+  RTL8211F: BMSR/PHYSR down at realize, up on stream connect, down on
+  close); `tests/pyqemu/link_eth_build.py` adds `LINK_STEP` (14) and
+  `test_link_netdev_child.py` asserts the guest stays in the PHY link
+  poll before the coordinator attaches (D94), then follows WELCOME up.
+  The tests remove their sockets/directories once connected and before
+  the later asserts; `stm32-eth-stream-*`/`virtio-net-link-*` leftovers
+  from failed runs were removed.
+- Upstream impact (checked, not submitted): the change is net-core and
+  affects all NICs; no machine-type compat or migration impact
+  (`link_down` is runtime and not migrated; NIC `post_load` derives it
+  from device state).  Existing tests reviewed: `netdev-socket` uses
+  `-M none` (no NICs); `virtio-net-test`, `e1000e-test`, `igb-test`
+  and the fuzz test use `-netdev socket,fd=` on an already connected
+  socketpair (no initial link-down); `stm32-eth-test` likewise; no
+  test or `docs/` text relies on a NIC starting up with a link-down
+  backend.  Upstream QEMU's own `qemu_new_nic()` has no such rule, so
+  this is a local fork change that would need upstream review if ever
+  proposed.
+- Finding/debt: NIC models that keep a private PHY link state updated
+  only from `link_status_changed()` and never read `nc->link_down` in
+  reset/realize (e.g. `lan9118`) still report their own link up to the
+  guest while net core already drops their frames; they would each
+  need the sync `virtio-net` got.  Not changed here (no test covers
+  them).  `test_t2_slirp` skipped (no libslirp in this build); the
+  opt-in Linux/U-Boot boot and manual tap runs were not run; no
+  ASan/UBSan tree was built (skipped; the change is net state, not
+  allocation/ownership).
+
+Verification in `qemu-wt-u500-build` (arm-softmmu, `--enable-debug
+--enable-python-bindings --enable-pxdgen --enable-pyqemu-link`):
+
+```bash
+ninja qemu-system-arm tests/qtest/stm32-eth-test \
+    tests/qtest/virtio-net-link-test tests/qtest/netdev-socket \
+    pyqemu-arm-softmmu pyqemu-link-schema pyvenv/pyqemu.group
+./run meson test --no-rebuild -v qtest-arm/stm32-eth-test \
+    qtest-arm/virtio-net-link-test qtest-arm/netdev-socket
+./run meson test --no-rebuild -v \
+    pyqemu-link-netdev-child-arm-softmmu pyqemu-link-netdev-arm \
+    pyqemu-vswitch-uplink
+git diff --cached | scripts/checkpatch.pl --no-signoff -
+git diff --cached --check
+```
+
+Results: build OK; `stm32-eth-test` 25 subtests OK (including
+`link-down-stream`), `virtio-net-link-test` 3 subtests OK
+(`link-down-stream`, `link-down-stream-server`, `link-down-socket`),
+`netdev-socket` 10 subtests OK; child test 3 PASS
+(`test_nic_segment_stub`, `test_t2_mock_host`, `test_dk2_segment`)
+and 1 SKIP (`test_t2_slirp`: no slirp), `pyqemu-link-netdev-arm` 11
+tests OK, `pyqemu-vswitch-uplink` OK; checkpatch 0 errors, 0
+warnings; `git diff --cached --check` clean.  Negative check: with
+only the `net/net.c` rule reverted (then restored), `link-down-stream`
+failed at the initial BMSR assertion (link was up),
+`virtio-net-link-test` at `VIRTIO_NET_S_LINK_UP == 0`, and
+`test_nic_segment_stub` timed out waiting for the guest to reach the
+PHY link poll.  `qos-test` basic and announce-self for virtio-net on
+arm/virt also passed.  Passt has no binary on this host and stays
+untested; its link path shares `net_stream_data_set_link()` with
+stream.
 
 ## Commands run (2026-12-31, read-only)
 

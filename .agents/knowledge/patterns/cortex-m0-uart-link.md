@@ -471,11 +471,9 @@ line and the bridge counters.
 - `.agents/decisions.md`: D1 (:152), D6 (:219), D21 (:408), D44 (:773),
   D51-D56 (:1033-1102), D59 (:1128), D64 (:1289), D77 (:1923), D79,
   D80 (:2079), D82 (:2108), D83 (:2119), D86 (:2158), D91 (:2345),
-  D92 (:2377), D93 (:2418).  D94 (U500: an E3 `x-pyqemu-link` netdev
-  link-down-until-session rule in net core) is signed in the store
-  (`qemu:D94`, 2026-12-31) but not yet in `.agents/decisions.md` at the
-  base commit; it concerns NIC link state with the E3 netdev and does
-  not change the UART link.
+  D92 (:2377), D93 (:2430), D94 (:2444, U500: a NIC peered with a
+  link-down backend starts link-down in net core; it concerns NIC link
+  state with the E3 netdev and does not change the UART link).
 - [`interconnect-protocol.md`](interconnect-protocol.md) sections 5, 8,
   10 and the open choices
 - [`stm32mp1-bringup.md`](stm32mp1-bringup.md) (console, W5 loading),

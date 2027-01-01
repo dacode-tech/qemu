@@ -2441,6 +2441,24 @@ Accepted new public names: `EthSegment.attach_uplink(netdev, **options)`;
 as `None`.  Kept out of `pyqemu.link.__all__` for now; a D50-style
 export may follow.  Security framing per `docs/system/security.rst`.
 
+## D94 — NIC link state when its netdev backend starts link-down
+Store: qemu:D94
+Signed: 2026-12-31, user
+Options: (a) the NIC mirrors its peer's link_down at realize (dwc_eqos,
+one line, NIC-specific); (b) a net-core rule that a NIC peered with a
+link-down backend starts down (all NICs, upstream semantics); (c) leave
+it (documented).
+Resolution: Option (b), a net-core rule that a NIC peered with a
+link-down backend starts down (all NICs; upstream semantics), not the
+NIC-specific option (a) and not option (c).  The NIC follows the
+backend's link state on later changes as well (net_client_set_link).
+User sign-off 2026-12-31: option (b), a net-core rule that a NIC peered
+with a link-down backend starts down (all NICs; upstream semantics).
+Implementation: qemu:U500 (wave W74, after U497); check upstream impact
+and any existing NIC tests (stream/passt and pyqemu E3-in-child cases);
+record the rule and result in
+`.agents/knowledge/patterns/stm32mp1-ethernet.md` (section 14).
+
 Format for a signed decision:
 
 ```

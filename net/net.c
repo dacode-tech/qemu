@@ -348,6 +348,17 @@ NICState *qemu_new_nic(NetClientInfo *info,
         qemu_net_client_setup(&nic->ncs[i], info, peers[i], model, name,
                               NULL, true, false);
         nic->ncs[i].queue_index = i;
+        /*
+         * The backend always exists before the NIC (it is created by
+         * netdev_add/-netdev and the NIC realizes later), so a backend
+         * that starts link-down would not otherwise be seen by the NIC:
+         * net_client_set_link() only propagates later changes.  A NIC
+         * peered with a link-down backend starts down as well; later
+         * changes reach it through the same propagation.
+         */
+        if (peers[i] && peers[i]->link_down) {
+            nic->ncs[i].link_down = true;
+        }
     }
 
     return nic;

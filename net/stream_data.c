@@ -16,6 +16,13 @@
 
 #include "stream_data.h"
 
+void net_stream_data_set_link(NetStreamData *d, bool up)
+{
+    NetClientState *nc = &d->nc;
+
+    net_client_set_link(&nc, 1, up);
+}
+
 static gboolean net_stream_data_writable(QIOChannel *ioc,
                                          GIOCondition condition, gpointer data)
 {
@@ -118,7 +125,7 @@ gboolean net_stream_data_send(QIOChannel *ioc, GIOCondition condition,
         d->ioc = NULL;
 
         net_socket_rs_init(&d->rs, net_stream_data_rs_finalize, false);
-        d->nc.link_down = true;
+        net_stream_data_set_link(d, false);
 
         return G_SOURCE_REMOVE;
     }
@@ -143,7 +150,7 @@ void net_stream_data_listen(QIONetListener *listener,
 
     d->ioc = QIO_CHANNEL(cioc);
     qio_channel_set_name(d->ioc, "stream-server");
-    d->nc.link_down = false;
+    net_stream_data_set_link(d, true);
 
     d->ioc_read_tag = qio_channel_add_watch(d->ioc, G_IO_IN, d->send, d, NULL);
 }
@@ -177,7 +184,7 @@ int net_stream_data_client_connected(QIOTask *task, NetStreamData *d)
     qio_channel_set_delay(d->ioc, false);
 
     d->ioc_read_tag = qio_channel_add_watch(d->ioc, G_IO_IN, d->send, d, NULL);
-    d->nc.link_down = false;
+    net_stream_data_set_link(d, true);
 
     return 0;
 error:

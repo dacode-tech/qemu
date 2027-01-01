@@ -312,7 +312,7 @@ static int net_passt_stream_start(NetPasstState *s, Error **errp)
     /* create socket channel */
     sioc = qio_channel_socket_new();
     s->data.ioc = QIO_CHANNEL(sioc);
-    s->data.nc.link_down = true;
+    net_stream_data_set_link(&s->data, false);
     s->data.send = net_passt_send;
 
     addr = g_new0(SocketAddress, 1);
