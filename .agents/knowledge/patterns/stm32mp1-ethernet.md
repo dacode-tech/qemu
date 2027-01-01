@@ -92,7 +92,9 @@ clock (PG5 CLK125) because `st,eth-clk-sel` is absent (I).
   - `MACA0HR/LR` 0x8000FFFF/0xFFFFFFFF.
   - `MTLRxQnOMR` 0x00700000.
 - **The SVD has no `ETH_MACHWF0R` (0x11C) and no HWF3 (0x128)** (O).
-  The silicon HWF0 value is **U** (RM0436 or a hardware dump is needed).
+  RM0436 rev 5 p.3559 gives HWF0 0x0a0d73f5 and HWF3 0x20, from a
+  third-party mirror (caveats and status in section 7); the model still
+  advertises 0x000c0027 and HWF3 0 per D92 Q4.
   HWF0 controls what Linux enables: 1000 Mbps, TX/RX checksum offload,
   the MMC counters, the PTP timestamp, EEE, PMT
   (`dwmac4_dma.c:390-412`).
@@ -299,8 +301,8 @@ qemu-devel was not searched exhaustively).
     filter, and **TXCOESEL=RXCOESEL=TSSEL=0**. Linux then checksums in
     software, the core drops TSO and PTP is not initialised (I).
 - S2: TX/RX checksum offload and TSO/USO through `net_tx_pkt`/`net_rx_pkt`
-  (context descriptors, MSS) with the silicon HWF0, once its value is
-  known.
+  (context descriptors, MSS) with the silicon HWF0, once a hardware
+  dump or a pinned manual confirms it (section 7).
 - S3: PTP clock/timestamps, multi-queue/channel 1, EEE/LPI, PMT wake
   (needs EXTI), L3/L4 filters and safety features.
 
@@ -487,7 +489,8 @@ Robustness cases for the qtest:
    here.
 4. B (`qemu:U494`): T2 via E3 + EthSegment + U328 uplink, and the
    E3-in-pyqemu-child test. Starts after U328 lands.
-5. Later: S2 offloads once the silicon HWF0 is confirmed; S3.
+5. Later: S2 offloads once the silicon HWF0/HWF3 are confirmed
+   (section 7); S3.
 
 A1 and A2 can run in parallel worktrees. A2 depends on A1's QOM type
 name, so fix that name first.
@@ -499,7 +502,7 @@ name, so fix that name first.
 | Q1 | MAC model placement | **M1**: new core `hw/net/dwc_eqos.c` + STM32MP1 subtype `stm32mp1-eth` in `hw/net` | U491 |
 | Q2 | Renode EQoS reuse | **Behaviour-only reference**, no copy (D9/D62) | U491 |
 | Q3 | Feature scope | **S1 first** (channel-0 MAC/DMA, RX watchdog, filter, interrupts). S2 offloads and S3 later | U491 |
-| Q4 | HWF0 advertisement | **Model value TXCOESEL=RXCOESEL=TSSEL=0** (the D92 option text). The silicon HWF0 stays unknown until RM0436 or a hardware dump. Note: the D92 resolution sentence reads "advertises TX/RX COE and TSSEL=0"; its option text and S1 both mean all three bits are 0 | U491 |
+| Q4 | HWF0 advertisement | **Model value TXCOESEL=RXCOESEL=TSSEL=0** (the D92 option text). RM0436 rev 5 p.3559 (third-party mirror) gives silicon HWF0 0x0a0d73f5 / HWF3 0x20; S2 and any change to the advertised value wait for a hardware dump or a pinned manual (section 7). Note: the D92 resolution sentence reads "advertises TX/RX COE and TSSEL=0"; its option text and S1 both mean all three bits are 0 | U491 |
 | Q5 | PHY | **P1a**: an RTL8211F PHY embedded in the MAC model (`phy-addr`, default 0) | U491 |
 | Q6 | MAC address source | **BSEC OTP 57-58** from the board MAC, plus the same value in the NIC `mac` | U492 |
 | Q7 | Netdev binding and API | **N3**, with the public spelling approved: `Machine.add_netdev(name, kind, **opts)`, IR `NetdevSpec`, board `build(eth=...)`; E3 `x-pyqemu-link` is one `kind`. `user` (slirp) is allowed only on explicit request | U492 |
@@ -511,7 +514,19 @@ name, so fix that name first.
 
 ## 7. Uncertainty and risks
 
-- U: the silicon HWF0/HWF3 values.
+- **U** (silicon; RM0436 rev 5 p.3559, a third-party mirror): reset
+  values MACHWF0R 0x0a0d73f5 (bits 0, 2, 4-9, 12-14, 16, 18, 19, 25,
+  27: TXCOE, RXCOE, TSSEL, MMC, EEE, PMT, VLAN hash, ARP offload,
+  ADDMACADRSEL = 3) and MACHWF3R 0x20 (DVLAN).  Recorded 2026-12-31
+  from the U491 review (`qemu:U496`); the model is
+  `hw/net/stm32mp1_eth.c:35,39` at `e47d41e3eb`.  Caveats: GMIISEL
+  (bit 1) reads 0 there although the DK2 links at 1 Gb/s (likely a
+  reset/doc artefact), and the source PDF was a third-party mirror
+  (`/tmp/opencode/u491/rm0436.pdf`), not pinned in the catalogue.  The
+  silicon value stays unconfirmed until a hardware dump or a pinned
+  manual confirms it.  The model values are unchanged (D92 Q4: HWF0
+  0x000c0027, HWF3 0), and S2 offloads are deferred until that
+  confirmation (user decision 2026-12-31).
 - U: whether the ST 6.18.37 stmmac differs from mainline v6.18 on the
   cited paths.
 - U: whether OP-TEE's BSEC PTA serves OTP 57-58 to Linux under the
@@ -581,9 +596,11 @@ unchanged.
   Map0 on every open.
 - The DMA reset values follow RM0436 rev 5, not the SVD: 0, except
   DMASBMR 0x01010000.
-- RM0436 rev 5 gives HWF0 0x0a0d73f5 and HWF3 0x20.  That evidence is
-  tracked separately (`qemu:U496`).  D92 Q4 still applies; the model
-  value is unchanged.
+- RM0436 rev 5 p.3559 gives HWF0 0x0a0d73f5 and HWF3 0x20; the
+  evidence and its caveats are recorded in section 7 (`qemu:U496`).
+  D92 Q4 still applies; the model value is unchanged and S2 is
+  deferred until a hardware dump or a pinned manual confirms the
+  values.
 
 ### 8.3 Tests and verification
 

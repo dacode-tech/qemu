@@ -2414,6 +2414,18 @@ Follow-up (2026-12-31, user): approved the U492 public names beyond Q7's
 approved: default no-peer NIC warning kept (PHY link up; the link-down
 alternative is documented), fixed inferred 266.5 MHz `eth_hclk` with no
 RCC gate, and `vmnet-*` left to the U328 uplink.
+Evidence/follow-up (2026-12-31, user): RM0436 rev 5 p.3559 gives the
+silicon reset values MACHWF0R 0x0a0d73f5 (TXCOE, RXCOE, TSSEL, MMC,
+EEE, PMT, VLAN hash, ARP offload, ADDMACADRSEL = 3; GMIISEL bit 1
+reads 0 although the DK2 links at 1 Gb/s, likely a reset/doc
+artefact) and MACHWF3R 0x20 (DVLAN).  The source PDF was a third-party
+mirror (`/tmp/opencode/u491/rm0436.pdf`), not pinned in the catalogue.
+User decision: record the evidence now in
+`.agents/knowledge/patterns/stm32mp1-ethernet.md` section 7 (from the
+U491 review, `qemu:U496`) and defer the S2 offloads until a hardware
+dump or a pinned manual confirms HWF0/HWF3.  The Q4 model values (HWF0
+0x000c0027, HWF3 0) are unchanged; the implementation is
+`hw/net/stm32mp1_eth.c:35,39` at `e47d41e3eb`.
 
 ## D93 — U328 vSwitch host-network uplink adapter shape and public names
 Store: qemu:D93
